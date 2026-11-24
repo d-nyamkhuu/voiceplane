@@ -12,6 +12,7 @@ from pipecat_k8s_common.models import (
     ApiKeyCreateRequest,
     ApiKeyResponse,
     AuthConfigResponse,
+    ChangePasswordRequest,
     LocalLoginRequest,
     UserCreateRequest,
     UserResponse,
@@ -139,6 +140,44 @@ async def auth_me(
             "allowedNamespaces": principal.allowed_namespaces,
         },
     }
+
+
+@router.post("/auth/change-password")
+async def change_own_password(
+    req: ChangePasswordRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, bool]:
+    """Allow an authenticated local user to rotate their own password."""
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    user = await ctx.sessions.get_user_by_id(principal.subject)
+    if user is None or user.auth_provider != "local":
+        raise HTTPException(
+            status_code=400,
+            detail="Password rotation is only available for local accounts",
+        )
+    if not verify_password(req.currentPassword, user.password_hash):
+        await record_audit(
+            ctx,
+            request,
+            principal,
+            action="auth.change_password",
+            resource_type="user",
+            resource_id=user.id,
+            outcome="failure",
+        )
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+    await ctx.sessions.update_user(user.id, password=req.newPassword)
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="auth.change_password",
+        resource_type="user",
+        resource_id=user.id,
+    )
+    return {"changed": True}
 
 
 @router.get("/auth/oauth2/login")

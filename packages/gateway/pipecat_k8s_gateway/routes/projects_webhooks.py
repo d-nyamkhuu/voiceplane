@@ -97,11 +97,20 @@ async def delete_project(
 
 @router.get("/webhooks", response_model=list[WebhookResponse])
 async def list_webhooks(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[WebhookResponse]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="viewer")
-    return await ctx.sessions.list_webhooks()
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    if namespace and namespace != "*":
+        enforce_namespace_access(principal, namespace)
+    hooks = await ctx.sessions.list_webhooks()
+    if namespace and namespace != "*":
+        hooks = [h for h in hooks if h.namespace in (namespace, "*")]
+    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+        return hooks
+    return [h for h in hooks if h.namespace in principal.allowed_namespaces or h.namespace == "*"]
 
 
 @router.post("/webhooks", response_model=WebhookCreatedResponse)
@@ -141,6 +150,11 @@ async def delete_webhook(
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    hook = await ctx.sessions.get_webhook(webhook_id)
+    if hook is None:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    if hook.namespace != "*":
+        enforce_namespace_access(principal, hook.namespace)
     deleted = await ctx.sessions.delete_webhook(webhook_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Webhook not found")
@@ -162,10 +176,12 @@ async def test_webhook(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="operator")
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     hook = await ctx.sessions.get_webhook(webhook_id)
     if hook is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
+    if hook.namespace != "*":
+        enforce_namespace_access(principal, hook.namespace)
     ok, code, err = await deliver_single_webhook(
         ctx=ctx,
         webhook_id=hook.id,
@@ -185,7 +201,12 @@ async def list_webhook_deliveries(
     authorization: str | None = Header(default=None),
 ) -> list[WebhookDeliveryResponse]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="viewer")
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    hook = await ctx.sessions.get_webhook(webhook_id)
+    if hook is None:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    if hook.namespace != "*":
+        enforce_namespace_access(principal, hook.namespace)
     return await ctx.sessions.list_webhook_deliveries(webhook_id, limit=limit)
 
 

@@ -52,6 +52,10 @@ export default function App() {
   const [secrets, setSecrets] = useState<SecretSetSummary[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [activeNs, setActiveNs] = useState<string>(getActiveNamespace());
+  const [showChangePw, setShowChangePw] = useState(false);
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [pwMsg, setPwMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadProjects = useCallback(
@@ -154,6 +158,23 @@ export default function App() {
     await api.logout();
     setAuthMe(null);
     setShowLogin(true);
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setPwMsg(null);
+    try {
+      await api.changePassword(curPw, newPw);
+      setCurPw("");
+      setNewPw("");
+      setPwMsg("Password updated successfully.");
+      setTimeout(() => {
+        setShowChangePw(false);
+        setPwMsg(null);
+      }, 1000);
+    } catch (err) {
+      setPwMsg(String(err));
+    }
   }
 
   if (showLogin) {
@@ -264,12 +285,24 @@ export default function App() {
                   {authMe.user.role}
                 </span>
                 {authMe.authenticated ? (
-                  <button
-                    onClick={handleLogout}
-                    className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-300"
-                  >
-                    <LogOut className="h-3 w-3" /> Sign out
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => {
+                        setPwMsg(null);
+                        setShowChangePw(true);
+                      }}
+                      className="text-[10px] text-slate-400 hover:text-sky-300"
+                      title="Change password"
+                    >
+                      Password
+                    </button>
+                    <button
+                      onClick={handleLogout}
+                      className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-300"
+                    >
+                      <LogOut className="h-3 w-3" /> Sign out
+                    </button>
+                  </div>
                 ) : (
                   <button
                     onClick={() => setShowLogin(true)}
@@ -335,6 +368,53 @@ export default function App() {
           </div>
         </div>
       </main>
+      {showChangePw && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <form
+            onSubmit={handleChangePassword}
+            className="w-full max-w-sm space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6"
+          >
+            <h2 className="text-sm font-semibold text-white">Change Password</h2>
+            {pwMsg && (
+              <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-2.5 text-xs text-sky-200">
+                {pwMsg}
+              </div>
+            )}
+            <input
+              type="password"
+              placeholder="Current password"
+              value={curPw}
+              onChange={(e) => setCurPw(e.target.value)}
+              required
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            />
+            <input
+              type="password"
+              placeholder="New password (min 6 chars)"
+              minLength={6}
+              value={newPw}
+              onChange={(e) => setNewPw(e.target.value)}
+              required
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowChangePw(false)}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+              >
+                Update Password
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

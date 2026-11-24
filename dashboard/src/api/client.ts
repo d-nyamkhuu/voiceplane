@@ -26,6 +26,7 @@ export interface AgentSpec {
     default: "livekit" | "daily" | "websocket" | "smallwebrtc";
   };
   secretRefs: string[];
+  imagePullSecrets?: string[];
   env?: Array<{ name: string; value: string }>;
 }
 
@@ -167,6 +168,10 @@ export interface ProviderPreset {
   category: "llm" | "stt" | "tts" | "transport";
   description: string;
   docsUrl: string;
+  defaultBaseUrl?: string | null;
+  baseUrlEnvVar?: string | null;
+  supportsModelDiscovery?: boolean;
+  namespace?: string | null;
   secretFields: Array<{
     envVar: string;
     label: string;
@@ -178,9 +183,30 @@ export interface ProviderPreset {
     envVar: string;
     label: string;
     default: string;
+    placeholder?: string;
+    kind?: "url" | "model" | "text";
     options: string[];
   }>;
   configured: boolean;
+}
+
+export interface ProviderDiscoverModelsResponse {
+  providerId: string;
+  endpoint: string;
+  ok: boolean;
+  latencyMs: number;
+  models: Array<{ id: string; label?: string | null }>;
+  error?: string | null;
+}
+
+export interface WebhookDeliveryRecord {
+  id: string;
+  webhookId: string;
+  eventType: string;
+  statusCode?: number | null;
+  success: boolean;
+  error?: string | null;
+  createdAt: string;
 }
 
 export interface AuditLogEntry {
@@ -292,6 +318,11 @@ export const api = {
       body: JSON.stringify({ email, password })
     }),
   logout: () => req<{ loggedOut: boolean }>("/auth/logout", { method: "POST" }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    req<{ changed: boolean }>("/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword })
+    }),
 
   // Users (Admin RBAC)
   listUsers: () => req<UserRecord[]>("/v1/admin/users"),
@@ -348,13 +379,17 @@ export const api = {
   deleteProject: (id: string) =>
     req<{ deleted: boolean }>(`/v1/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  listWebhooks: () => req<WebhookRecord[]>("/v1/webhooks"),
+  listWebhooks: () => req<WebhookRecord[]>(withNs("/v1/webhooks")),
   createWebhook: (payload: { name: string; url: string; events: string[]; namespace?: string }) =>
     req<WebhookCreated>("/v1/webhooks", { method: "POST", body: JSON.stringify(payload) }),
   testWebhook: (id: string) =>
     req<{ success: boolean; statusCode?: number; error?: string }>(
       `/v1/webhooks/${encodeURIComponent(id)}/test`,
       { method: "POST" }
+    ),
+  listWebhookDeliveries: (id: string, limit = 25) =>
+    req<WebhookDeliveryRecord[]>(
+      `/v1/webhooks/${encodeURIComponent(id)}/deliveries?limit=${limit}`
     ),
   deleteWebhook: (id: string) =>
     req<{ deleted: boolean }>(`/v1/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -370,9 +405,28 @@ export const api = {
     const qs = q.toString();
     return req<AuditLogEntry[]>(`/v1/audit-logs${qs ? `?${qs}` : ""}`);
   },
+  exportAuditLogs: async (format: "csv" | "json"): Promise<Blob> => {
+    const res = await fetch(`/v1/audit-logs/export?format=${format}`, {
+      credentials: "include",
+      headers: authHeaders(false)
+    });
+    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    return await res.blob();
+  },
 
-  // AI Providers (LLM / STT / TTS / Transport)
+  // AI Providers (LLM / STT / TTS / On-Prem / Transport)
   listProviders: () => req<ProviderPreset[]>(withNs("/v1/providers")),
+  discoverProviderModels: (
+    providerId: string,
+    payload: { apiKey?: string; baseUrl?: string; secretSetName?: string }
+  ) =>
+    req<ProviderDiscoverModelsResponse>(
+      withNs(`/v1/providers/${encodeURIComponent(providerId)}/models`),
+      {
+        method: "POST",
+        body: JSON.stringify(payload)
+      }
+    ),
   configureProvider: (payload: {
     secretSetName: string;
     secrets: Record<string, string>;
@@ -423,6 +477,46 @@ export const api = {
   stopSession: (sessionId: string) =>
     req<{ stopped: boolean }>(`/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {
       method: "POST"
+    }),
+  startSessionRecording: (sessionId: string, audioOnly = true) =>
+    req<Record<string, unknown>>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/recording/start?audio_only=${audioOnly}`,
+      { method: "POST" }
+    ),
+  stopSessionRecording: (sessionId: string, egressId: string) =>
+    req<Record<string, unknown>>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/recording/${encodeURIComponent(egressId)}/stop`,
+      { method: "POST" }
+    ),
+  // LiveKit SIP Trunks & Dispatch Rules
+  listSipTrunks: () => req<Array<Record<string, unknown>>>("/v1/sip/trunks"),
+  createSipTrunk: (payload: {
+    name: string;
+    numbers: string[];
+    allowedAddresses?: string[];
+  }) =>
+    req<Record<string, unknown>>("/v1/sip/trunks", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  deleteSipTrunk: (trunkId: string) =>
+    req<Record<string, unknown>>(`/v1/sip/trunks/${encodeURIComponent(trunkId)}`, {
+      method: "DELETE"
+    }),
+  listSipDispatchRules: () => req<Array<Record<string, unknown>>>("/v1/sip/dispatch-rules"),
+  createSipDispatchRule: (payload: {
+    name: string;
+    roomPrefix: string;
+    trunkIds: string[];
+    agentName?: string | null;
+  }) =>
+    req<Record<string, unknown>>("/v1/sip/dispatch-rules", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  deleteSipDispatchRule: (ruleId: string) =>
+    req<Record<string, unknown>>(`/v1/sip/dispatch-rules/${encodeURIComponent(ruleId)}`, {
+      method: "DELETE"
     }),
   listSecrets: () => req<SecretSetSummary[]>(withNs("/v1/secrets")),
   upsertSecret: (name: string, data: Record<string, string>) =>

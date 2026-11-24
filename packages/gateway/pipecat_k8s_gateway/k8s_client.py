@@ -435,6 +435,35 @@ class K8sControlPlane:
                 return False
             raise
 
+    async def get_secret_value(
+        self,
+        key: str,
+        namespace: str | None = None,
+        secret_name: str | None = None,
+    ) -> str | None:
+        """Read a single secret key server-side (never exposed to browser clients)."""
+        if not self.connected or self._core is None:
+            return None
+        ns = namespace or self.default_namespace
+        if secret_name:
+            try:
+                sec = await self._core.read_namespaced_secret(name=secret_name, namespace=ns)
+                raw = (sec.data or {}).get(key)
+                if raw:
+                    return base64.b64decode(raw).decode("utf-8")
+            except ApiException:
+                return None
+            return None
+
+        res = await self._core.list_namespaced_secret(
+            namespace=ns, label_selector=f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+        )
+        for sec in res.items:
+            raw = (sec.data or {}).get(key)
+            if raw:
+                return base64.b64decode(raw).decode("utf-8")
+        return None
+
     async def get_secret(
         self, name: str, namespace: str | None = None
     ) -> SecretSetSummary | None:

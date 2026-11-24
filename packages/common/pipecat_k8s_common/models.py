@@ -251,6 +251,8 @@ class ProviderConfigField(BaseModel):
     envVar: str
     label: str
     default: str = ""
+    placeholder: str = ""
+    kind: str = "text"  # url | model | text
     options: list[str] = Field(default_factory=list)
 
 
@@ -260,9 +262,13 @@ class ProviderPresetResponse(BaseModel):
     category: str  # llm | stt | tts | transport
     description: str
     docsUrl: str
+    defaultBaseUrl: str | None = None
+    baseUrlEnvVar: str | None = None
+    supportsModelDiscovery: bool = False
     secretFields: list[ProviderSecretField]
     configFields: list[ProviderConfigField] = Field(default_factory=list)
     configured: bool = False
+    namespace: str | None = None
 
 
 class ProviderConfigureRequest(BaseModel):
@@ -274,6 +280,47 @@ class ProviderConfigureRequest(BaseModel):
     secrets: dict[str, str] = Field(default_factory=dict)
     attachToAgent: str | None = None
     agentEnv: dict[str, str] = Field(default_factory=dict)
+
+
+class ProviderDiscoverModelsRequest(BaseModel):
+    apiKey: str | None = None
+    baseUrl: str | None = None
+    secretSetName: str | None = None
+
+
+class ProviderDiscoveredModel(BaseModel):
+    id: str
+    label: str | None = None
+
+
+class ProviderDiscoverModelsResponse(BaseModel):
+    providerId: str
+    endpoint: str
+    ok: bool = True
+    latencyMs: int = 0
+    models: list[ProviderDiscoveredModel] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ChangePasswordRequest(BaseModel):
+    currentPassword: str = Field(..., min_length=1)
+    newPassword: str = Field(..., min_length=6, max_length=128)
+
+
+class SipTrunkCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    numbers: list[str] = Field(default_factory=list)
+    allowedAddresses: list[str] = Field(default_factory=list)
+    authUsername: str | None = None
+    authPassword: str | None = None
+
+
+class SipDispatchRuleCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    roomPrefix: str = Field(default="sip-")
+    trunkIds: list[str] = Field(default_factory=list)
+    agentName: str | None = None
+    pin: str | None = None
 
 
 class AuditLogResponse(BaseModel):

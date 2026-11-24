@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, KeyRound, Plus, Sparkles, Trash2 } from "lucide-react";
+import { CheckCircle2, Globe, KeyRound, Plus, RefreshCw, Sparkles, Trash2 } from "lucide-react";
 import {
   api,
+  getActiveNamespace,
   type AgentResponse,
+  type ProviderDiscoverModelsResponse,
   type ProviderPreset,
   type SecretSetSummary
 } from "../api/client";
@@ -14,6 +16,7 @@ interface Props {
 }
 
 export function Secrets({ secrets, agents, onRefresh }: Props) {
+  const activeNamespace = getActiveNamespace();
   const [mode, setMode] = useState<"providers" | "raw">("providers");
   const [category, setCategory] = useState<string>("all");
   const [providers, setProviders] = useState<ProviderPreset[]>([]);
@@ -23,6 +26,8 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
   const [configValues, setConfigValues] = useState<Record<string, string>>({});
   const [attachAgent, setAttachAgent] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [discoverBusy, setDiscoverBusy] = useState(false);
+  const [discovery, setDiscovery] = useState<ProviderDiscoverModelsResponse | null>(null);
 
   // Raw secret set state
   const [rawName, setRawName] = useState("");
@@ -44,6 +49,7 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
   function openProvider(p: ProviderPreset) {
     setActiveProvider(p);
     setNotice(null);
+    setDiscovery(null);
     const initSecrets: Record<string, string> = {};
     for (const f of p.secretFields) initSecrets[f.envVar] = "";
     const initConfigs: Record<string, string> = {};
@@ -51,6 +57,41 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
     setSecretValues(initSecrets);
     setConfigValues(initConfigs);
     if (!attachAgent && agents.length > 0) setAttachAgent(agents[0].name);
+  }
+
+  async function handleDiscoverModels() {
+    if (!activeProvider) return;
+    setDiscoverBusy(true);
+    setDiscovery(null);
+    try {
+      const primaryKeyEnv = activeProvider.secretFields[0]?.envVar;
+      const apiKey = primaryKeyEnv ? secretValues[primaryKeyEnv] : undefined;
+      const baseUrlEnv = activeProvider.baseUrlEnvVar || undefined;
+      const baseUrl = baseUrlEnv ? configValues[baseUrlEnv] : undefined;
+      const res = await api.discoverProviderModels(activeProvider.id, {
+        apiKey: apiKey || undefined,
+        baseUrl: baseUrl || undefined,
+        secretSetName: secretSetName.trim() || undefined
+      });
+      setDiscovery(res);
+      if (res.ok && res.models.length > 0) {
+        const modelField = activeProvider.configFields.find((cf) => cf.kind === "model");
+        if (modelField && !configValues[modelField.envVar]) {
+          setConfigValues((prev) => ({ ...prev, [modelField.envVar]: res.models[0].id }));
+        }
+      }
+    } catch (err) {
+      setDiscovery({
+        providerId: activeProvider.id,
+        endpoint: activeProvider.defaultBaseUrl || "",
+        ok: false,
+        latencyMs: 0,
+        models: [],
+        error: String(err)
+      });
+    } finally {
+      setDiscoverBusy(false);
+    }
   }
 
   async function handleSaveProvider(e: React.FormEvent) {
@@ -111,8 +152,9 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
         <div>
           <h1 className="text-lg font-semibold text-white">AI Providers &amp; Cluster Secrets</h1>
           <p className="text-xs text-slate-400">
-            Configure LLM, STT, TTS, and transport tokens directly into cluster-local Kubernetes
-            Secrets (<code>pipecat-agents</code>) and bind model/voice configs to agents.
+            Configure Cloud or On-Prem LLM, STT, TTS, and transport tokens directly into
+            namespace-isolated Kubernetes Secrets (
+            <code className="text-indigo-300">{activeNamespace}</code>) with live model discovery.
           </p>
         </div>
         <div className="flex rounded-lg border border-slate-800 bg-slate-900 p-1 text-xs">
@@ -196,13 +238,18 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
                         {f.envVar}
                       </span>
                     ))}
+                    {p.baseUrlEnvVar && (
+                      <span className="inline-flex items-center gap-1 rounded bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] text-indigo-300">
+                        <Globe className="h-2.5 w-2.5" /> custom URL
+                      </span>
+                    )}
                   </div>
                 </div>
                 <button
                   onClick={() => openProvider(p)}
                   className="mt-4 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 hover:text-white"
                 >
-                  {p.configured ? "Update Token / Model Config" : "Configure Token"}
+                  {p.configured ? "Update Endpoint / Token / Model" : "Configure Provider"}
                 </button>
               </div>
             ))}
@@ -212,12 +259,17 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
               <form
                 onSubmit={handleSaveProvider}
-                className="w-full max-w-lg space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6"
+                className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-6"
               >
                 <div className="flex items-center justify-between">
-                  <h2 className="text-base font-semibold text-white">
-                    Configure {activeProvider.name}
-                  </h2>
+                  <div>
+                    <h2 className="text-base font-semibold text-white">
+                      Configure {activeProvider.name}
+                    </h2>
+                    <div className="font-mono text-[11px] text-indigo-300">
+                      namespace: {activeNamespace}
+                    </div>
+                  </div>
                   <button
                     type="button"
                     onClick={() => setActiveProvider(null)}
@@ -244,7 +296,11 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
                     </span>
                     <input
                       type="password"
-                      placeholder={f.configured ? "•••••••• (already set; leave blank to keep)" : f.placeholder}
+                      placeholder={
+                        f.configured
+                          ? "•••••••• (already set in namespace; leave blank to keep)"
+                          : f.placeholder
+                      }
                       value={secretValues[f.envVar] || ""}
                       onChange={(e) =>
                         setSecretValues((prev) => ({ ...prev, [f.envVar]: e.target.value }))
@@ -254,36 +310,93 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
                   </label>
                 ))}
 
-                {activeProvider.configFields.map((cf) => (
-                  <label key={cf.envVar} className="block text-xs">
-                    <span className="text-slate-300">
-                      {cf.label} (<code className="text-sky-300">{cf.envVar}</code>)
-                    </span>
-                    {cf.options.length > 0 ? (
-                      <select
-                        value={configValues[cf.envVar] || cf.default}
-                        onChange={(e) =>
-                          setConfigValues((prev) => ({ ...prev, [cf.envVar]: e.target.value }))
-                        }
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      >
-                        {cf.options.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
+                {activeProvider.configFields.map((cf) => {
+                  const listId = `models-${activeProvider.id}-${cf.envVar}`;
+                  const isModelField = cf.kind === "model";
+                  return (
+                    <div key={cf.envVar} className="space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">
+                          {cf.label} (<code className="text-sky-300">{cf.envVar}</code>)
+                        </span>
+                        {isModelField && activeProvider.supportsModelDiscovery && (
+                          <button
+                            type="button"
+                            onClick={handleDiscoverModels}
+                            disabled={discoverBusy}
+                            className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25 disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${discoverBusy ? "animate-spin" : ""}`}
+                            />
+                            {discoverBusy ? "Checking..." : "Fetch Live Models"}
+                          </button>
+                        )}
+                      </div>
                       <input
+                        list={isModelField ? listId : undefined}
+                        placeholder={cf.placeholder || cf.default}
                         value={configValues[cf.envVar] || ""}
                         onChange={(e) =>
                           setConfigValues((prev) => ({ ...prev, [cf.envVar]: e.target.value }))
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
                       />
+                      {isModelField && discovery?.models && discovery.models.length > 0 && (
+                        <>
+                          <datalist id={listId}>
+                            {discovery.models.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label || m.id}
+                              </option>
+                            ))}
+                          </datalist>
+                          <select
+                            value={configValues[cf.envVar] || ""}
+                            onChange={(e) =>
+                              setConfigValues((prev) => ({
+                                ...prev,
+                                [cf.envVar]: e.target.value
+                              }))
+                            }
+                            className="mt-1 w-full rounded-lg border border-emerald-500/30 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200"
+                          >
+                            <option value="">
+                              — Pick from {discovery.models.length} discovered models/voices —
+                            </option>
+                            {discovery.models.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                              </option>
+                            ))}
+                          </select>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {discovery && (
+                  <div
+                    className={`rounded-lg border p-2.5 text-[11px] ${
+                      discovery.ok
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                        : "border-rose-500/30 bg-rose-500/10 text-rose-200"
+                    }`}
+                  >
+                    {discovery.ok ? (
+                      <>
+                        Connected to <code className="text-emerald-100">{discovery.endpoint}</code>{" "}
+                        in {discovery.latencyMs}ms — found{" "}
+                        <strong>{discovery.models.length}</strong> models/voices.
+                      </>
+                    ) : (
+                      <>
+                        Discovery failed ({discovery.endpoint}): {discovery.error}
+                      </>
                     )}
-                  </label>
-                ))}
+                  </div>
+                )}
 
                 <label className="block text-xs">
                   <span className="text-slate-400">

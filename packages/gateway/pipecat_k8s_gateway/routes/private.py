@@ -20,6 +20,8 @@ from pipecat_k8s_common.models import (
     SecretSetSummary,
     SecretSetUpsertRequest,
     SessionRecordResponse,
+    SipDispatchRuleCreateRequest,
+    SipTrunkCreateRequest,
 )
 
 from pipecat_k8s_gateway.auth_service import (
@@ -515,3 +517,152 @@ async def delete_secret(
         details={"namespace": target_ns},
     )
     return {"deleted": True}
+
+
+# ---------- LiveKit SIP Trunking & Dispatch Rules ----------
+
+
+@router.get("/sip/trunks")
+async def list_sip_trunks(
+    request: Request, authorization: str | None = Header(default=None)
+) -> list[dict[str, object]]:
+    ctx = _get_ctx(request)
+    await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    if ctx.livekit is None:
+        return []
+    try:
+        return await ctx.livekit.list_sip_inbound_trunks()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+
+
+@router.post("/sip/trunks")
+async def create_sip_trunk(
+    req: SipTrunkCreateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    ctx = _get_ctx(request)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    if ctx.livekit is None:
+        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
+    try:
+        trunk = await ctx.livekit.create_sip_inbound_trunk(
+            name=req.name,
+            numbers=req.numbers,
+            allowed_addresses=req.allowedAddresses,
+            auth_username=req.authUsername,
+            auth_password=req.authPassword,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LiveKit SIP create failed: {exc}") from exc
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="sip.trunk_create",
+        resource_type="sip_trunk",
+        resource_id=str(trunk.get("sip_trunk_id", req.name)),
+        details={"name": req.name, "numbers": req.numbers},
+    )
+    return trunk
+
+
+@router.delete("/sip/trunks/{trunk_id}")
+async def delete_sip_trunk(
+    trunk_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    ctx = _get_ctx(request)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    if ctx.livekit is None:
+        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
+    try:
+        res = await ctx.livekit.delete_sip_trunk(trunk_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LiveKit SIP delete failed: {exc}") from exc
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="sip.trunk_delete",
+        resource_type="sip_trunk",
+        resource_id=trunk_id,
+    )
+    return res
+
+
+@router.get("/sip/dispatch-rules")
+async def list_sip_dispatch_rules(
+    request: Request, authorization: str | None = Header(default=None)
+) -> list[dict[str, object]]:
+    ctx = _get_ctx(request)
+    await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    if ctx.livekit is None:
+        return []
+    try:
+        return await ctx.livekit.list_sip_dispatch_rules()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+
+
+@router.post("/sip/dispatch-rules")
+async def create_sip_dispatch_rule(
+    req: SipDispatchRuleCreateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    ctx = _get_ctx(request)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    if ctx.livekit is None:
+        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
+    try:
+        rule = await ctx.livekit.create_sip_dispatch_rule(
+            name=req.name,
+            room_prefix=req.roomPrefix,
+            trunk_ids=req.trunkIds,
+            agent_name=req.agentName,
+            pin=req.pin,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"LiveKit SIP dispatch rule failed: {exc}"
+        ) from exc
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="sip.dispatch_rule_create",
+        resource_type="sip_dispatch_rule",
+        resource_id=str(rule.get("sip_dispatch_rule_id", req.name)),
+        details={"name": req.name, "roomPrefix": req.roomPrefix, "agentName": req.agentName},
+    )
+    return rule
+
+
+@router.delete("/sip/dispatch-rules/{rule_id}")
+async def delete_sip_dispatch_rule(
+    rule_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    ctx = _get_ctx(request)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    if ctx.livekit is None:
+        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
+    try:
+        res = await ctx.livekit.delete_sip_dispatch_rule(rule_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"LiveKit SIP dispatch rule delete failed: {exc}"
+        ) from exc
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="sip.dispatch_rule_delete",
+        resource_type="sip_dispatch_rule",
+        resource_id=rule_id,
+    )
+    return res

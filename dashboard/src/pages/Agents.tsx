@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { Pencil, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
 import { api, type AgentResponse, type PodSummary } from "../api/client";
 import { StatusBadge } from "../components/Badges";
 
@@ -11,41 +11,94 @@ interface Props {
 
 export function Agents({ agents, pods, onRefresh }: Props) {
   const [showCreate, setShowCreate] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [name, setName] = useState("example-livekit-agent");
   const [image, setImage] = useState("pipecat-k8s/example-livekit-agent:dev");
   const [minAgents, setMinAgents] = useState(1);
   const [maxAgents, setMaxAgents] = useState(5);
+  const [reusePolicy, setReusePolicy] = useState<"Never" | "Cooldown">("Never");
+  const [cooldownSeconds, setCooldownSeconds] = useState(300);
   const [profile, setProfile] = useState("agent-1x");
   const [transport, setTransport] = useState<"livekit" | "websocket" | "daily" | "smallwebrtc">(
     "livekit"
   );
   const [secretRefs, setSecretRefs] = useState("");
+  const [imagePullSecrets, setImagePullSecrets] = useState("");
+  const [envText, setEnvText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [logPod, setLogPod] = useState<string | null>(null);
   const [logText, setLogText] = useState<string>("");
 
+  function openNewForm() {
+    setEditing(false);
+    setName("example-livekit-agent");
+    setImage("pipecat-k8s/example-livekit-agent:dev");
+    setMinAgents(1);
+    setMaxAgents(5);
+    setReusePolicy("Never");
+    setCooldownSeconds(300);
+    setProfile("agent-1x");
+    setTransport("livekit");
+    setSecretRefs("");
+    setImagePullSecrets("");
+    setEnvText("");
+    setError(null);
+    setShowCreate(true);
+  }
+
+  function openEditForm(agent: AgentResponse) {
+    setEditing(true);
+    setName(agent.name);
+    setImage(agent.spec.image);
+    setMinAgents(agent.spec.scaling.minAgents);
+    setMaxAgents(agent.spec.scaling.maxAgents);
+    setReusePolicy(agent.spec.scaling.reusePolicy);
+    setCooldownSeconds(agent.spec.scaling.cooldownSeconds);
+    setProfile(agent.spec.agentProfile);
+    setTransport(agent.spec.transports.default);
+    setSecretRefs((agent.spec.secretRefs || []).join(", "));
+    setImagePullSecrets((agent.spec.imagePullSecrets || []).join(", "));
+    setEnvText((agent.spec.env || []).map((e) => `${e.name}=${e.value}`).join("\n"));
+    setError(null);
+    setShowCreate(true);
+  }
+
   async function handleDeploy(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
+      const parsedEnv: Array<{ name: string; value: string }> = [];
+      for (const line of envText.split("\n")) {
+        const idx = line.indexOf("=");
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k) parsedEnv.push({ name: k, value: v });
+        }
+      }
       await api.upsertAgent(name.trim(), {
         image: image.trim(),
         agentProfile: profile,
         scaling: {
           minAgents,
           maxAgents,
-          cooldownSeconds: 300,
-          reusePolicy: "Never",
+          cooldownSeconds,
+          reusePolicy,
           coldStartTimeoutSeconds: 60
         },
         transports: { default: transport },
         secretRefs: secretRefs
           .split(",")
           .map((s) => s.trim())
-          .filter(Boolean)
+          .filter(Boolean),
+        imagePullSecrets: imagePullSecrets
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        env: parsedEnv
       });
       setShowCreate(false);
       onRefresh();
@@ -90,7 +143,7 @@ export function Agents({ agents, pods, onRefresh }: Props) {
           </p>
         </div>
         <button
-          onClick={() => setShowCreate((v) => !v)}
+          onClick={() => (showCreate ? setShowCreate(false) : openNewForm())}
           className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-500"
         >
           <Plus className="h-4 w-4" />
@@ -103,7 +156,9 @@ export function Agents({ agents, pods, onRefresh }: Props) {
           onSubmit={handleDeploy}
           className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-5"
         >
-          <h2 className="text-sm font-semibold text-white">Deploy / Update PipecatAgent</h2>
+          <h2 className="text-sm font-semibold text-white">
+            {editing ? `Edit Agent '${name}' (Zero-Downtime Rolling Update)` : "Deploy New PipecatAgent"}
+          </h2>
           {error && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
               {error}
@@ -115,8 +170,9 @@ export function Agents({ agents, pods, onRefresh }: Props) {
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                disabled={editing}
                 required
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-60"
               />
             </label>
             <label className="block text-xs">
@@ -149,6 +205,27 @@ export function Agents({ agents, pods, onRefresh }: Props) {
               />
             </label>
             <label className="block text-xs">
+              <span className="text-slate-400">Pod Reuse Policy</span>
+              <select
+                value={reusePolicy}
+                onChange={(e) => setReusePolicy(e.target.value as "Never" | "Cooldown")}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              >
+                <option value="Never">Never (Strict pod-per-session isolation)</option>
+                <option value="Cooldown">Cooldown (Warm pod reuse for cooldownSeconds)</option>
+              </select>
+            </label>
+            <label className="block text-xs">
+              <span className="text-slate-400">Cooldown Seconds</span>
+              <input
+                type="number"
+                min={0}
+                value={cooldownSeconds}
+                onChange={(e) => setCooldownSeconds(Number(e.target.value))}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </label>
+            <label className="block text-xs">
               <span className="text-slate-400">Compute Profile</span>
               <select
                 value={profile}
@@ -174,13 +251,32 @@ export function Agents({ agents, pods, onRefresh }: Props) {
                 <option value="smallwebrtc">SmallWebRTC</option>
               </select>
             </label>
-            <label className="block text-xs sm:col-span-2">
-              <span className="text-slate-400">Secret Sets (comma-separated K8s Secret names)</span>
+            <label className="block text-xs">
+              <span className="text-slate-400">Secret Sets (comma-separated K8s Secrets)</span>
               <input
                 value={secretRefs}
                 onChange={(e) => setSecretRefs(e.target.value)}
-                placeholder="e.g. ai-provider-keys"
+                placeholder="e.g. ai-provider-secrets"
                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </label>
+            <label className="block text-xs">
+              <span className="text-slate-400">Image Pull Secrets (comma-separated)</span>
+              <input
+                value={imagePullSecrets}
+                onChange={(e) => setImagePullSecrets(e.target.value)}
+                placeholder="e.g. corp-regcred"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </label>
+            <label className="block text-xs sm:col-span-2">
+              <span className="text-slate-400">Environment Variables (KEY=VALUE, one per line)</span>
+              <textarea
+                rows={3}
+                value={envText}
+                onChange={(e) => setEnvText(e.target.value)}
+                placeholder={"OPENAI_MODEL=gpt-4o-mini\nOPENAI_BASE_URL=http://vllm.ai-models.svc:8000/v1"}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
               />
             </label>
           </div>
@@ -248,6 +344,13 @@ export function Agents({ agents, pods, onRefresh }: Props) {
                     </button>
                     <span className="text-slate-500">/ max {agent.spec.scaling.maxAgents}</span>
                   </div>
+                  <button
+                    onClick={() => openEditForm(agent)}
+                    className="rounded-lg border border-slate-700 p-2 text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                    title="Edit agent spec / rolling update"
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
                   <button
                     onClick={() => handleDelete(agent.name)}
                     className="rounded-lg border border-rose-500/30 p-2 text-rose-400 hover:bg-rose-500/10"
