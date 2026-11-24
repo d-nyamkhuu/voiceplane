@@ -21,9 +21,14 @@ class GatewaySettings(BaseSettings):
     public_api_keys: str = ""
     private_api_keys: str = ""
     session_token_secret: str = "dev-insecure-session-secret-change-in-prod"
+    internal_auth_secret: str = ""  # Optional HMAC-SHA256 secret for Gateway <-> Runner calls
     jwt_secret: str = "dev-insecure-jwt-secret-change-in-prod"
     jwt_ttl_seconds: int = 86400
     cookie_secure: bool = False
+
+    # Redis sliding-window rate limits (0 disables)
+    rate_limit_login_rpm: int = 20
+    rate_limit_start_rpm: int = 120
 
     # Local admin bootstrap (enabled by default for immediate kind/self-hosted setup)
     local_auth_enabled: bool = True

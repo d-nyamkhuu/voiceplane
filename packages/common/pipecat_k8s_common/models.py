@@ -269,3 +269,17 @@ class ProviderConfigureRequest(BaseModel):
     secrets: dict[str, str] = Field(default_factory=dict)
     attachToAgent: str | None = None
     agentEnv: dict[str, str] = Field(default_factory=dict)
+
+
+class AuditLogResponse(BaseModel):
+    id: str
+    timestamp: datetime
+    actorEmail: str
+    actorRole: str
+    authType: str
+    action: str
+    resourceType: str
+    resourceId: str | None = None
+    ipAddress: str | None = None
+    outcome: str = "success"
+    details: dict[str, Any] = Field(default_factory=dict)

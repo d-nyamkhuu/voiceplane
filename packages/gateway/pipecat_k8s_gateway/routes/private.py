@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from pipecat_k8s_common.auth import sign_internal_request
 from pipecat_k8s_common.constants import ReusePolicy
 from pipecat_k8s_common.models import (
     AgentResponse,
@@ -21,9 +22,10 @@ from pipecat_k8s_common.models import (
     SessionRecordResponse,
 )
 
-from pipecat_k8s_gateway.auth_service import authenticate_private
+from pipecat_k8s_gateway.auth_service import Principal, authenticate_private
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
+from pipecat_k8s_gateway.routes.audit import record_audit
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.private")
 
@@ -39,8 +41,8 @@ async def _require_private_auth(
     request: Request,
     authorization: str | None,
     min_role: str = "viewer",
-) -> None:
-    await authenticate_private(ctx, request, authorization, min_role=min_role)
+) -> Principal:
+    return await authenticate_private(ctx, request, authorization, min_role=min_role)
 
 
 @router.get("/overview", response_model=ClusterOverviewResponse)
@@ -98,8 +100,18 @@ async def upsert_agent(
     authorization: str | None = Header(default=None),
 ) -> AgentResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
-    return await ctx.k8s.upsert_agent(name=req.name, spec=req.spec, namespace=req.namespace)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    res = await ctx.k8s.upsert_agent(name=req.name, spec=req.spec, namespace=req.namespace)
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="agent.upsert",
+        resource_type="agent",
+        resource_id=req.name,
+        details={"image": req.spec.image, "revision": res.revision},
+    )
+    return res
 
 
 @router.patch("/agents/{name}/scale", response_model=AgentResponse)
@@ -110,12 +122,21 @@ async def scale_agent(
     authorization: str | None = Header(default=None),
 ) -> AgentResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     if req.minAgents > req.maxAgents:
         raise HTTPException(status_code=400, detail="minAgents cannot exceed maxAgents")
     agent = await ctx.k8s.scale_agent(name, req.minAgents, req.maxAgents)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="agent.scale",
+        resource_type="agent",
+        resource_id=name,
+        details={"minAgents": req.minAgents, "maxAgents": req.maxAgents},
+    )
     return agent
 
 
@@ -124,10 +145,13 @@ async def delete_agent(
     name: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     deleted = await ctx.k8s.delete_agent(name)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    await record_audit(
+        ctx, request, principal, action="agent.delete", resource_type="agent", resource_id=name
+    )
     return {"deleted": True}
 
 
@@ -208,8 +232,11 @@ async def stop_session(
     claimed = await ctx.pool.get_session_pod(session_id)
     if claimed is not None:
         try:
+            stop_headers = {}
+            if ctx.settings.internal_auth_secret:
+                stop_headers = sign_internal_request(ctx.settings.internal_auth_secret, b"")
             async with httpx.AsyncClient(timeout=5.0) as client:
-                await client.post(f"{claimed.base_url}/stop")
+                await client.post(f"{claimed.base_url}/stop", headers=stop_headers)
         except Exception:
             logger.debug("Best-effort /stop to pod %s failed", claimed.pod_name)
 
@@ -260,8 +287,18 @@ async def upsert_secret(
     authorization: str | None = Header(default=None),
 ) -> SecretSetSummary:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
-    return await ctx.k8s.upsert_secret_set(name=req.name, data=req.data)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data)
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="secret.upsert",
+        resource_type="secret",
+        resource_id=req.name,
+        details={"keys": sorted(req.data.keys())},
+    )
+    return res
 
 
 @router.post("/secrets/image-pull", response_model=SecretSetSummary)
@@ -271,14 +308,24 @@ async def upsert_image_pull_secret(
     authorization: str | None = Header(default=None),
 ) -> SecretSetSummary:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
-    return await ctx.k8s.upsert_image_pull_secret(
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    res = await ctx.k8s.upsert_image_pull_secret(
         name=req.name,
         server=req.server,
         username=req.username,
         password=req.password,
         email=req.email,
     )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="secret.image_pull_upsert",
+        resource_type="secret",
+        resource_id=req.name,
+        details={"server": req.server},
+    )
+    return res
 
 
 @router.delete("/secrets/{name}")
@@ -286,8 +333,11 @@ async def delete_secret(
     name: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     deleted = await ctx.k8s.delete_secret(name)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Secret '{name}' not found")
+    await record_audit(
+        ctx, request, principal, action="secret.delete", resource_type="secret", resource_id=name
+    )
     return {"deleted": True}

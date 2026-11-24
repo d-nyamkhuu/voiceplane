@@ -15,8 +15,9 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
+from pipecat_k8s_common.auth import sign_internal_request, verify_internal_request
 from pipecat_k8s_common.constants import PodState, ReusePolicy, TransportType
 from pipecat_k8s_common.models import ActivatePodRequest, SessionCompletionRequest
 
@@ -63,6 +64,7 @@ class AgentRunner:
         self.bot_fn = bot_fn
         self.prewarm_fn = prewarm_fn
         self.pod_name = pod_name or os.getenv("POD_NAME", "local-runner")
+        self.internal_auth_secret = os.getenv("PIPECAT_INTERNAL_AUTH_SECRET", "")
         self.reuse_policy = (
             ReusePolicy(reuse_policy)
             if isinstance(reuse_policy, str)
@@ -281,9 +283,13 @@ class AgentRunner:
             status=status,
             exitReason=exit_reason,
         )
+        raw_body = payload.model_dump_json().encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.internal_auth_secret:
+            headers.update(sign_internal_request(self.internal_auth_secret, raw_body))
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                await client.post(req.gatewayCallbackUrl, json=payload.model_dump())
+                await client.post(req.gatewayCallbackUrl, content=raw_body, headers=headers)
         except Exception:
             logger.warning(
                 "Failed to report session %s completion to %s",
@@ -328,12 +334,27 @@ def create_runner_app(
             "uptimeSeconds": round(time.time() - runner.started_at, 2),
         }
 
+    async def _verify_internal(request: Request) -> None:
+        if not runner.internal_auth_secret:
+            return
+        body = await request.body()
+        ok = verify_internal_request(
+            secret=runner.internal_auth_secret,
+            body=body,
+            timestamp_header=request.headers.get("X-Pipecat-Timestamp"),
+            signature_header=request.headers.get("X-Pipecat-Signature"),
+        )
+        if not ok:
+            raise HTTPException(status_code=401, detail="Invalid internal HMAC signature")
+
     @app.post("/activate")
-    async def activate(req: ActivatePodRequest) -> dict[str, Any]:
+    async def activate(req: ActivatePodRequest, request: Request) -> dict[str, Any]:
+        await _verify_internal(request)
         return await runner.activate(req)
 
     @app.post("/stop")
-    async def stop() -> dict[str, Any]:
+    async def stop(request: Request) -> dict[str, Any]:
+        await _verify_internal(request)
         return await runner.stop_active_session()
 
     @app.websocket("/ws/{session_id}")

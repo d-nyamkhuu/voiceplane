@@ -179,6 +179,20 @@ export interface ProviderPreset {
   configured: boolean;
 }
 
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actorEmail: string;
+  actorRole: string;
+  authType: string;
+  action: string;
+  resourceType: string;
+  resourceId?: string | null;
+  ipAddress?: string | null;
+  outcome: string;
+  details: Record<string, unknown>;
+}
+
 function authHeaders(isPublic = false): Record<string, string> {
   const key = localStorage.getItem(isPublic ? "pipecat_public_key" : "pipecat_private_key") || "";
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -256,6 +270,16 @@ export const api = {
     }),
   revokeApiKey: (keyId: string) =>
     req<ApiKeyRecord>(`/v1/api-keys/${encodeURIComponent(keyId)}`, { method: "DELETE" }),
+
+  // Audit Logs
+  listAuditLogs: (params?: { action?: string; actor?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.action) q.set("action", params.action);
+    if (params?.actor) q.set("actor", params.actor);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return req<AuditLogEntry[]>(`/v1/audit-logs${qs ? `?${qs}` : ""}`);
+  },
 
   // AI Providers (LLM / STT / TTS / Transport)
   listProviders: () => req<ProviderPreset[]>("/v1/providers"),

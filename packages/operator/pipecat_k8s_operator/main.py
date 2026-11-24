@@ -27,6 +27,7 @@ from pipecat_k8s_common.crd import PipecatAgentSpec
 from prometheus_client import Gauge, start_http_server
 from redis.asyncio import Redis
 
+from pipecat_k8s_operator.leader import LeaseLeaderElector
 from pipecat_k8s_operator.pod_builder import build_agent_pod_manifest
 from pipecat_k8s_operator.reconciler import PodSnapshot, plan_reconciliation
 from pipecat_k8s_operator.redis_sync import OperatorRedisSync
@@ -44,7 +45,10 @@ _custom_api: client.CustomObjectsApi | None = None
 _redis: Redis | None = None
 _redis_sync: OperatorRedisSync | None = None
 _demand_task: asyncio.Task[Any] | None = None
+_leader_elector: LeaseLeaderElector | None = None
 _default_otlp_endpoint: str | None = os.getenv("DEFAULT_OTLP_ENDPOINT")
+_internal_auth_secret: str | None = os.getenv("PIPECAT_INTERNAL_AUTH_SECRET")
+_leader_election_enabled: bool = os.getenv("ENABLE_LEADER_ELECTION", "false").lower() == "true"
 
 
 async def _init_clients() -> None:
@@ -67,8 +71,10 @@ async def reconcile_agent(
     namespace: str,
     spec_dict: dict[str, Any],
     uid: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Execute one full reconciliation cycle for a PipecatAgent."""
+    if _leader_elector is not None and not _leader_elector.is_leader:
+        return None
     assert _core_v1 is not None and _redis_sync is not None
 
     spec = PipecatAgentSpec.model_validate(spec_dict)
@@ -95,7 +101,10 @@ async def reconcile_agent(
                 body={
                     "metadata": {
                         "labels": {LABEL_STATE: PodState.DRAINING.value},
-                        "annotations": {ANNOTATION_DRAIN_STARTED_AT: str(time.time())},
+                        "annotations": {
+                            ANNOTATION_DRAIN_STARTED_AT: str(time.time()),
+                            "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+                        },
                     }
                 },
             )
@@ -158,6 +167,7 @@ async def reconcile_agent(
             spec=spec,
             owner_uid=uid,
             default_otlp_endpoint=_default_otlp_endpoint,
+            internal_auth_secret=_internal_auth_secret,
         )
         await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
         logger.info(
@@ -207,7 +217,8 @@ async def _demand_listener_loop() -> None:
                     spec_dict=crd["spec"],
                     uid=crd["metadata"].get("uid"),
                 )
-                await _patch_crd_status(ns, agent_name, status)
+                if status is not None:
+                    await _patch_crd_status(ns, agent_name, status)
             except Exception:
                 logger.exception("Error processing cold-start demand wakeup")
     except asyncio.CancelledError:
@@ -234,7 +245,7 @@ async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -
 
 @kopf.on.startup()
 async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
-    global _demand_task
+    global _demand_task, _leader_elector
     settings.posting.level = logging.WARNING
     settings.watching.connect_timeout = 30
     settings.watching.server_timeout = 60
@@ -244,6 +255,12 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
     logger.info("Operator Prometheus metrics listening on :%d", metrics_port)
 
     await _init_clients()
+    if _leader_election_enabled:
+        _leader_elector = LeaseLeaderElector(
+            namespace=os.getenv("POD_NAMESPACE", "pipecat-system"),
+            lease_name=os.getenv("LEADER_LEASE_NAME", "pipecat-k8s-operator-leader"),
+        )
+        await _leader_elector.start()
     _demand_task = asyncio.create_task(_demand_listener_loop(), name="redis-demand-listener")
 
 
@@ -251,6 +268,8 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
 async def on_cleanup(**_kwargs: Any) -> None:
     if _demand_task is not None:
         _demand_task.cancel()
+    if _leader_elector is not None:
+        await _leader_elector.stop()
     if _redis is not None:
         await _redis.aclose()
 
@@ -262,7 +281,8 @@ async def on_agent_change(
     name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
 ) -> None:
     status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
-    await _patch_crd_status(namespace, name, status)
+    if status is not None:
+        await _patch_crd_status(namespace, name, status)
 
 
 @kopf.timer(CRD_GROUP, CRD_VERSION, CRD_PLURAL, interval=5.0)
@@ -270,7 +290,8 @@ async def on_agent_timer(
     name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
 ) -> None:
     status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
-    await _patch_crd_status(namespace, name, status)
+    if status is not None:
+        await _patch_crd_status(namespace, name, status)
 
 
 @kopf.on.delete(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
@@ -303,7 +324,8 @@ async def on_pod_event(
             spec_dict=crd["spec"],
             uid=crd["metadata"].get("uid"),
         )
-        await _patch_crd_status(namespace, agent_name, status)
+        if status is not None:
+            await _patch_crd_status(namespace, agent_name, status)
     except ApiException as exc:
         if exc.status != 404:
             logger.warning("Pod event reconcile failed for %s/%s: %s", namespace, agent_name, exc)

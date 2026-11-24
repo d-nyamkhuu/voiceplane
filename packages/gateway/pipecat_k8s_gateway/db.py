@@ -11,6 +11,7 @@ from pipecat_k8s_common.auth import generate_api_key, hash_api_key, hash_passwor
 from pipecat_k8s_common.models import (
     ApiKeyCreatedResponse,
     ApiKeyResponse,
+    AuditLogResponse,
     SessionRecordResponse,
     UserResponse,
 )
@@ -381,6 +382,57 @@ class SessionStore:
                 await db.refresh(row)
             return row.to_response()
 
+    # ---------- Immutable Audit Logs ----------
+
+    async def append_audit_log(
+        self,
+        actor_email: str,
+        actor_role: str,
+        auth_type: str,
+        action: str,
+        resource_type: str,
+        resource_id: str | None = None,
+        ip_address: str | None = None,
+        outcome: str = "success",
+        details: dict[str, Any] | None = None,
+    ) -> AuditLogResponse:
+        row = AuditLogRow(
+            id=str(uuid.uuid4()),
+            timestamp=datetime.now(UTC),
+            actor_email=actor_email,
+            actor_role=actor_role,
+            auth_type=auth_type,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            ip_address=ip_address,
+            outcome=outcome,
+            details_json=json.dumps(details or {}),
+        )
+        async with self.session_factory() as db:
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
+
+    async def list_audit_logs(
+        self,
+        action: str | None = None,
+        actor_email: str | None = None,
+        resource_type: str | None = None,
+        limit: int = 200,
+    ) -> list[AuditLogResponse]:
+        stmt = select(AuditLogRow).order_by(AuditLogRow.timestamp.desc()).limit(limit)
+        if action:
+            stmt = stmt.where(AuditLogRow.action == action)
+        if actor_email:
+            stmt = stmt.where(AuditLogRow.actor_email == actor_email)
+        if resource_type:
+            stmt = stmt.where(AuditLogRow.resource_type == resource_type)
+        async with self.session_factory() as db:
+            res = await db.execute(stmt)
+            return [r.to_response() for r in res.scalars().all()]
+
 
 class UserRow(Base):
     __tablename__ = "users"
@@ -441,4 +493,41 @@ class ApiKeyRow(Base):
             expiresAt=self.expires_at,
             revokedAt=self.revoked_at,
             isRevoked=self.revoked_at is not None,
+        )
+
+
+class AuditLogRow(Base):
+    __tablename__ = "audit_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), index=True, default=lambda: datetime.now(UTC)
+    )
+    actor_email: Mapped[str] = mapped_column(String(255), index=True)
+    actor_role: Mapped[str] = mapped_column(String(32))
+    auth_type: Mapped[str] = mapped_column(String(32))
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    resource_type: Mapped[str] = mapped_column(String(64), index=True)
+    resource_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(32), default="success")
+    details_json: Mapped[str] = mapped_column(Text, default="{}")
+
+    def to_response(self) -> AuditLogResponse:
+        try:
+            details = json.loads(self.details_json or "{}")
+        except Exception:
+            details = {}
+        return AuditLogResponse(
+            id=self.id,
+            timestamp=self.timestamp,
+            actorEmail=self.actor_email,
+            actorRole=self.actor_role,
+            authType=self.auth_type,
+            action=self.action,
+            resourceType=self.resource_type,
+            resourceId=self.resource_id,
+            ipAddress=self.ip_address,
+            outcome=self.outcome,
+            details=details,
         )

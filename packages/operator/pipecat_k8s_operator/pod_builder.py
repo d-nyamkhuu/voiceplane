@@ -25,6 +25,7 @@ def build_agent_pod_manifest(
     spec: PipecatAgentSpec,
     owner_uid: str | None = None,
     default_otlp_endpoint: str | None = None,
+    internal_auth_secret: str | None = None,
 ) -> dict[str, Any]:
     """Build a Pod manifest for a single pre-warmed Pipecat agent instance."""
     suffix = secrets.token_hex(3)
@@ -54,6 +55,9 @@ def build_agent_pod_manifest(
             "value": str(spec.session.drainGracePeriodSeconds),
         },
     ]
+
+    if internal_auth_secret:
+        env_list.append({"name": "PIPECAT_INTERNAL_AUTH_SECRET", "value": internal_auth_secret})
 
     if spec.observability.enableOtel:
         otlp = spec.observability.otlpEndpoint or default_otlp_endpoint

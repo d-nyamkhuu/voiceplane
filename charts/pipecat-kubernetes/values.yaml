@@ -4,6 +4,7 @@ global:
 
 operator:
   replicas: 1
+  leaderElection: false
   image:
     repository: pipecat-k8s/operator
     tag: dev
@@ -28,9 +29,13 @@ gateway:
     port: 8000
     nodePort: 30080
   publicUrl: "http://localhost:8000"
+  existingSecret: "" # Optional External Secrets / Vault K8s Secret name
   publicApiKeys: ""
   privateApiKeys: ""
   sessionTokenSecret: "dev-insecure-session-secret-change-in-prod"
+  internalAuthSecret: "dev-insecure-internal-hmac-secret-change-in-prod"
+  rateLimitLoginRpm: 20
+  rateLimitStartRpm: 120
   auth:
     mode: "optional" # "optional" (dev/kind) or "enforced" (production)
     jwtSecret: "dev-insecure-jwt-secret-change-in-prod"
@@ -109,3 +114,7 @@ observability:
 
 networkPolicy:
   enabled: true
+
+pdb:
+  enabled: true
+  gatewayMinAvailable: 1

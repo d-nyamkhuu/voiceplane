@@ -109,3 +109,34 @@ def generate_api_key(key_type: str = "public") -> tuple[str, str, str]:
 def hash_api_key(plaintext_key: str) -> str:
     """Return SHA-256 hex digest of an API key for secure storage and lookup."""
     return hashlib.sha256(plaintext_key.encode("utf-8")).hexdigest()
+
+
+def sign_internal_request(secret: str, body: bytes, timestamp: int | None = None) -> dict[str, str]:
+    """Produce HMAC-SHA256 headers for Gateway <-> Runner internal service-to-service calls."""
+    ts = str(timestamp if timestamp is not None else int(time.time()))
+    msg = ts.encode("ascii") + b"." + body
+    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return {"X-Pipecat-Timestamp": ts, "X-Pipecat-Signature": sig}
+
+
+def verify_internal_request(
+    secret: str,
+    body: bytes,
+    timestamp_header: str | None,
+    signature_header: str | None,
+    max_skew_seconds: int = 60,
+) -> bool:
+    """Verify HMAC-SHA256 internal request headers with replay-window protection."""
+    if not secret:
+        return True
+    if not timestamp_header or not signature_header:
+        return False
+    try:
+        ts = int(timestamp_header)
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts) > max_skew_seconds:
+        return False
+    msg = timestamp_header.encode("ascii") + b"." + body
+    expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header.strip())

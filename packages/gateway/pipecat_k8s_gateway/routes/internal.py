@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
+from pipecat_k8s_common.auth import verify_internal_request
 from pipecat_k8s_common.constants import ReusePolicy
 from pipecat_k8s_common.models import SessionCompletionRequest
 
@@ -23,6 +24,16 @@ async def session_complete(
     request: Request,
 ) -> dict[str, bool]:
     ctx: GatewayContext = request.app.state.ctx
+    if ctx.settings.internal_auth_secret:
+        raw_body = await request.body()
+        ok = verify_internal_request(
+            secret=ctx.settings.internal_auth_secret,
+            body=raw_body,
+            timestamp_header=request.headers.get("X-Pipecat-Timestamp"),
+            signature_header=request.headers.get("X-Pipecat-Signature"),
+        )
+        if not ok:
+            raise HTTPException(status_code=401, detail="Invalid internal HMAC signature")
     session = await ctx.sessions.get_session(session_id)
     if session is None:
         return {"recorded": False}

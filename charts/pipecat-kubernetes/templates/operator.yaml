@@ -24,10 +24,26 @@ spec:
           image: "{{ .Values.operator.image.repository }}:{{ .Values.operator.image.tag }}"
           imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: REDIS_URL
               value: {{ include "pipecat-k8s.redisUrl" . | quote }}
             - name: OPERATOR_METRICS_PORT
               value: {{ .Values.operator.metricsPort | quote }}
+            - name: ENABLE_LEADER_ELECTION
+              value: {{ .Values.operator.leaderElection | quote }}
+            - name: PIPECAT_INTERNAL_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: internalAuthSecret
+                  optional: true
             {{- if .Values.observability.defaultOtlpEndpoint }}
             - name: DEFAULT_OTLP_ENDPOINT
               value: {{ .Values.observability.defaultOtlpEndpoint | quote }}

@@ -248,8 +248,12 @@ class K8sControlPlane:
         if state == PodState.ACTIVE and session_id:
             labels[LABEL_SESSION_ID] = session_id
             annotations[ANNOTATION_SESSION_STARTED_AT] = str(time.time())
+            annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
+        elif state == PodState.DRAINING:
+            annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
         elif state in (PodState.WARM, PodState.TERMINATED):
             labels[LABEL_SESSION_ID] = None
+            annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "true"
         if cooldown_until is not None:
             annotations[ANNOTATION_COOLDOWN_UNTIL] = str(cooldown_until)
 

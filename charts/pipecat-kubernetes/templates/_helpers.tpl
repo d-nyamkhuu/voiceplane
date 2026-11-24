@@ -8,6 +8,14 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/part-of: pipecat-kubernetes
 {{- end -}}
 
+{{- define "pipecat-k8s.secretName" -}}
+{{- if .Values.gateway.existingSecret -}}
+{{ .Values.gateway.existingSecret }}
+{{- else -}}
+{{ include "pipecat-k8s.fullname" . }}-secrets
+{{- end -}}
+{{- end -}}
+
 {{- define "pipecat-k8s.redisUrl" -}}
 {{- if .Values.redis.externalUrl -}}
 {{ .Values.redis.externalUrl }}

@@ -39,11 +39,27 @@ spec:
             - name: PIPECAT_PRIVATE_API_KEYS
               value: {{ .Values.gateway.privateApiKeys | quote }}
             - name: PIPECAT_SESSION_TOKEN_SECRET
-              value: {{ .Values.gateway.sessionTokenSecret | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: sessionTokenSecret
+            - name: PIPECAT_INTERNAL_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: internalAuthSecret
+                  optional: true
+            - name: PIPECAT_RATE_LIMIT_LOGIN_RPM
+              value: {{ .Values.gateway.rateLimitLoginRpm | quote }}
+            - name: PIPECAT_RATE_LIMIT_START_RPM
+              value: {{ .Values.gateway.rateLimitStartRpm | quote }}
             - name: PIPECAT_AUTH_MODE
               value: {{ .Values.gateway.auth.mode | quote }}
             - name: PIPECAT_JWT_SECRET
-              value: {{ .Values.gateway.auth.jwtSecret | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: jwtSecret
             - name: PIPECAT_COOKIE_SECURE
               value: {{ .Values.gateway.auth.cookieSecure | quote }}
             - name: PIPECAT_LOCAL_AUTH_ENABLED
@@ -51,7 +67,11 @@ spec:
             - name: PIPECAT_ADMIN_EMAIL
               value: {{ .Values.gateway.auth.adminEmail | quote }}
             - name: PIPECAT_ADMIN_PASSWORD
-              value: {{ .Values.gateway.auth.adminPassword | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: adminPassword
+                  optional: true
             - name: PIPECAT_ADMIN_NAME
               value: {{ .Values.gateway.auth.adminName | quote }}
             - name: PIPECAT_OAUTH2_ENABLED
@@ -69,7 +89,11 @@ spec:
             - name: PIPECAT_OAUTH2_CLIENT_ID
               value: {{ .Values.gateway.auth.oauth2.clientId | quote }}
             - name: PIPECAT_OAUTH2_CLIENT_SECRET
-              value: {{ .Values.gateway.auth.oauth2.clientSecret | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: oauth2ClientSecret
+                  optional: true
             - name: PIPECAT_OAUTH2_REDIRECT_URI
               value: {{ .Values.gateway.auth.oauth2.redirectUri | quote }}
             - name: PIPECAT_OAUTH2_SCOPES
@@ -87,9 +111,16 @@ spec:
             - name: PIPECAT_LIVEKIT_API_KEY
               value: {{ .Values.livekit.apiKey | quote }}
             - name: PIPECAT_LIVEKIT_API_SECRET
-              value: {{ .Values.livekit.apiSecret | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: livekitApiSecret
             - name: PIPECAT_DAILY_API_KEY
-              value: {{ .Values.gateway.dailyApiKey | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: dailyApiKey
+                  optional: true
             - name: PIPECAT_ICE_SERVERS_JSON
               value: {{ .Values.gateway.iceServersJson | quote }}
           ports:

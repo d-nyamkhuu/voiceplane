@@ -8,7 +8,11 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, WebSocket
-from pipecat_k8s_common.auth import mint_session_token, verify_session_token
+from pipecat_k8s_common.auth import (
+    mint_session_token,
+    sign_internal_request,
+    verify_session_token,
+)
 from pipecat_k8s_common.constants import TransportType
 from pipecat_k8s_common.models import (
     ActivatePodRequest,
@@ -17,7 +21,7 @@ from pipecat_k8s_common.models import (
 )
 from pipecat_k8s_common.state import ws_token_used_key
 
-from pipecat_k8s_gateway.auth_service import authenticate_public
+from pipecat_k8s_gateway.auth_service import Principal, authenticate_public
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_STARTED
 from pipecat_k8s_gateway.pool_manager import (
@@ -25,6 +29,7 @@ from pipecat_k8s_gateway.pool_manager import (
     ColdStartTimeoutError,
     PoolSaturatedError,
 )
+from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
 from pipecat_k8s_gateway.transports.smallwebrtc import resolve_ice_servers
 from pipecat_k8s_gateway.transports.websocket import (
     proxy_websocket_to_pod,
@@ -44,8 +49,8 @@ def _get_ctx(request_or_ws: Request | WebSocket) -> GatewayContext:
 
 async def _require_public_auth(
     ctx: GatewayContext, request: Request, authorization: str | None
-) -> None:
-    await authenticate_public(ctx, request, authorization)
+) -> Principal:
+    return await authenticate_public(ctx, request, authorization)
 
 
 def _http_to_ws(url: str) -> str:
@@ -61,10 +66,15 @@ async def _activate_claimed_pod(
     claimed: ClaimedPod,
     activate_req: ActivatePodRequest,
 ) -> None:
+    raw = activate_req.model_dump_json().encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if ctx.settings.internal_auth_secret:
+        headers.update(sign_internal_request(ctx.settings.internal_auth_secret, raw))
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.post(
             f"{claimed.base_url}/activate",
-            json=activate_req.model_dump(mode="json"),
+            content=raw,
+            headers=headers,
         )
         if resp.status_code >= 400:
             raise HTTPException(
@@ -215,7 +225,13 @@ async def start_session(
     authorization: str | None = Header(default=None),
 ) -> StartSessionResponse:
     ctx = _get_ctx(request)
-    await _require_public_auth(ctx, request, authorization)
+    principal = await _require_public_auth(ctx, request, authorization)
+    await enforce_rate_limit(
+        ctx.redis,
+        bucket=f"start:{agent_name}",
+        identifier=f"{principal.subject}:{client_ip(request)}",
+        limit_per_minute=ctx.settings.rate_limit_start_rpm,
+    )
     response, _ = await _start_agent_session(ctx, agent_name, req)
     return response
 

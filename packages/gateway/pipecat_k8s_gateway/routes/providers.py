@@ -15,6 +15,7 @@ from pipecat_k8s_common.models import (
 
 from pipecat_k8s_gateway.auth_service import authenticate_private
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.routes.audit import record_audit
 
 router = APIRouter(prefix="/v1", tags=["providers"])
 
@@ -280,7 +281,7 @@ async def configure_provider(
 ) -> dict[str, Any]:
     """Save LLM/STT/TTS tokens to a cluster-local K8s Secret and optionally bind to an Agent."""
     ctx: GatewayContext = request.app.state.ctx
-    await authenticate_private(ctx, request, authorization, min_role="operator")
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
 
     cleaned_secrets = {k.strip(): v for k, v in req.secrets.items() if k.strip() and v}
     secret_summary = None
@@ -307,6 +308,19 @@ async def configure_provider(
 
         attached_agent = await ctx.k8s.upsert_agent(name=agent.name, spec=spec)
 
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="provider.configure",
+        resource_type="secret",
+        resource_id=req.secretSetName,
+        details={
+            "secretKeys": sorted(cleaned_secrets.keys()),
+            "attachedAgent": req.attachToAgent,
+            "envKeys": sorted(req.agentEnv.keys()),
+        },
+    )
     return {
         "secretSet": secret_summary.model_dump() if secret_summary else None,
         "attachedAgent": attached_agent.name if attached_agent else None,

@@ -18,7 +18,15 @@ from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.db import SessionStore
 from pipecat_k8s_gateway.k8s_client import K8sControlPlane
 from pipecat_k8s_gateway.pool_manager import PoolManager
-from pipecat_k8s_gateway.routes import auth, internal, pcc_compat, private, providers, public
+from pipecat_k8s_gateway.routes import (
+    audit,
+    auth,
+    internal,
+    pcc_compat,
+    private,
+    providers,
+    public,
+)
 from pipecat_k8s_gateway.transports.daily import DailyProvisioner
 from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
 
@@ -88,6 +96,7 @@ def create_gateway_app(
     )
 
     app.include_router(auth.router)
+    app.include_router(audit.router)
     app.include_router(providers.router)
     app.include_router(public.router)
     app.include_router(private.router)
@@ -101,6 +110,7 @@ def create_gateway_app(
         msg = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
         return JSONResponse(
             status_code=exc.status_code,
+            headers=exc.headers,
             content={
                 "detail": exc.detail,
                 "error": msg,

@@ -20,12 +20,15 @@ from pipecat_k8s_common.models import (
 
 from pipecat_k8s_gateway.auth_service import (
     SESSION_COOKIE_NAME,
+    Principal,
     authenticate_private,
     build_oauth2_authorize_redirect,
     exchange_oauth2_callback,
     mint_user_jwt,
 )
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
+from pipecat_k8s_gateway.routes.audit import record_audit
 
 router = APIRouter(tags=["auth"])
 
@@ -69,13 +72,33 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
     if not ctx.settings.local_auth_enabled:
         raise HTTPException(status_code=403, detail="Local password login is disabled")
 
+    await enforce_rate_limit(
+        ctx.redis,
+        bucket="login",
+        identifier=client_ip(request),
+        limit_per_minute=ctx.settings.rate_limit_login_rpm,
+    )
+
     user = await ctx.sessions.get_user_by_email(req.email)
     if user is None or not verify_password(req.password, user.password_hash):
+        await record_audit(
+            ctx,
+            request,
+            None,
+            action="auth.login_failed",
+            resource_type="user",
+            resource_id=req.email.strip().lower(),
+            outcome="failure",
+        )
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="User account is disabled")
 
     await ctx.sessions.touch_user_login(user.id)
+    principal = Principal(user.id, user.email, user.name, user.role, "local")
+    await record_audit(
+        ctx, request, principal, action="auth.login", resource_type="user", resource_id=user.id
+    )
     token = mint_user_jwt(
         secret=ctx.settings.jwt_secret,
         user_id=user.id,
@@ -172,13 +195,23 @@ async def create_user(
     authorization: str | None = Header(default=None),
 ) -> UserResponse:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="admin")
+    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
     existing = await ctx.sessions.get_user_by_email(req.email)
     if existing is not None:
         raise HTTPException(status_code=409, detail=f"User '{req.email}' already exists")
-    return await ctx.sessions.create_user(
+    created = await ctx.sessions.create_user(
         email=req.email, name=req.name, role=req.role, password=req.password, auth_provider="local"
     )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="user.create",
+        resource_type="user",
+        resource_id=created.email,
+        details={"role": created.role},
+    )
+    return created
 
 
 @router.patch("/v1/admin/users/{user_id}", response_model=UserResponse)
@@ -239,13 +272,23 @@ async def create_api_key(
     ctx = _get_ctx(request)
     required_role = "admin" if (req.keyType == "private" or req.role == "admin") else "operator"
     principal = await authenticate_private(ctx, request, authorization, min_role=required_role)
-    return await ctx.sessions.create_api_key(
+    created = await ctx.sessions.create_api_key(
         name=req.name,
         key_type=req.keyType,
         role=req.role,
         created_by=principal.email,
         expires_in_days=req.expiresInDays,
     )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="api_key.create",
+        resource_type="api_key",
+        resource_id=created.id,
+        details={"name": created.name, "keyType": created.keyType, "role": created.role},
+    )
+    return created
 
 
 @router.delete("/v1/api-keys/{key_id}", response_model=ApiKeyResponse)
@@ -255,8 +298,17 @@ async def revoke_api_key(
     authorization: str | None = Header(default=None),
 ) -> ApiKeyResponse:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="operator")
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     revoked = await ctx.sessions.revoke_api_key(key_id)
     if revoked is None:
         raise HTTPException(status_code=404, detail="API key not found")
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="api_key.revoke",
+        resource_type="api_key",
+        resource_id=key_id,
+        details={"name": revoked.name},
+    )
     return revoked
