@@ -25,10 +25,13 @@ def _upgrade_sync(connection: Connection) -> None:
     existing_tables = set(inspect(connection).get_table_names())
     # Seamlessly adopt pre-Alembic deployments created via Base.metadata.create_all
     if "sessions" in existing_tables and "alembic_version" not in existing_tables:
-        if {"agent_revisions", "org_quotas", "scim_tokens"} <= existing_tables:
+        if {"agent_revisions", "org_quotas", "scim_tokens", "session_events"} <= existing_tables:
             command.stamp(cfg, "head")
             return
-        command.stamp(cfg, "0001_initial_schema")
+        if {"agent_revisions", "org_quotas", "scim_tokens"} <= existing_tables:
+            command.stamp(cfg, "0002_enterprise_revisions_quotas_scim")
+        else:
+            command.stamp(cfg, "0001_initial_schema")
     command.upgrade(cfg, "head")
 
 

@@ -20,7 +20,12 @@ from pipecat_k8s_common.models import (
     ScimTokenCreatedResponse,
     ScimTokenResponse,
     SessionAnalyticsResponse,
+    SessionEventInput,
+    SessionEventResponse,
     SessionRecordResponse,
+    SessionTimelineResponse,
+    SessionTimelineSummary,
+    SessionTurnSummary,
     UserResponse,
     WebhookCreatedResponse,
     WebhookDeliveryResponse,
@@ -112,6 +117,8 @@ class SessionStore:
         transport: str,
         metadata: dict[str, Any] | None = None,
     ) -> SessionRecordResponse:
+        now = datetime.now(UTC)
+        meta = dict(metadata or {})
         row = SessionRow(
             session_id=session_id,
             agent_name=agent_name,
@@ -120,11 +127,40 @@ class SessionStore:
             revision=revision,
             transport=transport,
             status="active",
-            started_at=datetime.now(UTC),
-            metadata_json=json.dumps(metadata or {}),
+            started_at=now,
+            metadata_json=json.dumps(meta),
+        )
+        start_ev = SessionEventRow(
+            id=str(uuid.uuid4()),
+            session_id=session_id,
+            seq=0,
+            timestamp=now,
+            offset_ms=0,
+            duration_ms=None,
+            turn_index=0,
+            category="lifecycle",
+            event_type="session.started",
+            actor="system",
+            title=f"Session started on {pod_name}",
+            text=(
+                f"Claimed {meta.get('claimType', 'warm')} pod ({transport}, "
+                f"rev-{revision[:7]}, track={meta.get('releaseTrack', 'stable')})"
+            ),
+            status="ok",
+            payload_json=json.dumps(
+                {
+                    "podName": pod_name,
+                    "revision": revision,
+                    "transport": transport,
+                    "claimType": meta.get("claimType", "warm"),
+                    "releaseTrack": meta.get("releaseTrack", "stable"),
+                    "roomName": meta.get("roomName"),
+                }
+            ),
         )
         async with self.session_factory() as db:
             db.add(row)
+            db.add(start_ev)
             await db.commit()
             await db.refresh(row)
             return row.to_response()
@@ -154,6 +190,7 @@ class SessionStore:
             metadata = json.loads(row.metadata_json or "{}")
             if runner_metrics:
                 metadata["runnerMetrics"] = runner_metrics
+            duration_ms = max(0, int((now - started).total_seconds() * 1000))
             result = await db.execute(
                 update(SessionRow)
                 .where(SessionRow.session_id == session_id, SessionRow.status == "active")
@@ -161,7 +198,7 @@ class SessionStore:
                     status=status,
                     exit_reason=exit_reason,
                     ended_at=now,
-                    duration_ms=max(0, int((now - started).total_seconds() * 1000)),
+                    duration_ms=duration_ms,
                     metadata_json=json.dumps(metadata),
                 )
                 .execution_options(synchronize_session=False)
@@ -169,6 +206,44 @@ class SessionStore:
             if (result.rowcount or 0) != 1:
                 await db.rollback()
                 return None
+            max_seq_res = await db.execute(
+                select(
+                    func.max(SessionEventRow.seq),
+                    func.max(SessionEventRow.offset_ms),
+                ).where(SessionEventRow.session_id == session_id)
+            )
+            max_seq_val, max_offset_val = max_seq_res.one()
+            next_seq = int(max_seq_val or 0) + 1
+            complete_offset = max(duration_ms, int(max_offset_val or 0))
+            ev_status = (
+                "error"
+                if status in ("error", "timeout")
+                else ("cancelled" if status == "cancelled" else "ok")
+            )
+            db.add(
+                SessionEventRow(
+                    id=str(uuid.uuid4()),
+                    session_id=session_id,
+                    seq=next_seq,
+                    timestamp=now,
+                    offset_ms=complete_offset,
+                    duration_ms=None,
+                    turn_index=None,
+                    category="error" if status in ("error", "timeout") else "lifecycle",
+                    event_type=f"session.{status}",
+                    actor="system",
+                    title=f"Session {status}",
+                    text=exit_reason or f"Session ended ({status}) after {duration_ms / 1000:.1f}s",
+                    status=ev_status,
+                    payload_json=json.dumps(
+                        {
+                            "status": status,
+                            "exitReason": exit_reason,
+                            "durationMs": duration_ms,
+                        }
+                    ),
+                )
+            )
             await db.commit()
         return await self.get_session(session_id)
 
@@ -1240,6 +1315,233 @@ class SessionStore:
             await db.refresh(row)
             return row.to_response()
 
+    # ---------- Call Session Timeline Events ----------
+
+    async def append_session_events(
+        self,
+        session_id: str,
+        events: list[SessionEventInput],
+        *,
+        max_events_per_session: int = 2000,
+    ) -> int:
+        """Persist a bounded batch of runner-emitted call timeline events for ``session_id``."""
+        if not events:
+            return 0
+        async with self.session_factory() as db:
+            count_res = await db.execute(
+                select(func.count(SessionEventRow.id)).where(
+                    SessionEventRow.session_id == session_id
+                )
+            )
+            existing_count = int(count_res.scalar_one() or 0)
+            remaining = max(0, max_events_per_session - existing_count)
+            if remaining == 0:
+                return 0
+
+            max_seq_res = await db.execute(
+                select(func.max(SessionEventRow.seq)).where(
+                    SessionEventRow.session_id == session_id
+                )
+            )
+            next_seq = int(max_seq_res.scalar_one() or 0) + 1
+
+            now = datetime.now(UTC)
+            to_insert = events[:remaining]
+            for ev in to_insert:
+                seq = ev.seq if (ev.seq is not None and ev.seq >= next_seq) else next_seq
+                next_seq = seq + 1
+                db.add(
+                    SessionEventRow(
+                        id=str(uuid.uuid4()),
+                        session_id=session_id,
+                        seq=seq,
+                        timestamp=ev.timestamp or now,
+                        offset_ms=ev.offsetMs,
+                        duration_ms=ev.durationMs,
+                        turn_index=ev.turnIndex,
+                        category=ev.category,
+                        event_type=ev.eventType,
+                        actor=ev.actor,
+                        title=ev.title,
+                        text=ev.text,
+                        status=ev.status,
+                        payload_json=json.dumps(ev.payload or {}, default=str),
+                    )
+                )
+            await db.commit()
+            return len(to_insert)
+
+    async def get_session_timeline(self, session_id: str) -> SessionTimelineResponse | None:
+        """Return full chronological call events plus computed per-turn & tool summaries."""
+        async with self.session_factory() as db:
+            sess_row = await db.get(SessionRow, session_id)
+            if sess_row is None:
+                return None
+            ev_res = await db.execute(
+                select(SessionEventRow)
+                .where(SessionEventRow.session_id == session_id)
+                .order_by(SessionEventRow.offset_ms.asc(), SessionEventRow.seq.asc())
+            )
+            ev_rows = list(ev_res.scalars().all())
+
+        session_resp = sess_row.to_response()
+        events = [r.to_response() for r in ev_rows]
+
+        # Build per-turn summaries and session rollups
+        turns_map: dict[int, dict[str, Any]] = {}
+        llm_ttfbs: list[float] = []
+        tts_ttfbs: list[float] = []
+        total_llm_tokens = 0
+        total_tts_chars = 0
+        tool_calls = 0
+        tool_errors = 0
+        interruptions = 0
+        errors = 0
+
+        for ev in events:
+            p = ev.payload or {}
+            if ev.category == "interruption":
+                interruptions += 1
+            if ev.category == "error" or ev.status == "error":
+                errors += 1
+            if ev.category == "tool" and ev.eventType in (
+                "tool.completed",
+                "tool.error",
+                "tool.cancelled",
+            ):
+                tool_calls += 1
+                if ev.status == "error" or ev.eventType == "tool.error":
+                    tool_errors += 1
+            elif ev.category == "tool" and ev.eventType == "tool.started":
+                # Count in-progress tools only if not settled yet later
+                pass
+
+            if ev.category == "metric":
+                proc = str(p.get("processor") or "").lower()
+                ttfb = p.get("ttfbMs")
+                if isinstance(ttfb, (int, float)):
+                    if "tts" in proc or p.get("stage") == "tts":
+                        tts_ttfbs.append(float(ttfb))
+                    elif "llm" in proc or p.get("stage") == "llm":
+                        llm_ttfbs.append(float(ttfb))
+                if isinstance(p.get("llmTokens"), (int, float)):
+                    total_llm_tokens += int(p["llmTokens"])
+                if isinstance(p.get("promptTokens"), (int, float)) or isinstance(
+                    p.get("completionTokens"), (int, float)
+                ):
+                    total_llm_tokens += int(p.get("promptTokens") or 0) + int(
+                        p.get("completionTokens") or 0
+                    )
+                if isinstance(p.get("ttsChars"), (int, float)):
+                    total_tts_chars += int(p["ttsChars"])
+
+            t_idx = ev.turnIndex
+            if t_idx is not None and t_idx > 0:
+                td = turns_map.setdefault(
+                    t_idx,
+                    {
+                        "turnIndex": t_idx,
+                        "startedAtMs": ev.offsetMs,
+                        "endedAtMs": ev.offsetMs + (ev.durationMs or 0),
+                        "userTexts": [],
+                        "botTexts": [],
+                        "interrupted": False,
+                        "toolCalls": 0,
+                        "sttMs": None,
+                        "llmTtfbMs": None,
+                        "toolMs": 0.0,
+                        "hasToolMs": False,
+                        "ttsTtfbMs": None,
+                    },
+                )
+                td["startedAtMs"] = min(td["startedAtMs"], ev.offsetMs)
+                td["endedAtMs"] = max(td["endedAtMs"], ev.offsetMs + (ev.durationMs or 0))
+                if ev.eventType == "user.transcript" and ev.text:
+                    td["userTexts"].append(ev.text)
+                elif ev.eventType in ("llm.response", "bot.transcript") and ev.text:
+                    td["botTexts"].append(ev.text)
+                elif ev.category == "interruption":
+                    td["interrupted"] = True
+                elif ev.category == "tool" and ev.eventType in (
+                    "tool.completed",
+                    "tool.error",
+                    "tool.cancelled",
+                ):
+                    td["toolCalls"] += 1
+                    if ev.durationMs is not None:
+                        td["toolMs"] += float(ev.durationMs)
+                        td["hasToolMs"] = True
+                elif ev.category == "metric":
+                    proc = str(p.get("processor") or "").lower()
+                    ttfb = p.get("ttfbMs")
+                    if isinstance(ttfb, (int, float)):
+                        if "stt" in proc or p.get("stage") == "stt":
+                            td["sttMs"] = round(float(ttfb), 1)
+                        elif "tts" in proc or p.get("stage") == "tts":
+                            td["ttsTtfbMs"] = round(float(ttfb), 1)
+                        elif "llm" in proc or p.get("stage") == "llm":
+                            td["llmTtfbMs"] = round(float(ttfb), 1)
+
+        # If a tool only has tool.started (still running live), count it too
+        started_ids = {
+            ev.payload.get("toolCallId")
+            for ev in events
+            if ev.category == "tool"
+            and ev.eventType == "tool.started"
+            and ev.payload.get("toolCallId")
+        }
+        settled_ids = {
+            ev.payload.get("toolCallId")
+            for ev in events
+            if ev.category == "tool"
+            and ev.eventType in ("tool.completed", "tool.error", "tool.cancelled")
+            and ev.payload.get("toolCallId")
+        }
+        tool_calls += len(started_ids - settled_ids)
+
+        turns: list[SessionTurnSummary] = []
+        for idx in sorted(turns_map.keys()):
+            td = turns_map[idx]
+            dur = max(0, td["endedAtMs"] - td["startedAtMs"])
+            tool_ms_val = round(td["toolMs"], 1) if td["hasToolMs"] else None
+            parts = [v for v in (td["sttMs"], td["llmTtfbMs"], tool_ms_val, td["ttsTtfbMs"]) if v]
+            turns.append(
+                SessionTurnSummary(
+                    turnIndex=idx,
+                    startedAtMs=td["startedAtMs"],
+                    endedAtMs=td["endedAtMs"],
+                    durationMs=dur,
+                    userText=" ".join(td["userTexts"]) if td["userTexts"] else None,
+                    botText=" ".join(td["botTexts"]) if td["botTexts"] else None,
+                    interrupted=td["interrupted"],
+                    toolCalls=td["toolCalls"],
+                    sttMs=td["sttMs"],
+                    llmTtfbMs=td["llmTtfbMs"],
+                    toolMs=tool_ms_val,
+                    ttsTtfbMs=td["ttsTtfbMs"],
+                    totalLatencyMs=round(sum(parts), 1) if parts else None,
+                )
+            )
+
+        summary = SessionTimelineSummary(
+            totalEvents=len(events),
+            turnCount=len(turns),
+            toolCallCount=tool_calls,
+            toolErrorCount=tool_errors,
+            interruptionCount=interruptions,
+            errorCount=errors,
+            avgLlmTtfbMs=round(sum(llm_ttfbs) / len(llm_ttfbs), 1) if llm_ttfbs else None,
+            avgTtsTtfbMs=round(sum(tts_ttfbs) / len(tts_ttfbs), 1) if tts_ttfbs else None,
+            totalLlmTokens=total_llm_tokens,
+            totalTtsChars=total_tts_chars,
+        )
+        return SessionTimelineResponse(
+            session=session_resp,
+            summary=summary,
+            turns=turns,
+            events=events,
+        )
+
 
 class UserRow(Base):
     __tablename__ = "users"
@@ -1528,4 +1830,52 @@ class ScimTokenRow(Base):
             expiresAt=self.expires_at,
             revokedAt=self.revoked_at,
             isRevoked=self.revoked_at is not None,
+        )
+
+
+class SessionEventRow(Base):
+    __tablename__ = "session_events"
+    __table_args__ = (
+        Index("ix_session_events_session_seq", "session_id", "seq"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(64), index=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    offset_ms: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    turn_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    category: Mapped[str] = mapped_column(String(32), index=True)
+    event_type: Mapped[str] = mapped_column(String(64))
+    actor: Mapped[str] = mapped_column(String(16), default="system")
+    title: Mapped[str] = mapped_column(String(256))
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+
+    def to_response(self) -> SessionEventResponse:
+        try:
+            payload = json.loads(self.payload_json or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception:
+            payload = {}
+        return SessionEventResponse(
+            id=self.id,
+            sessionId=self.session_id,
+            seq=self.seq,
+            timestamp=self.timestamp,
+            offsetMs=self.offset_ms,
+            durationMs=self.duration_ms,
+            turnIndex=self.turn_index,
+            category=self.category,
+            eventType=self.event_type,
+            actor=self.actor,
+            title=self.title,
+            text=self.text,
+            status=self.status,
+            payload=payload,
         )

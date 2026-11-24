@@ -23,6 +23,7 @@ from pipecat_k8s_common.auth import sign_internal_request, verify_internal_reque
 from pipecat_k8s_common.constants import PodState, ReusePolicy, TransportType
 from pipecat_k8s_common.models import ActivatePodRequest, SessionCompletionRequest
 
+from pipecat_k8s_runner.timeline import SessionTimelineCollector, derive_events_url
 from pipecat_k8s_runner.types import (
     CallData,
     DailyRunnerArguments,
@@ -409,6 +410,15 @@ class AgentRunner:
     ) -> None:
         status = "completed"
         exit_reason: str | None = None
+        collector = SessionTimelineCollector(
+            session_id=req.sessionId,
+            pod_name=self.pod_name,
+            events_url=derive_events_url(req.gatewayCallbackUrl),
+            callback_token=req.callbackToken,
+            callback_key=self.callback_key,
+        )
+        runner_args.timeline = collector
+        collector.start()
         try:
             await asyncio.wait_for(
                 self.bot_fn(runner_args),
@@ -427,6 +437,14 @@ class AgentRunner:
         except Exception as exc:
             status = "error"
             exit_reason = f"{type(exc).__name__}: {exc}"
+            collector.record(
+                category="error",
+                event_type="bot.exception",
+                actor="system",
+                title=f"Unhandled {type(exc).__name__}",
+                text=str(exc),
+                status="error",
+            )
             logger.exception("Session %s failed with error", req.sessionId)
         finally:
             if self._smallwebrtc_handler is not None:
@@ -434,7 +452,11 @@ class AgentRunner:
                     await self._smallwebrtc_handler.close()
                 self._smallwebrtc_handler = None
             self._smallwebrtc_pc_id = None
-            await self._notify_gateway_complete(req, status, exit_reason)
+            with suppress(Exception):
+                await collector.close()
+            await self._notify_gateway_complete(
+                req, status, exit_reason, metrics=collector.summary_metrics()
+            )
             async with self._lock:
                 self._active_request = None
                 self._active_task = None
@@ -454,7 +476,11 @@ class AgentRunner:
                 asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
 
     async def _notify_gateway_complete(
-        self, req: ActivatePodRequest, status: str, exit_reason: str | None
+        self,
+        req: ActivatePodRequest,
+        status: str,
+        exit_reason: str | None,
+        metrics: dict[str, Any] | None = None,
     ) -> None:
         if not req.gatewayCallbackUrl:
             return
@@ -462,6 +488,7 @@ class AgentRunner:
             podName=self.pod_name,
             status=status,
             exitReason=exit_reason,
+            metrics=metrics or {},
         )
         raw_body = payload.model_dump_json().encode("utf-8")
         headers = {"Content-Type": "application/json"}

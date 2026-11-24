@@ -141,6 +141,104 @@ class SessionCompletionRequest(BaseModel):
         return value
 
 
+SessionEventCategory = Literal[
+    "lifecycle",
+    "speech",
+    "transcript",
+    "llm",
+    "tool",
+    "metric",
+    "interruption",
+    "error",
+]
+
+
+class SessionEventInput(BaseModel):
+    """Single timestamped call-timeline event emitted by a Pipecat runner observer."""
+
+    seq: int | None = Field(default=None, ge=0)
+    timestamp: datetime | None = None
+    offsetMs: int = Field(default=0, ge=0, le=86_400_000)
+    durationMs: int | None = Field(default=None, ge=0, le=86_400_000)
+    turnIndex: int | None = Field(default=None, ge=0, le=100_000)
+    category: SessionEventCategory = "lifecycle"
+    eventType: str = Field(..., min_length=1, max_length=64)
+    actor: Literal["system", "user", "bot", "tool"] = "system"
+    title: str = Field(..., min_length=1, max_length=256)
+    text: str | None = Field(default=None, max_length=8192)
+    status: Literal["ok", "in_progress", "error", "cancelled"] = "ok"
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("payload")
+    @classmethod
+    def _bound_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(value) > 64:
+            raise ValueError("event payload may contain at most 64 keys")
+        if len(json.dumps(value, default=str)) > 16384:
+            raise ValueError("event payload is too large")
+        return value
+
+
+class SessionEventsBatchRequest(BaseModel):
+    """Internal Runner -> Gateway batched call-timeline event ingestion."""
+
+    podName: str = Field(..., max_length=253)
+    events: list[SessionEventInput] = Field(..., min_length=1, max_length=200)
+
+
+class SessionEventResponse(BaseModel):
+    id: str
+    sessionId: str
+    seq: int
+    timestamp: datetime
+    offsetMs: int
+    durationMs: int | None = None
+    turnIndex: int | None = None
+    category: str
+    eventType: str
+    actor: str
+    title: str
+    text: str | None = None
+    status: str = "ok"
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionTurnSummary(BaseModel):
+    turnIndex: int
+    startedAtMs: int
+    endedAtMs: int | None = None
+    durationMs: int | None = None
+    userText: str | None = None
+    botText: str | None = None
+    interrupted: bool = False
+    toolCalls: int = 0
+    sttMs: float | None = None
+    llmTtfbMs: float | None = None
+    toolMs: float | None = None
+    ttsTtfbMs: float | None = None
+    totalLatencyMs: float | None = None
+
+
+class SessionTimelineSummary(BaseModel):
+    totalEvents: int = 0
+    turnCount: int = 0
+    toolCallCount: int = 0
+    toolErrorCount: int = 0
+    interruptionCount: int = 0
+    errorCount: int = 0
+    avgLlmTtfbMs: float | None = None
+    avgTtsTtfbMs: float | None = None
+    totalLlmTokens: int = 0
+    totalTtsChars: int = 0
+
+
+class SessionTimelineResponse(BaseModel):
+    session: SessionRecordResponse
+    summary: SessionTimelineSummary
+    turns: list[SessionTurnSummary] = Field(default_factory=list)
+    events: list[SessionEventResponse] = Field(default_factory=list)
+
+
 class AgentUpsertRequest(BaseModel):
     name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
     namespace: str | None = None

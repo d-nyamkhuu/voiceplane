@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  Activity,
   ChevronDown,
   ChevronRight,
   CircleDot,
@@ -16,6 +17,7 @@ import {
   type SessionRecord
 } from "../api/client";
 import { StatusBadge } from "../components/Badges";
+import { SessionTimelineDrawer } from "../components/SessionTimelineDrawer";
 import { useToast } from "../components/Toast";
 import {
   ConfirmDialog,
@@ -63,6 +65,7 @@ export function Sessions({
   const [statusFilter, setStatusFilter] = useState<string>(initialStatusFilter || "all");
   const [query, setQuery] = useState("");
   const [stopTarget, setStopTarget] = useState<SessionRecord | null>(null);
+  const [timelineSession, setTimelineSession] = useState<SessionRecord | null>(null);
   const [stopping, setStopping] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -263,14 +266,14 @@ export function Sessions({
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500">
                 <tr>
-                  <th className="whitespace-nowrap px-3 py-3">Session ID</th>
-                  <th className="whitespace-nowrap px-3 py-3">Agent</th>
-                  <th className="whitespace-nowrap px-3 py-3">Transport</th>
-                  <th className="whitespace-nowrap px-3 py-3">Status</th>
-                  <th className="whitespace-nowrap px-3 py-3">Pod</th>
-                  <th className="whitespace-nowrap px-3 py-3">Duration</th>
-                  <th className="whitespace-nowrap px-3 py-3">Started</th>
-                  <th className="whitespace-nowrap px-3 py-3 text-right">Actions</th>
+                  <th className="whitespace-nowrap px-2.5 py-3">Session ID</th>
+                  <th className="whitespace-nowrap px-2.5 py-3">Agent</th>
+                  <th className="whitespace-nowrap px-2.5 py-3">Transport</th>
+                  <th className="whitespace-nowrap px-2.5 py-3">Status</th>
+                  <th className="whitespace-nowrap px-2.5 py-3">Pod</th>
+                  <th className="whitespace-nowrap px-2.5 py-3">Duration</th>
+                  <th className="whitespace-nowrap px-2.5 py-3">Started</th>
+                  <th className="whitespace-nowrap px-2.5 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/80">
@@ -281,7 +284,7 @@ export function Sessions({
                   return (
                     <React.Fragment key={s.sessionId}>
                       <tr className="transition hover:bg-slate-50/70">
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-slate-800">
+                        <td className="whitespace-nowrap px-2.5 py-3 font-mono text-slate-800">
                           <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
@@ -299,24 +302,26 @@ export function Sessions({
                             </button>
                           </div>
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3">
-                          <div className="font-semibold text-slate-900">{s.agentName}</div>
+                        <td className="whitespace-nowrap px-2.5 py-3">
+                          <div className="max-w-[165px] truncate font-semibold text-slate-900">
+                            {s.agentName}
+                          </div>
                           <div className="font-mono text-[11px] text-slate-500">{s.namespace}</div>
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3">
+                        <td className="whitespace-nowrap px-2.5 py-3">
                           <span className="whitespace-nowrap rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 uppercase">
                             {s.transport}
                           </span>
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3">
+                        <td className="whitespace-nowrap px-2.5 py-3">
                           <StatusBadge status={s.status} />
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-slate-600">
-                          <span title={s.podName} className="inline-block max-w-[135px] truncate">
+                        <td className="whitespace-nowrap px-2.5 py-3 font-mono text-slate-600">
+                          <span title={s.podName} className="inline-block max-w-[105px] truncate">
                             {s.podName}
                           </span>
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-slate-700 tabular-nums">
+                        <td className="whitespace-nowrap px-2.5 py-3 font-mono text-slate-700 tabular-nums">
                           {s.durationMs != null ? (
                             `${(s.durationMs / 1000).toFixed(1)}s`
                           ) : (
@@ -328,12 +333,21 @@ export function Sessions({
                         </td>
                         <td
                           title={formatShortDateTime(s.startedAt)}
-                          className="whitespace-nowrap px-3 py-3 text-slate-500 tabular-nums"
+                          className="whitespace-nowrap px-2.5 py-3 text-slate-500 tabular-nums"
                         >
                           {formatRelativeTime(s.startedAt)}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3 text-right">
+                        <td className="whitespace-nowrap px-2.5 py-3 text-right">
                           <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setTimelineSession(s)}
+                              aria-label={`Open call timeline for ${s.sessionId.slice(0, 12)}`}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                              title="Open Call Session Viewer (timeline, transcripts, tool calls)"
+                            >
+                              <Activity className="h-3.5 w-3.5" /> Trace
+                            </button>
                             <button
                               type="button"
                               onClick={() => onInspectPodLogs(s.podName, s.namespace)}
@@ -448,6 +462,16 @@ export function Sessions({
         busy={stopping}
         onConfirm={() => void confirmStop()}
         onCancel={() => setStopTarget(null)}
+      />
+
+      <SessionTimelineDrawer
+        session={
+          timelineSession
+            ? sessions.find((s) => s.sessionId === timelineSession.sessionId) || timelineSession
+            : null
+        }
+        onClose={() => setTimelineSession(null)}
+        onInspectPodLogs={onInspectPodLogs}
       />
     </div>
   );

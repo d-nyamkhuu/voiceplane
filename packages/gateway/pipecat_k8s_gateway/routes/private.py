@@ -32,6 +32,7 @@ from pipecat_k8s_common.models import (
     SecretSetSummary,
     SecretSetUpsertRequest,
     SessionRecordResponse,
+    SessionTimelineResponse,
     SipDispatchRuleCreateRequest,
     SipTrunkCreateRequest,
 )
@@ -1094,6 +1095,19 @@ async def get_session(
         raise HTTPException(status_code=404, detail="Session not found")
     enforce_namespace_access(principal, session.namespace)
     return session
+
+
+@router.get("/sessions/{session_id}/timeline", response_model=SessionTimelineResponse)
+async def get_session_timeline(
+    session_id: str, request: Request, authorization: str | None = Header(default=None)
+) -> SessionTimelineResponse:
+    ctx = _get_ctx(request)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    timeline = await ctx.sessions.get_session_timeline(session_id)
+    if timeline is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    enforce_namespace_access(principal, timeline.session.namespace)
+    return timeline
 
 
 @router.post("/sessions/{session_id}/stop")

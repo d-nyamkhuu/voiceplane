@@ -209,6 +209,68 @@ export interface SessionRecord {
   metadata: Record<string, unknown>;
 }
 
+export interface SessionEventRecord {
+  id: string;
+  sessionId: string;
+  seq: number;
+  timestamp: string;
+  offsetMs: number;
+  durationMs?: number | null;
+  turnIndex?: number | null;
+  category:
+    | "lifecycle"
+    | "speech"
+    | "transcript"
+    | "llm"
+    | "tool"
+    | "metric"
+    | "interruption"
+    | "error"
+    | string;
+  eventType: string;
+  actor: "system" | "user" | "bot" | "tool" | string;
+  title: string;
+  text?: string | null;
+  status: "ok" | "in_progress" | "error" | "cancelled" | string;
+  payload: Record<string, unknown>;
+}
+
+export interface SessionTurnSummary {
+  turnIndex: number;
+  startedAtMs: number;
+  endedAtMs?: number | null;
+  durationMs?: number | null;
+  userText?: string | null;
+  botText?: string | null;
+  interrupted: boolean;
+  toolCalls: number;
+  sttMs?: number | null;
+  llmTtfbMs?: number | null;
+  toolMs?: number | null;
+  ttsTtfbMs?: number | null;
+  totalLatencyMs?: number | null;
+}
+
+export interface SessionTimelineSummary {
+  totalEvents: number;
+  turnCount: number;
+  toolCallCount: number;
+  toolErrorCount: number;
+  interruptionCount: number;
+  errorCount: number;
+  avgLlmTtfbMs?: number | null;
+  avgTtsTtfbMs?: number | null;
+  totalLlmTokens: number;
+  totalTtsChars: number;
+}
+
+export interface SessionTimelineResponse {
+  session: SessionRecord;
+  summary: SessionTimelineSummary;
+  turns: SessionTurnSummary[];
+  events: SessionEventRecord[];
+}
+
 export interface SecretSetSummary {
   name: string;
   namespace: string;
@@ -745,6 +807,8 @@ export const api = {
     req<SessionRecord[]>(
       withNs(agent ? `/v1/sessions?agent=${encodeURIComponent(agent)}` : "/v1/sessions")
     ),
+  getSessionTimeline: (sessionId: string) =>
+    req<SessionTimelineResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/timeline`),
   stopSession: (sessionId: string) =>
     req<{ stopped: boolean }>(`/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {
       method: "POST"

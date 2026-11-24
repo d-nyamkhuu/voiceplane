@@ -38,11 +38,34 @@ class _K8sSessionMixin:
 
     idle_timeout_seconds: int = field(default=300, kw_only=True)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
+    timeline: Any = field(default=None, kw_only=True)
 
     def _apply_k8s_defaults(self) -> None:
         self.handle_sigint = False
         self.handle_sigterm = False
         self.pipeline_idle_timeout_secs = float(self.idle_timeout_seconds)
+
+    def create_timeline_observer(
+        self,
+        *,
+        capture_transcripts: bool = True,
+        capture_tool_payloads: bool = True,
+    ) -> Any:
+        """Create a Pipecat BaseObserver wired to this session's Call Session Viewer timeline."""
+        from pipecat_k8s_runner.timeline import SessionTimelineCollector, SessionTimelineObserver
+
+        collector = self.timeline
+        if collector is None:
+            collector = SessionTimelineCollector(
+                session_id=str(getattr(self, "session_id", "") or "local"),
+                pod_name="local-runner",
+            )
+            self.timeline = collector
+        return SessionTimelineObserver(
+            collector,
+            capture_transcripts=capture_transcripts,
+            capture_tool_payloads=capture_tool_payloads,
+        )
 
 
 @dataclass

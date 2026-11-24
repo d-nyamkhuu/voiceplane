@@ -86,10 +86,11 @@ async def test_alembic_fresh_and_legacy_db_adoption(tmp_path: Path) -> None:
             "agent_revisions",
             "org_quotas",
             "scim_tokens",
+            "session_events",
             "alembic_version",
         } <= tables
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0002_enterprise_revisions_quotas_scim"
+        assert rev == "0003_session_timeline_events"
     await store.close()
 
     # 2. Pre-Alembic DB created via Base.metadata.create_all is stamped cleanly without errors
@@ -103,7 +104,7 @@ async def test_alembic_fresh_and_legacy_db_adoption(tmp_path: Path) -> None:
     await legacy_store.init_db()
     async with legacy_store.engine.connect() as conn:
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0002_enterprise_revisions_quotas_scim"
+        assert rev == "0003_session_timeline_events"
     await legacy_store.close()
 
 
