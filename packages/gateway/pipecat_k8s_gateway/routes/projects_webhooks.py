@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -18,6 +18,7 @@ from pipecat_k8s_common.models import (
 
 from pipecat_k8s_gateway.auth_service import (
     authenticate_private,
+    enforce_concrete_namespace,
     enforce_namespace_access,
     enforce_workload_namespace,
 )
@@ -25,6 +26,8 @@ from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.routes.audit import record_audit
 from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 from pipecat_k8s_gateway.webhooks import deliver_single_webhook
+
+logger = logging.getLogger("pipecat_k8s_gateway.routes.projects")
 
 router = APIRouter(prefix="/v1", tags=["governance"])
 
@@ -57,11 +60,24 @@ async def create_project(
 ) -> ProjectResponse:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    enforce_concrete_namespace(req.namespace, "create an organization")
     enforce_workload_namespace(req.namespace)
-    await ctx.k8s.ensure_namespace(req.namespace)
-    await ctx.k8s.ensure_project_network_policy(
-        req.namespace, gateway_namespace=os.getenv("POD_NAMESPACE", "pipecat-system")
-    )
+    try:
+        await ctx.k8s.ensure_namespace(req.namespace)
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # H7: the project is only recorded once RBAC, NetworkPolicy and quotas are in place.
+    try:
+        await ctx.k8s.ensure_tenant_isolation(req.namespace, ctx.settings)
+    except Exception as exc:
+        logger.exception("Tenant isolation provisioning failed for %s", req.namespace)
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Could not provision isolation for namespace '{req.namespace}' "
+                f"({type(exc).__name__}); the organization was not created"
+            ),
+        ) from exc
     created = await ctx.sessions.create_project(
         name=req.name, namespace=req.namespace, description=req.description
     )
@@ -129,6 +145,8 @@ async def create_webhook(
 ) -> WebhookCreatedResponse:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    if req.namespace != "*":
+        enforce_workload_namespace(req.namespace)
     enforce_namespace_access(principal, req.namespace)
     try:
         await validate_outbound_url(

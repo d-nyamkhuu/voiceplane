@@ -1,4 +1,4 @@
-"""Guided LLM, STT, TTS, On-Prem & Transport provider configuration + live model discovery."""
+"""Guided LLM, Realtime, STT, TTS, Avatar & Transport provider configuration + model discovery."""
 
 from __future__ import annotations
 
@@ -21,438 +21,50 @@ from pipecat_k8s_common.models import (
 
 from pipecat_k8s_gateway.auth_service import (
     authenticate_private,
+    enforce_concrete_namespace,
     enforce_namespace_access,
+    enforce_registered_namespace,
     enforce_workload_namespace,
+    resolve_target_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.provider_registry import load_provider_catalog
 from pipecat_k8s_gateway.routes.audit import record_audit
-from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
 
 router = APIRouter(prefix="/v1", tags=["providers"])
 
-PROVIDER_CATALOG: list[dict[str, Any]] = [
-    # ---------- LLM ----------
-    {
-        "id": "openai",
-        "name": "OpenAI",
-        "category": "llm",
-        "description": "OpenAI API or any compatible proxy/gateway (Azure, LiteLLM, vLLM).",
-        "docsUrl": "https://docs.pipecat.ai/server/services/llm/openai",
-        "defaultBaseUrl": "https://api.openai.com/v1",
-        "baseUrlEnvVar": "OPENAI_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {"envVar": "OPENAI_API_KEY", "label": "OpenAI API Key", "placeholder": "sk-..."}
-        ],
-        "configFields": [
-            {
-                "envVar": "OPENAI_BASE_URL",
-                "label": "Custom Base URL (optional — for proxy/on-prem)",
-                "default": "",
-                "placeholder": "https://api.openai.com/v1",
-                "kind": "url",
-            },
-            {
-                "envVar": "OPENAI_MODEL",
-                "label": "Model ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' or type any model ID",
-                "kind": "model",
-            },
-        ],
-    },
-    {
-        "id": "gemini",
-        "name": "Google Gemini",
-        "category": "llm",
-        "description": "Gemini Flash/Pro text and Gemini Live multimodal voice models.",
-        "docsUrl": "https://docs.pipecat.ai/server/services/llm/gemini",
-        "defaultBaseUrl": "https://generativelanguage.googleapis.com",
-        "baseUrlEnvVar": "GEMINI_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {"envVar": "GEMINI_API_KEY", "label": "Gemini API Key", "placeholder": "AIza..."}
-        ],
-        "configFields": [
-            {
-                "envVar": "GEMINI_BASE_URL",
-                "label": "Custom Base URL (optional)",
-                "default": "",
-                "placeholder": "https://generativelanguage.googleapis.com",
-                "kind": "url",
-            },
-            {
-                "envVar": "GEMINI_MODEL",
-                "label": "Model ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' or type a Gemini model ID",
-                "kind": "model",
-            },
-        ],
-    },
-    {
-        "id": "anthropic",
-        "name": "Anthropic Claude",
-        "category": "llm",
-        "description": "Claude low-latency conversational models (or VPC proxy endpoint).",
-        "docsUrl": "https://docs.pipecat.ai/server/services/llm/anthropic",
-        "defaultBaseUrl": "https://api.anthropic.com",
-        "baseUrlEnvVar": "ANTHROPIC_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {
-                "envVar": "ANTHROPIC_API_KEY",
-                "label": "Anthropic API Key",
-                "placeholder": "sk-ant-...",
-            }
-        ],
-        "configFields": [
-            {
-                "envVar": "ANTHROPIC_BASE_URL",
-                "label": "Custom Base URL (optional)",
-                "default": "",
-                "placeholder": "https://api.anthropic.com",
-                "kind": "url",
-            },
-            {
-                "envVar": "ANTHROPIC_MODEL",
-                "label": "Model ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' or type a Claude model ID",
-                "kind": "model",
-            },
-        ],
-    },
-    {
-        "id": "groq",
-        "name": "Groq",
-        "category": "llm",
-        "description": "Ultra-fast LPU inference for open-weight LLMs and Whisper.",
-        "docsUrl": "https://docs.pipecat.ai/server/services/llm/groq",
-        "defaultBaseUrl": "https://api.groq.com/openai/v1",
-        "baseUrlEnvVar": "GROQ_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {"envVar": "GROQ_API_KEY", "label": "Groq API Key", "placeholder": "gsk_..."}
-        ],
-        "configFields": [
-            {
-                "envVar": "GROQ_BASE_URL",
-                "label": "Custom Base URL (optional)",
-                "default": "",
-                "placeholder": "https://api.groq.com/openai/v1",
-                "kind": "url",
-            },
-            {
-                "envVar": "GROQ_MODEL",
-                "label": "Model ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' or type a model ID",
-                "kind": "model",
-            },
-        ],
-    },
-    {
-        "id": "custom-llm",
-        "name": "On-Prem / Custom LLM",
-        "category": "llm",
-        "description": (
-            "Self-hosted OpenAI-compatible LLM (vLLM, Ollama, SGLang, LiteLLM, TGI) "
-            "inside your cluster or VPC."
-        ),
-        "docsUrl": "https://docs.pipecat.ai/server/services/llm/openai",
-        "defaultBaseUrl": "http://vllm.ai-models.svc.cluster.local:8000/v1",
-        "baseUrlEnvVar": "OPENAI_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {
-                "envVar": "OPENAI_API_KEY",
-                "label": "API Key / Bearer Token (optional for on-prem)",
-                "placeholder": "Leave blank if unauthenticated on-prem",
-                "required": False,
-            }
-        ],
-        "configFields": [
-            {
-                "envVar": "OPENAI_BASE_URL",
-                "label": "On-Prem Endpoint URL",
-                "default": "http://vllm.ai-models.svc.cluster.local:8000/v1",
-                "placeholder": "http://ollama.ai-models.svc.cluster.local:11434/v1",
-                "kind": "url",
-            },
-            {
-                "envVar": "OPENAI_MODEL",
-                "label": "Deployed Model Name",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' to query /v1/models or /api/tags",
-                "kind": "model",
-            },
-        ],
-    },
-    # ---------- STT ----------
-    {
-        "id": "deepgram",
-        "name": "Deepgram",
-        "category": "stt",
-        "description": "Real-time streaming STT & Aura TTS (Cloud or Self-Hosted On-Prem).",
-        "docsUrl": "https://docs.pipecat.ai/server/services/stt/deepgram",
-        "defaultBaseUrl": "https://api.deepgram.com",
-        "baseUrlEnvVar": "DEEPGRAM_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {"envVar": "DEEPGRAM_API_KEY", "label": "Deepgram API Key", "placeholder": "dg_..."}
-        ],
-        "configFields": [
-            {
-                "envVar": "DEEPGRAM_URL",
-                "label": "Custom / On-Prem Deepgram URL (optional)",
-                "default": "",
-                "placeholder": "https://api.deepgram.com or http://deepgram.svc.cluster.local:8080",
-                "kind": "url",
-            },
-            {
-                "envVar": "DEEPGRAM_MODEL",
-                "label": "STT Model",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' or type e.g. nova-3",
-                "kind": "model",
-            },
-        ],
-    },
-    {
-        "id": "assemblyai",
-        "name": "AssemblyAI",
-        "category": "stt",
-        "description": "Universal Streaming speech-to-text with turn detection.",
-        "docsUrl": "https://docs.pipecat.ai/server/services/stt/assemblyai",
-        "defaultBaseUrl": "https://api.assemblyai.com",
-        "baseUrlEnvVar": "ASSEMBLYAI_BASE_URL",
-        "supportsModelDiscovery": False,
-        "secretFields": [
-            {"envVar": "ASSEMBLYAI_API_KEY", "label": "AssemblyAI API Key", "placeholder": "..."}
-        ],
-        "configFields": [
-            {
-                "envVar": "ASSEMBLYAI_BASE_URL",
-                "label": "Custom Endpoint URL (optional)",
-                "default": "",
-                "placeholder": "https://api.assemblyai.com",
-                "kind": "url",
-            }
-        ],
-    },
-    {
-        "id": "gladia",
-        "name": "Gladia",
-        "category": "stt",
-        "description": "Multilingual low-latency streaming transcription.",
-        "docsUrl": "https://docs.pipecat.ai/server/services/stt/gladia",
-        "defaultBaseUrl": "https://api.gladia.io",
-        "baseUrlEnvVar": "GLADIA_BASE_URL",
-        "supportsModelDiscovery": False,
-        "secretFields": [
-            {"envVar": "GLADIA_API_KEY", "label": "Gladia API Key", "placeholder": "..."}
-        ],
-        "configFields": [
-            {
-                "envVar": "GLADIA_BASE_URL",
-                "label": "Custom Endpoint URL (optional)",
-                "default": "",
-                "placeholder": "https://api.gladia.io",
-                "kind": "url",
-            }
-        ],
-    },
-    {
-        "id": "custom-stt",
-        "name": "On-Prem / Custom STT",
-        "category": "stt",
-        "description": (
-            "Self-hosted Whisper / Faster-Whisper / Speaches / Riva / OpenAI-compatible STT."
-        ),
-        "docsUrl": "https://docs.pipecat.ai/server/services/stt/whisper",
-        "defaultBaseUrl": "http://whisper.ai-models.svc.cluster.local:8000/v1",
-        "baseUrlEnvVar": "STT_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {
-                "envVar": "STT_API_KEY",
-                "label": "API Key (optional for on-prem)",
-                "placeholder": "Optional bearer token",
-                "required": False,
-            }
-        ],
-        "configFields": [
-            {
-                "envVar": "STT_BASE_URL",
-                "label": "On-Prem STT Endpoint URL",
-                "default": "http://whisper.ai-models.svc.cluster.local:8000/v1",
-                "placeholder": "http://speaches.ai-models.svc.cluster.local:8000/v1",
-                "kind": "url",
-            },
-            {
-                "envVar": "STT_MODEL",
-                "label": "STT Model ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' or type e.g. Systran/faster-whisper-large-v3",
-                "kind": "model",
-            },
-        ],
-    },
-    # ---------- TTS ----------
-    {
-        "id": "cartesia",
-        "name": "Cartesia Sonic",
-        "category": "tts",
-        "description": "Sub-100ms streaming neural text-to-speech (live voice discovery).",
-        "docsUrl": "https://docs.pipecat.ai/server/services/tts/cartesia",
-        "defaultBaseUrl": "https://api.cartesia.ai",
-        "baseUrlEnvVar": "CARTESIA_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {"envVar": "CARTESIA_API_KEY", "label": "Cartesia API Key", "placeholder": "sk_car_..."}
-        ],
-        "configFields": [
-            {
-                "envVar": "CARTESIA_BASE_URL",
-                "label": "Custom Base URL (optional)",
-                "default": "",
-                "placeholder": "https://api.cartesia.ai",
-                "kind": "url",
-            },
-            {
-                "envVar": "CARTESIA_VOICE_ID",
-                "label": "Voice ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Voices' or paste Voice UUID",
-                "kind": "model",
-            },
-        ],
-    },
-    {
-        "id": "elevenlabs",
-        "name": "ElevenLabs",
-        "category": "tts",
-        "description": "Expressive streaming voice synthesis with live voice discovery.",
-        "docsUrl": "https://docs.pipecat.ai/server/services/tts/elevenlabs",
-        "defaultBaseUrl": "https://api.elevenlabs.io",
-        "baseUrlEnvVar": "ELEVENLABS_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {
-                "envVar": "ELEVENLABS_API_KEY",
-                "label": "ElevenLabs API Key",
-                "placeholder": "sk_...",
-            }
-        ],
-        "configFields": [
-            {
-                "envVar": "ELEVENLABS_BASE_URL",
-                "label": "Custom Base URL (optional)",
-                "default": "",
-                "placeholder": "https://api.elevenlabs.io",
-                "kind": "url",
-            },
-            {
-                "envVar": "ELEVENLABS_VOICE_ID",
-                "label": "Voice ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Voices' or paste Voice ID",
-                "kind": "model",
-            },
-        ],
-    },
-    {
-        "id": "custom-tts",
-        "name": "On-Prem / Custom TTS",
-        "category": "tts",
-        "description": "Self-hosted Kokoro, Piper, XTTS, Orpheus, or OpenAI-compatible TTS.",
-        "docsUrl": "https://docs.pipecat.ai/server/services/tts/openai",
-        "defaultBaseUrl": "http://kokoro-tts.ai-models.svc.cluster.local:8880/v1",
-        "baseUrlEnvVar": "TTS_BASE_URL",
-        "supportsModelDiscovery": True,
-        "secretFields": [
-            {
-                "envVar": "TTS_API_KEY",
-                "label": "API Key (optional for on-prem)",
-                "placeholder": "Optional bearer token",
-                "required": False,
-            }
-        ],
-        "configFields": [
-            {
-                "envVar": "TTS_BASE_URL",
-                "label": "On-Prem TTS Endpoint URL",
-                "default": "http://kokoro-tts.ai-models.svc.cluster.local:8880/v1",
-                "placeholder": "http://kokoro-tts.ai-models.svc.cluster.local:8880/v1",
-                "kind": "url",
-            },
-            {
-                "envVar": "TTS_VOICE_ID",
-                "label": "Voice / Model ID",
-                "default": "",
-                "placeholder": "Click 'Fetch Models' or type e.g. af_heart",
-                "kind": "model",
-            },
-        ],
-    },
-    # ---------- Transport & Audio ----------
-    {
-        "id": "daily",
-        "name": "Daily WebRTC",
-        "category": "transport",
-        "description": "Managed WebRTC rooms and PSTN/SIP dial-in.",
-        "docsUrl": "https://docs.pipecat.ai/server/services/transport/daily",
-        "secretFields": [
-            {"envVar": "DAILY_API_KEY", "label": "Daily API Key", "placeholder": "..."}
-        ],
-        "configFields": [],
-    },
-    {
-        "id": "twilio",
-        "name": "Twilio Telephony",
-        "category": "transport",
-        "description": "PSTN Media Streams and outbound call control.",
-        "docsUrl": "https://docs.pipecat.ai/guides/telephony/twilio-websockets",
-        "secretFields": [
-            {
-                "envVar": "TWILIO_ACCOUNT_SID",
-                "label": "Account SID",
-                "placeholder": "AC...",
-                "required": True,
-            },
-            {
-                "envVar": "TWILIO_AUTH_TOKEN",
-                "label": "Auth Token",
-                "placeholder": "...",
-                "required": True,
-            },
-        ],
-        "configFields": [],
-    },
-    {
-        "id": "krisp",
-        "name": "Krisp VIVA",
-        "category": "transport",
-        "description": "Enterprise background noise cancellation and voice isolation.",
-        "docsUrl": "https://docs.pipecat.ai/server/utilities/audio/krisp-viva-filter",
-        "secretFields": [
-            {
-                "envVar": "KRISP_VIVA_MODEL_PATH",
-                "label": "Krisp Model Path / License Key",
-                "placeholder": "/models/krisp.kef",
-            }
-        ],
-        "configFields": [],
-    },
-]
-
+# Default static view of the catalog (for imports/tests); request handlers use _get_catalog(ctx)
+# so runtime PIPECAT_EXTRA_PROVIDERS_JSON / PIPECAT_EXTRA_PROVIDERS_FILE extensions apply live.
+PROVIDER_CATALOG: list[dict[str, Any]] = load_provider_catalog()
 _PROVIDER_BY_ID: dict[str, dict[str, Any]] = {p["id"]: p for p in PROVIDER_CATALOG}
+
+
+def _get_catalog(ctx: GatewayContext) -> list[dict[str, Any]]:
+    return load_provider_catalog(
+        extra_json=ctx.settings.extra_providers_json,
+        extra_file=ctx.settings.extra_providers_file,
+    )
 
 
 def _origin_of(url: str) -> str:
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _resolve_discovery_protocol(provider_id: str, preset: dict[str, Any] | None = None) -> str:
+    if preset and preset.get("discoveryProtocol"):
+        return str(preset["discoveryProtocol"])
+    known = _PROVIDER_BY_ID.get(provider_id)
+    if known and known.get("discoveryProtocol"):
+        return str(known["discoveryProtocol"])
+    if provider_id in ("custom-llm", "ollama"):
+        return "ollama"
+    if provider_id in ("openai", "groq", "custom-stt", "custom-tts"):
+        return "openai"
+    if provider_id in ("gemini", "anthropic", "deepgram", "cartesia", "elevenlabs"):
+        return provider_id
+    return "none"
 
 
 async def discover_upstream_models(
@@ -461,6 +73,7 @@ async def discover_upstream_models(
     api_key: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     allow_internal_hosts: list[str] | None = None,
+    discovery_protocol: str | None = None,
 ) -> ProviderDiscoverModelsResponse:
     """Query a provider or on-prem endpoint server-side to discover available models/voices."""
     base = base_url.strip().rstrip("/")
@@ -483,15 +96,19 @@ async def discover_upstream_models(
                 error=str(exc),
             )
 
+    protocol = discovery_protocol or _resolve_discovery_protocol(provider_id)
     started = time.perf_counter()
     endpoint = base
     models: list[ProviderDiscoveredModel] = []
 
     try:
-        async with httpx.AsyncClient(
-            timeout=10.0, transport=transport, follow_redirects=False
-        ) as client:
-            if provider_id in ("openai", "groq", "custom-llm", "custom-stt", "custom-tts"):
+        client_cm = (
+            httpx.AsyncClient(timeout=10.0, transport=transport, follow_redirects=False)
+            if transport is not None
+            else safe_async_client(allow_internal_hosts, timeout=10.0)
+        )
+        async with client_cm as client:
+            if protocol in ("openai", "ollama"):
                 endpoint = f"{base}/models"
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 resp = await client.get(endpoint, headers=headers)
@@ -509,7 +126,7 @@ async def discover_upstream_models(
                                 )
                             elif isinstance(item, str):
                                 models.append(ProviderDiscoveredModel(id=item, label=item))
-                elif provider_id == "custom-llm":
+                elif protocol == "ollama":
                     # Ollama native fallback: GET <origin>/api/tags
                     ollama_url = f"{_origin_of(base)}/api/tags"
                     o_resp = await client.get(ollama_url, headers=headers)
@@ -526,7 +143,7 @@ async def discover_upstream_models(
                 else:
                     resp.raise_for_status()
 
-            elif provider_id == "gemini":
+            elif protocol == "gemini":
                 if not api_key:
                     raise ValueError("Gemini API key is required to query models")
                 endpoint = f"{base}/v1beta/models"
@@ -548,7 +165,7 @@ async def discover_upstream_models(
                             )
                         )
 
-            elif provider_id == "anthropic":
+            elif protocol == "anthropic":
                 if not api_key:
                     raise ValueError("Anthropic API key is required to query models")
                 endpoint = f"{base}/v1/models"
@@ -566,17 +183,16 @@ async def discover_upstream_models(
                             )
                         )
 
-            elif provider_id == "deepgram":
+            elif protocol == "deepgram":
                 if not api_key:
                     raise ValueError("Deepgram API key is required to query models")
                 endpoint = f"{base}/v1/models"
-                resp = await client.get(
-                    endpoint, headers={"Authorization": f"Token {api_key}"}
-                )
+                resp = await client.get(endpoint, headers={"Authorization": f"Token {api_key}"})
                 resp.raise_for_status()
                 payload = resp.json()
                 seen: set[str] = set()
-                for bucket in ("stt", "tts"):
+                buckets = ("tts",) if provider_id == "deepgram-tts" else ("stt", "tts")
+                for bucket in buckets:
                     for item in payload.get(bucket, []) or []:
                         mid = str(item.get("canonical_name") or item.get("name") or "")
                         if mid and mid not in seen:
@@ -588,7 +204,7 @@ async def discover_upstream_models(
                                 )
                             )
 
-            elif provider_id == "cartesia":
+            elif protocol == "cartesia":
                 if not api_key:
                     raise ValueError("Cartesia API key is required to query voices")
                 endpoint = f"{base}/voices"
@@ -609,7 +225,7 @@ async def discover_upstream_models(
                                 )
                             )
 
-            elif provider_id == "elevenlabs":
+            elif protocol == "elevenlabs":
                 if not api_key:
                     raise ValueError("ElevenLabs API key is required to query voices")
                 endpoint = f"{base}/v1/voices"
@@ -629,7 +245,7 @@ async def discover_upstream_models(
                     providerId=provider_id,
                     endpoint=endpoint,
                     ok=False,
-                    error=f"Dynamic discovery is not supported for '{provider_id}'",
+                    error=f"Dynamic model discovery is not supported for '{provider_id}'",
                 )
 
     except httpx.HTTPStatusError as exc:
@@ -639,31 +255,26 @@ async def discover_upstream_models(
             endpoint=endpoint,
             ok=False,
             latencyMs=elapsed,
-            models=[],
-            error=f"Upstream returned HTTP {exc.response.status_code}",
+            error=f"Upstream HTTP {exc.response.status_code}: {exc.response.text[:200]}",
         )
     except Exception as exc:
         elapsed = int((time.perf_counter() - started) * 1000)
-        msg = str(exc)
-        if api_key and api_key in msg:
-            msg = msg.replace(api_key, "[REDACTED]")
         return ProviderDiscoverModelsResponse(
             providerId=provider_id,
             endpoint=endpoint,
             ok=False,
             latencyMs=elapsed,
-            models=[],
-            error=msg,
+            error=str(exc),
         )
 
-    models.sort(key=lambda m: m.id)
     elapsed = int((time.perf_counter() - started) * 1000)
+    models.sort(key=lambda m: m.id)
     return ProviderDiscoverModelsResponse(
         providerId=provider_id,
         endpoint=endpoint,
         ok=True,
         latencyMs=elapsed,
-        models=models,
+        models=models[:200],
     )
 
 
@@ -673,11 +284,16 @@ async def list_providers(
     namespace: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> list[ProviderPresetResponse]:
-    """Return LLM/STT/TTS/On-Prem presets annotated with namespace K8s Secret status."""
+    """Return Pipecat AI provider presets annotated with namespace K8s Secret status."""
     ctx: GatewayContext = request.app.state.ctx
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
-    target_ns = namespace or ctx.settings.agents_namespace
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    target_ns = resolve_target_namespace(
+        principal, namespace, ctx.settings.agents_namespace, action="list providers"
+    )
+    if target_ns != "*":
+        enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
 
     configured_keys: set[str] = set()
     if ctx.k8s.connected:
@@ -685,7 +301,7 @@ async def list_providers(
             configured_keys.update(secret.keys)
 
     presets: list[ProviderPresetResponse] = []
-    for raw in PROVIDER_CATALOG:
+    for raw in _get_catalog(ctx):
         secret_fields = [
             ProviderSecretField(
                 envVar=f["envVar"],
@@ -694,7 +310,7 @@ async def list_providers(
                 required=f.get("required", True),
                 configured=f["envVar"] in configured_keys,
             )
-            for f in raw["secretFields"]
+            for f in raw.get("secretFields", [])
         ]
         config_fields = [ProviderConfigField(**cf) for cf in raw.get("configFields", [])]
         required_secrets = [sf for sf in secret_fields if sf.required]
@@ -702,15 +318,21 @@ async def list_providers(
         if required_secrets:
             is_configured = all(sf.configured for sf in required_secrets)
         else:
-            is_configured = bool(base_url_var and base_url_var in configured_keys)
+            is_configured = bool(
+                (base_url_var and base_url_var in configured_keys)
+                or any(sf.configured for sf in secret_fields)
+                or any(cf.envVar in configured_keys for cf in config_fields)
+            )
 
         presets.append(
             ProviderPresetResponse(
                 id=raw["id"],
                 name=raw["name"],
                 category=raw["category"],
-                description=raw["description"],
-                docsUrl=raw["docsUrl"],
+                description=raw.get("description", ""),
+                docsUrl=raw.get(
+                    "docsUrl", "https://docs.pipecat.ai/server/services/supported-services"
+                ),
                 defaultBaseUrl=raw.get("defaultBaseUrl"),
                 baseUrlEnvVar=base_url_var,
                 supportsModelDiscovery=bool(raw.get("supportsModelDiscovery", False)),
@@ -735,11 +357,13 @@ async def discover_provider_models(
     ctx: GatewayContext = request.app.state.ctx
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
-    if target_ns != "*":
-        enforce_workload_namespace(target_ns)
+    enforce_concrete_namespace(target_ns, "discover provider models")
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
 
-    preset = _PROVIDER_BY_ID.get(provider_id)
+    by_id = {p["id"]: p for p in _get_catalog(ctx)}
+    preset = by_id.get(provider_id)
     if preset is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider '{provider_id}'")
 
@@ -781,6 +405,7 @@ async def discover_provider_models(
         base_url=base_url,
         api_key=api_key,
         allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
+        discovery_protocol=_resolve_discovery_protocol(provider_id, preset),
     )
 
 
@@ -795,19 +420,14 @@ async def configure_provider(
     ctx: GatewayContext = request.app.state.ctx
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
-    if target_ns == "*":
-        raise HTTPException(
-            status_code=400,
-            detail="Select a specific organization/namespace to save provider credentials",
-        )
+    enforce_concrete_namespace(target_ns, "save provider credentials")
     enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
 
     cleaned_secrets = {k.strip(): v.strip() for k, v in req.secrets.items() if k.strip() and v}
     cleaned_env = {k.strip(): v.strip() for k, v in req.agentEnv.items() if k.strip() and v}
 
-    # Persist both secrets and non-empty config overrides (e.g. BASE_URL, MODEL) in the
-    # namespace-scoped Secret so any pod referencing it via secretRefs inherits them cleanly.
     merged_secret_data = {**cleaned_env, **cleaned_secrets}
     secret_summary = None
     if merged_secret_data:
@@ -829,9 +449,7 @@ async def configure_provider(
             env_map.update(cleaned_env)
             spec.env = [EnvVarSpec(name=k, value=v) for k, v in sorted(env_map.items())]
 
-        attached_agent = await ctx.k8s.upsert_agent(
-            name=agent.name, spec=spec, namespace=target_ns
-        )
+        attached_agent = await ctx.k8s.upsert_agent(name=agent.name, spec=spec, namespace=target_ns)
 
     await record_audit(
         ctx,

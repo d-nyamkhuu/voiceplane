@@ -13,7 +13,10 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 from pipecat_k8s_common.auth import (
+    callback_token_key,
     mint_callback_token,
+    runner_callback_key,
+    runner_command_key,
     sign_internal_request,
     verify_internal_request,
 )
@@ -143,30 +146,48 @@ async def test_c2_pod_builder_and_reserved_namespaces() -> None:
             EnvVarSpec(name="MY_APP_VAR", value="safe"),
         ],
     )
-    manifest = build_agent_pod_manifest(
-        agent_name="voice",
-        namespace="pipecat-agents",
-        revision="rev1234567",
-        spec=spec,
-        internal_auth_secret="real-secret",
-    )
-    pod_spec = manifest["spec"]
-    assert pod_spec["automountServiceAccountToken"] is False
-    assert "serviceAccountName" not in pod_spec
-    assert pod_spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
-    env_map = {e["name"]: e.get("value") for e in pod_spec["containers"][0]["env"]}
-    assert env_map["PIPECAT_INTERNAL_AUTH_SECRET"] == "real-secret"
-    assert env_map["PIPECAT_REQUIRE_INTERNAL_AUTH"] == "true"
-    assert env_map["MY_APP_VAR"] == "safe"
-
-    with pytest.raises(ValueError, match="forbidden"):
+    # L13: custom ServiceAccounts are rejected unless explicitly allowlisted
+    with pytest.raises(ValueError, match="allowlist"):
         build_agent_pod_manifest(
             agent_name="voice",
             namespace="pipecat-agents",
             revision="rev1234567",
             spec=spec,
-            allow_custom_service_account=True,
+            internal_auth_secret="real-secret",
         )
+    manifest = build_agent_pod_manifest(
+        agent_name="voice",
+        namespace="pipecat-agents",
+        revision="rev1234567",
+        spec=spec.model_copy(update={"serviceAccountName": None}),
+        internal_auth_secret="real-secret",
+    )
+    pod_spec = manifest["spec"]
+    pod_name = manifest["metadata"]["name"]
+    assert pod_spec["automountServiceAccountToken"] is False
+    assert "serviceAccountName" not in pod_spec
+    assert pod_spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+    env_map = {e["name"]: e.get("value") for e in pod_spec["containers"][0]["env"]}
+    # C1: the master secret never reaches the pod (and tenants can't inject it either);
+    # only keys derived for this exact pod are present.
+    assert "PIPECAT_INTERNAL_AUTH_SECRET" not in env_map
+    assert "real-secret" not in env_map.values()
+    assert env_map["PIPECAT_RUNNER_COMMAND_KEY"] == runner_command_key(
+        "real-secret", "pipecat-agents", pod_name
+    )
+    assert env_map["PIPECAT_RUNNER_CALLBACK_KEY"] == runner_callback_key(
+        "real-secret", "pipecat-agents", pod_name
+    )
+    assert env_map["MY_APP_VAR"] == "safe"
+    allowed = build_agent_pod_manifest(
+        agent_name="voice",
+        namespace="pipecat-agents",
+        revision="rev1234567",
+        spec=spec,
+        internal_auth_secret="real-secret",
+        allowed_service_accounts=frozenset({"pipecat-controller"}),
+    )
+    assert allowed["spec"]["serviceAccountName"] == "pipecat-controller"
 
     # Operator refuses reconciling PipecatAgent in reserved control-plane namespaces
     res = await reconcile_agent(
@@ -186,6 +207,10 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(tmp_path: Path) -> No
         "OPENAI_API_KEY": "sk-super-secret-do-not-exfiltrate"
     }
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'sec_all.db'}")
+    await store.init_db()
+    # M12: tenant routes only serve registered projects
+    await store.create_project(name="team-sales", namespace="team-sales")
+    await store.create_project(name="team-hr", namespace="team-hr")
     settings = GatewaySettings(
         jwt_secret="sec-all-jwt-secret-32-chars-minimum",
         internal_auth_secret="sec-internal-hmac-secret",
@@ -224,7 +249,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(tmp_path: Path) -> No
             )
             assert sys_login.status_code == 200
             sys_id = sys_login.json()["user"]["id"]
-            sys_hdr = {"Authorization": f"Bearer {sys_login.json()['accessToken']}"}
+            sys_hdr = {"Authorization": f"Bearer {sys_login.cookies["__Host-pipecat_session"]}"}
 
             # Create scoped org admin, operator, and viewer for team-sales
             for email, role in (
@@ -250,19 +275,19 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(tmp_path: Path) -> No
                     "/auth/login",
                     json={"email": "orgadmin@sec.local", "password": "UserPassword123!"},
                 )
-            ).json()["accessToken"]
+            ).cookies["__Host-pipecat_session"]
             op_tok = (
                 await client.post(
                     "/auth/login",
                     json={"email": "salesop@sec.local", "password": "UserPassword123!"},
                 )
-            ).json()["accessToken"]
+            ).cookies["__Host-pipecat_session"]
             vw_tok = (
                 await client.post(
                     "/auth/login",
                     json={"email": "salesview@sec.local", "password": "UserPassword123!"},
                 )
-            ).json()["accessToken"]
+            ).cookies["__Host-pipecat_session"]
             oa_hdr = {"Authorization": f"Bearer {oa_tok}"}
             op_hdr = {"Authorization": f"Bearer {op_tok}"}
             vw_hdr = {"Authorization": f"Bearer {vw_tok}"}
@@ -356,7 +381,23 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(tmp_path: Path) -> No
                 )
             ).status_code == 403
 
-            # C-4: Viewer blocked from /providers/{id}/models; operator cannot exfiltrate stored key
+            # C-4: Viewer blocked from /secrets, /providers, and /providers/{id}/models;
+            # operator cannot exfiltrate stored key or read control-plane secrets
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/providers?namespace=team-sales", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/organizations/team-sales/secrets", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=kube-system", headers=sys_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=op_hdr)
+            ).status_code == 200
             assert (
                 await client.post(
                     "/v1/providers/openai/models?namespace=team-sales",
@@ -486,45 +527,90 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(tmp_path: Path) -> No
 async def test_h4_internal_callback_fail_closed_and_nonce_replay(tmp_path: Path) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'h4.db'}")
-    # Even when internal_auth_secret is empty, unauthenticated callbacks must fail closed!
-    settings = GatewaySettings(
+    # With no internal secret configured, callbacks fail closed.
+    no_secret = GatewaySettings(
         auth_mode="enforced",
         internal_auth_secret="",
         session_token_secret="session-secret-32-chars-minimum-ok",
         jwt_secret="h4-jwt-secret-32-chars-minimum-ok",
         dashboard_dist_dir=str(tmp_path / "no-dist"),
     )
+    app0 = create_gateway_app(
+        settings=no_secret, redis_client=redis, k8s_client=_SecK8s(), session_store=store
+    )
+    async with app0.router.lifespan_context(app0):
+        transport = httpx.ASGITransport(app=app0)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/internal/sessions/s-x/complete",
+                json={"podName": "pod-real", "status": "completed"},
+            )
+            assert resp.status_code in (401, 503)
+
+    master = "h4-internal-master-secret-0123456789abcdef"
+    settings = no_secret.model_copy(update={"internal_auth_secret": master})
     app = create_gateway_app(
         settings=settings, redis_client=redis, k8s_client=_SecK8s(), session_store=store
     )
+    path = "/internal/sessions/s-cb-1/complete"
+
+    def signed(key: str, body: bytes) -> dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            **sign_internal_request(key, body, method="POST", path=path),
+        }
+
     async with app.router.lifespan_context(app):
         await store.create_session("s-cb-1", "bot", "pipecat-agents", "pod-real", "r1", "livekit")
+        own_key = runner_callback_key(master, "pipecat-agents", "pod-real")
+        other_key = runner_callback_key(master, "pipecat-agents", "pod-other")
+        good_tok = mint_callback_token(callback_token_key(master), "s-cb-1", "pod-real")
+        body = b'{"podName": "pod-real", "status": "completed"}'
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            unauth = await client.post(
-                "/internal/sessions/s-cb-1/complete",
-                json={"podName": "pod-real", "status": "completed"},
-            )
-            assert unauth.status_code == 401
-
-            # Forged token for wrong pod rejected
-            bad_tok = mint_callback_token(settings.session_token_secret, "s-cb-1", "pod-other")
+            # No credentials
+            assert (await client.post(path, content=body)).status_code == 401
+            # Pod signature alone (the old "HMAC skips the token" bypass) is not enough
+            assert (
+                await client.post(path, content=body, headers=signed(own_key, body))
+            ).status_code == 401
+            # Token alone is not enough either
             assert (
                 await client.post(
-                    "/internal/sessions/s-cb-1/complete",
-                    headers={"X-Pipecat-Callback-Token": bad_tok},
-                    json={"podName": "pod-other", "status": "completed"},
+                    path,
+                    content=body,
+                    headers={"X-Pipecat-Callback-Token": good_tok,
+                             "Content-Type": "application/json"},
+                )
+            ).status_code == 401
+            # Token minted with a runner-visible/session key is rejected
+            forged = mint_callback_token(settings.session_token_secret, "s-cb-1", "pod-real")
+            assert (
+                await client.post(
+                    path,
+                    content=body,
+                    headers={**signed(own_key, body), "X-Pipecat-Callback-Token": forged},
+                )
+            ).status_code == 401
+            # Another pod's key (another tenant) cannot complete this session
+            assert (
+                await client.post(
+                    path,
+                    content=body,
+                    headers={**signed(other_key, body), "X-Pipecat-Callback-Token": good_tok},
                 )
             ).status_code == 401
 
-            # Valid session+pod callback token succeeds
-            good_tok = mint_callback_token(settings.session_token_secret, "s-cb-1", "pod-real")
-            ok_resp = await client.post(
-                "/internal/sessions/s-cb-1/complete",
-                headers={"X-Pipecat-Callback-Token": good_tok},
-                json={"podName": "pod-spoofed-ignored", "status": "completed"},
-            )
+            # Valid token + this pod's signature succeeds, exactly once
+            hdrs = {**signed(own_key, body), "X-Pipecat-Callback-Token": good_tok}
+            ok_resp = await client.post(path, content=body, headers=hdrs)
             assert ok_resp.status_code == 200 and ok_resp.json()["recorded"] is True
+            # Replayed nonce rejected
+            assert (await client.post(path, content=body, headers=hdrs)).status_code == 401
+            # H6: a fresh but stale/duplicate completion is a no-op
+            again = {**signed(own_key, body), "X-Pipecat-Callback-Token": good_tok}
+            dup = await client.post(path, content=body, headers=again)
+            assert dup.status_code == 200 and dup.json()["recorded"] is False
 
     # v2 HMAC binds method + path + nonce
     hdrs = sign_internal_request("my-secret", b"{}", method="POST", path="/activate")
@@ -549,6 +635,12 @@ async def test_h4_internal_callback_fail_closed_and_nonce_replay(tmp_path: Path)
         version_header=hdrs["X-Pipecat-Sig-Version"],
     )
     assert not verify_internal_request("", b"{}", "1", "sig")  # fail-closed on empty secret
+    # L2: unbound v1 signatures (no method/path/nonce) are no longer accepted
+    with pytest.raises(ValueError):
+        sign_internal_request("my-secret", b"{}")
+    assert not verify_internal_request(
+        "my-secret", b"{}", hdrs["X-Pipecat-Timestamp"], hdrs["X-Pipecat-Signature"]
+    )
 
     await redis.aclose()
     await store.close()
@@ -615,12 +707,28 @@ async def test_h5_oauth2_csrf_and_privilege_revocation(tmp_path: Path) -> None:
             assert cb_csrf.status_code == 400
 
         # Refuse OAuth2 auto-linking over an existing local admin account
-        with pytest.raises(ValueError, match="local account already exists"):
+        with pytest.raises(ValueError, match="already exists"):
             await store.upsert_oauth_user(
                 email=settings.admin_email,
                 name="Attacker",
                 subject="evil-sub",
             )
+        # L5: an existing OAuth2 account is never re-linked to a different subject by email
+        victim = await store.upsert_oauth_user(
+            email="victim@example.com", name="Victim", subject="victim-sub"
+        )
+        assert victim.role == "viewer"  # H3: no "first user becomes system_admin"
+        with pytest.raises(ValueError, match="already exists"):
+            await store.upsert_oauth_user(
+                email="victim@example.com", name="Attacker", subject="attacker-sub"
+            )
+        admin = await store.upsert_oauth_user(
+            email="boss@example.com",
+            name="Boss",
+            subject="boss-sub",
+            admin_emails=["boss@example.com"],
+        )
+        assert admin.role == "system_admin"
 
         # Group removal revokes role and namespaces when sync_role/sync_namespaces=True
         u1 = await store.upsert_oauth_user(
@@ -678,7 +786,7 @@ async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
     )
     assert ok.startswith("http://vllm.")
 
-    # H-10: X-Forwarded-For ignored unless peer is in trusted_proxies
+    # H-10: X-Forwarded-For / Forwarded / X-Real-IP ignored unless peer is in trusted_proxies
     scope = {
         "type": "http",
         "method": "POST",
@@ -690,6 +798,46 @@ async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
     assert client_ip(req, trusted_proxies=[]) == "198.51.100.20"
     assert client_ip(req, trusted_proxies=["198.51.100.0/24"]) == "1.2.3.4"
 
+    # Multi-hop XFF picks rightmost untrusted external IP (ignores spoofed leftmost IP)
+    req_multi = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [(b"x-forwarded-for", b"9.9.9.9, 203.0.113.45, 10.244.0.10")],
+            "client": ("10.244.0.244", 44321),
+        }
+    )
+    assert client_ip(req_multi, trusted_proxies=["10.0.0.0/8"]) == "203.0.113.45"
+
+    # RFC 7239 Forwarded header (IPv6 with port + proto) when XFF absent
+    req_fwd = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [
+                (b"forwarded", b'for="[2001:db8:cafe::17]:4711";proto=https, for=10.1.0.2')
+            ],
+            "client": ("10.244.0.244", 44321),
+        }
+    )
+    assert client_ip(req_fwd, trusted_proxies=["10.0.0.0/8"]) == "2001:db8:cafe::17"
+    assert client_ip(req_fwd, trusted_proxies=[]) == "10.244.0.244"
+
+    # X-Real-IP fallback when neither XFF nor Forwarded is present
+    req_real = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [(b"x-real-ip", b"198.51.100.77")],
+            "client": ("10.244.0.244", 44321),
+        }
+    )
+    assert client_ip(req_real, trusted_proxies=["10.0.0.0/8"]) == "198.51.100.77"
+    assert client_ip(req_real, trusted_proxies=[]) == "10.244.0.244"
+
 
 @pytest.mark.asyncio
 async def test_h7_livekit_room_namespacing_and_collision_prevention(tmp_path: Path) -> None:
@@ -698,9 +846,16 @@ async def test_h7_livekit_room_namespacing_and_collision_prevention(tmp_path: Pa
     spec = PipecatAgentSpec(image="repo/bot:v1")
     await k8s.upsert_agent("voice", spec, namespace="team-sales")
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'h7.db'}")
+    await store.init_db()
+    # M12: tenant routes only serve registered projects
+    await store.create_project(name="team-sales", namespace="team-sales")
+    await store.create_project(name="team-hr", namespace="team-hr")
     settings = GatewaySettings(
         auth_mode="enforced",
         public_api_keys="pub-1",
+        # M8: static keys only act in explicitly configured namespaces
+        static_key_namespaces="team-sales",
+        internal_auth_secret="h7-internal-master-secret-0123456789",
         jwt_secret="h7-jwt-secret-32-chars-minimum-ok",
         dashboard_dist_dir=str(tmp_path / "no-dist"),
     )
@@ -732,7 +887,7 @@ async def test_h7_livekit_room_namespacing_and_collision_prevention(tmp_path: Pa
 
 
 def test_helm_security_templates_and_production_guard() -> None:
-    # 1. productionGuard=true fails if placeholder dev secrets remain
+    # 1. Secrets are generated by default; an explicitly supplied published default fails
     fail_res = subprocess.run(
         [
             "helm",
@@ -741,6 +896,8 @@ def test_helm_security_templates_and_production_guard() -> None:
             "charts/pipecat-kubernetes",
             "--set",
             "global.productionGuard=true",
+            "--set",
+            "livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars",
         ],
         capture_output=True,
         text=True,

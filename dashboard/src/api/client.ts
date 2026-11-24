@@ -6,6 +6,49 @@ export interface PoolCounts {
   total: number;
 }
 
+export type TransportName = "livekit" | "daily" | "websocket" | "smallwebrtc" | "sip" | "moq";
+export type TelephonyProviderName =
+  | "twilio"
+  | "telnyx"
+  | "plivo"
+  | "exotel"
+  | "vonage"
+  | "jambonz"
+  | "genesys";
+
+export interface AgentTransportsSpec {
+  default: TransportName;
+  livekit?: {
+    enabled?: boolean;
+    url?: string | null;
+    internalUrl?: string | null;
+    secretRef?: string | null;
+  };
+  daily?: { enabled?: boolean; apiUrl?: string | null; secretRef?: string | null };
+  websocket?: { enabled?: boolean; telephonyProviders?: string[] };
+  smallwebrtc?: {
+    enabled?: boolean;
+    iceServers?: Array<Record<string, unknown>>;
+    internalIceServers?: Array<Record<string, unknown>>;
+    secretRef?: string | null;
+    iceCredentialsUrl?: string | null;
+    iceProvider?: string | null;
+  };
+  sip?: {
+    enabled?: boolean;
+    domain?: string | null;
+    user?: string | null;
+    transport?: "udp" | "tcp" | "tls" | string;
+    secretRef?: string | null;
+  };
+  moq?: {
+    enabled?: boolean;
+    relayUrl?: string | null;
+    internalRelayUrl?: string | null;
+    verifySsl?: boolean;
+  };
+}
+
 export interface AgentSpec {
   image: string;
   imagePullPolicy: string;
@@ -22,12 +65,20 @@ export interface AgentSpec {
     idleTimeoutSeconds: number;
     drainGracePeriodSeconds: number;
   };
-  transports: {
-    default: "livekit" | "daily" | "websocket" | "smallwebrtc";
-  };
+  transports: AgentTransportsSpec;
   secretRefs: string[];
   imagePullSecrets?: string[];
   env?: Array<{ name: string; value: string }>;
+  codeConfigMap?: string | null;
+  codeSha256?: string | null;
+}
+
+export interface AgentCodeResponse {
+  agentName: string;
+  namespace: string;
+  configMap: string;
+  code: string;
+  sha256: string;
 }
 
 export interface AgentResponse {
@@ -75,6 +126,7 @@ export interface SecretSetSummary {
   type: string;
   keys: string[];
   createdAt?: string | null;
+  managed?: boolean;
 }
 
 export interface ClusterOverview {
@@ -88,6 +140,7 @@ export interface ClusterOverview {
   totalSessions: number;
   livekitEnabled: boolean;
   livekitUrl?: string | null;
+  defaultRunnerImage?: string;
 }
 
 export interface StartSessionResponse {
@@ -104,6 +157,17 @@ export interface StartSessionResponse {
   wsUrl?: string | null;
   wsToken?: string | null;
   offerUrl?: string | null;
+  whipUrl?: string | null;
+  iceServers?: RTCIceServer[] | null;
+  sipUri?: string | null;
+  sipDomain?: string | null;
+  sipTransport?: string | null;
+  moqRelayUrl?: string | null;
+  moqNamespace?: string | null;
+  moqParticipantId?: string | null;
+  moqPeerId?: string | null;
+  // Bearer token for the per-session proxy (/v1/public/{agent}/sessions/{sid}/...)
+  sessionToken?: string | null;
 }
 
 export interface AuthConfig {
@@ -167,7 +231,7 @@ export interface ApiKeyCreated extends ApiKeyRecord {
 export interface ProviderPreset {
   id: string;
   name: string;
-  category: "llm" | "stt" | "tts" | "transport";
+  category: "llm" | "realtime" | "stt" | "tts" | "avatar" | "transport";
   description: string;
   docsUrl: string;
   defaultBaseUrl?: string | null;
@@ -278,13 +342,24 @@ function withNs(path: string, ns?: string): string {
   return `${path}${sep}namespace=${encodeURIComponent(target)}`;
 }
 
-function authHeaders(isPublic = false): Record<string, string> {
-  const key = localStorage.getItem(isPublic ? "pipecat_public_key" : "pipecat_private_key") || "";
+// Browser auth is cookie-only (HttpOnly session cookie). Bearer keys are never read from
+// localStorage; the only Bearer credential the dashboard sends is the per-session token
+// returned by startSession, for the session proxy (see sendSmallWebRtcOffer).
+function authHeaders(_isPublic = false): Record<string, string> {
+  return { "Content-Type": "application/json" };
+}
+
+function sessionProxyInit(
+  method: string,
+  payload: unknown,
+  sessionToken?: string | null
+): RequestInit {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (key) {
-    headers.Authorization = `Bearer ${key}`;
+  if (sessionToken) {
+    headers.Authorization = `Bearer ${sessionToken}`;
   }
-  return headers;
+  // The session proxy does not accept the dashboard cookie; never send it there.
+  return { method, credentials: "omit", headers, body: JSON.stringify(payload) };
 }
 
 async function req<T>(url: string, init?: RequestInit, isPublic = false): Promise<T> {
@@ -315,7 +390,7 @@ export const api = {
   getAuthConfig: () => req<AuthConfig>("/auth/config"),
   getAuthMe: () => req<AuthMeResponse>("/auth/me"),
   login: (email: string, password: string) =>
-    req<{ accessToken: string; user: UserRecord }>("/auth/login", {
+    req<{ user: UserRecord }>("/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password })
     }),
@@ -420,10 +495,11 @@ export const api = {
   listProviders: () => req<ProviderPreset[]>(withNs("/v1/providers")),
   discoverProviderModels: (
     providerId: string,
-    payload: { apiKey?: string; baseUrl?: string; secretSetName?: string }
+    payload: { apiKey?: string; baseUrl?: string; secretSetName?: string },
+    namespace?: string
   ) =>
     req<ProviderDiscoverModelsResponse>(
-      withNs(`/v1/providers/${encodeURIComponent(providerId)}/models`),
+      withNs(`/v1/providers/${encodeURIComponent(providerId)}/models`, namespace),
       {
         method: "POST",
         body: JSON.stringify(payload)
@@ -452,16 +528,21 @@ export const api = {
   upsertAgent: (
     name: string,
     spec: Partial<AgentSpec> & { image: string },
-    namespace?: string
+    namespace?: string,
+    opts?: { botCode?: string; clearBotCode?: boolean }
   ) =>
     req<AgentResponse>("/v1/agents", {
       method: "POST",
       body: JSON.stringify({
         name,
-        namespace: namespace || (activeNamespace === "*" ? "pipecat-agents" : activeNamespace),
-        spec
+        namespace: namespace || activeNamespace,
+        spec,
+        ...(opts?.botCode !== undefined ? { botCode: opts.botCode } : {}),
+        ...(opts?.clearBotCode ? { clearBotCode: true } : {})
       })
     }),
+  getAgentCode: (name: string, namespace?: string) =>
+    req<AgentCodeResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/code`, namespace)),
   scaleAgent: (name: string, minAgents: number, maxAgents: number, namespace?: string) =>
     req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/scale`, namespace), {
       method: "PATCH",
@@ -494,6 +575,14 @@ export const api = {
     req<{ stopped: boolean }>(`/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {
       method: "POST"
     }),
+  stopSessionKeepalive: (sessionId: string) => {
+    void fetch(`/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {
+      method: "POST",
+      credentials: "include",
+      keepalive: true,
+      headers: authHeaders(false)
+    }).catch(() => {});
+  },
   startSessionRecording: (sessionId: string, audioOnly = true) =>
     req<Record<string, unknown>>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/recording/start?audio_only=${audioOnly}`,
@@ -534,7 +623,13 @@ export const api = {
     req<Record<string, unknown>>(`/v1/sip/dispatch-rules/${encodeURIComponent(ruleId)}`, {
       method: "DELETE"
     }),
-  listSecrets: () => req<SecretSetSummary[]>(withNs("/v1/secrets")),
+  listSecrets: (namespace?: string, includeExternal = false) => {
+    const base = withNs("/v1/secrets", namespace);
+    const url = includeExternal
+      ? `${base}${base.includes("?") ? "&" : "?"}includeExternal=true`
+      : base;
+    return req<SecretSetSummary[]>(url);
+  },
   upsertSecret: (name: string, data: Record<string, string>, namespace?: string) =>
     req<SecretSetSummary>(withNs("/v1/secrets", namespace), {
       method: "POST",
@@ -559,9 +654,10 @@ export const api = {
     }),
   startSession: (
     agentName: string,
-    transport: "livekit" | "websocket" | "daily" | "smallwebrtc",
+    transport: TransportName,
     body: Record<string, unknown> = {},
-    namespace?: string
+    namespace?: string,
+    extra: Record<string, unknown> = {}
   ) =>
     req<StartSessionResponse>(
       withNs(`/v1/public/${encodeURIComponent(agentName)}/start`, namespace),
@@ -571,9 +667,61 @@ export const api = {
           transport,
           createLiveKitRoom: transport === "livekit",
           createDailyRoom: transport === "daily",
-          body
+          body,
+          ...extra
         })
       },
       true
-    )
+    ),
+  sendSmallWebRtcOffer: (
+    offerUrl: string,
+    payload: { sdp: string; type: string; pc_id?: string },
+    sessionToken?: string | null
+  ) => {
+    const path = offerUrl.startsWith("http")
+      ? new URL(offerUrl).pathname + new URL(offerUrl).search
+      : offerUrl;
+    return req<{ sdp: string; type: RTCSdpType; pc_id?: string }>(
+      path,
+      sessionProxyInit("POST", payload, sessionToken),
+      true
+    );
+  },
+  patchSmallWebRtcCandidates: (
+    offerUrl: string,
+    payload: {
+      pc_id: string;
+      candidates: Array<{ candidate: string; sdp_mid: string; sdp_mline_index: number }>;
+    },
+    sessionToken?: string | null
+  ) => {
+    const path = offerUrl.startsWith("http")
+      ? new URL(offerUrl).pathname + new URL(offerUrl).search
+      : offerUrl;
+    return req<{ status: string }>(
+      path,
+      sessionProxyInit("PATCH", payload, sessionToken),
+      true
+    );
+  },
+  previewTelephonyWebhook: async (
+    agentName: string,
+    provider: TelephonyProviderName,
+    namespace?: string
+  ): Promise<{ body: string; contentType: string }> => {
+    const org = namespace || activeNamespace || "pipecat-agents";
+    const res = await fetch(
+      `/v1/public/webhooks/${encodeURIComponent(org)}/${encodeURIComponent(agentName)}/${encodeURIComponent(provider)}`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: authHeaders(true)
+      }
+    );
+    const body = await res.text();
+    if (!res.ok) {
+      throw new Error(`${res.status}: ${body}`);
+    }
+    return { body, contentType: res.headers.get("content-type") || "text/plain" };
+  }
 };

@@ -1,0 +1,28 @@
+# Stage 1: Build React SPA
+FROM node:24-alpine AS builder
+WORKDIR /build
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci
+COPY dashboard/ ./
+RUN npm run build
+
+# Stage 2: Official unprivileged NGINX serving SPA + proxying API/WS to Gateway
+FROM nginx/nginx-unprivileged:1.30-alpine
+
+# Only these variables are substituted by the image's envsubst entrypoint; nginx's own $vars
+# are left untouched. Empty defaults keep the literal ${...} out of the rendered config.
+ENV GATEWAY_UPSTREAM=http://pipecat-gateway:8000 \
+    PIPECAT_PROXY_SHARED_SECRET="" \
+    PIPECAT_CSP_CONNECT_SRC="" \
+    NGINX_ENVSUBST_FILTER="^(GATEWAY_UPSTREAM|PIPECAT_PROXY_SHARED_SECRET|PIPECAT_CSP_CONNECT_SRC)$" \
+    NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx
+
+# Templates are rendered by /docker-entrypoint.d/20-envsubst-on-templates.sh into
+# NGINX_ENVSUBST_OUTPUT_DIR/<relative path> (conf.d/ for the server, snippets/ for includes,
+# which are therefore not auto-included at http level).
+COPY dashboard/nginx.conf.template /etc/nginx/templates/conf.d/default.conf.template
+COPY dashboard/security-headers.conf.template /etc/nginx/templates/snippets/security-headers.conf.template
+COPY dashboard/proxy-gateway.conf.template /etc/nginx/templates/snippets/proxy-gateway.conf.template
+COPY --from=builder /build/dist /usr/share/nginx/html
+
+EXPOSE 8080

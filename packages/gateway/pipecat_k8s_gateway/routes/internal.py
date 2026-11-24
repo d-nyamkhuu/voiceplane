@@ -6,12 +6,15 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Request
 from pipecat_k8s_common.auth import verify_callback_token, verify_internal_request
-from pipecat_k8s_common.constants import ReusePolicy
 from pipecat_k8s_common.models import SessionCompletionRequest
+from pydantic import ValidationError
 
 from pipecat_k8s_gateway.context import GatewayContext
-from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
-from pipecat_k8s_gateway.webhooks import emit_event
+from pipecat_k8s_gateway.session_lifecycle import (
+    callback_token_secret,
+    finish_session,
+    runner_callback_verification_key,
+)
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.internal")
 
@@ -19,106 +22,67 @@ router = APIRouter(prefix="/internal")
 
 
 @router.post("/sessions/{session_id}/complete")
-async def session_complete(
-    session_id: str,
-    payload: SessionCompletionRequest,
-    request: Request,
-) -> dict[str, bool]:
-    ctx: GatewayContext = request.app.state.ctx
-    cb_token = request.headers.get("X-Pipecat-Callback-Token")
-    sig_hdr = request.headers.get("X-Pipecat-Signature")
-    ts_hdr = request.headers.get("X-Pipecat-Timestamp")
-    nonce_hdr = request.headers.get("X-Pipecat-Nonce")
-    ver_hdr = request.headers.get("X-Pipecat-Sig-Version")
+async def session_complete(session_id: str, request: Request) -> dict[str, bool]:
+    """Runner -> gateway completion callback.
 
-    hmac_authenticated = False
-    if sig_hdr and ctx.settings.internal_auth_secret:
-        raw_body = await request.body()
-        ok = verify_internal_request(
-            secret=ctx.settings.internal_auth_secret,
-            body=raw_body,
-            timestamp_header=ts_hdr,
-            signature_header=sig_hdr,
-            method=request.method,
-            path=request.url.path,
-            nonce_header=nonce_hdr,
-            version_header=ver_hdr,
-        )
-        if not ok:
-            raise HTTPException(status_code=401, detail="Invalid internal HMAC signature")
-        if nonce_hdr:
-            was_fresh = await ctx.redis.set(f"pipecat:intnonce:{nonce_hdr}", "1", nx=True, ex=90)
-            if not was_fresh:
-                raise HTTPException(status_code=401, detail="Replayed internal request nonce")
-        hmac_authenticated = True
+    Requires BOTH:
+    - the session-bound callback token the gateway minted at activation (signed with a key
+      no runner ever sees), proving the caller was given *this* session; and
+    - a v2 HMAC signature made with the key derived for the session's own pod.
+    Neither the cluster master secret nor another pod's key is available to tenant code.
+    """
+    ctx: GatewayContext = request.app.state.ctx
+    if not ctx.settings.internal_auth_secret:
+        raise HTTPException(status_code=503, detail="Internal authentication is not configured")
 
     session = await ctx.sessions.get_session(session_id)
-
-    cb_authenticated = False
-    if not hmac_authenticated and cb_token and session is not None:
-        cb_secret = ctx.settings.internal_auth_secret or ctx.settings.session_token_secret
-        verified = verify_callback_token(
-            secret=cb_secret,
-            token=cb_token,
-            expected_session_id=session_id,
-            expected_pod_name=session.podName,
-        )
-        if verified is None:
-            raise HTTPException(status_code=401, detail="Invalid session callback token")
-        cb_authenticated = True
-
-    if not (hmac_authenticated or cb_authenticated):
+    if session is None:
+        # Same response as a bad credential: don't reveal which session IDs exist.
         raise HTTPException(status_code=401, detail="Internal authentication required")
 
-    if session is None:
-        return {"recorded": False}
+    cb_token = request.headers.get("X-Pipecat-Callback-Token") or ""
+    if verify_callback_token(
+        secret=callback_token_secret(ctx),
+        token=cb_token,
+        expected_session_id=session_id,
+        expected_pod_name=session.podName,
+    ) is None:
+        raise HTTPException(status_code=401, detail="Internal authentication required")
 
-    reuse_policy = ReusePolicy.NEVER
-    cooldown_seconds = 300
-    if ctx.k8s.connected:
-        agent = await ctx.k8s.get_agent(session.agentName, namespace=session.namespace)
-        if agent is not None:
-            reuse_policy = agent.spec.scaling.reusePolicy
-            cooldown_seconds = agent.spec.scaling.cooldownSeconds
+    raw_body = await request.body()
+    nonce_hdr = request.headers.get("X-Pipecat-Nonce")
+    if not verify_internal_request(
+        secret=runner_callback_verification_key(ctx, session.namespace, session.podName),
+        body=raw_body,
+        timestamp_header=request.headers.get("X-Pipecat-Timestamp"),
+        signature_header=request.headers.get("X-Pipecat-Signature"),
+        method=request.method,
+        path=request.url.path,
+        nonce_header=nonce_hdr,
+        version_header=request.headers.get("X-Pipecat-Sig-Version"),
+    ):
+        raise HTTPException(status_code=401, detail="Internal authentication required")
+    if not await ctx.redis.set(f"pipecat:intnonce:{nonce_hdr}", "1", nx=True, ex=90):
+        raise HTTPException(status_code=401, detail="Replayed internal request nonce")
 
-    # Always release the authoritative session.podName (never trust caller-supplied podName)
-    await ctx.pool.release_pod(
-        session_id=session_id,
-        namespace=session.namespace,
-        agent=session.agentName,
-        pod_name=session.podName,
-        revision=session.revision,
-        reuse_policy=reuse_policy,
-        cooldown_seconds=cooldown_seconds,
+    # Parse only after authentication, so unauthenticated callers learn nothing.
+    try:
+        payload = SessionCompletionRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid completion payload") from exc
+    if payload.podName != session.podName:
+        raise HTTPException(status_code=401, detail="Internal authentication required")
+
+    updated = await finish_session(
+        ctx,
+        session,
+        status=payload.status,
+        exit_reason=payload.exitReason,
+        runner_metrics=payload.metrics,
     )
-
-    room_name = (session.metadata or {}).get("roomName")
-    if isinstance(room_name, str) and room_name:
-        await ctx.redis.delete(f"pipecat:lkroom:{room_name}")
-
-    if session.status == "active":
-        updated = await ctx.sessions.complete_session(
-            session_id=session_id,
-            status=payload.status,
-            exit_reason=payload.exitReason,
-            extra_metadata=payload.metrics,
-        )
-        SESSIONS_ACTIVE.labels(agent=session.agentName).dec()
-        SESSIONS_COMPLETED.labels(agent=session.agentName, status=payload.status).inc()
-        evt = "session.error" if payload.status == "error" else "session.completed"
-        await emit_event(
-            ctx,
-            evt,
-            {
-                "sessionId": session_id,
-                "agentName": session.agentName,
-                "status": payload.status,
-                "durationMs": updated.durationMs if updated else None,
-                "exitReason": payload.exitReason,
-                "metrics": payload.metrics,
-            },
-            namespace=session.namespace,
-        )
+    if updated is None:
+        logger.info("Ignoring completion for already-finished session %s", session_id)
+        return {"recorded": False}
 
     logger.info(
         "Session %s (%s) completed with status=%s (pod=%s)",

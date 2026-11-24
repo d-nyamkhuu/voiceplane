@@ -5,4 +5,37 @@ metadata:
   name: {{ .Values.global.agentsNamespace }}
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    pipecat.ai/tenant: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+{{- end }}
+# Tenant defaults (M2). The gateway applies the same spec to every tenant namespace it creates
+# (PIPECAT_TENANT_RESOURCE_QUOTA_JSON / PIPECAT_TENANT_LIMIT_RANGE_JSON).
+{{- with .Values.tenantDefaults.resourceQuota.hard }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: pipecat-tenant-quota
+  namespace: {{ $.Values.global.agentsNamespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" $ | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml . | nindent 4 }}
+---
+{{- end }}
+{{- with .Values.tenantDefaults.limitRange.limits }}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: pipecat-tenant-limits
+  namespace: {{ $.Values.global.agentsNamespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" $ | nindent 4 }}
+spec:
+  limits:
+    {{- toYaml . | nindent 4 }}
 {{- end }}

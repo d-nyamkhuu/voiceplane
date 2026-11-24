@@ -21,7 +21,7 @@ from pipecat_k8s_common.models import (
     WebhookDeliveryResponse,
     WebhookResponse,
 )
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, select
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -73,12 +73,26 @@ class SessionStore:
     """Async repository for session lifecycle metadata."""
 
     def __init__(self, database_url: str) -> None:
+        self.database_url = database_url
         self.engine: AsyncEngine = create_async_engine(database_url, future=True)
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def init_db(self) -> None:
-        async with self.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        """Initialize or migrate schema (Alembic for persistent DBs, create_all for :memory:)."""
+        if ":memory:" in self.database_url:
+            async with self.engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            return
+
+        from pipecat_k8s_gateway.migrations_runner import run_alembic_migrations
+
+        await run_alembic_migrations(self.engine)
+
+    async def ping(self) -> bool:
+        """Verify database connectivity for Kubernetes readiness probes."""
+        async with self.engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return True
 
     async def close(self) -> None:
         await self.engine.dispose()
@@ -115,27 +129,43 @@ class SessionStore:
         session_id: str,
         status: str = "completed",
         exit_reason: str | None = None,
-        extra_metadata: dict[str, Any] | None = None,
+        runner_metrics: dict[str, Any] | None = None,
     ) -> SessionRecordResponse | None:
+        """Atomically move an *active* session to a final status.
+
+        Returns the updated record, or ``None`` when the session does not exist or was
+        already finished (so duplicate or stale completions are no-ops). Runner-supplied
+        metrics are stored under their own ``runnerMetrics`` key and can never overwrite
+        gateway-owned metadata such as ``roomName`` or ``egressIds``.
+        """
         async with self.session_factory() as db:
             row = await db.get(SessionRow, session_id)
-            if row is None:
+            if row is None or row.status != "active":
                 return None
             now = datetime.now(UTC)
             started = row.started_at
             if started.tzinfo is None:
                 started = started.replace(tzinfo=UTC)
-            row.status = status
-            row.exit_reason = exit_reason
-            row.ended_at = now
-            row.duration_ms = max(0, int((now - started).total_seconds() * 1000))
-            if extra_metadata:
-                existing = json.loads(row.metadata_json or "{}")
-                existing.update(extra_metadata)
-                row.metadata_json = json.dumps(existing)
+            metadata = json.loads(row.metadata_json or "{}")
+            if runner_metrics:
+                metadata["runnerMetrics"] = runner_metrics
+            result = await db.execute(
+                update(SessionRow)
+                .where(SessionRow.session_id == session_id, SessionRow.status == "active")
+                .values(
+                    status=status,
+                    exit_reason=exit_reason,
+                    ended_at=now,
+                    duration_ms=max(0, int((now - started).total_seconds() * 1000)),
+                    metadata_json=json.dumps(metadata),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if (result.rowcount or 0) != 1:
+                await db.rollback()
+                return None
             await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+        return await self.get_session(session_id)
 
     async def get_session(self, session_id: str) -> SessionRecordResponse | None:
         async with self.session_factory() as db:
@@ -159,6 +189,7 @@ class SessionStore:
         agent_name: str | None = None,
         status: str | None = None,
         namespace: str | None = None,
+        namespaces: list[str] | None = None,
         limit: int = 100,
     ) -> list[SessionRecordResponse]:
         stmt = select(SessionRow).order_by(SessionRow.started_at.desc()).limit(limit)
@@ -168,6 +199,8 @@ class SessionStore:
             stmt = stmt.where(SessionRow.status == status)
         if namespace and namespace != "*":
             stmt = stmt.where(SessionRow.namespace == namespace)
+        elif namespaces is not None:
+            stmt = stmt.where(SessionRow.namespace.in_(namespaces))
         async with self.session_factory() as db:
             result = await db.execute(stmt)
             return [r.to_response() for r in result.scalars().all()]
@@ -261,16 +294,19 @@ class SessionStore:
         email: str,
         name: str,
         subject: str,
-        default_role: str = "operator",
+        default_role: str = "viewer",
         synced_role: str | None = None,
         allowed_namespaces: list[str] | None = None,
         default_namespace: str = "pipecat-agents",
         sync_role: bool = False,
         sync_namespaces: bool = False,
+        admin_emails: list[str] | None = None,
     ) -> UserResponse:
         norm_email = email.strip().lower()
+        if not subject:
+            raise ValueError("OAuth2 identity has no subject")
         async with self.session_factory() as db:
-            # 1. Match returning OAuth2 user by immutable subject first
+            # 1. Returning OAuth2 users are matched ONLY by their immutable subject (L5).
             res = await db.execute(
                 select(UserRow).where(
                     (UserRow.auth_provider == "oauth2") & (UserRow.oauth_subject == subject)
@@ -278,21 +314,20 @@ class SessionStore:
             )
             row = res.scalar_one_or_none()
             if row is None:
-                # 2. Check by email; refuse silent takeover of an existing local account
+                # 2. An email already used by any other account (local, or an OAuth2 account
+                #    with a different subject) is never linked or taken over.
                 em_res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
-                existing_by_email = em_res.scalar_one_or_none()
-                if existing_by_email is not None:
-                    if existing_by_email.auth_provider == "local":
-                        raise ValueError(
-                            "A local account already exists with this email; "
-                            "OAuth2 auto-linking is disabled for security"
-                        )
-                    row = existing_by_email
+                if em_res.scalar_one_or_none() is not None:
+                    raise ValueError(
+                        "An account already exists with this email; it cannot be linked to a "
+                        "different identity automatically"
+                    )
 
             now = datetime.now(UTC)
             if row is None:
-                user_count = (await db.execute(select(func.count(UserRow.id)))).scalar_one()
-                role = synced_role or ("system_admin" if user_count == 0 else default_role)
+                # Never "first user becomes system_admin" (H3): only configured admin identities.
+                is_admin = norm_email in {e.lower() for e in (admin_emails or [])}
+                role = "system_admin" if is_admin else (synced_role or default_role)
                 resolved_ns = (
                     ["*"]
                     if role == "system_admin"
@@ -312,8 +347,15 @@ class SessionStore:
                 )
                 db.add(row)
             else:
-                row.email = norm_email
-                row.oauth_subject = subject
+                if row.email != norm_email:
+                    clash = await db.execute(
+                        select(UserRow).where(
+                            (UserRow.email == norm_email) & (UserRow.id != row.id)
+                        )
+                    )
+                    if clash.scalar_one_or_none() is not None:
+                        raise ValueError("Another account already uses this email")
+                    row.email = norm_email
                 if name.strip():
                     row.name = name.strip()
                 if sync_role:
@@ -548,13 +590,43 @@ class SessionStore:
             return row.to_response() if row else None
 
     async def delete_project(self, project_id: str) -> bool:
+        """Delete a project and revoke every grant tied to its namespace (M12).
+
+        Users and API keys lose that namespace from their scope (a key left with no scope is
+        revoked), and webhooks bound to it are deleted, so access cannot survive deletion or
+        carry over to a future project that reuses the namespace name.
+        """
         async with self.session_factory() as db:
             row = await db.get(ProjectRow, project_id)
             if row is None:
                 return False
+            namespace = row.namespace
+            now = datetime.now(UTC)
+            for user in (await db.execute(select(UserRow))).scalars().all():
+                scopes = json.loads(user.allowed_namespaces_json or "[]")
+                if namespace in scopes:
+                    user.allowed_namespaces_json = json.dumps(
+                        [ns for ns in scopes if ns != namespace]
+                    )
+            for key in (await db.execute(select(ApiKeyRow))).scalars().all():
+                scopes = json.loads(key.allowed_namespaces_json or "[]")
+                if namespace in scopes:
+                    remaining = [ns for ns in scopes if ns != namespace]
+                    key.allowed_namespaces_json = json.dumps(remaining)
+                    if not remaining and key.revoked_at is None:
+                        key.revoked_at = now
+            for hook in (
+                await db.execute(select(WebhookRow).where(WebhookRow.namespace == namespace))
+            ).scalars().all():
+                await db.delete(hook)
             await db.delete(row)
             await db.commit()
             return True
+
+    async def is_registered_namespace(self, namespace: str) -> bool:
+        async with self.session_factory() as db:
+            res = await db.execute(select(ProjectRow.id).where(ProjectRow.namespace == namespace))
+            return res.first() is not None
 
     # ---------- Signed Outbound Webhooks ----------
 
@@ -601,7 +673,9 @@ class SessionStore:
             matched: list[WebhookRow] = []
             for row in res.scalars().all():
                 events = json.loads(row.events_json or "[]")
-                ns_ok = row.namespace == "*" or namespace == "*" or row.namespace == namespace
+                ns_ok = row.namespace == "*" or (
+                    namespace != "*" and row.namespace == namespace
+                )
                 if ns_ok and ("*" in events or event_type in events):
                     matched.append(row)
             return matched
@@ -673,9 +747,17 @@ class SessionStore:
         tts_chars = 0
         for r in rows:
             try:
-                m = json.loads(r.metadata_json or "{}")
+                meta = json.loads(r.metadata_json or "{}")
             except Exception:
-                m = {}
+                meta = {}
+            # Runner metrics live under runnerMetrics (H5); older rows had them top-level.
+            nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
+            m = nested if isinstance(nested, dict) else meta
+            try:
+                int(m.get("llmTokens", 0) or 0)
+                int(m.get("ttsChars", 0) or 0)
+            except (TypeError, ValueError):
+                m = {k: v for k, v in m.items() if k not in ("llmTokens", "ttsChars")}
             if isinstance(m.get("ttfbMs"), (int, float)):
                 ttfbs.append(float(m["ttfbMs"]))
             if isinstance(m.get("ttfaMs"), (int, float)):

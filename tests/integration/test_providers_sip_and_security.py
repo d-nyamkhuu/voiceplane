@@ -93,6 +93,10 @@ def test_livekit_sip_token_claims() -> None:
 async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Path) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'sec.db'}")
+    await store.init_db()
+    # M12: tenant routes only serve registered projects
+    await store.create_project(name="team-sales", namespace="team-sales")
+    await store.create_project(name="team-hr", namespace="team-hr")
     settings = GatewaySettings(
         auth_mode="enforced",
         jwt_secret="test-jwt-secret-key-32-chars-minimum",
@@ -139,7 +143,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Pa
                 "/auth/login",
                 json={"email": "admin@sec.local", "password": "OldPassword123!"},
             )
-            admin_hdr = {"Authorization": f"Bearer {login.json()['accessToken']}"}
+            admin_hdr = {"Authorization": f"Bearer {login.cookies["__Host-pipecat_session"]}"}
 
             # 1. Self-service password rotation
             bad_pw = await client.post(
@@ -160,6 +164,12 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Pa
                 json={"email": "admin@sec.local", "password": "NewPassword456!"},
             )
             assert relogin.status_code == 200
+            # L1: changing the password revokes every JWT minted before it
+            stale = await client.get("/auth/me", headers=admin_hdr)
+            assert stale.status_code == 401
+            admin_hdr = {
+                "Authorization": f"Bearer {relogin.cookies['__Host-pipecat_session']}"
+            }
 
             # 2. Cross-tenant webhook scoping
             wh_hr = await client.post(
@@ -197,7 +207,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Pa
                 "/auth/login",
                 json={"email": "sales@sec.local", "password": "SalesPassword123!"},
             )
-            sales_hdr = {"Authorization": f"Bearer {s_login.json()['accessToken']}"}
+            sales_hdr = {"Authorization": f"Bearer {s_login.cookies["__Host-pipecat_session"]}"}
 
             visible_hooks = (await client.get("/v1/webhooks", headers=sales_hdr)).json()
             assert [h["name"] for h in visible_hooks] == ["sales-hook"]

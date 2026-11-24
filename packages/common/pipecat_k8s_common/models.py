@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from pipecat_k8s_common.constants import TransportType
 from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts
@@ -19,18 +20,40 @@ class StartSessionRequest(BaseModel):
     createLiveKitRoom: bool = False
     livekitRoomName: str | None = None
     livekitParticipantIdentity: str | None = None
+    # SIP direct (Pipecat SIPTransport / baresip) fields
+    sipUser: str | None = None
+    sipDomain: str | None = None
+    sipPassword: str | None = None
+    sipTransport: str | None = None  # udp | tcp | tls
+    sipDialoutUri: str | None = None
+    # MOQ (Media over QUIC / WebTransport) fields
+    moqRelayUrl: str | None = None
+    moqNamespace: str | None = None
+    moqVerifySsl: bool | None = None
+    # Generic WebRTC / SmallWebRTC per-session STUN/TURN override
+    iceServers: list[dict[str, Any]] | None = None
     transport: TransportType | None = None
     body: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("transport", mode="before")
+    @classmethod
+    def _normalize_transport_alias(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip().lower() in ("webrtc", "whip"):
+            return TransportType.SMALLWEBRTC
+        return value
+
 
 class StartSessionResponse(BaseModel):
-    """Pipecat Cloud-compatible /start response extended with LiveKit & SmallWebRTC fields."""
+    """Pipecat Cloud-compatible /start response extended with all Pipecat transports."""
 
     sessionId: str
     agentName: str
     transport: TransportType
     podName: str
     revision: str
+    # Session-scoped bearer credential for the session proxy (offerUrl / whipUrl / bot RPC).
+    # Send as "Authorization: Bearer <sessionToken>"; dashboard cookies are not accepted there.
+    sessionToken: str | None = None
     # LiveKit fields
     livekitUrl: str | None = None
     livekitToken: str | None = None
@@ -41,9 +64,19 @@ class StartSessionResponse(BaseModel):
     # WebSocket fields
     wsUrl: str | None = None
     wsToken: str | None = None
-    # SmallWebRTC fields
+    # SmallWebRTC / Generic WebRTC fields
     offerUrl: str | None = None
+    whipUrl: str | None = None
     iceServers: list[dict[str, Any]] | None = None
+    # SIP fields
+    sipUri: str | None = None
+    sipDomain: str | None = None
+    sipTransport: str | None = None
+    # MOQ (Media over QUIC) fields
+    moqRelayUrl: str | None = None
+    moqNamespace: str | None = None
+    moqParticipantId: str | None = None
+    moqPeerId: str | None = None
 
 
 class ActivatePodRequest(BaseModel):
@@ -66,26 +99,67 @@ class ActivatePodRequest(BaseModel):
     callData: dict[str, Any] | None = None
     # SmallWebRTC
     iceServers: list[dict[str, Any]] | None = None
+    # SIP direct
+    sipUser: str | None = None
+    sipDomain: str | None = None
+    sipPassword: str | None = None
+    sipTransport: str | None = None
+    sipDialoutUri: str | None = None
+    # MOQ (Media over QUIC)
+    moqRelayUrl: str | None = None
+    moqNamespace: str | None = None
+    moqParticipantId: str | None = None
+    moqPeerId: str | None = None
+    moqVerifySsl: bool = True
+    moqServe: bool = False
     # Watchdog / callbacks
     maxDurationSeconds: int = 3600
     idleTimeoutSeconds: int = 300
     gatewayCallbackUrl: str | None = None
     callbackToken: str | None = None
+    # Per-session secret the gateway presents on every proxied media/RPC request (M3)
+    sessionAccessToken: str | None = None
 
 
 class SessionCompletionRequest(BaseModel):
     """Internal Runner -> Gateway completion callback."""
 
-    podName: str
-    status: str = "completed"  # completed | error | timeout | cancelled
-    exitReason: str | None = None
+    podName: str = Field(..., max_length=253)
+    status: Literal["completed", "error", "timeout", "cancelled"] = "completed"
+    exitReason: str | None = Field(default=None, max_length=1024)
     metrics: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("metrics")
+    @classmethod
+    def _bound_metrics(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # Runner metrics are tenant-controlled: keep them small and flat.
+        if len(value) > 64:
+            raise ValueError("metrics may contain at most 64 keys")
+        if len(json.dumps(value, default=str)) > 16384:
+            raise ValueError("metrics payload is too large")
+        return value
 
 
 class AgentUpsertRequest(BaseModel):
     name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
     namespace: str | None = None
     spec: PipecatAgentSpec
+    botCode: str | None = Field(
+        default=None,
+        description="Optional Python bot.py source code mounted via managed ConfigMap (<= 256 KiB)",
+    )
+    clearBotCode: bool = Field(
+        default=False,
+        description="Set true when switching an agent from inline bot.py back to a custom image",
+    )
+
+
+class AgentCodeResponse(BaseModel):
+    agentName: str
+    namespace: str
+    configMap: str
+    code: str
+    sha256: str
 
 
 class AgentScaleRequest(BaseModel):
@@ -151,6 +225,7 @@ class SecretSetSummary(BaseModel):
     type: str
     keys: list[str]
     createdAt: str | None = None
+    managed: bool = True
 
 
 class ClusterOverviewResponse(BaseModel):
@@ -164,6 +239,7 @@ class ClusterOverviewResponse(BaseModel):
     totalSessions: int
     livekitEnabled: bool
     livekitUrl: str | None = None
+    defaultRunnerImage: str = "pipecat-k8s/runner-base:dev"
 
 
 # ---------- Auth, Users (RBAC), API Keys & AI Providers ----------
@@ -181,10 +257,15 @@ class UserResponse(BaseModel):
     lastLoginAt: datetime | None = None
 
 
+# Deliberately simple: one "@", no whitespace/control characters, bounded length (M10).
+EMAIL_PATTERN = r"^[^@\s\x00-\x1f]{1,64}@[^@\s\x00-\x1f]{1,190}$"
+MIN_PASSWORD_LENGTH = 12
+
+
 class UserCreateRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=255)
+    email: str = Field(..., min_length=3, max_length=255, pattern=EMAIL_PATTERN)
     name: str = Field(..., min_length=1, max_length=128)
-    password: str = Field(..., min_length=6, max_length=128)
+    password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=128)
     role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] | None = None
 
@@ -194,12 +275,12 @@ class UserUpdateRequest(BaseModel):
     role: str | None = Field(default=None, pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] | None = None
     isActive: bool | None = None
-    password: str | None = Field(default=None, min_length=6, max_length=128)
+    password: str | None = Field(default=None, min_length=MIN_PASSWORD_LENGTH, max_length=128)
 
 
 class LocalLoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(..., max_length=255, pattern=EMAIL_PATTERN)
+    password: str = Field(..., max_length=128)
 
 
 class AuthConfigResponse(BaseModel):
@@ -305,7 +386,7 @@ class ProviderDiscoverModelsResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     currentPassword: str = Field(..., min_length=1)
-    newPassword: str = Field(..., min_length=6, max_length=128)
+    newPassword: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=128)
 
 
 class SipTrunkCreateRequest(BaseModel):

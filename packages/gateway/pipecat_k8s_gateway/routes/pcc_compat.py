@@ -8,13 +8,12 @@ to operate against a self-hosted `pipecat-kubernetes` cluster simply by setting:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Coroutine
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pipecat_k8s_common.auth import sign_internal_request
-from pipecat_k8s_common.constants import ReusePolicy
+from fastapi.routing import APIRoute
 from pipecat_k8s_common.crd import PipecatAgentSpec, ScalingSpec, SessionSpec
 from pipecat_k8s_common.models import AgentResponse
 from pipecat_k8s_common.profiles import AGENT_PROFILES
@@ -24,14 +23,63 @@ from pipecat_k8s_gateway.auth_service import (
     authenticate_private,
     can_manage_scoped_resource,
     enforce_namespace_access,
+    enforce_registered_namespace,
     enforce_workload_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
-from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
+from pipecat_k8s_gateway.routes.audit import record_audit
+from pipecat_k8s_gateway.session_lifecycle import finish_session
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.pcc_compat")
 
-router = APIRouter(prefix="/v1", tags=["pipecat-cloud-compat"])
+class _AuditedRoute(APIRoute):
+    """Every mutating PCC-compat call is written to the audit ledger (M11).
+
+    Success and failure are both recorded once a caller has authenticated, using the same
+    ledger as the native API, so this surface cannot be used to act without a trace.
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original = super().get_route_handler()
+        route_name = self.name
+
+        async def handler(request: Request) -> Response:
+            if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+                return await original(request)
+            try:
+                response = await original(request)
+            except HTTPException as exc:
+                await _audit_pcc(request, route_name, "failure", exc.status_code)
+                raise
+            await _audit_pcc(
+                request,
+                route_name,
+                "success" if response.status_code < 400 else "failure",
+                response.status_code,
+            )
+            return response
+
+        return handler
+
+
+async def _audit_pcc(request: Request, route_name: str, outcome: str, status: int) -> None:
+    principal = getattr(request.state, "pcc_principal", None)
+    if principal is None:
+        return  # unauthenticated attempts are rejected before doing anything
+    ctx = request.app.state.ctx
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action=f"pcc.{route_name}",
+        resource_type="pcc",
+        resource_id=request.url.path,
+        outcome=outcome,
+        details={"method": request.method, "status": status, **request.path_params},
+    )
+
+
+router = APIRouter(prefix="/v1", tags=["pipecat-cloud-compat"], route_class=_AuditedRoute)
 
 CAPABILITIES_HEADER = "Pipecat-Cloud-Capabilities"
 SECRETS_BULK_WRITE = "secrets-bulk-write"
@@ -44,7 +92,9 @@ def _get_ctx(request: Request) -> GatewayContext:
 async def _require_private_auth(
     ctx: GatewayContext, request: Request, authorization: str | None, min_role: str = "operator"
 ) -> Principal:
-    return await authenticate_private(ctx, request, authorization, min_role=min_role)
+    principal = await authenticate_private(ctx, request, authorization, min_role=min_role)
+    request.state.pcc_principal = principal
+    return principal
 
 
 async def _resolve_org_namespace(ctx: GatewayContext, principal: Principal, org: str) -> str:
@@ -56,6 +106,7 @@ async def _resolve_org_namespace(ctx: GatewayContext, principal: Principal, org:
         target_ns = proj.namespace if proj is not None else org
     enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
     return target_ns
 
 
@@ -151,9 +202,22 @@ async def pcc_list_api_keys(
     principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
     target_ns = await _resolve_org_namespace(ctx, principal, org)
     keys = await ctx.sessions.list_api_keys()
-    filtered = [
-        k for k in keys if "*" in k.allowedNamespaces or target_ns in k.allowedNamespaces
-    ]
+    if principal.is_system_admin:
+        filtered = [
+            k for k in keys if "*" in k.allowedNamespaces or target_ns in k.allowedNamespaces
+        ]
+    else:
+        filtered = [
+            k
+            for k in keys
+            if k.role != "system_admin"
+            and "*" not in k.allowedNamespaces
+            and target_ns in k.allowedNamespaces
+            and (
+                "*" in principal.allowed_namespaces
+                or all(ns in principal.allowed_namespaces for ns in k.allowedNamespaces)
+            )
+        ]
     return {
         "apiKeys": [
             {
@@ -186,7 +250,9 @@ async def pcc_create_api_key(
         ctx, request, authorization, min_role="admin" if key_type == "private" else "operator"
     )
     target_ns = await _resolve_org_namespace(ctx, principal, org)
-    allowed_ns = ["*"] if (org == "default" and principal.is_system_admin) else [target_ns]
+    # H8: an organization key is always bound to that organization's namespace. Cluster-wide
+    # keys are only issued through the native API with an explicit allowedNamespaces=["*"].
+    allowed_ns = [target_ns]
     created = await ctx.sessions.create_api_key(
         name=str(payload.get("name") or "api-key"),
         key_type=key_type,
@@ -294,7 +360,8 @@ async def pcc_agent_profiles(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    await _resolve_org_namespace(ctx, principal, org)
     profiles = [
         {
             "apiName": name,
@@ -365,6 +432,8 @@ async def pcc_delete_service(
     deleted = await ctx.k8s.delete_agent(service, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Agent '{service}' not found")
+    if hasattr(ctx.k8s, "delete_agent_code_configmap"):
+        await ctx.k8s.delete_agent_code_configmap(service, namespace=target_ns)
     return {"deleted": True, "serviceName": service}
 
 
@@ -449,41 +518,15 @@ async def pcc_terminate_service_session(
     if session is None or session.agentName != service or session.namespace != target_ns:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    claimed = await ctx.pool.get_session_pod(session_id)
-    if claimed is not None:
-        try:
-            stop_headers = {}
-            if ctx.settings.internal_auth_secret:
-                stop_headers = sign_internal_request(
-                    ctx.settings.internal_auth_secret, b"", method="POST", path="/stop"
-                )
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
-                await client.post(f"{claimed.base_url}/stop", headers=stop_headers)
-        except Exception:
-            pass
-        reuse_policy = ReusePolicy.NEVER
-        cooldown_seconds = 300
-        agent = await ctx.k8s.get_agent(service, namespace=claimed.namespace)
-        if agent is not None:
-            reuse_policy = agent.spec.scaling.reusePolicy
-            cooldown_seconds = agent.spec.scaling.cooldownSeconds
-        await ctx.pool.release_pod(
-            session_id=session_id,
-            namespace=claimed.namespace,
-            agent=service,
-            pod_name=claimed.pod_name,
-            revision=claimed.revision,
-            reuse_policy=reuse_policy,
-            cooldown_seconds=cooldown_seconds,
-        )
-
     if session.status == "active":
-        await ctx.sessions.complete_session(
-            session_id, status="cancelled", exit_reason="Terminated via Pipecat Cloud Compat API"
+        await finish_session(
+            ctx,
+            session,
+            status="cancelled",
+            exit_reason="Terminated via Pipecat Cloud Compat API",
+            stop_runner=True,
+            delete_livekit_room=True,
         )
-        SESSIONS_ACTIVE.labels(agent=service).dec()
-        SESSIONS_COMPLETED.labels(agent=service, status="cancelled").inc()
-
     return {"terminated": True, "sessionId": session_id}
 
 
@@ -495,7 +538,7 @@ async def pcc_list_secrets(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = await _resolve_org_namespace(ctx, principal, org)
     secrets = await ctx.k8s.list_secrets(namespace=target_ns)
     sets = [
@@ -523,7 +566,7 @@ async def pcc_get_secret_set(
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = await _resolve_org_namespace(ctx, principal, org)
     s = await ctx.k8s.get_secret(secret_set, namespace=target_ns)
     if s is None:

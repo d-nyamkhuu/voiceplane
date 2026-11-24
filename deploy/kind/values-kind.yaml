@@ -1,0 +1,25 @@
+# Local kind overrides (used by scripts/kind-up.sh). Everything else uses the secure chart
+# defaults, including generated credentials.
+
+dashboard:
+  service:
+    # kind-config.yaml maps 127.0.0.1:8000 -> NodePort 30080
+    type: NodePort
+    nodePort: 30080
+
+livekit:
+  service:
+    # kind-config.yaml maps 127.0.0.1:7880/7881 -> NodePorts 30880/30881
+    type: NodePort
+  # Browsers on localhost reach LiveKit media through the 7881 TCP mapping.
+  enableLoopbackCandidate: true
+
+agents:
+  # Images are loaded with `kind load docker-image` and cannot be pulled from a registry.
+  forceImagePullAlways: false
+
+networkPolicy:
+  # Agents reach LiveKit/coturn/gateway through the per-component pod rules, so no Docker-bridge
+  # exception is needed. Do NOT add the kind bridge (e.g. 172.20.0.0/16): it contains the node,
+  # so it exposes the kube-apiserver (6443) and kubelet (10250) to tenant pods.
+  allowedEgressCidrs: []

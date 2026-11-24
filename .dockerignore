@@ -1,0 +1,21 @@
+# All images are built with the repository root as the build context.
+.git
+.gitignore
+**/.venv
+**/node_modules
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/*.egg-info
+**/*.db
+**/*.sqlite3
+**/.env
+**/.env.*
+dashboard/dist
+tests
+.claude
+.codegraph
+*.md
+!README.md

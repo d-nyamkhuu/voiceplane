@@ -20,9 +20,16 @@ spec:
     spec:
       serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-operator
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: operator
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" (printf "%s:%s" .Values.operator.image.repository .Values.operator.image.tag)) | quote }}
+          image: {{ include "pipecat-k8s.firstPartyImage" (dict "ctx" . "image" .Values.operator.image) | quote }}
           imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
           env:
             - name: POD_NAME
@@ -33,13 +40,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- if and (not .Values.redis.externalUrl) .Values.redis.password }}
-            - name: REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "pipecat-k8s.secretName" . }}
-                  key: redisPassword
-            {{- end }}
+            {{- include "pipecat-k8s.redisPasswordEnv" . | nindent 12 }}
             - name: REDIS_URL
               value: {{ include "pipecat-k8s.redisUrl" . | quote }}
             - name: OPERATOR_METRICS_PORT
@@ -59,7 +60,18 @@ spec:
                 secretKeyRef:
                   name: {{ include "pipecat-k8s.secretName" . }}
                   key: internalAuthSecret
-                  optional: true
+            - name: PIPECAT_REQUIRE_NETWORK_POLICY
+              value: {{ .Values.networkPolicy.enabled | quote }}
+            - name: PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS
+              value: {{ join "," (.Values.agents.allowedServiceAccounts | default list) | quote }}
+            - name: PIPECAT_ALLOWED_TOLERATION_KEYS
+              value: {{ join "," (.Values.agents.allowedTolerationKeys | default list) | quote }}
+            - name: PIPECAT_ALLOWED_NODE_SELECTOR_KEYS
+              value: {{ join "," (.Values.agents.allowedNodeSelectorKeys | default list) | quote }}
+            - name: PIPECAT_FORCE_IMAGE_PULL_ALWAYS
+              value: {{ .Values.agents.forceImagePullAlways | quote }}
+            - name: TMPDIR
+              value: /tmp
             {{- if .Values.observability.defaultOtlpEndpoint }}
             - name: DEFAULT_OTLP_ENDPOINT
               value: {{ .Values.observability.defaultOtlpEndpoint | quote }}
@@ -69,14 +81,38 @@ spec:
               containerPort: {{ .Values.operator.metricsPort }}
             - name: health
               containerPort: 8081
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8081
             initialDelaySeconds: 5
             periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.operator.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
 ---
 apiVersion: v1
 kind: Service

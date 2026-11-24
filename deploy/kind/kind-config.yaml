@@ -2,16 +2,20 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
+    # Loopback only: the dev stack must not be reachable from the LAN (L9).
     extraPortMappings:
       # Gateway API & React Dashboard (http://localhost:8000)
       - containerPort: 30080
         hostPort: 8000
+        listenAddress: "127.0.0.1"
         protocol: TCP
       # LiveKit WebSocket signaling (ws://localhost:7880)
       - containerPort: 30880
         hostPort: 7880
+        listenAddress: "127.0.0.1"
         protocol: TCP
       # LiveKit WebRTC over TCP fallback
       - containerPort: 30881
         hostPort: 7881
+        listenAddress: "127.0.0.1"
         protocol: TCP

@@ -2,20 +2,44 @@
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
+import re
 import time
 
 from fastapi import HTTPException, Request, WebSocket
 from redis.asyncio import Redis
 
+_FORWARDED_FOR_RE = re.compile(r'for=(?:"([^"]+)"|([^;,\s]+))', re.IGNORECASE)
+
+
+def _normalize_ip(raw: str) -> str | None:
+    """Parse and normalize an IPv4/IPv6 literal, stripping optional quotes, brackets, or port."""
+    val = raw.strip().strip('"').strip("'")
+    if not val or val.lower() == "unknown" or val.startswith("_"):
+        return None
+    if val.startswith("["):
+        # Bracketed IPv6, optionally followed by :port (e.g. [2001:db8::1]:443)
+        end = val.find("]")
+        if end == -1:
+            return None
+        val = val[1:end]
+    elif val.count(":") == 1 and "." in val:
+        # IPv4 with port (e.g. 203.0.113.10:54321)
+        val = val.rsplit(":", 1)[0]
+    try:
+        return str(ipaddress.ip_address(val))
+    except ValueError:
+        return None
+
 
 def _ip_in_trusted(ip_str: str, trusted_proxies: list[str]) -> bool:
     if not trusted_proxies:
         return False
-    try:
-        addr = ipaddress.ip_address(ip_str)
-    except ValueError:
+    normalized = _normalize_ip(ip_str)
+    if normalized is None:
         return False
+    addr = ipaddress.ip_address(normalized)
     for entry in trusted_proxies:
         try:
             net = ipaddress.ip_network(entry, strict=False)
@@ -26,27 +50,74 @@ def _ip_in_trusted(ip_str: str, trusted_proxies: list[str]) -> bool:
     return False
 
 
-def client_ip(request: Request | WebSocket, trusted_proxies: list[str] | None = None) -> str:
-    """Resolve client IP without blindly trusting spoofable X-Forwarded-For headers.
+def _pick_rightmost_untrusted(hops: list[str], trusted_proxies: list[str]) -> str | None:
+    valid_hops = [ip for raw in hops if (ip := _normalize_ip(raw)) is not None]
+    if not valid_hops:
+        return None
+    for hop in reversed(valid_hops):
+        if not _ip_in_trusted(hop, trusted_proxies):
+            return hop[:64]
+    return valid_hops[0][:64]
 
-    Only consults ``X-Forwarded-For`` when the direct peer IP is in ``trusted_proxies``
-    (configured via ``PIPECAT_TRUSTED_PROXIES``), returning the rightmost untrusted hop.
+
+def _extract_rfc7239_forwarded_hops(header_val: str) -> list[str]:
+    """Extract ordered client IP hops from RFC 7239 ``Forwarded`` header."""
+    hops: list[str] = []
+    for m in _FORWARDED_FOR_RE.finditer(header_val):
+        raw = m.group(1) or m.group(2) or ""
+        if raw:
+            hops.append(raw)
+    return hops
+
+
+def client_ip(request: Request | WebSocket, trusted_proxies: list[str] | None = None) -> str:
+    """Resolve client IP without blindly trusting spoofable proxy headers.
+
+    Only consults ``X-Forwarded-For``, RFC 7239 ``Forwarded``, and ``X-Real-IP`` when
+    the direct TCP peer IP is in ``trusted_proxies`` (``PIPECAT_TRUSTED_PROXIES``),
+    returning the rightmost untrusted hop.
     """
     peer = request.client.host if request.client else "unknown"
+    app = request.scope.get("app")
+    ctx = getattr(getattr(app, "state", None), "ctx", None)
     proxies = trusted_proxies
     if proxies is None:
-        ctx = getattr(request.app.state, "ctx", None)
         proxies = ctx.settings.parsed_trusted_proxies() if ctx is not None else []
 
-    if proxies and _ip_in_trusted(peer, proxies):
-        forwarded = request.headers.get("x-forwarded-for", "")
-        if forwarded:
-            hops = [h.strip() for h in forwarded.split(",") if h.strip()]
-            for hop in reversed(hops):
-                if not _ip_in_trusted(hop, proxies):
-                    return hop[:64]
+    # M7: when the dashboard proxy authenticates itself with a shared secret, X-Forwarded-For
+    # is honoured only on requests carrying it. nginx overwrites (never appends) the header
+    # with $remote_addr, so the last hop is the real client. Any other caller -- including
+    # in-cluster pods inside a "trusted" CIDR -- gets its TCP peer address.
+    proxy_secret = ctx.settings.proxy_shared_secret if ctx is not None else ""
+    if proxy_secret:
+        presented = request.headers.get("x-pipecat-proxy-secret", "")
+        if presented and hmac.compare_digest(presented.encode(), proxy_secret.encode()):
+            hops = [h for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
             if hops:
-                return hops[0][:64]
+                normalized = _normalize_ip(hops[-1])
+                if normalized:
+                    return normalized[:64]
+        return peer[:64]
+
+    if proxies and _ip_in_trusted(peer, proxies):
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            picked = _pick_rightmost_untrusted(xff.split(","), proxies)
+            if picked:
+                return picked
+
+        forwarded = request.headers.get("forwarded", "")
+        if forwarded:
+            picked = _pick_rightmost_untrusted(_extract_rfc7239_forwarded_hops(forwarded), proxies)
+            if picked:
+                return picked
+
+        real_ip = request.headers.get("x-real-ip", "")
+        if real_ip:
+            normalized = _normalize_ip(real_ip)
+            if normalized:
+                return normalized[:64]
+
     return peer[:64]
 
 

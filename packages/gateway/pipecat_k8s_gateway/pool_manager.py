@@ -21,6 +21,7 @@ from pipecat_k8s_common.state import (
     agent_revision_key,
     demand_counter_key,
     pod_meta_key,
+    pod_owner_key,
     pod_ready_channel,
     warm_pool_key,
 )
@@ -241,15 +242,28 @@ class PoolManager:
         revision: str,
         reuse_policy: ReusePolicy = ReusePolicy.NEVER,
         cooldown_seconds: int = 300,
-    ) -> None:
-        """Release active session ownership and recycle or return pod to cooldown warm pool."""
-        await self._release_script(
+    ) -> bool:
+        """Release session ownership and recycle the pod or return it to the warm pool.
+
+        Returns ``False`` (and leaves the pod alone) when ``session_id`` no longer owns
+        ``pod_name`` -- e.g. a delayed callback after Cooldown reuse handed it to another call.
+        """
+        released = await self._release_script(
             keys=[
                 active_session_key(session_id),
                 agent_active_set_key(namespace, agent),
+                pod_owner_key(namespace, pod_name),
             ],
-            args=[pod_name],
+            args=[pod_name, session_id],
         )
+        if not int(released or 0):
+            logger.warning(
+                "Ignoring release of pod %s/%s by session %s: no longer its owner",
+                namespace,
+                pod_name,
+                session_id,
+            )
+            return False
 
         current_rev = await self.redis.get(agent_revision_key(namespace, agent))
         if reuse_policy == ReusePolicy.COOLDOWN and current_rev == revision:
@@ -262,7 +276,7 @@ class PoolManager:
                     namespace=namespace,
                     cooldown_until=time.time() + cooldown_seconds,
                 )
-                return
+                return True
 
         await self.redis.delete(pod_meta_key(namespace, pod_name))
         await self.k8s.patch_pod_state(
@@ -270,3 +284,4 @@ class PoolManager:
             state=PodState.TERMINATED,
             namespace=namespace,
         )
+        return True

@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from pipecat_k8s_gateway.ssrf import safe_async_client
+
 
 @dataclass
 class DailySessionCredentials:
@@ -20,9 +22,18 @@ class DailySessionCredentials:
 class DailyProvisioner:
     """Calls Daily REST API to create temporary rooms and user/bot meeting tokens."""
 
-    def __init__(self, api_key: str, api_url: str = "https://api.daily.co/v1") -> None:
+    def __init__(
+        self,
+        api_key: str,
+        api_url: str = "https://api.daily.co/v1",
+        *,
+        restrict_outbound: bool = False,
+        allow_internal_hosts: list[str] | None = None,
+    ) -> None:
         self.api_key = api_key
         self.api_url = api_url.rstrip("/")
+        self.restrict_outbound = restrict_outbound
+        self.allow_internal_hosts = allow_internal_hosts
 
     async def provision(
         self,
@@ -37,7 +48,12 @@ class DailyProvisioner:
         exp = int(time.time()) + ttl_seconds
         props = {"exp": exp, **(room_properties or {})}
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        client_cm = (
+            safe_async_client(self.allow_internal_hosts, timeout=10.0)
+            if self.restrict_outbound
+            else httpx.AsyncClient(timeout=10.0, follow_redirects=False)
+        )
+        async with client_cm as client:
             room_resp = await client.post(
                 f"{self.api_url}/rooms",
                 headers=headers,

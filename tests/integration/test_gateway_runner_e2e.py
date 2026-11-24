@@ -16,6 +16,7 @@ import pytest
 import uvicorn
 import websockets
 from fastapi import FastAPI
+from pipecat_k8s_common.auth import runner_callback_key, runner_command_key
 from pipecat_k8s_common.constants import PodState, TransportType
 from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts, ScalingSpec, compute_revision
 from pipecat_k8s_common.models import AgentResponse, PodSummary, SecretSetSummary
@@ -30,6 +31,7 @@ from pipecat_k8s_runner.types import (
     RunnerArguments,
     WebSocketRunnerArguments,
 )
+from prometheus_client import generate_latest
 
 
 def _free_port() -> int:
@@ -134,6 +136,10 @@ async def test_full_livekit_and_websocket_session_lifecycle(tmp_path) -> None:
         reuse_policy="Cooldown",
         auto_exit_on_complete=False,
     )
+    master_secret = "e2e-internal-master-secret-0123456789abcdef"
+    # The operator injects keys derived for this one pod; never the master secret (C1).
+    runner.command_key = runner_command_key(master_secret, "pipecat-agents", "pod-warm-1")
+    runner.callback_key = runner_callback_key(master_secret, "pipecat-agents", "pod-warm-1")
     runner_app = create_runner_app(runner, register_routes_fn=register_routes)
     runner_port = _free_port()
     runner_srv = _UvicornThread(runner_app, runner_port)
@@ -150,6 +156,7 @@ async def test_full_livekit_and_websocket_session_lifecycle(tmp_path) -> None:
         public_api_keys="pub-key-1",
         private_api_keys="priv-key-1",
         session_token_secret="ws-hmac-secret",
+        internal_auth_secret=master_secret,
         gateway_public_url=f"http://127.0.0.1:{gateway_port}",
         gateway_internal_url=f"http://127.0.0.1:{gateway_port}",
         livekit_url="ws://127.0.0.1:7880",
@@ -282,11 +289,13 @@ async def test_full_livekit_and_websocket_session_lifecycle(tmp_path) -> None:
             assert sessions_resp.status_code == 200
             assert len(sessions_resp.json()) == 2
 
-            # Verify Prometheus metrics endpoint
+            # Metrics are recorded, but never served on the public port (M6): production
+            # serves them on the separate PIPECAT_METRICS_PORT listener only.
             metrics_resp = await client.get(f"{gw}/metrics")
-            assert metrics_resp.status_code == 200
-            assert "pipecat_gateway_sessions_started_total" in metrics_resp.text
-            assert "pipecat_gateway_rejected_429_total" in metrics_resp.text
+            assert metrics_resp.status_code == 404
+            metrics_text = generate_latest().decode("utf-8")
+            assert "pipecat_gateway_sessions_started_total" in metrics_text
+            assert "pipecat_gateway_rejected_429_total" in metrics_text
     finally:
         gateway_srv.stop()
         runner_srv.stop()

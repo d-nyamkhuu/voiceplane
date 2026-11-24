@@ -3,34 +3,65 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import logging
+from typing import Any, Literal
 
 from pipecat_k8s_common.constants import DEFAULT_AGENTS_NAMESPACE
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("pipecat_k8s_gateway.config")
+
+# Values that have ever been published as chart/application defaults. A gateway that still
+# runs with any of these is trivially compromised, so startup refuses them (C2).
+KNOWN_INSECURE_SECRET_VALUES: frozenset[str] = frozenset(
+    {
+        "admin123",
+        "changeme",
+        "devkey",
+        "secret",
+        "secret-dev-livekit-key-at-least-32-chars",
+        "dev-insecure-session-secret-change-in-prod",
+        "dev-insecure-jwt-secret-change-in-prod",
+        "dev-insecure-internal-secret-change-in-prod",
+    }
+)
+MIN_SECRET_LENGTH = 32
 
 
 class GatewaySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PIPECAT_", extra="ignore")
 
     # Auth & RBAC
-    # auth_mode: "enforced" (production default: requires OAuth2/local login or valid API key
-    # for all management and public endpoints) or "optional" (local dev only).
-    auth_mode: str = "enforced"
+    # auth_mode: "enforced" (requires OAuth2/local login or a valid API key for all management
+    # and public endpoints) or "optional" (anonymous local development access). Any other value
+    # is rejected at startup, so a typo can never open the control plane (H4).
+    auth_mode: Literal["enforced", "optional"] = "enforced"
     production_mode: bool = False
+    # Escape hatch for throwaway local runs only: skip the startup refusal of empty/short/
+    # published secrets. Never set this on a reachable deployment.
+    allow_insecure_defaults: bool = False
     public_api_keys: str = ""
     private_api_keys: str = ""
-    session_token_secret: str = "dev-insecure-session-secret-change-in-prod"
-    internal_auth_secret: str = ""  # Required HMAC-SHA256 secret for Gateway <-> Runner calls
+    # Namespaces that static public keys (and the telephony shared secret) may act in.
+    # Empty = only the default agents namespace; "*" must be set explicitly (M8).
+    static_key_namespaces: str = ""
+    session_token_secret: str = ""
+    internal_auth_secret: str = ""  # Required master secret for Gateway <-> Runner key derivation
     telephony_auth_secret: str = ""  # Optional shared secret for /ws/{provider} telephony ingress
     twilio_auth_token: str = ""  # Optional Twilio Auth Token for X-Twilio-Signature validation
-    jwt_secret: str = "dev-insecure-jwt-secret-change-in-prod"
+    jwt_secret: str = ""
     jwt_ttl_seconds: int = 86400
-    cookie_secure: bool = False
+    cookie_secure: bool = True
 
     # Network & SSRF Security
     trusted_proxies: str = ""  # Comma-separated IPs/CIDRs trusted to supply X-Forwarded-For
+    # Shared secret the dashboard nginx sends as X-Pipecat-Proxy-Secret; when set, the gateway
+    # only honours X-Forwarded-For on requests carrying it (M7).
+    proxy_shared_secret: str = ""
     allowed_internal_hosts: str = ""  # Optional allowlist for on-prem internal LLM/STT/TTS/webhooks
+    # Prometheus metrics are served on this separate, unrouted port (0 disables) (M6).
+    metrics_port: int = 9090
 
     # Redis sliding-window rate limits (0 disables)
     rate_limit_login_rpm: int = 20
@@ -39,7 +70,7 @@ class GatewaySettings(BaseSettings):
     # Local admin bootstrap (enabled by default for immediate kind/self-hosted setup)
     local_auth_enabled: bool = True
     admin_email: str = "admin@pipecat.local"
-    admin_password: str = "admin123"
+    admin_password: str = ""  # Empty: a random one is generated and logged once at bootstrap
     admin_name: str = "Cluster Admin"
 
     # Generic OAuth2 / OIDC (Google, GitHub, Keycloak, Authentik, Okta, Auth0, Dex)
@@ -54,7 +85,12 @@ class GatewaySettings(BaseSettings):
     oauth2_redirect_uri: str = ""  # Defaults to {gateway_public_url}/auth/oauth2/callback
     oauth2_scopes: str = "openid email profile"
     oauth2_allowed_domains: str = ""  # Optional comma-separated email domains
-    oauth2_default_role: str = "operator"
+    # Role for admitted users that match no mapped group. "viewer" cannot run code (H3).
+    oauth2_default_role: Literal["viewer", "operator", "admin"] = "viewer"
+    # Identities bootstrapped as system_admin on first SSO login (never "first user wins").
+    oauth2_admin_emails: str = ""
+    # Admit any account the IdP authenticates. Off: require allowed domains or a group map.
+    oauth2_allow_open_registration: bool = False
     oauth2_groups_claim: str = "groups"
     oauth2_group_role_map_json: str = "{}"  # e.g. {"voice-admins":"admin","voice-devs":"operator"}
     oauth2_group_namespace_map_json: str = "{}"  # e.g. {"team-sales":["pipecat-sales"]}
@@ -63,6 +99,17 @@ class GatewaySettings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     database_url: str = "sqlite+aiosqlite:///./pipecat_sessions.db"
     agents_namespace: str = DEFAULT_AGENTS_NAMESPACE
+
+    # Per-tenant Kubernetes provisioning (H2, H7, M2). The gateway binds these ClusterRoles in
+    # each tenant namespace instead of holding cluster-wide workload permissions.
+    control_plane_namespace: str = "pipecat-system"
+    gateway_service_account: str = ""
+    operator_service_account: str = ""
+    gateway_tenant_clusterrole: str = ""
+    operator_tenant_clusterrole: str = ""
+    tenant_resource_quota_json: str = ""  # ResourceQuota spec.hard map
+    tenant_limit_range_json: str = ""  # LimitRange spec.limits list
+    agent_network_policy_spec_json: str = ""  # NetworkPolicy spec applied in every tenant ns
     gateway_public_url: str = "http://localhost:8000"
     gateway_internal_url: str = "http://pipecat-gateway.pipecat-system.svc.cluster.local:8000"
 
@@ -70,21 +117,133 @@ class GatewaySettings(BaseSettings):
     livekit_enabled: bool = True
     livekit_url: str = "ws://localhost:7880"
     livekit_internal_url: str = "ws://pipecat-livekit.pipecat-system.svc.cluster.local:7880"
-    livekit_api_key: str = "devkey"
-    livekit_api_secret: str = "secret-dev-livekit-key-at-least-32-chars"
+    livekit_api_key: str = ""
+    livekit_api_secret: str = ""
 
     # Daily (optional)
     daily_api_key: str = ""
     daily_api_url: str = "https://api.daily.co/v1"
 
-    # SmallWebRTC ICE / TURN servers (JSON array)
+    # SmallWebRTC / Generic WebRTC ICE / TURN servers (JSON array or dynamic credentials URL)
+    # Optional internal_ice_servers_json allows separate pod-facing TURN URLs in kind/NAT setups.
     ice_servers_json: str = Field(
         default='[{"urls": ["stun:stun.l.google.com:19302"]}]'
     )
+    internal_ice_servers_json: str = ""
+    ice_credentials_url: str = ""
+    # coturn REST API ("use-auth-secret"): the gateway mints short-lived TURN credentials
+    # per session instead of handing every browser one static long-term user (M5).
+    turn_shared_secret: str = ""
+    turn_urls: str = ""  # comma-separated client-facing turn:/turns: URLs
+    internal_turn_urls: str = ""  # comma-separated pod-facing turn: URLs (defaults to turn_urls)
+    turn_credential_ttl_seconds: int = 3600
 
-    # Static React dashboard directory
-    dashboard_dist_dir: str = "/app/dashboard/dist"
+    # SIP Direct (Pipecat SIPTransport / baresip) defaults
+    sip_default_domain: str = ""
+    sip_default_user: str = "pipecat"
+    sip_default_transport: str = "udp"
+
+    # MOQ (Media over QUIC / WebTransport) relay URLs
+    moq_relay_url: str = ""
+    moq_internal_relay_url: str = ""
+    moq_verify_ssl: bool = True
+
+    # Direct Python bot.py deployment base image & runtime extensible AI provider catalog
+    default_runner_image: str = "pipecat-k8s/runner-base:dev"
+    extra_providers_json: str = ""
+    extra_providers_file: str = ""
+
+    # Optional static React dashboard directory (disabled by default; Nginx serves SPA in K8s)
+    dashboard_dist_dir: str = ""
     cors_origins: str = ""  # Defaults to gateway_public_url (never wildcard with credentials)
+
+    def parsed_static_key_namespaces(self) -> list[str]:
+        explicit = [n.strip() for n in self.static_key_namespaces.split(",") if n.strip()]
+        return explicit or [self.agents_namespace]
+
+    def parsed_oauth2_admin_emails(self) -> list[str]:
+        return [e.strip().lower() for e in self.oauth2_admin_emails.split(",") if e.strip()]
+
+    def parsed_turn_urls(self) -> list[str]:
+        return [u.strip() for u in self.turn_urls.split(",") if u.strip()]
+
+    def parsed_internal_turn_urls(self) -> list[str]:
+        explicit = [u.strip() for u in self.internal_turn_urls.split(",") if u.strip()]
+        return explicit or self.parsed_turn_urls()
+
+    def _parsed_json(self, raw: str, expected: type) -> Any:
+        if not raw.strip():
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        return data if isinstance(data, expected) else None
+
+    def parsed_tenant_resource_quota(self) -> dict[str, Any] | None:
+        return self._parsed_json(self.tenant_resource_quota_json, dict)
+
+    def parsed_tenant_limit_range(self) -> list[Any] | None:
+        return self._parsed_json(self.tenant_limit_range_json, list)
+
+    def parsed_agent_network_policy_spec(self) -> dict[str, Any] | None:
+        return self._parsed_json(self.agent_network_policy_spec_json, dict)
+
+    def security_problems(self) -> list[str]:
+        """Configuration that must not reach a running gateway (C2, H3, H4)."""
+        problems: list[str] = []
+        required = {
+            "PIPECAT_JWT_SECRET": self.jwt_secret,
+            "PIPECAT_SESSION_TOKEN_SECRET": self.session_token_secret,
+            "PIPECAT_INTERNAL_AUTH_SECRET": self.internal_auth_secret,
+        }
+        if self.livekit_enabled:
+            required["PIPECAT_LIVEKIT_API_SECRET"] = self.livekit_api_secret
+        optional = {
+            "PIPECAT_TELEPHONY_AUTH_SECRET": self.telephony_auth_secret,
+            "PIPECAT_PROXY_SHARED_SECRET": self.proxy_shared_secret,
+            "PIPECAT_TURN_SHARED_SECRET": self.turn_shared_secret,
+        }
+        for name, value in required.items():
+            if not value:
+                problems.append(f"{name} is not set")
+        for name, value in {**required, **optional}.items():
+            if not value:
+                continue
+            if value in KNOWN_INSECURE_SECRET_VALUES or value.startswith("dev-insecure"):
+                problems.append(f"{name} is a published default value")
+            elif len(value) < MIN_SECRET_LENGTH:
+                problems.append(f"{name} is shorter than {MIN_SECRET_LENGTH} characters")
+        if self.livekit_enabled and self.livekit_api_key in KNOWN_INSECURE_SECRET_VALUES:
+            problems.append("PIPECAT_LIVEKIT_API_KEY is a published default value")
+        if self.local_auth_enabled and self.admin_password in KNOWN_INSECURE_SECRET_VALUES:
+            problems.append("PIPECAT_ADMIN_PASSWORD is a published default value")
+        if (
+            self.oauth2_enabled
+            and not self.oauth2_allow_open_registration
+            and not self.parsed_oauth2_allowed_domains()
+            and not self.parsed_group_role_map()
+            and not self.parsed_oauth2_admin_emails()
+        ):
+            problems.append(
+                "OAuth2 is enabled without PIPECAT_OAUTH2_ALLOWED_DOMAINS, a group role map or "
+                "PIPECAT_OAUTH2_ADMIN_EMAILS (set PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION=true "
+                "to admit every IdP account deliberately)"
+            )
+        return problems
+
+    def enforce_security(self) -> None:
+        """Refuse to start with insecure configuration unless explicitly allowed."""
+        problems = self.security_problems()
+        if not problems:
+            return
+        if self.allow_insecure_defaults:
+            for problem in problems:
+                logger.warning("INSECURE CONFIGURATION (allowed): %s", problem)
+            return
+        raise RuntimeError(
+            "Refusing to start with insecure configuration: " + "; ".join(problems)
+        )
 
     def parsed_public_keys(self) -> list[str]:
         return [k.strip() for k in self.public_api_keys.split(",") if k.strip()]
@@ -110,6 +269,16 @@ class GatewaySettings(BaseSettings):
             return data if isinstance(data, list) else []
         except Exception:
             return []
+
+    def parsed_internal_ice_servers(self) -> list[dict[str, Any]]:
+        if self.internal_ice_servers_json.strip():
+            try:
+                data = json.loads(self.internal_ice_servers_json)
+                if isinstance(data, list):
+                    return data
+            except Exception:
+                pass
+        return self.parsed_ice_servers()
 
     def parsed_oauth2_allowed_domains(self) -> list[str]:
         return [d.strip().lower() for d in self.oauth2_allowed_domains.split(",") if d.strip()]

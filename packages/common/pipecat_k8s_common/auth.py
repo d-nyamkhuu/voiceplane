@@ -41,21 +41,34 @@ def mint_session_token(
     session_id: str,
     agent_name: str,
     ttl_seconds: int = 120,
+    namespace: str | None = None,
+    token_type: str = "session",
 ) -> str:
     """Mint a short-lived HMAC-SHA256 signed token for WebSocket/session authentication."""
-    payload = {
+    payload: dict[str, Any] = {
         "sid": session_id,
         "ag": agent_name,
+        "typ": token_type,
         "exp": int(time.time()) + ttl_seconds,
         "jti": secrets.token_hex(8),
     }
+    if namespace:
+        payload["ns"] = namespace
     payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
     return f"{payload_b64}.{_b64url_encode(sig)}"
 
 
-def verify_session_token(secret: str, token: str) -> dict[str, Any] | None:
-    """Verify an HMAC-SHA256 session token and return its payload if valid and unexpired."""
+def verify_session_token(
+    secret: str, token: str, expected_type: str = "session"
+) -> dict[str, Any] | None:
+    """Verify an HMAC-SHA256 token of ``expected_type`` and return its payload if valid.
+
+    Tokens of a different ``typ`` (for example a runner callback token presented as a
+    WebSocket session token) are rejected, so token kinds can never be confused.
+    """
+    if not secret or not token:
+        return None
     try:
         payload_b64, sig_b64 = token.split(".", 1)
         expected_sig = hmac.new(
@@ -65,7 +78,11 @@ def verify_session_token(secret: str, token: str) -> dict[str, Any] | None:
         if not hmac.compare_digest(expected_sig, provided_sig):
             return None
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
         if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        if payload.get("typ") != expected_type:
             return None
         return payload
     except Exception:
@@ -121,26 +138,24 @@ def sign_internal_request(
     path: str = "",
     nonce: str | None = None,
 ) -> dict[str, str]:
-    """Produce HMAC-SHA256 headers for Gateway <-> Runner internal service-to-service calls.
+    """Produce v2 HMAC-SHA256 headers for Gateway <-> Runner internal calls.
 
-    When ``method`` or ``path`` is provided, emits v2 headers binding HTTP method, path,
-    timestamp, random nonce, and body digest to prevent cross-endpoint and within-window replays.
+    The signature binds HTTP method, path, timestamp, a random nonce and the body digest,
+    preventing cross-endpoint and within-window replays. (The unbound v1 format is gone.)
     """
+    if not method or not path:
+        raise ValueError("sign_internal_request requires both method and path")
     ts = str(timestamp if timestamp is not None else int(time.time()))
-    if method or path:
-        req_nonce = nonce or secrets.token_hex(12)
-        body_hash = hashlib.sha256(body).hexdigest()
-        msg = f"{ts}.{req_nonce}.{method.upper()}.{path}.{body_hash}".encode()
-        sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-        return {
-            "X-Pipecat-Timestamp": ts,
-            "X-Pipecat-Nonce": req_nonce,
-            "X-Pipecat-Sig-Version": "v2",
-            "X-Pipecat-Signature": sig,
-        }
-    msg = ts.encode("ascii") + b"." + body
+    req_nonce = nonce or secrets.token_hex(12)
+    body_hash = hashlib.sha256(body).hexdigest()
+    msg = f"{ts}.{req_nonce}.{method.upper()}.{path}.{body_hash}".encode()
     sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-    return {"X-Pipecat-Timestamp": ts, "X-Pipecat-Signature": sig}
+    return {
+        "X-Pipecat-Timestamp": ts,
+        "X-Pipecat-Nonce": req_nonce,
+        "X-Pipecat-Sig-Version": "v2",
+        "X-Pipecat-Signature": sig,
+    }
 
 
 def verify_internal_request(
@@ -155,10 +170,15 @@ def verify_internal_request(
     nonce_header: str | None = None,
     version_header: str | None = None,
 ) -> bool:
-    """Verify HMAC-SHA256 internal request headers with replay-window protection (fail-closed)."""
+    """Verify v2 HMAC-SHA256 internal request headers (fail-closed).
+
+    Callers must additionally reject replayed nonces within the skew window.
+    """
     if not secret:
         return False
-    if not timestamp_header or not signature_header:
+    if not timestamp_header or not signature_header or not nonce_header:
+        return False
+    if version_header != "v2" or not method or not path:
         return False
     try:
         ts = int(timestamp_header)
@@ -166,13 +186,8 @@ def verify_internal_request(
         return False
     if abs(int(time.time()) - ts) > max_skew_seconds:
         return False
-    if version_header == "v2" or nonce_header:
-        if not nonce_header:
-            return False
-        body_hash = hashlib.sha256(body).hexdigest()
-        msg = f"{timestamp_header}.{nonce_header}.{method.upper()}.{path}.{body_hash}".encode()
-    else:
-        msg = timestamp_header.encode("ascii") + b"." + body
+    body_hash = hashlib.sha256(body).hexdigest()
+    msg = f"{timestamp_header}.{nonce_header}.{method.upper()}.{path}.{body_hash}".encode()
     expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature_header.strip())
 
@@ -205,11 +220,43 @@ def verify_callback_token(
     """Verify a session-scoped callback token matches the expected session and pod."""
     if not secret or not token:
         return None
-    payload = verify_session_token(secret, token)
-    if not payload or payload.get("typ") != "callback":
+    payload = verify_session_token(secret, token, expected_type="callback")
+    if not payload:
         return None
     if not constant_time_compare(str(payload.get("sid", "")), expected_session_id):
         return None
     if not constant_time_compare(str(payload.get("pod", "")), expected_pod_name):
         return None
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Key derivation (C1): the cluster master secret never leaves the control plane.
+# Each runner pod only receives keys derived for that exact pod, one per direction,
+# and callback tokens are signed with a key no runner ever sees.
+# ---------------------------------------------------------------------------
+
+_KDF_SEPARATOR = "\x1f"
+
+
+def derive_key(master_secret: str, purpose: str, *context: str) -> str:
+    """Derive an independent hex key from ``master_secret`` for ``purpose`` and ``context``."""
+    if not master_secret:
+        raise ValueError("master secret is required for key derivation")
+    msg = _KDF_SEPARATOR.join((purpose, *context)).encode("utf-8")
+    return hmac.new(master_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def runner_command_key(master_secret: str, namespace: str, pod_name: str) -> str:
+    """Key the gateway uses to sign /activate and /stop for one pod (pod verifies with it)."""
+    return derive_key(master_secret, "pipecat-runner-command-v1", namespace, pod_name)
+
+
+def runner_callback_key(master_secret: str, namespace: str, pod_name: str) -> str:
+    """Key one pod uses to sign its completion callback (gateway recomputes it)."""
+    return derive_key(master_secret, "pipecat-runner-callback-v1", namespace, pod_name)
+
+
+def callback_token_key(master_secret: str) -> str:
+    """Key for minting session-bound callback tokens; never given to any runner."""
+    return derive_key(master_secret, "pipecat-callback-token-v1")

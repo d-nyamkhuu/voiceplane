@@ -1,0 +1,109 @@
+{{- if .Values.dashboard.enabled }}
+{{- $connect := list -}}
+{{- if .Values.livekit.enabled -}}
+{{- $connect = append $connect .Values.livekit.clientUrl -}}
+{{- end -}}
+{{- if .Values.gateway.moqRelayUrl -}}
+{{- $connect = append $connect .Values.gateway.moqRelayUrl -}}
+{{- end -}}
+{{- range .Values.dashboard.cspConnectSrc -}}
+{{- $connect = append $connect . -}}
+{{- end }}
+{{- range $connect }}
+{{- if regexMatch "[;,'\"\\s]" (toString .) }}
+{{- fail (printf "dashboard CSP connect-src entry %q must be a single source expression (no spaces, quotes, commas or semicolons)" (toString .)) }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dashboard
+spec:
+  replicas: {{ .Values.dashboard.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: dashboard
+  template:
+    metadata:
+      labels:
+        {{- include "pipecat-k8s.labels" . | nindent 8 }}
+        app.kubernetes.io/component: dashboard
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dashboard
+          image: {{ include "pipecat-k8s.firstPartyImage" (dict "ctx" . "image" .Values.dashboard.image) | quote }}
+          imagePullPolicy: {{ .Values.dashboard.image.pullPolicy }}
+          env:
+            - name: GATEWAY_UPSTREAM
+              value: "http://{{ include "pipecat-k8s.fullname" . }}-gateway.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.gateway.service.port }}"
+            # Sent to the gateway as X-Pipecat-Proxy-Secret so it trusts nginx's X-Forwarded-For.
+            - name: PIPECAT_PROXY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.chartSecretName" . }}
+                  key: proxySharedSecret
+            # Extra Content-Security-Policy connect-src sources (same-origin http/ws are always allowed).
+            - name: PIPECAT_CSP_CONNECT_SRC
+              value: {{ $connect | join " " | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /nginx-healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /nginx-healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.dashboard.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dashboard
+spec:
+  type: {{ .Values.dashboard.service.type }}
+  {{- if and .Values.dashboard.service.externalTrafficPolicy (or (eq .Values.dashboard.service.type "NodePort") (eq .Values.dashboard.service.type "LoadBalancer")) }}
+  externalTrafficPolicy: {{ .Values.dashboard.service.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: dashboard
+  ports:
+    - name: http
+      port: {{ .Values.dashboard.service.port }}
+      targetPort: 8080
+      {{- if eq .Values.dashboard.service.type "NodePort" }}
+      nodePort: {{ .Values.dashboard.service.nodePort }}
+      {{- end }}
+{{- end }}

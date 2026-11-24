@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import start_http_server
 from redis.asyncio import Redis
 
 from pipecat_k8s_gateway.config import GatewaySettings
@@ -39,14 +40,27 @@ def create_gateway_app(
     redis_client: Redis | None = None,
     k8s_client: K8sControlPlane | None = None,
     session_store: SessionStore | None = None,
+    enforce_security: bool | None = None,
 ) -> FastAPI:
+    """Build the gateway app.
+
+    ``enforce_security`` (default: on whenever settings come from the environment, i.e. a real
+    deployment) refuses to start with empty, short or published secrets and serves Prometheus
+    metrics on the separate ``metrics_port`` only.
+    """
     cfg = settings or GatewaySettings()
+    production = settings is None if enforce_security is None else enforce_security
     owns_redis = redis_client is None
     owns_k8s = k8s_client is None
     owns_db = session_store is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if production:
+            cfg.enforce_security()
+            if cfg.metrics_port > 0:
+                # Separate, unrouted port: /metrics is never reachable through nginx/ingress.
+                start_http_server(cfg.metrics_port)
         redis = redis_client or Redis.from_url(cfg.redis_url, decode_responses=True)
         k8s = k8s_client or K8sControlPlane(default_namespace=cfg.agents_namespace)
         if owns_k8s:
@@ -54,9 +68,20 @@ def create_gateway_app(
         db = session_store or SessionStore(cfg.database_url)
         await db.init_db()
         if cfg.local_auth_enabled:
-            await db.ensure_bootstrap_admin(
-                email=cfg.admin_email, password=cfg.admin_password, name=cfg.admin_name
+            bootstrap_password = cfg.admin_password
+            generated = not bootstrap_password
+            if generated:
+                bootstrap_password = secrets.token_urlsafe(18)
+            created = await db.ensure_bootstrap_admin(
+                email=cfg.admin_email, password=bootstrap_password, name=cfg.admin_name
             )
+            if created is not None and generated:
+                # Shown once; PIPECAT_ADMIN_PASSWORD (the chart generates one) avoids this.
+                logger.warning(
+                    "Bootstrap admin %s created with generated password: %s",
+                    cfg.admin_email,
+                    bootstrap_password,
+                )
 
         app.state.ctx = GatewayContext(
             settings=cfg,
@@ -94,7 +119,7 @@ def create_gateway_app(
         allow_origins=origins,
         allow_credentials=not has_wildcard,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
+        allow_headers=["Authorization", "Content-Type", "X-Requested-With", "If-Match"],
     )
 
     app.include_router(auth.router)
@@ -126,25 +151,54 @@ def create_gateway_app(
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/metrics")
-    async def metrics() -> PlainTextResponse:
-        return PlainTextResponse(generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)
+    @app.get("/readyz")
+    async def readyz(request: Request) -> JSONResponse:
+        ctx: GatewayContext | None = getattr(request.app.state, "ctx", None)
+        if ctx is None:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "checks": {"lifespan": "initializing"}},
+            )
+        checks: dict[str, str] = {}
+        healthy = True
+        try:
+            await ctx.redis.ping()
+            checks["redis"] = "ok"
+        except Exception as exc:
+            healthy = False
+            checks["redis"] = f"error: {type(exc).__name__}"
+        try:
+            await ctx.sessions.ping()
+            checks["database"] = "ok"
+        except Exception as exc:
+            healthy = False
+            checks["database"] = f"error: {type(exc).__name__}"
+        return JSONResponse(
+            status_code=200 if healthy else 503,
+            content={"status": "ready" if healthy else "not_ready", "checks": checks},
+        )
 
-    # Mount compiled React dashboard if present
-    dist_path = Path(cfg.dashboard_dist_dir)
-    if dist_path.is_dir() and (dist_path / "index.html").is_file():
-        dist_root = dist_path.resolve()
-        assets_dir = dist_root / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets")
+    # Optional static React dashboard fallback (for local dev/tests; production uses Nginx)
+    if cfg.dashboard_dist_dir:
+        dist_path = Path(cfg.dashboard_dist_dir)
+        if dist_path.is_dir() and (dist_path / "index.html").is_file():
+            dist_root = dist_path.resolve()
+            assets_dir = dist_root / "assets"
+            if assets_dir.is_dir():
+                app.mount(
+                    "/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets"
+                )
 
-        @app.get("/{full_path:path}", include_in_schema=False)
-        async def serve_spa(full_path: str) -> FileResponse:
-            if full_path and not full_path.startswith("/") and "\\" not in full_path:
-                candidate = (dist_root / full_path).resolve()
-                if candidate.is_relative_to(dist_root) and candidate.is_file():
-                    return FileResponse(str(candidate))
-            return FileResponse(str(dist_root / "index.html"))
+            @app.get("/{full_path:path}", include_in_schema=False)
+            async def serve_spa(full_path: str) -> FileResponse:
+                first_seg = full_path.lstrip("/").split("/", 1)[0].lower()
+                if first_seg in {"v1", "auth", "internal", "ws"}:
+                    raise HTTPException(status_code=404, detail="Not found")
+                if full_path and not full_path.startswith("/") and "\\" not in full_path:
+                    candidate = (dist_root / full_path).resolve()
+                    if candidate.is_relative_to(dist_root) and candidate.is_file():
+                        return FileResponse(str(candidate))
+                return FileResponse(str(dist_root / "index.html"))
 
     return app
 

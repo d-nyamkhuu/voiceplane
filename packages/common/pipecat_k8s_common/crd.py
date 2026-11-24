@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from pipecat_k8s_common.constants import CRD_API_VERSION, CRD_KIND, ReusePolicy, TransportType
+from pipecat_k8s_common.constants import (
+    CRD_API_VERSION,
+    CRD_KIND,
+    TELEPHONY_PROVIDERS,
+    ReusePolicy,
+    TransportType,
+)
 
 
 class EnvVarSpec(BaseModel):
@@ -19,11 +25,16 @@ class EnvVarSpec(BaseModel):
 class ScalingSpec(BaseModel):
     """Warm pool and autoscaling controls."""
 
-    minAgents: int = Field(default=0, ge=0, description="Minimum idle warm pods to maintain")
-    maxAgents: int = Field(default=10, ge=1, description="Hard concurrency cap (returns 429)")
+    minAgents: int = Field(
+        default=0, ge=0, le=100, description="Minimum idle warm pods to maintain"
+    )
+    maxAgents: int = Field(
+        default=10, ge=1, le=500, description="Hard concurrency cap (returns 429)"
+    )
     cooldownSeconds: int = Field(
         default=300,
         ge=0,
+        le=3600,
         description="Warm retention window after session completion when reusePolicy=Cooldown",
     )
     reusePolicy: ReusePolicy = Field(
@@ -50,16 +61,19 @@ class SessionSpec(BaseModel):
     maxDurationSeconds: int = Field(
         default=3600,
         ge=30,
+        le=14400,
         description="Hard upper bound for a single call before watchdog termination",
     )
     idleTimeoutSeconds: int = Field(
         default=300,
         ge=10,
+        le=3600,
         description="Pipeline inactivity timeout passed to the runner",
     )
     drainGracePeriodSeconds: int = Field(
         default=3600,
         ge=10,
+        le=14400,
         description="Max grace period to let draining pods finish live calls on rolling update",
     )
 
@@ -67,24 +81,51 @@ class SessionSpec(BaseModel):
 class LiveKitTransportSpec(BaseModel):
     enabled: bool = True
     url: str | None = None
+    internalUrl: str | None = None
     secretRef: str | None = None
 
 
 class DailyTransportSpec(BaseModel):
     enabled: bool = False
+    apiUrl: str | None = None
     secretRef: str | None = None
 
 
 class WebSocketTransportSpec(BaseModel):
     enabled: bool = True
     telephonyProviders: list[str] = Field(
-        default_factory=lambda: ["twilio", "telnyx", "plivo", "exotel"]
+        default_factory=lambda: list(TELEPHONY_PROVIDERS)
     )
 
 
 class SmallWebRTCTransportSpec(BaseModel):
     enabled: bool = True
     iceServers: list[dict[str, Any]] = Field(default_factory=list)
+    internalIceServers: list[dict[str, Any]] = Field(default_factory=list)
+    secretRef: str | None = None
+    iceCredentialsUrl: str | None = None
+    # auto | static | metered | cloudflare | xirsys | twilio | custom_url
+    iceProvider: str | None = None
+
+
+class SipTransportSpec(BaseModel):
+    enabled: bool = True
+    domain: str | None = None
+    user: str | None = None
+    transport: str = "udp"  # udp | tcp | tls
+    secretRef: str | None = None
+    # Per-session sipDomain/sipPassword/sipDialoutUri from public callers are ignored unless
+    # the agent owner opts in (L7): otherwise a caller could redirect SIP dial-out.
+    allowSessionOverrides: bool = False
+
+
+class MoqTransportSpec(BaseModel):
+    enabled: bool = True
+    relayUrl: str | None = None
+    internalRelayUrl: str | None = None
+    verifySsl: bool = True
+    # Per-session moqRelayUrl/moqVerifySsl from public callers are ignored unless enabled (L7).
+    allowSessionOverrides: bool = False
 
 
 class TransportsSpec(BaseModel):
@@ -93,6 +134,15 @@ class TransportsSpec(BaseModel):
     daily: DailyTransportSpec = Field(default_factory=DailyTransportSpec)
     websocket: WebSocketTransportSpec = Field(default_factory=WebSocketTransportSpec)
     smallwebrtc: SmallWebRTCTransportSpec = Field(default_factory=SmallWebRTCTransportSpec)
+    sip: SipTransportSpec = Field(default_factory=SipTransportSpec)
+    moq: MoqTransportSpec = Field(default_factory=MoqTransportSpec)
+
+    @field_validator("default", mode="before")
+    @classmethod
+    def _normalize_default_transport(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip().lower() in ("webrtc", "whip"):
+            return TransportType.SMALLWEBRTC
+        return value
 
 
 class ObservabilitySpec(BaseModel):
@@ -105,7 +155,7 @@ class PipecatAgentSpec(BaseModel):
     """Desired state of a PipecatAgent CRD."""
 
     image: str = Field(..., min_length=1, description="Container image for the Pipecat bot")
-    imagePullPolicy: str = Field(default="IfNotPresent")
+    imagePullPolicy: Literal["Always", "IfNotPresent", "Never"] = Field(default="Always")
     imagePullSecrets: list[str] = Field(default_factory=list)
     command: list[str] | None = None
     args: list[str] | None = None
@@ -123,6 +173,14 @@ class PipecatAgentSpec(BaseModel):
     nodeSelector: dict[str, str] = Field(default_factory=dict)
     tolerations: list[dict[str, Any]] = Field(default_factory=list)
     serviceAccountName: str | None = None
+    codeConfigMap: str | None = Field(
+        default=None,
+        description="Optional managed ConfigMap containing bot.py mounted read-only at /app/bot.py",
+    )
+    codeSha256: str | None = Field(
+        default=None,
+        description="SHA-256 digest of mounted bot.py for zero-downtime rolling updates",
+    )
     observability: ObservabilitySpec = Field(default_factory=ObservabilitySpec)
 
 
@@ -174,5 +232,9 @@ def compute_revision(spec: PipecatAgentSpec) -> str:
         "observability": spec.observability.model_dump(),
         "session_idle": spec.session.idleTimeoutSeconds,
     }
+    if spec.codeConfigMap:
+        template_fingerprint["codeConfigMap"] = spec.codeConfigMap
+    if spec.codeSha256:
+        template_fingerprint["codeSha256"] = spec.codeSha256
     raw = json.dumps(template_fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:10]

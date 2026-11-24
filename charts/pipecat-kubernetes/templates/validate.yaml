@@ -1,0 +1,93 @@
+{{- /* Render-time validation. Produces no manifests. */ -}}
+{{- $g := .Values.gateway -}}
+
+{{- /* Contract with the gateway: only these values are accepted at startup. */ -}}
+{{- if not (has (toString $g.auth.mode) (list "enforced" "optional")) }}
+{{- fail (printf "gateway.auth.mode must be \"enforced\" or \"optional\" (got %q)" (toString $g.auth.mode)) }}
+{{- end }}
+{{- if not (has (toString $g.auth.oauth2.defaultRole) (list "viewer" "operator" "admin")) }}
+{{- fail (printf "gateway.auth.oauth2.defaultRole must be viewer, operator or admin (got %q)" (toString $g.auth.oauth2.defaultRole)) }}
+{{- end }}
+
+{{- /* H11: SQLite lives on a ReadWriteOnce PVC; only one gateway replica can use it. */ -}}
+{{- if and (include "pipecat-k8s.gatewayUsesSqlite" .) (gt (int $g.replicas) 1) }}
+{{- fail "gateway.replicas > 1 requires an external database (gateway.databaseUrl or gateway.databaseFromSecret); SQLite on a ReadWriteOnce volume supports a single replica" }}
+{{- end }}
+{{- if and $g.databaseFromSecret (not $g.existingSecret) }}
+{{- fail "gateway.databaseFromSecret=true requires gateway.existingSecret (with a databaseUrl key); otherwise set gateway.databaseUrl" }}
+{{- end }}
+
+{{- /* H3: OAuth must not allow open self-registration unless explicitly requested. */ -}}
+{{- if and $g.auth.oauth2.enabled (not $g.auth.oauth2.allowOpenRegistration) }}
+{{- $groupMap := fromJson (toString ($g.auth.oauth2.groupRoleMapJson | default "{}")) }}
+{{- if and (not $g.auth.oauth2.allowedDomains) (not $groupMap) (not $g.auth.oauth2.adminEmails) }}
+{{- fail "gateway.auth.oauth2.enabled requires gateway.auth.oauth2.allowedDomains, groupRoleMapJson or adminEmails (or allowOpenRegistration=true to accept any identity from the provider)" }}
+{{- end }}
+{{- end }}
+
+{{- if .Values.global.productionGuard }}
+{{- /* Explicit credential values (chart-managed or gateway application secrets). */ -}}
+{{- $checks := list
+  (list "gateway.auth.jwtSecret" $g.auth.jwtSecret 32)
+  (list "gateway.sessionTokenSecret" $g.sessionTokenSecret 32)
+  (list "gateway.internalAuthSecret" $g.internalAuthSecret 32)
+  (list "gateway.proxySharedSecret" $g.proxySharedSecret 32)
+  (list "gateway.telephonyAuthSecret" $g.telephonyAuthSecret 32)
+  (list "gateway.auth.adminPassword" $g.auth.adminPassword 12)
+-}}
+{{- if include "pipecat-k8s.redisPasswordEnabled" . }}
+{{- $checks = append $checks (list "redis.password" .Values.redis.password 32) }}
+{{- end }}
+{{- if .Values.livekit.enabled }}
+{{- $checks = append $checks (list "livekit.apiSecret" .Values.livekit.apiSecret 32) }}
+{{- $checks = append $checks (list "livekit.apiKey" .Values.livekit.apiKey 3) }}
+{{- end }}
+{{- if .Values.coturn.enabled }}
+{{- $checks = append $checks (list "coturn.sharedSecret" .Values.coturn.sharedSecret 32) }}
+{{- end }}
+{{- range $checks }}
+{{- $name := index . 0 }}
+{{- $val := index . 1 | default "" | toString }}
+{{- if $val }}
+{{- if include "pipecat-k8s.isKnownDefault" $val }}
+{{- fail (printf "productionGuard: %s is a published development default; leave it empty to generate one" $name) }}
+{{- end }}
+{{- if lt (len $val) (int (index . 2)) }}
+{{- fail (printf "productionGuard: %s must be at least %d characters (leave it empty to generate one)" $name (int (index . 2))) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* Removed static TURN user (M5): refuse the old values instead of silently ignoring them. */ -}}
+{{- if and .Values.coturn.enabled (or (dig "username" "" .Values.coturn) (dig "password" "" .Values.coturn)) }}
+{{- fail "productionGuard: coturn.username/coturn.password are no longer supported; coturn uses use-auth-secret with coturn.sharedSecret (generated when empty)" }}
+{{- end }}
+
+{{- /* gateway.existingSecret: validate the keys the gateway actually consumes (install/upgrade only; helm template cannot look it up). */ -}}
+{{- if $g.existingSecret }}
+{{- $ext := lookup "v1" "Secret" .Release.Namespace $g.existingSecret }}
+{{- if $ext }}
+{{- $data := (get $ext "data") | default dict }}
+{{- $required := list (list "jwtSecret" 32) (list "sessionTokenSecret" 32) (list "internalAuthSecret" 32) }}
+{{- if $g.auth.localEnabled }}
+{{- $required = append $required (list "adminPassword" 12) }}
+{{- end }}
+{{- if $g.databaseFromSecret }}
+{{- $required = append $required (list "databaseUrl" 1) }}
+{{- end }}
+{{- range $required }}
+{{- $key := index . 0 }}
+{{- $val := "" }}
+{{- if hasKey $data $key }}{{ $val = index $data $key | b64dec }}{{ end }}
+{{- if not $val }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q is missing key %q" $g.existingSecret $key) }}
+{{- end }}
+{{- if include "pipecat-k8s.isKnownDefault" $val }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q key %q holds a published development default" $g.existingSecret $key) }}
+{{- end }}
+{{- if lt (len $val) (int (index . 1)) }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q key %q must be at least %d characters" $g.existingSecret $key (int (index . 1))) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

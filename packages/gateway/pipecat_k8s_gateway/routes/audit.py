@@ -20,6 +20,14 @@ siem_logger = logging.getLogger("pipecat_k8s_gateway.audit")
 
 router = APIRouter(prefix="/v1", tags=["audit"])
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value: str) -> str:
+    """Neutralise spreadsheet formulas in exported cells (M10, OWASP CSV injection)."""
+    text = str(value)
+    return f"'{text}" if text.startswith(_CSV_FORMULA_PREFIXES) else text
+
 
 async def record_audit(
     ctx: GatewayContext,
@@ -123,17 +131,20 @@ async def export_audit_logs(
     for r in rows:
         writer.writerow(
             [
-                r.id,
-                r.timestamp.isoformat(),
-                r.actorEmail,
-                r.actorRole,
-                r.authType,
-                r.action,
-                r.resourceType,
-                r.resourceId or "",
-                r.ipAddress or "",
-                r.outcome,
-                json.dumps(r.details),
+                _csv_safe(v)
+                for v in (
+                    r.id,
+                    r.timestamp.isoformat(),
+                    r.actorEmail,
+                    r.actorRole,
+                    r.authType,
+                    r.action,
+                    r.resourceType,
+                    r.resourceId or "",
+                    r.ipAddress or "",
+                    r.outcome,
+                    json.dumps(r.details),
+                )
             ]
         )
     return Response(
