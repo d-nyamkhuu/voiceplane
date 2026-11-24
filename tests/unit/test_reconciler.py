@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from pipecat_k8s_common.constants import PodState
 from pipecat_k8s_common.crd import (
+    CanarySpec,
     ObservabilitySpec,
     PipecatAgentSpec,
     ScalingSpec,
     SessionSpec,
+    build_canary_pod_spec,
     compute_revision,
 )
-from pipecat_k8s_operator.pod_builder import build_agent_pod_manifest
+from pipecat_k8s_operator.pod_builder import (
+    PodSpecRejected,
+    build_agent_pod_manifest,
+    canary_code_configmap_name,
+)
 from pipecat_k8s_operator.reconciler import PodSnapshot, plan_reconciliation
 
 
@@ -184,3 +190,84 @@ def test_pod_builder_injects_secrets_otel_and_non_privileged_security() -> None:
     assert env_map["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://otel:4317"
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
     assert manifest["metadata"]["ownerReferences"][0]["uid"] == "uid-123"
+
+
+def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() -> None:
+    spec = _make_spec(
+        image="repo/voice-bot:v1",
+        scaling=ScalingSpec(minAgents=4, maxAgents=10),
+        canary=CanarySpec(
+            revision="canary0001",
+            weight=25,
+            image="repo/voice-bot:v2-canary",
+            codeConfigMap=canary_code_configmap_name("voice-agent"),
+        ),
+    )
+    stable_rev = compute_revision(spec)
+
+    # Initial warm-up splits 4 minAgents -> 3 stable + 1 canary
+    init_plan = plan_reconciliation(spec=spec, pods=[], now=1000.0)
+    assert init_plan.canary_revision == "canary0001"
+    assert init_plan.pods_to_create == 3
+    assert init_plan.canary_pods_to_create == 1
+
+    # Active canary pod is NOT drained while canary is enabled; stale v0 pod IS drained
+    pods = [
+        PodSnapshot(
+            name="canary-active",
+            namespace="pipecat-agents",
+            revision="canary0001",
+            state=PodState.ACTIVE,
+            phase="Running",
+            ready=True,
+            pod_ip="10.0.0.40",
+            session_started_at=995.0,
+        ),
+        PodSnapshot(
+            name="canary-warm",
+            namespace="pipecat-agents",
+            revision="canary0001",
+            state=PodState.WARM,
+            phase="Running",
+            ready=True,
+            pod_ip="10.0.0.41",
+        ),
+        PodSnapshot(
+            name="stable-warm",
+            namespace="pipecat-agents",
+            revision=stable_rev,
+            state=PodState.WARM,
+            phase="Running",
+            ready=True,
+            pod_ip="10.0.0.42",
+        ),
+    ]
+    steady = plan_reconciliation(spec=spec, pods=pods, now=1000.0)
+    assert "canary-active" not in steady.pods_to_mark_draining
+    assert "canary-warm" not in steady.pods_to_delete
+    assert steady.pods_to_create == 2
+    assert steady.canary_pods_to_create == 0
+
+    # Building canary pod manifest accepts the managed canary ConfigMap and rejects arbitrary ones
+    canary_pod_spec = build_canary_pod_spec(spec)
+    manifest = build_agent_pod_manifest(
+        agent_name="voice-agent",
+        namespace="pipecat-agents",
+        revision="canary0001",
+        spec=canary_pod_spec,
+        owner_uid="uid-456",
+    )
+    assert manifest["spec"]["containers"][0]["image"] == "repo/voice-bot:v2-canary"
+    assert manifest["spec"]["volumes"][0]["configMap"]["name"] == "pipecat-code-voice-agent-canary"
+
+    bad_spec = canary_pod_spec.model_copy(update={"codeConfigMap": "kube-root-ca.crt"})
+    try:
+        build_agent_pod_manifest(
+            agent_name="voice-agent",
+            namespace="pipecat-agents",
+            revision="canary0001",
+            spec=bad_spec,
+        )
+        raise AssertionError("Expected PodSpecRejected for unmanaged ConfigMap")
+    except PodSpecRejected:
+        pass

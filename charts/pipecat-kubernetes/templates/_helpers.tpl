@@ -50,6 +50,18 @@ true
 {{- end -}}
 
 {{/*
+"true" when the render can see the cluster (helm install/upgrade, --dry-run=server). helm template,
+helm lint, client-side --dry-run and GitOps renderers have no lookup; kube-system always exists, so
+an empty lookup means "no cluster access", not "first install" (the release namespace may not exist
+yet on a first install with --create-namespace).
+*/}}
+{{- define "pipecat-k8s.clusterAccess" -}}
+{{- if lookup "v1" "Namespace" "" "kube-system" -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
 Resolve every chart-owned credential exactly once per render (memoized in .Values.global) so all
 templates see the same value. Precedence: explicit value > existing chart Secret (lookup, kept
 stable across upgrades unless it is a known default or too short) > randAlphaNum.
@@ -73,6 +85,7 @@ stable across upgrades unless it is a known default or too short) > randAlphaNum
   (list "turnSharedSecret" .Values.coturn.sharedSecret 32 "")
 -}}
 {{- $out := dict -}}
+{{- $generated := list -}}
 {{- range $specs -}}
 {{- $key := index . 0 -}}
 {{- $explicit := index . 1 | default "" | toString -}}
@@ -88,11 +101,14 @@ stable across upgrades unless it is a known default or too short) > randAlphaNum
 {{- $_ := set $out $key $prev -}}
 {{- else if eq $key "livekitApiKey" -}}
 {{- $_ := set $out $key (printf "%s%s" $prefix (randAlphaNum 16)) -}}
+{{- $generated = append $generated $key -}}
 {{- else -}}
 {{- $_ := set $out $key (randAlphaNum 48) -}}
+{{- $generated = append $generated $key -}}
 {{- end -}}
 {{- end -}}
 {{- $_ := set .Values.global "__pipecatSecrets" $out -}}
+{{- $_ := set .Values.global "__pipecatGenerated" $generated -}}
 {{- end -}}
 {{- end -}}
 
@@ -157,6 +173,19 @@ redis://:$(REDIS_PASSWORD)@{{ include "pipecat-k8s.fullname" . }}-redis.{{ .Rele
       key: livekitApiSecret
 {{- end -}}
 
+{{/* "true" when the first path segment of an image reference is a registry host. */}}
+{{- define "pipecat-k8s.hasRegistryHost" -}}
+{{- $parts := splitList "/" (toString .) -}}
+{{- $first := first $parts -}}
+{{- if and (gt (len $parts) 1) (or (contains "." $first) (contains ":" $first) (eq $first "localhost")) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Mirror rewrite (global.mirrorRegistry): replace the registry host of a qualified reference, or
+prefix an unqualified one. Usage: (dict "registry" <mirror> "image" <ref> "digest" <optional>)
+*/}}
 {{- define "pipecat-k8s.image" -}}
 {{- $registry := trimSuffix "/" (.registry | default "") -}}
 {{- $image := .image -}}
@@ -164,11 +193,8 @@ redis://:$(REDIS_PASSWORD)@{{ include "pipecat-k8s.fullname" . }}-redis.{{ .Rele
 {{- $image = printf "%s@%s" $image .digest -}}
 {{- end -}}
 {{- if $registry -}}
-{{- $parts := splitList "/" $image -}}
-{{- $first := first $parts -}}
-{{- if and (gt (len $parts) 1) (or (contains "." $first) (contains ":" $first) (eq $first "localhost")) -}}
-{{- $rest := join "/" (rest $parts) -}}
-{{ printf "%s/%s" $registry $rest }}
+{{- if include "pipecat-k8s.hasRegistryHost" $image -}}
+{{ printf "%s/%s" $registry (join "/" (rest (splitList "/" $image))) }}
 {{- else -}}
 {{ printf "%s/%s" $registry $image }}
 {{- end -}}
@@ -177,13 +203,66 @@ redis://:$(REDIS_PASSWORD)@{{ include "pipecat-k8s.fullname" . }}-redis.{{ .Rele
 {{- end -}}
 {{- end -}}
 
-{{/* First-party image: repo@digest when image.digest is set, else repo:tag. Usage: (dict "ctx" $ "image" .Values.gateway.image) */}}
+{{/*
+First-party image (gateway, operator, dashboard, default runner). Usage:
+  (dict "ctx" $ "image" .Values.gateway.image)   repository + tag (empty = Chart.appVersion) / digest
+  (dict "ctx" $ "ref" "registry/repo:tag")        a complete reference
+Already-qualified references are used verbatim; unqualified ones get global.imageRegistry.
+global.mirrorRegistry, when set, rewrites the result like every other image (unless noMirror).
+*/}}
 {{- define "pipecat-k8s.firstPartyImage" -}}
-{{- $ref := printf "%s:%s" .image.repository (toString .image.tag) -}}
+{{- $ctx := .ctx -}}
+{{- $ref := toString (.ref | default "") -}}
+{{- if not $ref -}}
+{{- $ref = printf "%s:%s" .image.repository (toString (.image.tag | default $ctx.Chart.AppVersion)) -}}
 {{- if .image.digest -}}
 {{- $ref = printf "%s@%s" .image.repository .image.digest -}}
 {{- end -}}
-{{- include "pipecat-k8s.image" (dict "registry" .ctx.Values.global.imageRegistry "image" $ref) -}}
+{{- end -}}
+{{- $registry := trimSuffix "/" ($ctx.Values.global.imageRegistry | default "") -}}
+{{- if and $registry (not (include "pipecat-k8s.hasRegistryHost" $ref)) -}}
+{{- $ref = printf "%s/%s" $registry $ref -}}
+{{- end -}}
+{{- if .noMirror -}}
+{{- $ref -}}
+{{- else -}}
+{{- include "pipecat-k8s.image" (dict "registry" $ctx.Values.global.mirrorRegistry "image" $ref) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Default runner image handed to the gateway (PIPECAT_DEFAULT_RUNNER_IMAGE). It becomes a tenant
+spec.image, which the operator rewrites with global.mirrorRegistry (PIPECAT_DEFAULT_IMAGE_REGISTRY)
+itself, so it is passed un-mirrored to avoid a double rewrite.
+*/}}
+{{- define "pipecat-k8s.runnerImage" -}}
+{{- if .Values.gateway.defaultRunnerImage -}}
+{{- include "pipecat-k8s.firstPartyImage" (dict "ctx" . "ref" .Values.gateway.defaultRunnerImage "noMirror" true) -}}
+{{- else -}}
+{{- include "pipecat-k8s.firstPartyImage" (dict "ctx" . "image" .Values.gateway.runnerImage "noMirror" true) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+productionGuard image check: prints the problem with a first-party reference, or nothing.
+The tag/digest is read from the last path segment only; no tag means "latest".
+*/}}
+{{- define "pipecat-k8s.imageRefProblem" -}}
+{{- $ref := toString . -}}
+{{- if not (include "pipecat-k8s.hasRegistryHost" $ref) -}}
+has no registry host (it would resolve to Docker Hub)
+{{- else -}}
+{{- $last := last (splitList "/" $ref) -}}
+{{- if not (contains "@" $last) -}}
+{{- $tag := "latest" -}}
+{{- if contains ":" $last -}}
+{{- $tag = last (splitList ":" $last) -}}
+{{- end -}}
+{{- if has $tag (list "dev" "latest") -}}
+uses the mutable tag {{ $tag | quote }} without a digest
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "pipecat-k8s.imagePullSecrets" -}}
@@ -251,14 +330,14 @@ true
 {{- end -}}
 
 {{/*
-Kubernetes API egress rule. Explicit networkPolicy.apiServerCidrs win; otherwise the apiserver
-endpoints are discovered from the default/kubernetes EndpointSlice at install time. If neither is
-available (e.g. helm template), the rule is port-only.
+Kubernetes API endpoints for the gateway/operator egress policies, as JSON {"cidrs": [...], "ports": [...]}.
+Explicit networkPolicy.apiServerCidrs win; otherwise they are discovered from the default/kubernetes
+EndpointSlice at install time. "cidrs" is empty when neither is available (e.g. helm template).
 */}}
-{{- define "pipecat-k8s.apiServerEgressRule" -}}
+{{- define "pipecat-k8s.apiServerEndpoints" -}}
 {{- $cidrs := list -}}
 {{- range .Values.networkPolicy.apiServerCidrs -}}
-{{- $cidrs = append $cidrs . -}}
+{{- $cidrs = append $cidrs (toString .) -}}
 {{- end -}}
 {{- $ports := list -}}
 {{- range .Values.networkPolicy.apiServerPorts -}}
@@ -280,19 +359,30 @@ available (e.g. helm template), the rule is port-only.
 {{- $ports = append $ports (int .port) -}}
 {{- end -}}
 {{- end -}}
-{{- end }}
-- {{- if $cidrs }}
-  to:
-    {{- range (uniq $cidrs) }}
+{{- end -}}
+{{- dict "cidrs" (uniq $cidrs) "ports" (uniq $ports) | toJson -}}
+{{- end -}}
+
+{{/*
+Kubernetes API egress rule. Never port-only: without known endpoints no rule is emitted (the
+gateway/operator then cannot reach the API server), and productionGuard fails the render instead.
+*/}}
+{{- define "pipecat-k8s.apiServerEgressRule" -}}
+{{- $api := include "pipecat-k8s.apiServerEndpoints" . | fromJson -}}
+{{- if $api.cidrs -}}
+- to:
+    {{- range $api.cidrs }}
     - ipBlock:
         cidr: {{ . | quote }}
     {{- end }}
-  {{- end }}
   ports:
-    {{- range (uniq $ports) }}
+    {{- range $api.ports }}
     - protocol: TCP
-      port: {{ . }}
+      port: {{ int . }}
     {{- end }}
+{{- else -}}
+# No Kubernetes API egress rule: set networkPolicy.apiServerCidrs (endpoints could not be discovered).
+{{- end }}
 {{- end -}}
 
 {{/*

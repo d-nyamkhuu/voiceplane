@@ -283,11 +283,26 @@ async def test_runner_sip_and_moq_activation() -> None:
 
 
 def test_helm_renders_coturn_sip_moq_and_networkpolicy() -> None:
+    # helm template has no cluster access: productionGuard needs a declared client-side render
+    # (global.clientSideRender) with its inputs; see tests/unit/test_chart_guards.py.
+    import secrets
+
+    client_side = [
+        "--set", "global.clientSideRender=true",
+        "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
+        "--set", "gateway.existingSecret=pipecat-app",
+        "--set", f"gateway.proxySharedSecret={secrets.token_hex(24)}",
+        "--set", f"livekit.apiKey=API{secrets.token_hex(8)}",
+        "--set", f"livekit.apiSecret={secrets.token_hex(24)}",
+        "--set", f"redis.password={secrets.token_hex(24)}",
+        "--set", f"coturn.sharedSecret={secrets.token_hex(24)}",
+    ]  # fmt: skip
     cmd = [
         "helm",
         "template",
         "pipecat",
         "charts/pipecat-kubernetes",
+        *client_side,
         "--set",
         "coturn.enabled=true",
         "--set",

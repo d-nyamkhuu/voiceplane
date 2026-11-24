@@ -87,7 +87,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: coturn
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.coturn.image "digest" .Values.coturn.imageDigest) | quote }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.coturn.image "digest" .Values.coturn.imageDigest) | quote }}
           env:
             - name: TURN_SHARED_SECRET
               valueFrom:

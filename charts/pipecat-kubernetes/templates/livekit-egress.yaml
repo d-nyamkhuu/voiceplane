@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: livekit-egress
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitEgress.image "digest" .Values.livekitEgress.imageDigest) | quote }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekitEgress.image "digest" .Values.livekitEgress.imageDigest) | quote }}
           env:
             {{- include "pipecat-k8s.livekitKeyEnv" . | nindent 12 }}
             {{- include "pipecat-k8s.redisPasswordEnv" . | nindent 12 }}

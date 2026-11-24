@@ -1,11 +1,139 @@
-import React, { useEffect, useState } from "react";
-import { Check, Copy, Eye, EyeOff, Lock, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import {
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  Lock,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X
+} from "lucide-react";
 import type { SecretSetSummary, UserRole } from "../api/client";
 import { ROLE_LEVEL } from "../auth/permissions";
 
 export interface OrgOption {
   label: string;
   namespace: string;
+}
+
+/* ---------- Date / Time Formatting Helpers ---------- */
+
+export function formatShortDateTime(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit"
+  });
+}
+
+export function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
+  if (diffSec < 0) return formatShortDateTime(iso);
+  if (diffSec < 45) return "just now";
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.round(diffHr / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return formatShortDateTime(iso);
+}
+
+/* ---------- Shared Dialog Accessibility Hook ---------- */
+
+const openDialogStack: symbol[] = [];
+let savedBodyOverflow: string | null = null;
+
+function useDialogA11y(
+  open: boolean,
+  onClose: () => void,
+  containerRef: React.RefObject<HTMLDivElement | null>
+) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const dialogId = Symbol("dialog");
+    if (openDialogStack.length === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    openDialogStack.push(dialogId);
+
+    const prevFocused = document.activeElement as HTMLElement | null;
+
+    const focusFirst = () => {
+      if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
+      const root = containerRef.current;
+      if (!root || root.contains(document.activeElement)) return;
+      const isVisible = (el: HTMLElement) => el.offsetParent !== null;
+      const target =
+        Array.from(root.querySelectorAll<HTMLElement>("[autofocus]")).find(isVisible) ??
+        Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled])'
+          )
+        ).find(isVisible) ??
+        Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+          )
+        ).find(isVisible);
+      target?.focus();
+    };
+    const raf = requestAnimationFrame(focusFirst);
+
+    const onKey = (e: KeyboardEvent) => {
+      if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key === "Tab" && containerRef.current) {
+        const focusable = Array.from(
+          containerRef.current.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter((el) => el.offsetParent !== null);
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKey);
+      const idx = openDialogStack.lastIndexOf(dialogId);
+      if (idx !== -1) openDialogStack.splice(idx, 1);
+      if (openDialogStack.length === 0 && savedBodyOverflow !== null) {
+        document.body.style.overflow = savedBodyOverflow;
+        savedBodyOverflow = null;
+      }
+      if (prevFocused && document.contains(prevFocused) && typeof prevFocused.focus === "function") {
+        prevFocused.focus();
+      }
+    };
+  }, [open, containerRef]);
 }
 
 /* ---------- Slide-Over Drawer (Right-edge) ---------- */
@@ -27,35 +155,37 @@ export function SlideOverDrawer({
   widthClass?: string;
   children: React.ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const titleId = useId();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(open, onClose, panelRef);
 
   if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
       <div
-        className="fixed inset-0 bg-slate-900/20 backdrop-blur-[1px] transition-opacity"
+        className="fixed inset-0 bg-slate-900/25 backdrop-blur-[1px] transition-opacity"
         onClick={onClose}
+        aria-hidden="true"
       />
       <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
         className={`relative z-10 flex h-full w-full ${widthClass} flex-col border-l border-slate-200 bg-white shadow-2xl`}
       >
-        <div className="flex items-start justify-between border-b border-slate-200 px-6 py-4">
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-slate-900">{title}</h2>
-            {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+            <h2 id={titleId} className="truncate text-base font-semibold text-slate-900">
+              {title}
+            </h2>
+            {subtitle && <p className="mt-0.5 truncate text-xs text-slate-500">{subtitle}</p>}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
             aria-label="Close panel"
           >
             <X className="h-4 w-4" />
@@ -81,6 +211,7 @@ export function Modal({
   onClose,
   footer,
   maxWidth = "max-w-xl",
+  hideHeader = false,
   children
 }: {
   open: boolean;
@@ -89,43 +220,54 @@ export function Modal({
   onClose: () => void;
   footer?: React.ReactNode;
   maxWidth?: string;
+  hideHeader?: boolean;
   children: React.ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const titleId = useId();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(open, onClose, panelRef);
 
   if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div
-        className="fixed inset-0 bg-slate-900/25 backdrop-blur-[1px]"
+        className="fixed inset-0 bg-slate-900/30 backdrop-blur-[1px]"
         onClick={onClose}
+        aria-hidden="true"
       />
       <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
         className={`relative z-10 flex max-h-[90vh] w-full ${maxWidth} flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl`}
       >
-        <div className="flex items-start justify-between border-b border-slate-200 px-6 py-4">
-          <div className="min-w-0">
-            <h2 className="text-base font-semibold text-slate-900">{title}</h2>
-            {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+        {hideHeader ? (
+          <span id={titleId} className="sr-only">
+            {title}
+          </span>
+        ) : (
+          <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-6 py-4">
+            <div className="min-w-0">
+              <h2 id={titleId} className="text-base font-semibold text-slate-900">
+                {title}
+              </h2>
+              {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+              aria-label="Close modal"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
-            aria-label="Close modal"
-          >
-            <X className="h-4 w-4" />
-          </button>
+        )}
+        <div className={hideHeader ? "flex-1 overflow-y-auto" : "flex-1 overflow-y-auto px-6 py-5"}>
+          {children}
         </div>
-        <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
         {footer && (
           <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-slate-50/80 px-6 py-3.5">
             {footer}
@@ -142,7 +284,9 @@ export function ConfirmDialog({
   open,
   title,
   description,
+  warning,
   confirmLabel = "Delete",
+  tone = "danger",
   busy = false,
   onConfirm,
   onCancel
@@ -150,7 +294,9 @@ export function ConfirmDialog({
   open: boolean;
   title: string;
   description: string;
+  warning?: string;
   confirmLabel?: string;
+  tone?: "danger" | "primary";
   busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -175,15 +321,221 @@ export function ConfirmDialog({
             type="button"
             onClick={onConfirm}
             disabled={busy}
-            className="rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+            className={`rounded-lg px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
+              tone === "danger"
+                ? "bg-rose-600 hover:bg-rose-700"
+                : "bg-indigo-600 hover:bg-indigo-700"
+            }`}
           >
             {busy ? "Working..." : confirmLabel}
           </button>
         </>
       }
     >
-      <p className="text-sm leading-relaxed text-slate-600">{description}</p>
+      <div className="space-y-3">
+        <p className="text-[13px] leading-relaxed text-slate-600">{description}</p>
+        {warning && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+            {warning}
+          </div>
+        )}
+      </div>
     </Modal>
+  );
+}
+
+/* ---------- One-Time Secret / Credential Reveal Modal ---------- */
+
+export function OneTimeSecretModal({
+  open,
+  title,
+  subtitle,
+  secretLabel,
+  secretValue,
+  snippets,
+  onClose
+}: {
+  open: boolean;
+  title: string;
+  subtitle: string;
+  secretLabel: string;
+  secretValue: string;
+  snippets?: Array<{ label: string; code: string }>;
+  onClose: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [activeTab, setActiveTab] = useState(0);
+
+  useEffect(() => {
+    if (open) {
+      setCopied(false);
+      setCopiedSnippet(false);
+      setActiveTab(0);
+    }
+  }, [open, secretValue]);
+
+  async function copyVal(text: string, isSnippet = false) {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (isSnippet) {
+        setCopiedSnippet(true);
+        setTimeout(() => setCopiedSnippet(false), 1800);
+      } else {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      }
+    } catch {
+      // clipboard unavailable
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title={title}
+      subtitle={subtitle}
+      onClose={onClose}
+      maxWidth="max-w-xl"
+      footer={
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+        >
+          I&apos;ve saved this secret
+        </button>
+      }
+    >
+      <div className="space-y-4">
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <span>
+            Copy and store this credential in your password manager or secret store now.{" "}
+            <strong className="font-semibold">It will never be displayed again.</strong>
+          </span>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="text-xs font-semibold text-slate-700">{secretLabel}</div>
+          <div className="flex items-center gap-2">
+            <code className="flex-1 overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 font-mono text-xs text-slate-900">
+              {secretValue}
+            </code>
+            <button
+              type="button"
+              onClick={() => void copyVal(secretValue, false)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700"
+            >
+              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </div>
+        </div>
+
+        {snippets && snippets.length > 0 && (
+          <div className="space-y-2 pt-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                {snippets.map((s, idx) => (
+                  <button
+                    key={s.label}
+                    type="button"
+                    onClick={() => setActiveTab(idx)}
+                    className={`rounded-md px-2.5 py-1 font-medium transition ${
+                      activeTab === idx
+                        ? "bg-white text-slate-900 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyVal(snippets[activeTab]?.code || "", true)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50"
+              >
+                {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedSnippet ? "Copied" : "Copy snippet"}
+              </button>
+            </div>
+            <pre className="overflow-x-auto rounded-xl border border-slate-200 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed text-slate-100">
+              {snippets[activeTab]?.code}
+            </pre>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/* ---------- Skeletons & Empty State ---------- */
+
+export function KpiSkeleton({ count = 4 }: { count?: number }) {
+  return (
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      {Array.from({ length: count }).map((_, i) => (
+        <div
+          key={i}
+          className="animate-pulse rounded-xl border border-slate-200 bg-white p-5 shadow-2xs"
+        >
+          <div className="h-3.5 w-24 rounded bg-slate-200" />
+          <div className="mt-3 h-8 w-20 rounded bg-slate-200" />
+          <div className="mt-2.5 h-3 w-32 rounded bg-slate-100" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function TableSkeleton({ rows = 4, cols = 6 }: { rows?: number; cols?: number }) {
+  return (
+    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+      <div className="divide-y divide-slate-200/80">
+        <div className="flex gap-4 bg-slate-50/80 px-4 py-3">
+          {Array.from({ length: cols }).map((_, i) => (
+            <div key={i} className="h-3 flex-1 animate-pulse rounded bg-slate-200" />
+          ))}
+        </div>
+        {Array.from({ length: rows }).map((_, r) => (
+          <div key={r} className="flex items-center gap-4 px-4 py-4">
+            {Array.from({ length: cols }).map((_, c) => (
+              <div
+                key={c}
+                className={`h-3.5 flex-1 animate-pulse rounded ${
+                  c === 0 ? "bg-slate-200" : "bg-slate-100"
+                }`}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function EmptyState({
+  icon: Icon,
+  title,
+  description,
+  action
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  title: string;
+  description: React.ReactNode;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-10 text-center">
+      <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-400">
+        <Icon className="h-5 w-5" />
+      </div>
+      <p className="mt-3 text-sm font-semibold text-slate-800">{title}</p>
+      <div className="mx-auto mt-1 max-w-md text-xs text-slate-500">{description}</div>
+      {action && <div className="mt-4 flex justify-center">{action}</div>}
+    </div>
   );
 }
 
@@ -208,11 +560,12 @@ export function ScopeGuardBanner({
       </div>
       {organizations.length > 0 && (
         <select
-          defaultValue=""
+          value=""
           onChange={(e) => {
             if (e.target.value) onSwitchOrg(e.target.value);
           }}
-          className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 shadow-2xs focus:border-indigo-500 focus:outline-none"
+          aria-label="Switch active organization"
+          className="rounded-lg border border-amber-300 bg-white py-1.5 pl-2.5 text-xs font-medium text-slate-800 shadow-2xs"
         >
           <option value="" disabled>
             Switch Org...
@@ -228,7 +581,7 @@ export function ScopeGuardBanner({
   );
 }
 
-/* ---------- Role Selector Cards (Polar Enterprise pattern) ---------- */
+/* ---------- Role Selector Cards ---------- */
 
 const ROLE_OPTIONS: Array<{
   value: UserRole;
@@ -347,31 +700,34 @@ export function OrgChipsPicker({
 
   return (
     <div className="space-y-2">
-      <div className="flex min-h-[40px] flex-wrap items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
-        {selected.length === 0 && (
-          <span className="text-xs text-slate-400">Select one or more organizations...</span>
-        )}
-        {selected.map((ns) => (
-          <span
-            key={ns}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-800"
-          >
-            {ns === "*" ? "* (all)" : ns}
-            <button
-              type="button"
-              onClick={() => removeNs(ns)}
-              className="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
-              aria-label={`Remove ${ns}`}
+      <div className="flex min-h-[42px] flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {selected.length === 0 && (
+            <span className="text-xs text-slate-400">Select one or more organizations...</span>
+          )}
+          {selected.map((ns) => (
+            <span
+              key={ns}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-100 py-0.5 pr-1 pl-2 font-mono text-xs text-slate-800"
             >
-              <X className="h-3 w-3" />
-            </button>
-          </span>
-        ))}
+              {ns === "*" ? "* (all)" : ns}
+              <button
+                type="button"
+                onClick={() => removeNs(ns)}
+                className="flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                aria-label={`Remove ${ns}`}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+        </div>
         {available.length > 0 && (
           <select
             value=""
             onChange={(e) => addNs(e.target.value)}
-            className="ml-auto bg-transparent text-xs text-slate-600 focus:outline-none"
+            aria-label="Add organization"
+            className="shrink-0 rounded-md border border-slate-200 bg-slate-50 py-1 pl-2 text-xs font-medium text-slate-700 hover:border-slate-300"
           >
             <option value="">+ Add org</option>
             {available.map((o) => (
@@ -388,7 +744,15 @@ export function OrgChipsPicker({
 
 /* ---------- Monospace Copy Chip ---------- */
 
-export function CopyChip({ value, display }: { value: string; display?: string }) {
+export function CopyChip({
+  value,
+  display,
+  maxWidthClass = "max-w-full"
+}: {
+  value: string;
+  display?: string;
+  maxWidthClass?: string;
+}) {
   const [copied, setCopied] = useState(false);
 
   async function handleCopy() {
@@ -402,21 +766,25 @@ export function CopyChip({ value, display }: { value: string; display?: string }
   }
 
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-100/80 px-2 py-0.5 font-mono text-xs text-slate-700">
+    <span
+      title={value}
+      className={`inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100/80 py-0.5 pr-0.5 pl-2 font-mono text-xs text-slate-700 ${maxWidthClass}`}
+    >
       <span className="truncate">{display ?? value}</span>
       <button
         type="button"
         onClick={handleCopy}
-        className="text-slate-400 transition hover:text-indigo-600"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 transition hover:bg-white hover:text-indigo-600"
         title="Copy to clipboard"
+        aria-label={`Copy ${display ?? value}`}
       >
-        {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+        {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
       </button>
     </span>
   );
 }
 
-/* ---------- Segmented Pool Capacity Bar (Warm / Active / Draining / Pending) ---------- */
+/* ---------- Segmented Pool Capacity Bar ---------- */
 
 export function SegmentedPoolBar({
   warm,
@@ -436,8 +804,8 @@ export function SegmentedPoolBar({
   const used = warm + active + draining + pending;
 
   return (
-    <div className="flex items-center gap-2.5">
-      <div className="flex h-2 w-28 overflow-hidden rounded-full bg-slate-100 ring-1 ring-inset ring-slate-200/80">
+    <div className="flex items-center gap-2 whitespace-nowrap">
+      <div className="flex h-2 w-20 shrink-0 overflow-hidden rounded-full bg-slate-100 ring-1 ring-inset ring-slate-200/80">
         {warm > 0 && (
           <div style={{ width: pct(warm) }} className="bg-emerald-500" title={`Warm: ${warm}`} />
         )}
@@ -459,9 +827,86 @@ export function SegmentedPoolBar({
           />
         )}
       </div>
-      <span className="font-mono text-xs text-slate-600 tabular-nums">
+      <span className="shrink-0 whitespace-nowrap font-mono text-xs text-slate-600 tabular-nums">
         {used} / {max}
       </span>
+    </div>
+  );
+}
+
+/* ---------- Code Editor (Line numbers + Tab indent + No mid-line wrap) ---------- */
+
+export function CodeEditor({
+  value,
+  onChange,
+  disabled = false,
+  required = false,
+  rows = 14
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  disabled?: boolean;
+  required?: boolean;
+  rows?: number;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
+  const lineCount = Math.max(rows, value.split("\n").length);
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== "Tab") return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    if (e.shiftKey) {
+      const before = value.slice(0, start);
+      const lineStart = before.lastIndexOf("\n") + 1;
+      const linePrefix = value.slice(lineStart, start);
+      if (linePrefix.startsWith("    ")) {
+        const next = value.slice(0, lineStart) + value.slice(lineStart + 4);
+        onChange(next);
+        requestAnimationFrame(() => {
+          el.selectionStart = Math.max(lineStart, start - 4);
+          el.selectionEnd = Math.max(lineStart, end - 4);
+        });
+      }
+      return;
+    }
+    const next = `${value.slice(0, start)}    ${value.slice(end)}`;
+    onChange(next);
+    requestAnimationFrame(() => {
+      el.selectionStart = el.selectionEnd = start + 4;
+    });
+  }
+
+  return (
+    <div className="flex overflow-hidden rounded-lg border border-slate-300 bg-slate-950 font-mono text-xs leading-6">
+      <div
+        ref={gutterRef}
+        aria-hidden="true"
+        className="w-10 shrink-0 select-none overflow-hidden border-r border-slate-800 bg-slate-900/70 py-3 pr-2.5 text-right text-[11px] text-slate-500 tabular-nums"
+      >
+        {Array.from({ length: lineCount }, (_, i) => (
+          <div key={i}>{i + 1}</div>
+        ))}
+      </div>
+      <textarea
+        ref={textareaRef}
+        rows={rows}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={handleKeyDown}
+        onScroll={(e) => {
+          if (gutterRef.current) gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+        }}
+        disabled={disabled}
+        required={required}
+        spellCheck={false}
+        wrap="off"
+        aria-label="Python bot.py source code"
+        className="w-full flex-1 resize-y overflow-x-auto whitespace-pre bg-transparent p-3 font-mono text-xs leading-6 text-slate-100 focus:outline-none disabled:opacity-60"
+      />
     </div>
   );
 }
@@ -514,7 +959,7 @@ export function SecretMultiPicker({
               type="button"
               onClick={onRefresh}
               disabled={loading}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-indigo-600 disabled:opacity-50"
+              className="inline-flex min-h-[26px] items-center gap-1 rounded px-1.5 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-indigo-600 disabled:opacity-50"
               title="Refresh secrets from Kubernetes cluster"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
@@ -525,7 +970,7 @@ export function SecretMultiPicker({
             <button
               type="button"
               onClick={() => setShowCustom((v) => !v)}
-              className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700"
+              className="inline-flex min-h-[26px] items-center rounded px-1.5 text-xs font-medium text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700"
             >
               {showCustom ? "Hide custom" : "+ Custom name"}
             </button>
@@ -533,7 +978,6 @@ export function SecretMultiPicker({
         </div>
       </div>
 
-      {/* Selected chips */}
       {selected.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {selected.map((name) => {
@@ -541,18 +985,18 @@ export function SecretMultiPicker({
             return (
               <span
                 key={name}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 font-mono text-[11px] font-medium text-indigo-800"
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50/70 py-0.5 pr-1 pl-2.5 font-mono text-xs font-medium text-indigo-800"
               >
                 <span>{name}</span>
                 {meta && meta.managed === false && (
-                  <span className="rounded bg-white/80 px-1 py-0.2 font-sans text-[9px] font-semibold text-slate-600 uppercase">
+                  <span className="rounded bg-white/80 px-1 py-0.5 font-sans text-[10px] font-semibold text-slate-600 uppercase">
                     External
                   </span>
                 )}
                 <button
                   type="button"
                   onClick={() => onChange(selected.filter((x) => x !== name))}
-                  className="text-indigo-400 hover:text-indigo-800"
+                  className="flex h-6 w-6 items-center justify-center rounded text-indigo-400 hover:bg-indigo-100 hover:text-indigo-800"
                   aria-label={`Remove ${name}`}
                 >
                   <X className="h-3 w-3" />
@@ -563,14 +1007,13 @@ export function SecretMultiPicker({
         </div>
       )}
 
-      {/* Cluster Dropdown */}
       {available.length > 0 ? (
         <select
           value=""
           onChange={(e) => {
             if (e.target.value) addName(e.target.value);
           }}
-          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+          className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 text-xs text-slate-800"
         >
           <option value="">{placeholder}</option>
           {available.map((s) => {
@@ -588,7 +1031,7 @@ export function SecretMultiPicker({
           })}
         </select>
       ) : (
-        <div className="flex items-center justify-between rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-500">
+        <div className="flex items-center justify-between rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2 text-xs text-slate-500">
           <span>
             {loading
               ? "Querying cluster secrets..."
@@ -608,7 +1051,6 @@ export function SecretMultiPicker({
         </div>
       )}
 
-      {/* Optional custom name entry for external/uncreated secrets */}
       {showCustom && (
         <div className="flex gap-2 pt-0.5">
           <input
@@ -622,7 +1064,7 @@ export function SecretMultiPicker({
               }
             }}
             placeholder="k8s-secret-name"
-            className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+            className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900"
           />
           <button
             type="button"
@@ -675,6 +1117,15 @@ export function KeyValueEditor({
   }
 
   function removeRow(idx: number) {
+    setRevealed((prev) => {
+      const next: Record<number, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const num = Number(k);
+        if (num < idx) next[num] = v;
+        else if (num > idx) next[num - 1] = v;
+      }
+      return next;
+    });
     onChange(rows.filter((_, i) => i !== idx));
   }
 
@@ -689,14 +1140,14 @@ export function KeyValueEditor({
         <button
           type="button"
           onClick={addRow}
-          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-600 hover:border-indigo-300 hover:bg-indigo-50/40"
+          className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-indigo-600 hover:border-indigo-300 hover:bg-indigo-50/40"
         >
-          <Plus className="h-3 w-3" /> {addLabel}
+          <Plus className="h-3.5 w-3.5" /> {addLabel}
         </button>
       </div>
 
       {rows.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2.5 text-[11px] text-slate-500">
+        <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2.5 text-xs text-slate-500">
           No entries configured. Click <strong>{addLabel}</strong> to add one.
         </div>
       ) : (
@@ -709,7 +1160,8 @@ export function KeyValueEditor({
                   value={row.key}
                   onChange={(e) => updateRow(idx, "key", e.target.value)}
                   placeholder={keyPlaceholder}
-                  className="w-2/5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  aria-label="Key name"
+                  className="w-2/5 rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900"
                 />
                 <div className="relative flex-1">
                   <input
@@ -717,16 +1169,17 @@ export function KeyValueEditor({
                     value={row.value}
                     onChange={(e) => updateRow(idx, "value", e.target.value)}
                     placeholder={valuePlaceholder}
-                    className={`w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-2.5 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none ${
-                      maskValues ? "pr-8" : "pr-2.5"
+                    aria-label="Key value"
+                    className={`w-full rounded-lg border border-slate-300 bg-white py-2 pl-2.5 font-mono text-xs text-slate-900 ${
+                      maskValues ? "pr-9" : "pr-2.5"
                     }`}
                   />
                   {maskValues && (
                     <button
                       type="button"
-                      tabIndex={-1}
                       onClick={() => setRevealed((p) => ({ ...p, [idx]: !p[idx] }))}
-                      className="absolute top-1/2 right-2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                      aria-label={isShown ? "Hide value" : "Show value"}
+                      className="absolute top-1/2 right-1.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                     >
                       {isShown ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                     </button>
@@ -735,7 +1188,8 @@ export function KeyValueEditor({
                 <button
                   type="button"
                   onClick={() => removeRow(idx)}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                  aria-label={`Remove row ${idx + 1}`}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                   title="Remove row"
                 >
                   <Trash2 className="h-3.5 w-3.5" />

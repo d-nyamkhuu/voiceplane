@@ -222,6 +222,52 @@ spec:
               value: {{ .Values.gateway.auth.oauth2.groupRoleMapJson | quote }}
             - name: PIPECAT_OAUTH2_GROUP_NAMESPACE_MAP_JSON
               value: {{ .Values.gateway.auth.oauth2.groupNamespaceMapJson | quote }}
+            - name: PIPECAT_SAML_ENABLED
+              value: {{ .Values.gateway.auth.saml.enabled | quote }}
+            - name: PIPECAT_SAML_PROVIDER_NAME
+              value: {{ .Values.gateway.auth.saml.providerName | quote }}
+            - name: PIPECAT_SAML_SP_ENTITY_ID
+              value: {{ .Values.gateway.auth.saml.spEntityId | quote }}
+            - name: PIPECAT_SAML_ACS_URL
+              value: {{ .Values.gateway.auth.saml.acsUrl | quote }}
+            - name: PIPECAT_SAML_IDP_ENTITY_ID
+              value: {{ .Values.gateway.auth.saml.idpEntityId | quote }}
+            - name: PIPECAT_SAML_IDP_SSO_URL
+              value: {{ .Values.gateway.auth.saml.idpSsoUrl | quote }}
+            - name: PIPECAT_SAML_IDP_X509_CERT
+              value: {{ .Values.gateway.auth.saml.idpX509Cert | quote }}
+            - name: PIPECAT_SAML_ATTRIBUTE_EMAIL
+              value: {{ .Values.gateway.auth.saml.attributeEmail | quote }}
+            - name: PIPECAT_SAML_ATTRIBUTE_NAME
+              value: {{ .Values.gateway.auth.saml.attributeName | quote }}
+            - name: PIPECAT_SAML_ATTRIBUTE_GROUPS
+              value: {{ .Values.gateway.auth.saml.attributeGroups | quote }}
+            - name: PIPECAT_SAML_ALLOWED_DOMAINS
+              value: {{ .Values.gateway.auth.saml.allowedDomains | quote }}
+            - name: PIPECAT_SAML_DEFAULT_ROLE
+              value: {{ .Values.gateway.auth.saml.defaultRole | quote }}
+            - name: PIPECAT_SAML_ADMIN_EMAILS
+              value: {{ .Values.gateway.auth.saml.adminEmails | quote }}
+            - name: PIPECAT_SAML_ALLOW_OPEN_REGISTRATION
+              value: {{ .Values.gateway.auth.saml.allowOpenRegistration | quote }}
+            - name: PIPECAT_SAML_GROUP_ROLE_MAP_JSON
+              value: {{ .Values.gateway.auth.saml.groupRoleMapJson | quote }}
+            - name: PIPECAT_SAML_GROUP_NAMESPACE_MAP_JSON
+              value: {{ .Values.gateway.auth.saml.groupNamespaceMapJson | quote }}
+            - name: PIPECAT_SAML_CLOCK_SKEW_SECONDS
+              value: {{ .Values.gateway.auth.saml.clockSkewSeconds | quote }}
+            - name: PIPECAT_SCIM_ENABLED
+              value: {{ .Values.gateway.auth.scim.enabled | quote }}
+            - name: PIPECAT_SCIM_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $appSecret }}
+                  key: scimBearerToken
+                  optional: true
+            - name: PIPECAT_SCIM_DEFAULT_ROLE
+              value: {{ .Values.gateway.auth.scim.defaultRole | quote }}
+            - name: PIPECAT_SCIM_DEFAULT_NAMESPACE
+              value: {{ .Values.gateway.auth.scim.defaultNamespace | quote }}
             - name: PIPECAT_LIVEKIT_ENABLED
               value: {{ .Values.livekit.enabled | quote }}
             - name: PIPECAT_LIVEKIT_URL
@@ -288,7 +334,7 @@ spec:
             - name: PIPECAT_MOQ_VERIFY_SSL
               value: {{ .Values.gateway.moqVerifySsl | default true | quote }}
             - name: PIPECAT_DEFAULT_RUNNER_IMAGE
-              value: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.gateway.defaultRunnerImage) | quote }}
+              value: {{ include "pipecat-k8s.runnerImage" . | quote }}
             {{- if .Values.gateway.extraProviders }}
             - name: PIPECAT_EXTRA_PROVIDERS_JSON
               value: {{ .Values.gateway.extraProviders | toJson | quote }}
@@ -412,7 +458,7 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
-          {{- range $p := list (list "/v1" "Prefix") (list "/auth" "Prefix") (list "/ws" "Prefix") (list "/healthz" "Exact") }}
+          {{- range $p := list (list "/v1" "Prefix") (list "/auth" "Prefix") (list "/scim" "Prefix") (list "/ws" "Prefix") (list "/healthz" "Exact") }}
           - path: {{ index $p 0 }}
             pathType: {{ index $p 1 }}
             backend:

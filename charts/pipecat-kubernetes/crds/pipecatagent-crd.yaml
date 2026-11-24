@@ -114,6 +114,26 @@ spec:
                 observability:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                canary:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    revision:
+                      type: string
+                      minLength: 1
+                    weight:
+                      type: integer
+                      minimum: 0
+                      maximum: 100
+                    image:
+                      type: string
+                      minLength: 1
+                    codeConfigMap:
+                      type: string
+                    codeSha256:
+                      type: string
+                    note:
+                      type: string
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true

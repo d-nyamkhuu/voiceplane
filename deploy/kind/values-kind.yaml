@@ -1,7 +1,26 @@
 # Local kind overrides (used by scripts/kind-up.sh). Everything else uses the secure chart
-# defaults, including generated credentials.
+# defaults, including generated credentials and productionGuard.
+
+global:
+  # Images are built locally as pipecat-k8s/<name>:dev and loaded with `kind load docker-image`,
+  # so they have no registry host and use the mutable dev tag. This is the only productionGuard
+  # check kind opts out of; never set it on a real cluster.
+  imageRegistry: ""
+  allowLocalDevImages: true
+
+operator:
+  image:
+    tag: dev
+
+gateway:
+  image:
+    tag: dev
+  runnerImage:
+    tag: dev
 
 dashboard:
+  image:
+    tag: dev
   service:
     # kind-config.yaml maps 127.0.0.1:8000 -> NodePort 30080
     type: NodePort

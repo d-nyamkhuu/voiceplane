@@ -16,7 +16,7 @@ import httpx
 import jwt
 from fastapi import HTTPException, Request
 from pipecat_k8s_common.auth import constant_time_compare, verify_bearer_token
-from pipecat_k8s_common.constants import RESERVED_SYSTEM_NAMESPACES
+from pipecat_k8s_common.constants import RESERVED_SYSTEM_NAMESPACES, ROLE_LEVEL
 
 from pipecat_k8s_gateway.context import GatewayContext
 
@@ -37,7 +37,6 @@ def _session_cookie(ctx: GatewayContext, request: Request) -> str | None:
 def _dev_mode(ctx: GatewayContext) -> bool:
     """Anonymous development access only for the exact, explicit value ``optional`` (H4)."""
     return ctx.settings.auth_mode == "optional"
-ROLE_LEVEL = {"viewer": 1, "operator": 2, "admin": 3, "system_admin": 4}
 
 
 @dataclass
@@ -305,6 +304,23 @@ async def _principal_from_user_jwt(
         "user_jwt",
         ["*"] if user.role == "system_admin" else user.parsed_namespaces(),
     )
+
+
+async def api_key_owner_for(ctx: GatewayContext, principal: Principal) -> str | None:
+    """User ID that a key minted by ``principal`` belongs to (A2).
+
+    A user session owns the keys it creates. A DB key passes on its own owner, so a chain of
+    keys always ends at a user. Static env and dev credentials own their keys themselves
+    (``None``): whoever controls the static secret controls those keys.
+    """
+    if principal.auth_type == "user_jwt":
+        return principal.subject
+    if principal.auth_type == "api_key":
+        parent = await ctx.sessions.get_api_key(principal.subject)
+        if parent is None:
+            raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+        return parent.ownerUserId
+    return None
 
 
 def static_key_principal(ctx: GatewayContext, subject: str, name: str) -> Principal:

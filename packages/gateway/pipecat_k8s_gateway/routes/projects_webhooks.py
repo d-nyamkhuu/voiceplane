@@ -7,6 +7,8 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pipecat_k8s_common.models import (
+    OrgQuotaResponse,
+    OrgQuotaUpdateRequest,
     ProjectCreateRequest,
     ProjectResponse,
     SessionAnalyticsResponse,
@@ -20,6 +22,7 @@ from pipecat_k8s_gateway.auth_service import (
     authenticate_private,
     enforce_concrete_namespace,
     enforce_namespace_access,
+    enforce_registered_namespace,
     enforce_workload_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
@@ -257,3 +260,106 @@ async def session_analytics(
     if principal.is_system_admin or "*" in principal.allowed_namespaces:
         return await ctx.sessions.compute_session_analytics(namespace=None)
     return await ctx.sessions.compute_session_analytics(namespaces=principal.allowed_namespaces)
+
+
+# ---------- Organization Usage Quotas ----------
+
+
+async def _build_org_quota_response(
+    ctx: GatewayContext, namespace: str, project_name: str | None = None
+) -> OrgQuotaResponse:
+    quota = await ctx.sessions.get_org_quota(namespace)
+    agent_count = 0
+    if getattr(ctx.k8s, "connected", False):
+        try:
+            agent_count = len(await ctx.k8s.list_agents(namespace=namespace))
+        except Exception:
+            agent_count = 0
+    usage = await ctx.sessions.compute_org_usage(namespace, agent_count=agent_count)
+    return OrgQuotaResponse(
+        namespace=namespace,
+        projectName=project_name,
+        maxConcurrentSessions=quota.max_concurrent_sessions if quota else None,
+        maxMonthlyMinutes=quota.max_monthly_minutes if quota else None,
+        maxMonthlySessions=quota.max_monthly_sessions if quota else None,
+        maxAgents=quota.max_agents if quota else None,
+        usage=usage,
+        updatedAt=quota.updated_at if quota else None,
+    )
+
+
+@router.get("/quotas", response_model=list[OrgQuotaResponse])
+async def list_org_quotas(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> list[OrgQuotaResponse]:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    projects = await ctx.sessions.list_projects()
+    ns_to_name: dict[str, str | None] = {ctx.settings.agents_namespace: "default"}
+    for p in projects:
+        ns_to_name[p.namespace] = p.name
+
+    allowed = (
+        list(ns_to_name.keys())
+        if (principal.is_system_admin or "*" in principal.allowed_namespaces)
+        else [ns for ns in ns_to_name if ns in principal.allowed_namespaces]
+    )
+    results: list[OrgQuotaResponse] = []
+    for ns in allowed:
+        results.append(await _build_org_quota_response(ctx, ns, ns_to_name.get(ns)))
+    return results
+
+
+@router.get("/quotas/{namespace}", response_model=OrgQuotaResponse)
+async def get_org_quota(
+    namespace: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> OrgQuotaResponse:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    enforce_concrete_namespace(namespace, "inspect organization quotas")
+    enforce_workload_namespace(namespace)
+    enforce_namespace_access(principal, namespace)
+    await enforce_registered_namespace(ctx, namespace)
+    proj = await ctx.sessions.get_project_by_org(namespace)
+    proj_name = (
+        proj.name if proj else ("default" if namespace == ctx.settings.agents_namespace else None)
+    )
+    return await _build_org_quota_response(ctx, namespace, proj_name)
+
+
+@router.put("/quotas/{namespace}", response_model=OrgQuotaResponse)
+async def upsert_org_quota(
+    namespace: str,
+    req: OrgQuotaUpdateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> OrgQuotaResponse:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    enforce_concrete_namespace(namespace, "update organization quotas")
+    enforce_workload_namespace(namespace)
+    await enforce_registered_namespace(ctx, namespace)
+    await ctx.sessions.upsert_org_quota(
+        namespace,
+        max_concurrent_sessions=req.maxConcurrentSessions,
+        max_monthly_minutes=req.maxMonthlyMinutes,
+        max_monthly_sessions=req.maxMonthlySessions,
+        max_agents=req.maxAgents,
+    )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="org_quota.update",
+        resource_type="org_quota",
+        resource_id=namespace,
+        details=req.model_dump(mode="json"),
+    )
+    proj = await ctx.sessions.get_project_by_org(namespace)
+    proj_name = (
+        proj.name if proj else ("default" if namespace == ctx.settings.agents_namespace else None)
+    )
+    return await _build_org_quota_response(ctx, namespace, proj_name)

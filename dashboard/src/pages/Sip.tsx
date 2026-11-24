@@ -1,6 +1,19 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { AlertCircle, Check, Eye, Phone, Plus, Radio, Route, Trash2 } from "lucide-react";
-import { api, type AgentResponse, type TelephonyProviderName } from "../api/client";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Copy,
+  Eye,
+  Phone,
+  Plus,
+  Radio,
+  Route,
+  Trash2
+} from "lucide-react";
+import { api, formatApiError, type AgentResponse, type TelephonyProviderName } from "../api/client";
+import { StatusBadge } from "../components/Badges";
+import { useToast } from "../components/Toast";
 import { ConfirmDialog, CopyChip, SlideOverDrawer } from "../components/ui";
 
 interface Props {
@@ -14,13 +27,13 @@ const TELEPHONY_CARRIERS: Array<{
   format: string;
   audio: string;
 }> = [
-  { id: "twilio", name: "Twilio", format: "TwiML XML", audio: "8kHz μ-law (base64)" },
-  { id: "telnyx", name: "Telnyx", format: "TeXML", audio: "8kHz μ-law (base64)" },
-  { id: "plivo", name: "Plivo", format: "Plivo XML", audio: "8kHz μ-law (base64)" },
-  { id: "exotel", name: "Exotel", format: "JSON Stream", audio: "8kHz μ-law (base64)" },
+  { id: "twilio", name: "Twilio", format: "TwiML XML", audio: "8kHz μ-law" },
+  { id: "telnyx", name: "Telnyx", format: "TeXML", audio: "8kHz μ-law" },
+  { id: "plivo", name: "Plivo", format: "Plivo XML", audio: "8kHz μ-law" },
+  { id: "exotel", name: "Exotel", format: "JSON Stream", audio: "8kHz μ-law" },
   { id: "vonage", name: "Vonage", format: "NCCO JSON", audio: "16kHz L16 PCM" },
   { id: "jambonz", name: "Jambonz", format: "listen JSON", audio: "8kHz L16 PCM" },
-  { id: "genesys", name: "Genesys", format: "AudioHook v2", audio: "8kHz μ-law binary" }
+  { id: "genesys", name: "Genesys", format: "AudioHook v2", audio: "8kHz μ-law bin" }
 ];
 
 function httpToWs(base: string): string {
@@ -31,6 +44,7 @@ function httpToWs(base: string): string {
 }
 
 export function Sip({ agents, isSystemAdmin }: Props) {
+  const toast = useToast();
   const [selectedAgentKey, setSelectedAgentKey] = useState(
     agents[0] ? `${agents[0].namespace}/${agents[0].name}` : ""
   );
@@ -40,13 +54,13 @@ export function Sip({ agents, isSystemAdmin }: Props) {
     contentType: string;
     body: string;
   } | null>(null);
+  const [copiedPreview, setCopiedPreview] = useState(false);
   const [previewErr, setPreviewErr] = useState<string | null>(null);
   const [previewBusy, setPreviewBusy] = useState<string | null>(null);
 
   const [sipTrunks, setSipTrunks] = useState<Array<Record<string, unknown>>>([]);
   const [sipRules, setSipRules] = useState<Array<Record<string, unknown>>>([]);
   const [sipStatus, setSipStatus] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const [trunkDrawer, setTrunkDrawer] = useState(false);
   const [trunkName, setTrunkName] = useState("");
@@ -101,6 +115,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
     if (!selectedAgent) return;
     setPreviewBusy(provider);
     setPreviewErr(null);
+    setCopiedPreview(false);
     try {
       const res = await api.previewTelephonyWebhook(
         selectedAgent.name,
@@ -117,7 +132,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
       }
       setPreview({ provider, contentType: res.contentType, body: formatted });
     } catch (err) {
-      setPreviewErr(String(err));
+      setPreviewErr(formatApiError(err));
     } finally {
       setPreviewBusy(null);
     }
@@ -126,7 +141,6 @@ export function Sip({ agents, isSystemAdmin }: Props) {
   async function handleCreateTrunk(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setNotice(null);
     try {
       await api.createSipTrunk({
         name: trunkName.trim(),
@@ -138,10 +152,10 @@ export function Sip({ agents, isSystemAdmin }: Props) {
       setTrunkName("");
       setTrunkNumbers("");
       setTrunkDrawer(false);
-      setNotice("Created LiveKit SIP inbound trunk.");
+      toast.success("Created LiveKit SIP inbound trunk");
       await load();
     } catch (err) {
-      setNotice(`SIP trunk error: ${err}`);
+      toast.error("SIP trunk creation failed", formatApiError(err));
     } finally {
       setBusy(false);
     }
@@ -150,7 +164,6 @@ export function Sip({ agents, isSystemAdmin }: Props) {
   async function handleCreateRule(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setNotice(null);
     try {
       const selectedTrunks =
         ruleTrunkIds.length > 0
@@ -166,10 +179,10 @@ export function Sip({ agents, isSystemAdmin }: Props) {
       setRuleAgent("");
       setRuleTrunkIds([]);
       setRuleDrawer(false);
-      setNotice("Created LiveKit SIP dispatch rule.");
+      toast.success("Created LiveKit SIP dispatch rule");
       await load();
     } catch (err) {
-      setNotice(`SIP dispatch rule error: ${err}`);
+      toast.error("SIP dispatch rule failed", formatApiError(err));
     } finally {
       setBusy(false);
     }
@@ -184,8 +197,13 @@ export function Sip({ agents, isSystemAdmin }: Props) {
       } else {
         await api.deleteSipDispatchRule(deleteTarget.id);
       }
+      toast.success(
+        `Deleted ${deleteTarget.kind === "trunk" ? "SIP trunk" : "dispatch rule"} '${deleteTarget.label}'`
+      );
       setDeleteTarget(null);
       await load();
+    } catch (err) {
+      toast.error("Delete failed", formatApiError(err));
     } finally {
       setBusy(false);
     }
@@ -193,42 +211,23 @@ export function Sip({ agents, isSystemAdmin }: Props) {
 
   const baseHttp = publicOrigin.replace(/\/+$/, "");
   const baseWs = httpToWs(baseHttp);
+  const isLocalOrigin = /^http:\/\/|^https?:\/\/(localhost|127\.0\.0\.1)/i.test(baseHttp);
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">SIP &amp; Telephony</h1>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Inbound PSTN carrier webhooks (7 Media Streams protocols) and cluster-global LiveKit SIP
-            trunking.
-          </p>
-        </div>
-        {isSystemAdmin && (
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => setTrunkDrawer(true)}
-              disabled={Boolean(sipStatus)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:opacity-40"
-            >
-              <Plus className="h-3.5 w-3.5" /> Add SIP Trunk
-            </button>
-            <button
-              onClick={() => setRuleDrawer(true)}
-              disabled={Boolean(sipStatus)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:opacity-40"
-            >
-              <Plus className="h-3.5 w-3.5" /> Add Dispatch Rule
-            </button>
-          </div>
-        )}
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900">SIP &amp; Telephony</h1>
+        <p className="mt-0.5 text-xs text-slate-500">
+          Inbound PSTN carrier webhooks (7 Media Streams protocols) and cluster-global LiveKit SIP
+          trunking.
+        </p>
       </div>
 
       {/* Telephony Media Streams Webhooks & WS Endpoints */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
-          <div className="flex items-center gap-2">
-            <Radio className="h-4 w-4 text-indigo-600" />
+        <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-2.5">
+            <Radio className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" />
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
                 Telephony Media Streams &amp; Carrier Webhooks (7 Providers)
@@ -248,7 +247,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                 setPreview(null);
               }}
               aria-label="Target Agent for Telephony Endpoints"
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+              className="rounded-lg border border-slate-300 bg-white py-1.5 pl-2.5 text-xs text-slate-900"
             >
               {agents.length === 0 && <option value="">No agents deployed</option>}
               {agents.map((a) => (
@@ -260,12 +259,23 @@ export function Sip({ agents, isSystemAdmin }: Props) {
             <input
               value={publicOrigin}
               onChange={(e) => setPublicOrigin(e.target.value)}
-              placeholder="Public Gateway URL (e.g. https://voice.example.com)"
+              placeholder="Public Gateway URL (https://voice.example.com)"
               aria-label="Public Gateway Base URL"
-              className="w-60 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-indigo-500 focus:outline-none"
+              className="w-60 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900"
             />
           </div>
         </div>
+
+        {isLocalOrigin && (
+          <div className="flex items-center gap-2 border-b border-amber-200 bg-amber-50/70 px-5 py-2 text-[11px] text-amber-900">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <span>
+              External PSTN carriers require a public <code className="font-mono">https://</code>{" "}
+              domain or tunnel — replace <code className="font-mono">{baseHttp}</code> above before
+              pasting into your carrier console.
+            </span>
+          </div>
+        )}
 
         {!selectedAgent ? (
           <div className="px-6 py-10 text-center text-xs text-slate-500">
@@ -277,11 +287,11 @@ export function Sip({ agents, isSystemAdmin }: Props) {
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500">
                   <tr>
-                    <th className="px-5 py-2.5">Carrier</th>
-                    <th className="px-4 py-2.5">Status</th>
-                    <th className="px-4 py-2.5">Inbound Webhook URL (POST / GET)</th>
-                    <th className="px-4 py-2.5">Direct WebSocket URL</th>
-                    <th className="px-4 py-2.5 text-right">Response</th>
+                    <th className="whitespace-nowrap px-5 py-2.5">Carrier</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">Status</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">Inbound Webhook URL</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">Direct WebSocket URL</th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right">Response</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/70">
@@ -294,37 +304,33 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                     const wsUrl = `${baseWs}${wsPath}`;
                     return (
                       <tr key={carrier.id} className="hover:bg-slate-50/60">
-                        <td className="px-5 py-3">
+                        <td className="min-w-[165px] whitespace-nowrap px-5 py-3">
                           <div className="font-semibold text-slate-900">{carrier.name}</div>
                           <div className="text-[11px] text-slate-500">
                             {carrier.format} · {carrier.audio}
                           </div>
                         </td>
-                        <td className="px-4 py-3">
-                          {enabled ? (
-                            <span className="inline-flex rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-200">
-                              Enabled
-                            </span>
-                          ) : (
-                            <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">
-                              Disabled
-                            </span>
-                          )}
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <StatusBadge status={enabled ? "Enabled" : "Disabled"} />
                         </td>
                         <td className="px-4 py-3">
-                          <CopyChip value={webhookUrl} display={webhookPath} />
+                          <CopyChip
+                            value={webhookUrl}
+                            display={webhookPath}
+                            maxWidthClass="max-w-[235px]"
+                          />
                         </td>
                         <td className="px-4 py-3">
-                          <CopyChip value={wsUrl} display={wsPath} />
+                          <CopyChip value={wsUrl} display={wsPath} maxWidthClass="max-w-[235px]" />
                         </td>
-                        <td className="px-4 py-3 text-right">
+                        <td className="whitespace-nowrap px-4 py-3 text-right">
                           <button
                             type="button"
                             disabled={!enabled || previewBusy === carrier.id}
                             onClick={() => void handlePreviewWebhook(carrier.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-40"
+                            className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-40"
                           >
-                            <Eye className="h-3 w-3" />
+                            <Eye className="h-3.5 w-3.5" />
                             {previewBusy === carrier.id ? "Loading..." : "Preview"}
                           </button>
                         </td>
@@ -343,22 +349,41 @@ export function Sip({ agents, isSystemAdmin }: Props) {
 
             {preview && (
               <div className="border-t border-slate-200 bg-slate-50/70 px-5 py-4">
-                <div className="mb-2 flex items-center justify-between text-xs">
+                <div className="mb-2 flex items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-slate-800">
                     Live Webhook Payload · <span className="capitalize">{preview.provider}</span>{" "}
                     <span className="font-mono text-[11px] font-normal text-slate-500">
                       ({preview.contentType})
                     </span>
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setPreview(null)}
-                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800"
-                  >
-                    Dismiss
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(preview.body).then(() => {
+                          setCopiedPreview(true);
+                          setTimeout(() => setCopiedPreview(false), 1600);
+                        });
+                      }}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      {copiedPreview ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedPreview ? "Copied" : "Copy"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreview(null)}
+                      className="inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
-                <pre className="max-h-48 overflow-auto rounded-lg border border-slate-200 bg-slate-900 p-3 font-mono text-[11px] text-emerald-300">
+                <pre className="max-h-48 overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-xs text-emerald-300">
                   {preview.body}
                 </pre>
               </div>
@@ -367,19 +392,42 @@ export function Sip({ agents, isSystemAdmin }: Props) {
         )}
       </div>
 
-      {/* LiveKit SIP Trunking (System Admin cluster-global section) */}
+      {/* LiveKit SIP Trunking (System Admin cluster-global section with co-located actions) */}
       {isSystemAdmin && (
-        <>
+        <div className="space-y-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                LiveKit SIP Trunking (Cluster-Global)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Terminate PSTN SIP trunks directly into LiveKit rooms with inbound dispatch rules.
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setTrunkDrawer(true)}
+                disabled={Boolean(sipStatus)}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add SIP Trunk
+              </button>
+              <button
+                type="button"
+                onClick={() => setRuleDrawer(true)}
+                disabled={Boolean(sipStatus)}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Dispatch Rule
+              </button>
+            </div>
+          </div>
+
           {sipStatus && (
             <div className="flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
               <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
               {sipStatus}
-            </div>
-          )}
-
-          {notice && (
-            <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-xs text-indigo-800">
-              {notice}
             </div>
           )}
 
@@ -388,9 +436,9 @@ export function Sip({ agents, isSystemAdmin }: Props) {
             <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
               <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
                 <Phone className="h-4 w-4 text-indigo-600" />
-                <h2 className="text-sm font-semibold text-slate-900">
+                <h3 className="text-sm font-semibold text-slate-900">
                   LiveKit Inbound SIP Trunks ({sipTrunks.length})
-                </h2>
+                </h3>
               </div>
               {sipTrunks.length === 0 ? (
                 <div className="px-6 py-10 text-center text-xs text-slate-500">
@@ -421,8 +469,11 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                           </div>
                         </div>
                         <button
+                          type="button"
                           onClick={() => setDeleteTarget({ kind: "trunk", id, label })}
-                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          aria-label={`Delete SIP trunk ${label}`}
+                          title="Delete SIP trunk"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -437,9 +488,9 @@ export function Sip({ agents, isSystemAdmin }: Props) {
             <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
               <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
                 <Route className="h-4 w-4 text-emerald-600" />
-                <h2 className="text-sm font-semibold text-slate-900">
+                <h3 className="text-sm font-semibold text-slate-900">
                   LiveKit SIP Dispatch Rules ({sipRules.length})
-                </h2>
+                </h3>
               </div>
               {sipRules.length === 0 ? (
                 <div className="px-6 py-10 text-center text-xs text-slate-500">
@@ -460,8 +511,11 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                           <div className="mt-0.5 font-mono text-[11px] text-slate-500">{id}</div>
                         </div>
                         <button
+                          type="button"
                           onClick={() => setDeleteTarget({ kind: "rule", id, label })}
-                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          aria-label={`Delete dispatch rule ${label}`}
+                          title="Delete dispatch rule"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -507,7 +561,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   value={trunkName}
                   onChange={(e) => setTrunkName(e.target.value)}
                   required
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 />
               </label>
               <label className="block text-xs">
@@ -519,7 +573,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   value={trunkNumbers}
                   onChange={(e) => setTrunkNumbers(e.target.value)}
                   required
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
                 />
               </label>
             </form>
@@ -559,7 +613,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   value={ruleName}
                   onChange={(e) => setRuleName(e.target.value)}
                   required
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 />
               </label>
               <label className="block text-xs">
@@ -567,7 +621,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                 <input
                   value={rulePrefix}
                   onChange={(e) => setRulePrefix(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
                 />
               </label>
               <label className="block text-xs">
@@ -575,7 +629,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                 <select
                   value={ruleAgent}
                   onChange={(e) => setRuleAgent(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 text-xs text-slate-900"
                 >
                   <option value="">None (manual room dispatch)</option>
                   {agents.map((a) => (
@@ -630,10 +684,10 @@ export function Sip({ agents, isSystemAdmin }: Props) {
             description="Active or incoming SIP routing relying on this resource will stop immediately."
             confirmLabel="Delete"
             busy={busy}
-            onConfirm={confirmDelete}
+            onConfirm={() => void confirmDelete()}
             onCancel={() => setDeleteTarget(null)}
           />
-        </>
+        </div>
       )}
     </div>
   );

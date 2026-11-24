@@ -38,11 +38,39 @@ class _K8sSessionMixin:
 
     idle_timeout_seconds: int = field(default=300, kw_only=True)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
+    timeline: Any = field(default=None, kw_only=True)
 
     def _apply_k8s_defaults(self) -> None:
         self.handle_sigint = False
         self.handle_sigterm = False
         self.pipeline_idle_timeout_secs = float(self.idle_timeout_seconds)
+
+    def create_timeline_observer(
+        self,
+        *,
+        capture_transcripts: bool | None = None,
+        capture_tool_payloads: bool | None = None,
+    ) -> Any:
+        """Create a Pipecat BaseObserver wired to this session's Call Session Viewer timeline.
+
+        Transcript text and tool payloads are captured only when the agent opts in through
+        ``spec.observability.captureTranscripts`` / ``captureToolPayloads``. Passing ``True``
+        here does not override that: the gateway redacts content the agent did not opt into.
+        """
+        from pipecat_k8s_runner.timeline import SessionTimelineCollector, SessionTimelineObserver
+
+        collector = self.timeline
+        if collector is None:
+            collector = SessionTimelineCollector(
+                session_id=str(getattr(self, "session_id", "") or "local"),
+                pod_name="local-runner",
+            )
+            self.timeline = collector
+        return SessionTimelineObserver(
+            collector,
+            capture_transcripts=capture_transcripts,
+            capture_tool_payloads=capture_tool_payloads,
+        )
 
 
 @dataclass

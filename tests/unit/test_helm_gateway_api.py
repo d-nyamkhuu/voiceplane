@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,9 +17,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# helm template has no cluster access: productionGuard accepts it only as a declared client-side
+# render (see global.clientSideRender in values.yaml and tests/unit/test_chart_guards.py).
+PROD_ARGS: tuple[str, ...] = (
+    "--set", "global.clientSideRender=true",
+    "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
+    "--set", "gateway.existingSecret=pipecat-app",
+    "--set", f"gateway.proxySharedSecret={secrets.token_hex(24)}",
+    "--set", f"livekit.apiKey=API{secrets.token_hex(8)}",
+    "--set", f"livekit.apiSecret={secrets.token_hex(24)}",
+    "--set", f"redis.password={secrets.token_hex(24)}",
+)  # fmt: skip
+
+
 def _helm_template(*extra_args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["helm", "template", "pipecat", str(CHART_DIR), *extra_args],
+        ["helm", "template", "pipecat", str(CHART_DIR), *PROD_ARGS, *extra_args],
         capture_output=True,
         text=True,
         check=check,
@@ -57,9 +71,9 @@ def test_httproute_gateway_and_dashboard_split_defaults() -> None:
     assert rules[0]["timeouts"] == {"request": "0s"}
     assert rules[0]["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
 
-    # Rule 2: API/Auth/Healthz — /metrics not exposed by default
+    # Rule 2: API/Auth/SCIM/Healthz — /metrics not exposed by default
     api_paths = [m["path"]["value"] for m in rules[1]["matches"]]
-    assert api_paths == ["/v1", "/auth", "/healthz"]
+    assert api_paths == ["/v1", "/auth", "/scim", "/healthz"]
     assert "/metrics" not in api_paths
     assert rules[1]["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
 
@@ -82,7 +96,7 @@ def test_httproute_dashboard_disabled_routes_only_public_gateway_paths() -> None
     route = next(d for d in yaml.safe_load_all(res.stdout) if d)
     paths = [m["path"]["value"] for rule in route["spec"]["rules"] for m in rule["matches"]]
     # Never a catch-all "/" to the gateway (would expose /internal/* and /metrics).
-    assert sorted(paths) == sorted(["/ws", "/v1", "/auth", "/healthz"])
+    assert sorted(paths) == sorted(["/ws", "/v1", "/auth", "/scim", "/healthz"])
     for rule in route["spec"]["rules"]:
         assert rule["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
 
@@ -98,7 +112,7 @@ def test_ingress_dashboard_disabled_routes_only_public_gateway_paths() -> None:
     )
     ing = next(d for d in yaml.safe_load_all(res.stdout) if d and d.get("kind") == "Ingress")
     paths = ing["spec"]["rules"][0]["http"]["paths"]
-    assert [p["path"] for p in paths] == ["/v1", "/auth", "/ws", "/healthz"]
+    assert [p["path"] for p in paths] == ["/v1", "/auth", "/scim", "/ws", "/healthz"]
     assert {p["backend"]["service"]["name"] for p in paths} == {"pipecat-gateway"}
 
 

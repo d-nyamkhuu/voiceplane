@@ -4,14 +4,39 @@ global:
   #   pipecat.ai/tenant=true and pod-security.kubernetes.io/enforce=restricted
   createAgentsNamespace: true
   # Fail Helm install/upgrade if any credential is a known development default, too short,
-  # or (with gateway.existingSecret) missing from the referenced Secret.
+  # or (with gateway.existingSecret) missing from the referenced Secret; if a first-party image
+  # has no registry host or a dev/latest tag without a digest; if gateway.auth.mode=optional,
+  # global.allowInsecureDefaults=true, rbac.admissionPolicy.enabled=false or the agents namespace
+  # is reserved; and if the render has no cluster access (see clientSideRender).
   productionGuard: true
+  # Declare a render WITHOUT cluster access (helm template, Argo CD, Flux with client-side
+  # rendering). helm template has no `lookup`, so the chart can neither discover the API server
+  # nor keep generated secrets stable: every render would rotate them. With productionGuard on,
+  # such renders fail unless this is true, and then the chart requires:
+  #   - networkPolicy.apiServerCidrs (otherwise no API-server egress rule can be rendered),
+  #   - gateway.existingSecret (application keys; validated by the gateway at startup instead of
+  #     at render time, since the Secret cannot be looked up),
+  #   - explicit infrastructure secrets that would otherwise be generated: gateway.proxySharedSecret,
+  #     livekit.apiKey, livekit.apiSecret, redis.password (bundled Redis), coturn.sharedSecret
+  #     (coturn.enabled). Keep them in an encrypted values file (SOPS, sealed values, ...).
+  # helm install/upgrade and --dry-run=server have cluster access and need none of this.
+  clientSideRender: false
   # Passed to the gateway as PIPECAT_ALLOW_INSECURE_DEFAULTS. Only for throwaway local
   # experiments; never needed when the chart generates the secrets (the default).
   allowInsecureDefaults: false
-  # Air-gapped VPC mirroring: prefix all control-plane & agent images with your internal registry
-  # e.g. "registry.internal.corp/pipecat-mirror"
-  imageRegistry: ""
+  # Registry for the first-party images (gateway, operator, dashboard, default runner) whose
+  # repository has no registry host: ghcr.io/d-nyamkhuu + pipecat-k8s/gateway =
+  # ghcr.io/d-nyamkhuu/pipecat-k8s/gateway. Repositories that already name a host are used as-is.
+  # Third-party and tenant images are NOT affected (see mirrorRegistry).
+  imageRegistry: ghcr.io/d-nyamkhuu
+  # Air-gapped VPC mirroring: rewrite EVERY image (first-party, Redis, LiveKit, coturn, SIP,
+  # Egress, and operator-spawned tenant agent pods via PIPECAT_DEFAULT_IMAGE_REGISTRY) to your
+  # internal registry, e.g. "registry.internal.corp/pipecat-mirror". Empty = no rewrite.
+  mirrorRegistry: ""
+  # Narrow productionGuard opt-out for locally built images loaded into kind (`kind load`):
+  # allows first-party images without a registry host and with the dev/latest tag.
+  # Never set on a real cluster: an unqualified name resolves to Docker Hub.
+  allowLocalDevImages: false
   imagePullSecrets: []
 
 # Per-tenant-namespace defaults. Rendered as ResourceQuota/LimitRange in the agents namespace
@@ -26,6 +51,17 @@ tenantDefaults:
       requests.memory: 64Gi
       limits.cpu: "64"
       limits.memory: 128Gi
+      # Node disk: agent containers have a writable root filesystem. The LimitRange below gives
+      # every container an ephemeral-storage request/limit, which these totals require.
+      requests.ephemeral-storage: 50Gi
+      limits.ephemeral-storage: 100Gi
+      # GPUs are not granted by default; this also blocks the built-in agent-gpu-small profile
+      # and spec.resources "gpu". To allow GPUs, raise it (e.g. "2") here; the gateway applies this
+      # quota to every tenant namespace it provisions and may overwrite manual per-namespace edits. Add a requests.<resource> entry for any other extended resource your nodes
+      # expose (e.g. requests.amd.com/gpu: "0").
+      requests.nvidia.com/gpu: "0"
+      # PipecatAgent objects per tenant namespace (each is reconciled by the single operator).
+      count/pipecatagents.pipecat.ai: "50"
       configmaps: "200"
       secrets: "200"
       services: "0"
@@ -39,21 +75,27 @@ tenantDefaults:
         default:
           cpu: "1"
           memory: 1Gi
+          ephemeral-storage: 1Gi
         defaultRequest:
           cpu: 250m
           memory: 512Mi
+          ephemeral-storage: 256Mi
         max:
           cpu: "8"
           memory: 16Gi
+          ephemeral-storage: 10Gi
       - type: Pod
         max:
           cpu: "8"
           memory: 16Gi
+          ephemeral-storage: 10Gi
 
 rbac:
   admissionPolicy:
     # ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1, Kubernetes >= 1.30) that limits
     # the gateway ServiceAccount to RoleBindings/Namespaces labelled pipecat.ai/tenant=true.
+    # It is the only control on where the gateway can bind its tenant role (which can read
+    # Secrets), so productionGuard refuses to render with it disabled or with the API missing.
     enabled: true
 
 agents:
@@ -71,7 +113,8 @@ operator:
   leaderElection: false
   image:
     repository: pipecat-k8s/operator
-    tag: dev
+    # Empty = the chart appVersion.
+    tag: ""
     # Optional image digest (sha256:...). When set the image is referenced as repo@digest.
     digest: ""
     pullPolicy: IfNotPresent
@@ -88,7 +131,7 @@ gateway:
   replicas: 1
   image:
     repository: pipecat-k8s/gateway
-    tag: dev
+    tag: "" # Empty = the chart appVersion
     digest: ""
     pullPolicy: IfNotPresent
   # Prometheus metrics are served on a separate, unrouted port (PIPECAT_METRICS_PORT).
@@ -159,6 +202,29 @@ gateway:
       groupsClaim: "groups"
       groupRoleMapJson: "{}"
       groupNamespaceMapJson: "{}"
+    saml:
+      enabled: false
+      providerName: "Enterprise SSO"
+      spEntityId: ""
+      acsUrl: ""
+      idpEntityId: ""
+      idpSsoUrl: ""
+      idpX509Cert: ""
+      attributeEmail: "email"
+      attributeName: "name"
+      attributeGroups: "groups"
+      allowedDomains: ""
+      defaultRole: "viewer"
+      adminEmails: ""
+      allowOpenRegistration: false
+      groupRoleMapJson: "{}"
+      groupNamespaceMapJson: "{}"
+      clockSkewSeconds: 120
+    scim:
+      enabled: true
+      bearerToken: ""
+      defaultRole: "viewer"
+      defaultNamespace: ""
   # External database URL (e.g. postgresql+asyncpg://...). Stored in the gateway Secret.
   # Empty = SQLite on the gateway PVC (sqlite+aiosqlite:////data/pipecat.db).
   databaseUrl: ""
@@ -173,7 +239,16 @@ gateway:
       - ReadWriteOnce
   dailyApiKey: ""
   dailyApiUrl: "https://api.daily.co/v1"
-  defaultRunnerImage: "pipecat-k8s/runner-base:dev"
+  # Image the gateway uses for agents deployed with uploaded bot code and no image
+  # (PIPECAT_DEFAULT_RUNNER_IMAGE). Resolved like the other first-party images:
+  # global.imageRegistry + repository, tag empty = the chart appVersion.
+  runnerImage:
+    repository: pipecat-k8s/runner-base
+    tag: ""
+    digest: ""
+  # Optional complete override of the runner image reference (e.g. "registry.corp/x/runner:1.2").
+  # A reference without a registry host still gets global.imageRegistry.
+  defaultRunnerImage: ""
   # Runtime-extensible AI provider catalog entries merged with the built-in Pipecat catalog
   # without code changes or image rebuilds.
   extraProviders: []
@@ -242,7 +317,7 @@ dashboard:
   replicas: 1
   image:
     repository: pipecat-k8s/dashboard
-    tag: dev
+    tag: "" # Empty = the chart appVersion
     digest: ""
     pullPolicy: IfNotPresent
   service:
@@ -405,6 +480,12 @@ observability:
   grafanaDashboard:
     enabled: true
 
+# Recommended (not managed by this chart): a cluster-scoped default-deny for namespaces labelled
+# pipecat.ai/tenant=true that the gateway cannot edit, e.g. an AdminNetworkPolicy /
+# BaselineAdminNetworkPolicy, a Cilium CiliumClusterwideNetworkPolicy or a Calico
+# GlobalNetworkPolicy. The pipecat-agents-isolation NetworkPolicy below lives in each tenant
+# namespace and the gateway must be able to create and correct it, so a compromised gateway could
+# also rewrite it; a cluster-scoped policy owned by the platform team closes that gap.
 networkPolicy:
   enabled: true
   # Port the agent runner listens on (gateway -> agent ingress). Agents overriding
@@ -430,8 +511,11 @@ networkPolicy:
     - protocol: TCP
       port: 443
   # Kubernetes API endpoints for the gateway/operator egress policies (ports 443/6443).
-  # Empty = discovered at install time from the default/kubernetes EndpointSlice; if that lookup
-  # is unavailable (helm template), the rule allows ports 443/6443 to any destination.
+  # Empty = discovered at install time from the default/kubernetes EndpointSlice. Renders without
+  # cluster access (helm template, Argo CD, Flux; see global.clientSideRender) MUST set this:
+  # productionGuard fails otherwise, and with the guard off no API-server rule is rendered at all
+  # (the gateway and operator then cannot reach the API). A port-only rule is never emitted.
+  # Find the addresses with: kubectl get endpointslice -n default kubernetes
   apiServerCidrs: []
   apiServerPorts: [443, 6443]
   # Extra private CIDRs the gateway may reach (on-prem LLM/STT endpoints, webhooks, external DB).

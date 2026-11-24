@@ -24,7 +24,7 @@ from pipecat_k8s_common.constants import (
     RESERVED_SYSTEM_NAMESPACES,
     PodState,
 )
-from pipecat_k8s_common.crd import PipecatAgentSpec
+from pipecat_k8s_common.crd import PipecatAgentSpec, build_canary_pod_spec
 from prometheus_client import Gauge, start_http_server
 from redis.asyncio import Redis
 
@@ -72,6 +72,48 @@ _require_network_policy: bool = (
     os.getenv("PIPECAT_REQUIRE_NETWORK_POLICY", "true").lower() == "true"
 )
 AGENT_NETWORK_POLICY_NAME = "pipecat-agents-isolation"
+# E4: the isolation policy the platform applies (same JSON the gateway gets). When set, the
+# operator checks the live policy still enforces it, not only that a policy of that name exists.
+try:
+    _expected_policy_spec: dict[str, Any] | None = (
+        json.loads(os.environ["PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"])
+        if os.getenv("PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON")
+        else None
+    )
+except ValueError:
+    _expected_policy_spec = None
+# Rule lists whose absence means "nothing allowed": the live policy may not add any.
+_POLICY_ALLOW_LISTS = frozenset({"ingress", "egress", "from", "to"})
+
+
+def policy_spec_enforces(expected: Any, actual: Any, key: str | None = None) -> bool:
+    """True if the live NetworkPolicy spec ``actual`` is at least as strict as ``expected``.
+
+    Every expected field must be present with the same value (the API server may add defaults
+    such as ``protocol: TCP``, which are tolerated as extra keys). Allow-lists must match
+    element for element, and the live policy may not add an allow-list the platform omitted,
+    so a rewritten or widened policy is detected.
+    """
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return False
+        for k, v in expected.items():
+            if v is None or v == [] or v == {}:
+                # The API server drops empty lists/maps; an empty expected allow-list still
+                # forbids a non-empty live one.
+                if k in _POLICY_ALLOW_LISTS and actual.get(k):
+                    return False
+                continue
+            if k not in actual or not policy_spec_enforces(v, actual[k], k):
+                return False
+        return all(
+            not actual.get(k) for k in _POLICY_ALLOW_LISTS if k in actual and k not in expected
+        )
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(expected) != len(actual):
+            return False
+        return all(policy_spec_enforces(e, a, key) for e, a in zip(expected, actual, strict=True))
+    return expected == actual
 _operator_namespace: str = os.getenv("POD_NAMESPACE", "pipecat-system")
 _networking_v1: client.NetworkingV1Api | None = None
 
@@ -197,8 +239,10 @@ async def reconcile_agent(
             if exc.status != 404:
                 raise
 
-    # Spawn new pre-warmed pods to satisfy minAgents + demand
-    if plan.pods_to_create and not await _namespace_isolated(namespace):
+    # Spawn new pre-warmed pods to satisfy minAgents + demand (stable + canary tracks)
+    if (plan.pods_to_create or plan.canary_pods_to_create) and not await _namespace_isolated(
+        namespace
+    ):
         logger.error(
             "Refusing to create pods for %s/%s: NetworkPolicy '%s' is missing",
             namespace,
@@ -207,6 +251,7 @@ async def reconcile_agent(
         )
         return {
             "currentRevision": plan.current_revision,
+            "canaryRevision": plan.canary_revision,
             "phase": "Blocked",
             "counts": plan.counts.model_dump(),
             "message": (
@@ -214,40 +259,51 @@ async def reconcile_agent(
                 "agent pods are not started without network isolation"
             ),
         }
-    for _ in range(plan.pods_to_create):
-        if not uid:
-            break
-        try:
-            manifest = build_agent_pod_manifest(
-                agent_name=name,
-                namespace=namespace,
-                revision=plan.current_revision,
-                spec=spec,
-                owner_uid=uid,
-                default_otlp_endpoint=_default_otlp_endpoint,
-                internal_auth_secret=_internal_auth_secret,
-                default_image_registry=_default_image_registry,
-                default_image_pull_secrets=_default_image_pull_secrets,
-                allowed_service_accounts=_allowed_service_accounts,
-                allowed_toleration_keys=_allowed_toleration_keys,
-                allowed_node_selector_keys=_allowed_node_selector_keys,
-                force_image_pull_always=_force_image_pull_always,
-            )
-        except PodSpecRejected as exc:
-            logger.error("Rejected PipecatAgent %s/%s: %s", namespace, name, exc)
-            return {
-                "currentRevision": plan.current_revision,
-                "phase": "Rejected",
-                "counts": plan.counts.model_dump(),
-                "message": str(exc),
-            }
-        await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
-        logger.info(
-            "Created pre-warm pod %s/%s (rev=%s)",
-            namespace,
-            manifest["metadata"]["name"],
-            plan.current_revision,
+
+    create_batches: list[tuple[int, str, PipecatAgentSpec]] = [
+        (plan.pods_to_create, plan.current_revision, spec)
+    ]
+    if plan.canary_pods_to_create and plan.canary_revision:
+        create_batches.append(
+            (plan.canary_pods_to_create, plan.canary_revision, build_canary_pod_spec(spec))
         )
+
+    for count, rev, pod_spec in create_batches:
+        for _ in range(count):
+            if not uid:
+                break
+            try:
+                manifest = build_agent_pod_manifest(
+                    agent_name=name,
+                    namespace=namespace,
+                    revision=rev,
+                    spec=pod_spec,
+                    owner_uid=uid,
+                    default_otlp_endpoint=_default_otlp_endpoint,
+                    internal_auth_secret=_internal_auth_secret,
+                    default_image_registry=_default_image_registry,
+                    default_image_pull_secrets=_default_image_pull_secrets,
+                    allowed_service_accounts=_allowed_service_accounts,
+                    allowed_toleration_keys=_allowed_toleration_keys,
+                    allowed_node_selector_keys=_allowed_node_selector_keys,
+                    force_image_pull_always=_force_image_pull_always,
+                )
+            except PodSpecRejected as exc:
+                logger.error("Rejected PipecatAgent %s/%s: %s", namespace, name, exc)
+                return {
+                    "currentRevision": plan.current_revision,
+                    "canaryRevision": plan.canary_revision,
+                    "phase": "Rejected",
+                    "counts": plan.counts.model_dump(),
+                    "message": str(exc),
+                }
+            await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
+            logger.info(
+                "Created pre-warm pod %s/%s (rev=%s)",
+                namespace,
+                manifest["metadata"]["name"],
+                rev,
+            )
 
     # Update Prometheus gauges
     for state_name in ("pending", "warm", "active", "draining"):
@@ -255,11 +311,14 @@ async def reconcile_agent(
             getattr(plan.counts, state_name)
         )
 
-    return {
+    status_out: dict[str, Any] = {
         "currentRevision": plan.current_revision,
         "phase": plan.phase,
         "counts": plan.counts.model_dump(),
     }
+    if plan.canary_revision:
+        status_out["canaryRevision"] = plan.canary_revision
+    return status_out
 
 
 def _is_owned_by(pod: Any, uid: str | None) -> bool:
@@ -278,9 +337,19 @@ async def _namespace_isolated(namespace: str) -> bool:
     if _networking_v1 is None:
         return False
     try:
-        await _networking_v1.read_namespaced_network_policy(
+        policy = await _networking_v1.read_namespaced_network_policy(
             name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
         )
+        if _expected_policy_spec is None:
+            return True
+        actual = _networking_v1.api_client.sanitize_for_serialization(policy.spec)
+        if not policy_spec_enforces(_expected_policy_spec, actual):
+            logger.warning(
+                "NetworkPolicy %s in %s no longer matches the platform isolation policy",
+                AGENT_NETWORK_POLICY_NAME,
+                namespace,
+            )
+            return False
         return True
     except ApiException as exc:
         if exc.status != 404:

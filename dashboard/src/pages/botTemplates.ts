@@ -52,9 +52,11 @@ async def bot(runner_args: RunnerArguments) -> None:
     )
 
     pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
+    observers = [runner_args.create_timeline_observer()] if hasattr(runner_args, "create_timeline_observer") else []
     task = PipelineTask(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=observers,
     )
 
     @transport.event_handler("on_participant_left")
@@ -292,9 +294,11 @@ async def bot(runner_args: RunnerArguments) -> None:
     )
 
     pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
+    observers = [runner_args.create_timeline_observer()] if hasattr(runner_args, "create_timeline_observer") else []
     task = PipelineTask(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=observers,
     )
 
     @transport.event_handler("on_client_disconnected")

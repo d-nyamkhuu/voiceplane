@@ -44,6 +44,9 @@ spec:
             type: PathPrefix
             value: /auth
         - path:
+            type: PathPrefix
+            value: /scim
+        - path:
             type: Exact
             value: /healthz
       {{- if or .Values.gateway.httpRoute.timeouts.request .Values.gateway.httpRoute.timeouts.backendRequest }}

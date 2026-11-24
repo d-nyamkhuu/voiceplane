@@ -108,7 +108,7 @@ def _settings(**overrides: Any) -> GatewaySettings:
         "jwt_secret": JWT,
         "session_token_secret": SESSION,
         "internal_auth_secret": MASTER,
-        "public_api_keys": "pk-review-static-key",
+        "public_api_keys": "pk-review-static-key-0123456789abcdef",
         "gateway_public_url": "http://gateway.test",
         "gateway_internal_url": "http://gateway.test",
         "admin_email": "admin@review.local",
@@ -187,7 +187,7 @@ async def test_c3_session_proxy_is_bearer_only_and_neutralises_html(tmp_path: Pa
 
                 start = await c.post(
                     "/v1/public/bot/start",
-                    headers={"Authorization": "Bearer pk-review-static-key"},
+                    headers={"Authorization": "Bearer pk-review-static-key-0123456789abcdef"},
                     json={"transport": "websocket"},
                 )
                 assert start.status_code == 200, start.text
@@ -250,7 +250,7 @@ async def test_h1_platform_daily_key_never_sent_to_tenant_url(tmp_path: Path) ->
         await _register_warm_pod(redis, disabled, "pod-m13", 1)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as c:
-            hdr = {"Authorization": "Bearer pk-review-static-key"}
+            hdr = {"Authorization": "Bearer pk-review-static-key-0123456789abcdef"}
             resp = await c.post(
                 "/v1/public/evil/start", headers=hdr, json={"createDailyRoom": True}
             )
@@ -374,7 +374,9 @@ async def test_m7_xff_requires_proxy_secret(tmp_path: Path) -> None:
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'm7.db'}")
     proxy_secret = "nginx-proxy-shared-secret-0123456789abcdef"
     app = create_gateway_app(
-        settings=_settings(proxy_shared_secret=proxy_secret, trusted_proxies="0.0.0.0/0"),
+        # E5: without the nginx header, X-Forwarded-For is honoured only from peers listed in
+        # trusted_proxies (an ingress controller); this peer is not one of them.
+        settings=_settings(proxy_shared_secret=proxy_secret, trusted_proxies="192.0.2.0/24"),
         redis_client=redis,
         k8s_client=_FakeK8s(),
         session_store=store,

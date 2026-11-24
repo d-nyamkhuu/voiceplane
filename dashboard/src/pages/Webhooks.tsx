@@ -1,28 +1,43 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   Plus,
+  RefreshCw,
   Send,
   ShieldCheck,
-  Trash2
+  Trash2,
+  Webhook
 } from "lucide-react";
 import {
   api,
+  formatApiError,
   getActiveNamespace,
   type WebhookCreated,
   type WebhookDeliveryRecord,
   type WebhookRecord
 } from "../api/client";
-import { ConfirmDialog, SlideOverDrawer, type OrgOption } from "../components/ui";
+import { StatusBadge } from "../components/Badges";
+import { useToast } from "../components/Toast";
+import {
+  ConfirmDialog,
+  CopyChip,
+  EmptyState,
+  OneTimeSecretModal,
+  ScopeGuardBanner,
+  SlideOverDrawer,
+  TableSkeleton,
+  formatShortDateTime,
+  type OrgOption
+} from "../components/ui";
 
 const ALL_EVENTS = [
   "session.started",
   "session.completed",
   "session.error",
   "pool.saturated_429",
+  "quota.exceeded",
   "agent.deployed"
 ];
 
@@ -30,11 +45,16 @@ interface Props {
   isSystemAdmin: boolean;
   canOperate: boolean;
   organizations: OrgOption[];
+  onSwitchOrg: (ns: string) => void;
 }
 
-export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
+export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg }: Props) {
+  const toast = useToast();
   const activeNs = getActiveNamespace();
+  const isAllOrgs = activeNs === "*";
+
   const [webhooks, setWebhooks] = useState<WebhookRecord[]>([]);
+  const [loading, setLoading] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [whName, setWhName] = useState("");
   const [whUrl, setWhUrl] = useState("");
@@ -45,11 +65,11 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
     "session.error"
   ]);
   const [createdWh, setCreatedWh] = useState<WebhookCreated | null>(null);
-  const [copiedSecret, setCopiedSecret] = useState(false);
   const [activeDeliveriesWh, setActiveDeliveriesWh] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryRecord[]>([]);
+  const deliveriesReqIdRef = useRef(0);
+  const [testingId, setTestingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WebhookRecord | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -58,12 +78,14 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
       setWebhooks(await api.listWebhooks());
       setError(null);
     } catch (err) {
-      setError(String(err));
+      setError(formatApiError(err));
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   function toggleEvent(ev: string) {
@@ -82,42 +104,50 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
         namespace: whNamespace || activeNs
       });
       setCreatedWh(res);
-      setCopiedSecret(false);
       setWhName("");
       setWhUrl("");
       setDrawerOpen(false);
+      toast.success(`Created webhook '${res.name}'`);
       await load();
     } catch (err) {
-      setError(String(err));
+      setError(formatApiError(err));
     } finally {
       setBusy(false);
     }
   }
 
   async function handleTestWebhook(id: string) {
-    setNotice(null);
+    setTestingId(id);
     try {
       const r = await api.testWebhook(id);
-      setNotice(
-        r.success
-          ? `Test webhook delivered successfully (HTTP ${r.statusCode}).`
-          : `Test webhook failed: ${r.error || `HTTP ${r.statusCode}`}`
-      );
+      if (r.success) {
+        toast.success("Test webhook delivered", `Endpoint responded with HTTP ${r.statusCode}.`);
+      } else {
+        toast.error("Test webhook failed", r.error || `HTTP ${r.statusCode}`);
+      }
       if (activeDeliveriesWh === id) {
         setDeliveries(await api.listWebhookDeliveries(id).catch(() => []));
       }
     } catch (err) {
-      setNotice(`Test failed: ${String(err)}`);
+      toast.error("Test failed", formatApiError(err));
+    } finally {
+      setTestingId(null);
     }
   }
 
   async function handleToggleDeliveries(id: string) {
+    const reqId = ++deliveriesReqIdRef.current;
     if (activeDeliveriesWh === id) {
       setActiveDeliveriesWh(null);
+      setDeliveries([]);
       return;
     }
     setActiveDeliveriesWh(id);
-    setDeliveries(await api.listWebhookDeliveries(id).catch(() => []));
+    setDeliveries([]);
+    const list = await api.listWebhookDeliveries(id).catch(() => []);
+    if (reqId === deliveriesReqIdRef.current) {
+      setDeliveries(list);
+    }
   }
 
   async function confirmDelete() {
@@ -125,24 +155,28 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
     setBusy(true);
     try {
       await api.deleteWebhook(deleteTarget.id);
+      toast.success(`Deleted webhook '${deleteTarget.name}'`);
       setDeleteTarget(null);
       await load();
+    } catch (err) {
+      toast.error("Delete failed", formatApiError(err));
     } finally {
       setBusy(false);
     }
   }
 
-  async function copySecret() {
-    if (!createdWh) return;
-    await navigator.clipboard.writeText(createdWh.secret);
-    setCopiedSecret(true);
-    setTimeout(() => setCopiedSecret(false), 1800);
-  }
-
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      {isAllOrgs && !isSystemAdmin && (
+        <ScopeGuardBanner
+          message="Select an organization to manage webhooks."
+          organizations={organizations}
+          onSwitchOrg={onSwitchOrg}
+        />
+      )}
+
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
             Signed Event Webhooks
           </h1>
@@ -153,125 +187,96 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
         </div>
         {canOperate && (
           <button
+            type="button"
             onClick={() => {
               setError(null);
               setWhNamespace(activeNs);
               setDrawerOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-700"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-700"
           >
             <Plus className="h-4 w-4" /> Add Webhook
           </button>
         )}
       </div>
 
-      {/* One-time Signing Secret Banner (matching Polar Ref 3) */}
-      {createdWh && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3">
-          <div className="flex items-start gap-2.5">
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-            <div>
-              <div className="text-xs font-semibold text-slate-900">
-                Signing Secret (X-Pipecat-Webhook-Signature)
-              </div>
-              <div className="text-[11px] text-slate-600">
-                Copy this secret now. It is only shown once.
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <code className="rounded-lg border border-emerald-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800">
-              {createdWh.secret}
-            </code>
-            <button
-              onClick={copySecret}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              {copiedSecret ? (
-                <Check className="h-3.5 w-3.5 text-emerald-600" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              {copiedSecret ? "Copied" : "Copy"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {notice && (
-        <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-xs text-indigo-800">
-          {notice}
-        </div>
-      )}
-
-      {error && (
+      {error && !drawerOpen && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
           {error}
         </div>
       )}
 
       {/* Webhooks Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
-        <div className="border-b border-slate-200 px-5 py-3.5">
-          <h2 className="text-sm font-semibold text-slate-900">Webhooks ({webhooks.length})</h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500">
-              <tr>
-                <th className="px-4 py-3">Label</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Endpoint URL</th>
-                <th className="px-4 py-3">Scope</th>
-                <th className="px-4 py-3">Events</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200/80">
-              {webhooks.length === 0 ? (
+      {loading ? (
+        <TableSkeleton rows={3} cols={6} />
+      ) : webhooks.length === 0 ? (
+        <EmptyState
+          icon={Webhook}
+          title="No event webhooks configured yet"
+          description="Subscribe an HTTPS endpoint to receive HMAC-SHA256 signed session and pool lifecycle events."
+          action={
+            canOperate ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setWhNamespace(activeNs);
+                  setDrawerOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Webhook
+              </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+          <div className="border-b border-slate-200 px-5 py-3.5">
+            <h2 className="text-sm font-semibold text-slate-900">Webhooks ({webhooks.length})</h2>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500">
                 <tr>
-                  <td colSpan={6} className="px-6 py-12 text-center text-slate-500">
-                    No event webhooks configured yet. Click <strong>Add Webhook</strong> to subscribe
-                    to session and pool lifecycle events.
-                  </td>
+                  <th className="whitespace-nowrap px-4 py-3">Label</th>
+                  <th className="whitespace-nowrap px-4 py-3">Status</th>
+                  <th className="whitespace-nowrap px-4 py-3">Endpoint URL</th>
+                  <th className="whitespace-nowrap px-4 py-3">Scope</th>
+                  <th className="whitespace-nowrap px-4 py-3">Events</th>
+                  <th className="whitespace-nowrap px-4 py-3 text-right">Actions</th>
                 </tr>
-              ) : (
-                webhooks.map((w) => {
+              </thead>
+              <tbody className="divide-y divide-slate-200/80">
+                {webhooks.map((w) => {
                   const isOpen = activeDeliveriesWh === w.id;
+                  const isTesting = testingId === w.id;
                   return (
                     <React.Fragment key={w.id}>
                       <tr className="transition hover:bg-slate-50/70">
-                        <td className="px-4 py-3.5">
+                        <td className="whitespace-nowrap px-4 py-3.5">
                           <button
-                            onClick={() => handleToggleDeliveries(w.id)}
-                            className="inline-flex items-center gap-1.5 font-semibold text-slate-900 hover:text-indigo-700"
+                            type="button"
+                            onClick={() => void handleToggleDeliveries(w.id)}
+                            aria-expanded={isOpen}
+                            className="inline-flex min-h-[26px] items-center gap-1.5 whitespace-nowrap font-semibold text-slate-900 hover:text-indigo-700"
                           >
                             {isOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                             ) : (
-                              <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                             )}
                             {w.name}
                           </button>
                         </td>
-                        <td className="px-4 py-3.5">
-                          <span
-                            className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                              w.isActive
-                                ? "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200"
-                                : "bg-slate-100 text-slate-600"
-                            }`}
-                          >
-                            {w.isActive ? "Active" : "Paused"}
-                          </span>
+                        <td className="whitespace-nowrap px-4 py-3.5">
+                          <StatusBadge status={w.isActive ? "Active" : "Paused"} />
                         </td>
                         <td className="px-4 py-3.5">
-                          <span className="inline-block max-w-xs truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700">
-                            {w.url}
-                          </span>
+                          <CopyChip value={w.url} maxWidthClass="max-w-[260px]" />
                         </td>
-                        <td className="px-4 py-3.5">
-                          <span className="rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[11px] text-indigo-700">
+                        <td className="whitespace-nowrap px-4 py-3.5">
+                          <span className="whitespace-nowrap rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[11px] text-indigo-700">
                             {w.namespace === "*" ? "* (all)" : w.namespace}
                           </span>
                         </td>
@@ -280,26 +285,34 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
                             {w.events.map((ev) => (
                               <span
                                 key={ev}
-                                className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700"
+                                className="whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700"
                               >
                                 {ev}
                               </span>
                             ))}
                           </div>
                         </td>
-                        <td className="px-4 py-3.5 text-right">
+                        <td className="whitespace-nowrap px-4 py-3.5 text-right">
                           <div className="inline-flex items-center gap-1.5">
                             {canOperate && (
                               <button
-                                onClick={() => handleTestWebhook(w.id)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700"
+                                type="button"
+                                disabled={isTesting}
+                                onClick={() => void handleTestWebhook(w.id)}
+                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-50"
                               >
-                                <Send className="h-3 w-3" /> Test
+                                {isTesting ? (
+                                  <RefreshCw className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Send className="h-3 w-3" />
+                                )}
+                                {isTesting ? "Sending" : "Test"}
                               </button>
                             )}
                             <button
-                              onClick={() => handleToggleDeliveries(w.id)}
-                              className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                              type="button"
+                              onClick={() => void handleToggleDeliveries(w.id)}
+                              className={`h-7 rounded-lg border px-2.5 text-xs font-medium ${
                                 isOpen
                                   ? "border-indigo-300 bg-indigo-50 text-indigo-700"
                                   : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
@@ -309,8 +322,10 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
                             </button>
                             {canOperate && (
                               <button
+                                type="button"
                                 onClick={() => setDeleteTarget(w)}
-                                className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-400 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
+                                aria-label={`Delete webhook ${w.name}`}
+                                className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-400 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
                                 title="Delete webhook"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -345,23 +360,20 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
                                   <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
                                     {deliveries.map((d) => (
                                       <tr key={d.id}>
-                                        <td className="px-4 py-2">
-                                          <span
-                                            className={`rounded-md px-2 py-0.5 font-semibold ${
-                                              d.success
-                                                ? "bg-emerald-50 text-emerald-700"
-                                                : "bg-rose-50 text-rose-700"
-                                            }`}
-                                          >
-                                            {d.statusCode || "ERR"} {d.success ? "OK" : "FAIL"}
-                                          </span>
+                                        <td className="whitespace-nowrap px-4 py-2">
+                                          <StatusBadge
+                                            status={d.success ? "success" : "error"}
+                                            label={`${d.statusCode || "ERR"} ${d.success ? "OK" : "FAIL"}`}
+                                          />
                                         </td>
-                                        <td className="px-4 py-2 text-slate-800">{d.eventType}</td>
+                                        <td className="whitespace-nowrap px-4 py-2 text-slate-800">
+                                          {d.eventType}
+                                        </td>
                                         <td className="px-4 py-2 text-slate-500">
                                           {d.error || "Delivered"}
                                         </td>
-                                        <td className="px-4 py-2 text-slate-500 tabular-nums">
-                                          {new Date(d.createdAt).toLocaleString()}
+                                        <td className="whitespace-nowrap px-4 py-2 text-slate-500 tabular-nums">
+                                          {formatShortDateTime(d.createdAt)}
                                         </td>
                                       </tr>
                                     ))}
@@ -374,14 +386,24 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
                       )}
                     </React.Fragment>
                   );
-                })
-              )}
-            </tbody>
-          </table>
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Create Event Webhook Slide-Over Drawer (matching Polar Ref 3) */}
+      {/* One-Time Signing Secret Reveal Modal */}
+      <OneTimeSecretModal
+        open={Boolean(createdWh)}
+        title={`Webhook '${createdWh?.name || ""}' Created`}
+        subtitle="Verify requests using the X-Pipecat-Webhook-Signature HMAC-SHA256 header."
+        secretLabel="Signing Secret"
+        secretValue={createdWh?.secret || ""}
+        onClose={() => setCreatedWh(null)}
+      />
+
+      {/* Create Event Webhook Slide-Over Drawer */}
       <SlideOverDrawer
         open={drawerOpen}
         title="Create Event Webhook"
@@ -408,6 +430,11 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
         }
       >
         <form id="create-webhook-form" onSubmit={handleCreateWebhook} className="space-y-4">
+          {error && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+              {error}
+            </div>
+          )}
           <label className="block text-xs">
             <span className="font-semibold text-slate-800">Label</span>
             <input
@@ -415,7 +442,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
               value={whName}
               onChange={(e) => setWhName(e.target.value)}
               required
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
             />
           </label>
 
@@ -427,7 +454,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
               value={whUrl}
               onChange={(e) => setWhUrl(e.target.value)}
               required
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
             />
           </label>
 
@@ -436,7 +463,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
             <select
               value={whNamespace}
               onChange={(e) => setWhNamespace(e.target.value)}
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 font-mono text-xs text-slate-900"
             >
               {isSystemAdmin && <option value="*">* (all organizations)</option>}
               {organizations.map((org) => (
@@ -500,7 +527,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations }: Props) {
         description={`Events will no longer be delivered to ${deleteTarget?.url}.`}
         confirmLabel="Delete Webhook"
         busy={busy}
-        onConfirm={confirmDelete}
+        onConfirm={() => void confirmDelete()}
         onCancel={() => setDeleteTarget(null)}
       />
     </div>

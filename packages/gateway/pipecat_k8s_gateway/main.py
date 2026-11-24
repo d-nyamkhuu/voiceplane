@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -14,8 +16,10 @@ from fastapi.staticfiles import StaticFiles
 from prometheus_client import start_http_server
 from redis.asyncio import Redis
 
+from pipecat_k8s_gateway.auth_service import SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME
 from pipecat_k8s_gateway.config import GatewaySettings
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.csrf import CookieOriginCheckMiddleware
 from pipecat_k8s_gateway.db import SessionStore
 from pipecat_k8s_gateway.k8s_client import K8sControlPlane
 from pipecat_k8s_gateway.pool_manager import PoolManager
@@ -28,11 +32,27 @@ from pipecat_k8s_gateway.routes import (
     projects_webhooks,
     providers,
     public,
+    scim,
 )
 from pipecat_k8s_gateway.transports.daily import DailyProvisioner
 from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
 
 logger = logging.getLogger("pipecat_k8s_gateway")
+
+_RETENTION_SWEEP_SECONDS = 3600
+
+
+async def _purge_expired_timelines(db: SessionStore, retention_days: int) -> None:
+    """C1: delete call timeline events past the retention period, once an hour."""
+    while True:
+        try:
+            cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+            purged = await db.purge_session_events(cutoff)
+            if purged:
+                logger.info("Purged %d call timeline events older than %s", purged, cutoff)
+        except Exception:
+            logger.warning("Call timeline retention sweep failed", exc_info=True)
+        await asyncio.sleep(_RETENTION_SWEEP_SECONDS)
 
 
 def create_gateway_app(
@@ -97,7 +117,16 @@ def create_gateway_app(
             ),
             daily=DailyProvisioner(api_key=cfg.daily_api_key, api_url=cfg.daily_api_url),
         )
+        retention_task = (
+            asyncio.create_task(_purge_expired_timelines(db, cfg.session_event_retention_days))
+            if cfg.session_event_retention_days > 0
+            else None
+        )
         yield
+        if retention_task is not None:
+            retention_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await retention_task
         if owns_redis:
             await redis.aclose()
         if owns_k8s:
@@ -110,6 +139,8 @@ def create_gateway_app(
         version="0.1.0",
         description="Self-hosted Kubernetes Session Gateway & Control Plane for Pipecat Agents",
         lifespan=lifespan,
+        # D2: never parse a body without a JSON Content-Type as JSON (no preflight-free CSRF).
+        strict_content_type=True,
     )
 
     origins = cfg.parsed_cors_origins()
@@ -121,8 +152,16 @@ def create_gateway_app(
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Requested-With", "If-Match"],
     )
+    # D2: cookie-authenticated writes must come from this origin. Added after CORS so it runs
+    # first; preflight OPTIONS requests are not affected.
+    app.add_middleware(
+        CookieOriginCheckMiddleware,
+        cookie_names=(SESSION_COOKIE_NAME, SECURE_SESSION_COOKIE_NAME),
+        trusted_origins=origins,
+    )
 
     app.include_router(auth.router)
+    app.include_router(scim.router)
     app.include_router(audit.router)
     app.include_router(projects_webhooks.router)
     app.include_router(providers.router)
@@ -192,7 +231,7 @@ def create_gateway_app(
             @app.get("/{full_path:path}", include_in_schema=False)
             async def serve_spa(full_path: str) -> FileResponse:
                 first_seg = full_path.lstrip("/").split("/", 1)[0].lower()
-                if first_seg in {"v1", "auth", "internal", "ws"}:
+                if first_seg in {"v1", "auth", "scim", "internal", "ws"}:
                     raise HTTPException(status_code=404, detail="Not found")
                 if full_path and not full_path.startswith("/") and "\\" not in full_path:
                     candidate = (dist_root / full_path).resolve()

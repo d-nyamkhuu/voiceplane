@@ -28,7 +28,7 @@ An open-source, 100% self-hosted Kubernetes platform for deploying, scaling, and
 - **Prometheus Alerting Rules:** Optional `PrometheusRule` (`observability.prometheusRule.enabled: true`) alerting on `PipecatPoolSaturated429`, `PipecatWarmPoolDepleted`, and `PipecatHighSessionErrorRate`.
 
 ### Tier 3 — Air-Gapped VPC, SIP Trunking & Call Recording
-- **Air-Gapped Image Registry Mirroring:** Set `global.imageRegistry` and `global.imagePullSecrets` in Helm `values.yaml` to transparently rewrite all control-plane, Redis, LiveKit, Coturn, SIP, Egress, and Operator-spawned agent pod images to an internal corporate registry.
+- **Air-Gapped Image Registry Mirroring:** Set `global.mirrorRegistry` and `global.imagePullSecrets` in Helm `values.yaml` to transparently rewrite all control-plane, Redis, LiveKit, Coturn, SIP, Egress, and Operator-spawned agent pod images to an internal corporate registry. First-party images default to `global.imageRegistry: ghcr.io/d-nyamkhuu` at the chart `appVersion`; `productionGuard` refuses registry-less names and `dev`/`latest` tags without a digest (local kind installs opt out with `global.allowLocalDevImages`).
 - **LiveKit SIP Trunking (`livekitSip.enabled: true`):** Optional `livekit/sip` bridge wired to LiveKit + Redis for PSTN/SIP trunking (Twilio, Telnyx, Asterisk, FreeSWITCH) on port 5060 + RTP media range.
 - **Opt-In LiveKit Egress Recording (`livekitEgress.enabled: true`):** Disabled by default (HIPAA-safe); when enabled with an S3/GCS bucket (`existingSecret`), operators can start/stop audited call recordings via `POST /v1/sessions/{id}/recording/start` and `/stop`.
 
