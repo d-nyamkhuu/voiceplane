@@ -1,0 +1,87 @@
+{{- if .Values.livekitSip.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit-sip-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: livekit-sip
+data:
+  config.yaml: |
+    api_key: {{ .Values.livekit.apiKey | quote }}
+    api_secret: {{ .Values.livekit.apiSecret | quote }}
+    ws_url: "ws://{{ include "pipecat-k8s.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+    redis:
+      address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+    sip_port: {{ .Values.livekitSip.sipPort }}
+    rtp_port: {{ .Values.livekitSip.rtpPortRangeStart }}-{{ .Values.livekitSip.rtpPortRangeEnd }}
+    use_external_ip: {{ .Values.livekitSip.useExternalIp }}
+    logging:
+      level: info
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit-sip
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: livekit-sip
+spec:
+  replicas: {{ .Values.livekitSip.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: livekit-sip
+  template:
+    metadata:
+      labels:
+        {{- include "pipecat-k8s.labels" . | nindent 8 }}
+        app.kubernetes.io/component: livekit-sip
+    spec:
+      {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      containers:
+        - name: livekit-sip
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitSip.image) | quote }}
+          args: ["--config", "/etc/livekit-sip/config.yaml"]
+          ports:
+            - name: sip-udp
+              containerPort: {{ .Values.livekitSip.sipPort }}
+              protocol: UDP
+            - name: sip-tcp
+              containerPort: {{ .Values.livekitSip.sipPort }}
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/livekit-sip
+          resources:
+            {{- toYaml .Values.livekitSip.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pipecat-k8s.fullname" . }}-livekit-sip-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit-sip
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: livekit-sip
+spec:
+  type: {{ .Values.livekitSip.service.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: livekit-sip
+  ports:
+    - name: sip-udp
+      port: {{ .Values.livekitSip.sipPort }}
+      targetPort: {{ .Values.livekitSip.sipPort }}
+      protocol: UDP
+    - name: sip-tcp
+      port: {{ .Values.livekitSip.sipPort }}
+      targetPort: {{ .Values.livekitSip.sipPort }}
+      protocol: TCP
+{{- end }}

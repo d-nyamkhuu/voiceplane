@@ -1,0 +1,8 @@
+{{- if .Values.global.createAgentsNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.global.agentsNamespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+{{- end }}

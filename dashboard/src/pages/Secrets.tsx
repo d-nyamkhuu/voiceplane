@@ -1,0 +1,391 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { CheckCircle2, KeyRound, Plus, Sparkles, Trash2 } from "lucide-react";
+import {
+  api,
+  type AgentResponse,
+  type ProviderPreset,
+  type SecretSetSummary
+} from "../api/client";
+
+interface Props {
+  secrets: SecretSetSummary[];
+  agents: AgentResponse[];
+  onRefresh: () => void;
+}
+
+export function Secrets({ secrets, agents, onRefresh }: Props) {
+  const [mode, setMode] = useState<"providers" | "raw">("providers");
+  const [category, setCategory] = useState<string>("all");
+  const [providers, setProviders] = useState<ProviderPreset[]>([]);
+  const [activeProvider, setActiveProvider] = useState<ProviderPreset | null>(null);
+  const [secretSetName, setSecretSetName] = useState("ai-provider-secrets");
+  const [secretValues, setSecretValues] = useState<Record<string, string>>({});
+  const [configValues, setConfigValues] = useState<Record<string, string>>({});
+  const [attachAgent, setAttachAgent] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Raw secret set state
+  const [rawName, setRawName] = useState("");
+  const [envLines, setEnvLines] = useState("OPENAI_API_KEY=\nDEEPGRAM_API_KEY=");
+  const [busy, setBusy] = useState(false);
+
+  const loadProviders = useCallback(async () => {
+    try {
+      setProviders(await api.listProviders());
+    } catch {
+      // handled in parent
+    }
+  }, []);
+
+  useEffect(() => {
+    loadProviders();
+  }, [loadProviders, secrets]);
+
+  function openProvider(p: ProviderPreset) {
+    setActiveProvider(p);
+    setNotice(null);
+    const initSecrets: Record<string, string> = {};
+    for (const f of p.secretFields) initSecrets[f.envVar] = "";
+    const initConfigs: Record<string, string> = {};
+    for (const f of p.configFields) initConfigs[f.envVar] = f.default;
+    setSecretValues(initSecrets);
+    setConfigValues(initConfigs);
+    if (!attachAgent && agents.length > 0) setAttachAgent(agents[0].name);
+  }
+
+  async function handleSaveProvider(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeProvider) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.configureProvider({
+        secretSetName: secretSetName.trim() || "ai-provider-secrets",
+        secrets: secretValues,
+        attachToAgent: attachAgent || null,
+        agentEnv: configValues
+      });
+      setNotice(
+        `Saved ${activeProvider.name} credentials to K8s Secret '${secretSetName}'` +
+          (res.attachedAgent ? ` and attached to '${res.attachedAgent}' (rev:${res.newRevision}).` : ".")
+      );
+      setActiveProvider(null);
+      await loadProviders();
+      onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateRaw(e: React.FormEvent) {
+    e.preventDefault();
+    const data: Record<string, string> = {};
+    for (const line of envLines.split("\n")) {
+      const idx = line.indexOf("=");
+      if (idx > 0) {
+        data[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      }
+    }
+    setBusy(true);
+    try {
+      await api.upsertSecret(rawName.trim(), data);
+      setRawName("");
+      onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDelete(name: string) {
+    if (!confirm(`Delete Kubernetes Secret '${name}'?`)) return;
+    await api.deleteSecret(name);
+    onRefresh();
+  }
+
+  const filteredProviders =
+    category === "all" ? providers : providers.filter((p) => p.category === category);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold text-white">AI Providers &amp; Cluster Secrets</h1>
+          <p className="text-xs text-slate-400">
+            Configure LLM, STT, TTS, and transport tokens directly into cluster-local Kubernetes
+            Secrets (<code>pipecat-agents</code>) and bind model/voice configs to agents.
+          </p>
+        </div>
+        <div className="flex rounded-lg border border-slate-800 bg-slate-900 p-1 text-xs">
+          <button
+            onClick={() => setMode("providers")}
+            className={`rounded-md px-3 py-1.5 font-medium ${
+              mode === "providers" ? "bg-sky-600 text-white" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            LLM / STT / TTS Presets
+          </button>
+          <button
+            onClick={() => setMode("raw")}
+            className={`rounded-md px-3 py-1.5 font-medium ${
+              mode === "raw" ? "bg-sky-600 text-white" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            Raw K8s Secret Sets ({secrets.length})
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-300">
+          {notice}
+        </div>
+      )}
+
+      {mode === "providers" ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-2">
+            {[
+              { id: "all", label: "All Providers" },
+              { id: "llm", label: "LLM" },
+              { id: "stt", label: "STT (Speech-to-Text)" },
+              { id: "tts", label: "TTS (Text-to-Speech)" },
+              { id: "transport", label: "Transport & Audio" }
+            ].map((c) => (
+              <button
+                key={c.id}
+                onClick={() => setCategory(c.id)}
+                className={`rounded-full border px-3 py-1 text-xs font-medium ${
+                  category === c.id
+                    ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                    : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {filteredProviders.map((p) => (
+              <div
+                key={p.id}
+                className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-900/70 p-4"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-sky-400" />
+                      <span className="text-sm font-semibold text-white">{p.name}</span>
+                    </div>
+                    <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-300">
+                      {p.category}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-xs text-slate-400">{p.description}</p>
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {p.secretFields.map((f) => (
+                      <span
+                        key={f.envVar}
+                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] ${
+                          f.configured
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {f.configured && <CheckCircle2 className="h-3 w-3" />}
+                        {f.envVar}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  onClick={() => openProvider(p)}
+                  className="mt-4 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 hover:text-white"
+                >
+                  {p.configured ? "Update Token / Model Config" : "Configure Token"}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {activeProvider && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+              <form
+                onSubmit={handleSaveProvider}
+                className="w-full max-w-lg space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6"
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="text-base font-semibold text-white">
+                    Configure {activeProvider.name}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveProvider(null)}
+                    className="text-xs text-slate-400 hover:text-white"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <label className="block text-xs">
+                  <span className="text-slate-400">Target Kubernetes Secret Set</span>
+                  <input
+                    value={secretSetName}
+                    onChange={(e) => setSecretSetName(e.target.value)}
+                    required
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                  />
+                </label>
+
+                {activeProvider.secretFields.map((f) => (
+                  <label key={f.envVar} className="block text-xs">
+                    <span className="text-slate-300">
+                      {f.label} (<code className="text-amber-300">{f.envVar}</code>)
+                    </span>
+                    <input
+                      type="password"
+                      placeholder={f.configured ? "•••••••• (already set; leave blank to keep)" : f.placeholder}
+                      value={secretValues[f.envVar] || ""}
+                      onChange={(e) =>
+                        setSecretValues((prev) => ({ ...prev, [f.envVar]: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                    />
+                  </label>
+                ))}
+
+                {activeProvider.configFields.map((cf) => (
+                  <label key={cf.envVar} className="block text-xs">
+                    <span className="text-slate-300">
+                      {cf.label} (<code className="text-sky-300">{cf.envVar}</code>)
+                    </span>
+                    {cf.options.length > 0 ? (
+                      <select
+                        value={configValues[cf.envVar] || cf.default}
+                        onChange={(e) =>
+                          setConfigValues((prev) => ({ ...prev, [cf.envVar]: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                      >
+                        {cf.options.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={configValues[cf.envVar] || ""}
+                        onChange={(e) =>
+                          setConfigValues((prev) => ({ ...prev, [cf.envVar]: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                      />
+                    )}
+                  </label>
+                ))}
+
+                <label className="block text-xs">
+                  <span className="text-slate-400">
+                    Bind Secret &amp; Model Env to Agent (triggers zero-downtime rolling update)
+                  </span>
+                  <select
+                    value={attachAgent}
+                    onChange={(e) => setAttachAgent(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  >
+                    <option value="">Save secret only (do not modify agents)</option>
+                    {agents.map((a) => (
+                      <option key={a.name} value={a.name}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveProvider(null)}
+                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {busy ? "Saving..." : "Save to Kubernetes Secret"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleCreateRaw}
+            className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-5"
+          >
+            <div className="text-sm font-semibold text-white">Create / Update Raw Secret Set</div>
+            <input
+              value={rawName}
+              onChange={(e) => setRawName(e.target.value)}
+              placeholder="Secret set name (e.g. ai-provider-secrets)"
+              required
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+            <textarea
+              rows={4}
+              value={envLines}
+              onChange={(e) => setEnvLines(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200"
+            />
+            <button
+              type="submit"
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+            >
+              <Plus className="h-4 w-4" /> Save Secret Set
+            </button>
+          </form>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {secrets.map((s) => (
+              <div
+                key={s.name}
+                className="flex items-start justify-between rounded-xl border border-slate-800 bg-slate-900/70 p-4"
+              >
+                <div>
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-amber-400" />
+                    <span className="font-mono text-sm font-semibold text-white">{s.name}</span>
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500">{s.type}</div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {s.keys.map((k) => (
+                      <span
+                        key={k}
+                        className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                      >
+                        {k}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  onClick={() => handleDelete(s.name)}
+                  className="rounded p-1.5 text-rose-400 hover:bg-rose-500/10"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

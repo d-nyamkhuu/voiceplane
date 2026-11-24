@@ -1,0 +1,105 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: pipecatagents.pipecat.ai
+spec:
+  group: pipecat.ai
+  names:
+    kind: PipecatAgent
+    listKind: PipecatAgentList
+    plural: pipecatagents
+    singular: pipecatagent
+    shortNames:
+      - pca
+      - pcagent
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Revision
+          type: string
+          jsonPath: .status.currentRevision
+        - name: Warm
+          type: integer
+          jsonPath: .status.counts.warm
+        - name: Active
+          type: integer
+          jsonPath: .status.counts.active
+        - name: Draining
+          type: integer
+          jsonPath: .status.counts.draining
+        - name: Image
+          type: string
+          jsonPath: .spec.image
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - image
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                image:
+                  type: string
+                imagePullPolicy:
+                  type: string
+                imagePullSecrets:
+                  type: array
+                  items:
+                    type: string
+                agentProfile:
+                  type: string
+                runnerPort:
+                  type: integer
+                scaling:
+                  type: object
+                  properties:
+                    minAgents:
+                      type: integer
+                      minimum: 0
+                    maxAgents:
+                      type: integer
+                      minimum: 1
+                    cooldownSeconds:
+                      type: integer
+                      minimum: 0
+                    reusePolicy:
+                      type: string
+                      enum: ["Never", "Cooldown"]
+                    coldStartTimeoutSeconds:
+                      type: integer
+                      minimum: 5
+                session:
+                  type: object
+                  properties:
+                    maxDurationSeconds:
+                      type: integer
+                    idleTimeoutSeconds:
+                      type: integer
+                    drainGracePeriodSeconds:
+                      type: integer
+                secretRefs:
+                  type: array
+                  items:
+                    type: string
+                transports:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                observability:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

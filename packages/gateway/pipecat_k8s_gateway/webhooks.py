@@ -1,0 +1,95 @@
+"""Signed outbound webhook event dispatcher (HMAC-SHA256) with delivery ledger."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import time
+from typing import Any
+
+import httpx
+
+from pipecat_k8s_gateway.context import GatewayContext
+
+logger = logging.getLogger("pipecat_k8s_gateway.webhooks")
+
+
+def sign_webhook_payload(
+    secret: str, raw_body: bytes, timestamp: int | None = None
+) -> dict[str, str]:
+    ts = str(timestamp if timestamp is not None else int(time.time()))
+    sig = hmac.new(
+        secret.encode("utf-8"), ts.encode("ascii") + b"." + raw_body, hashlib.sha256
+    ).hexdigest()
+    return {
+        "Content-Type": "application/json",
+        "X-Pipecat-Webhook-Timestamp": ts,
+        "X-Pipecat-Webhook-Signature": f"sha256={sig}",
+    }
+
+
+async def deliver_single_webhook(
+    ctx: GatewayContext,
+    webhook_id: str,
+    url: str,
+    secret: str,
+    event_type: str,
+    payload: dict[str, Any],
+) -> tuple[bool, int | None, str | None]:
+    envelope = {
+        "event": event_type,
+        "timestamp": int(time.time()),
+        "data": payload,
+    }
+    raw = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+    headers = sign_webhook_payload(secret, raw)
+    status_code: int | None = None
+    success = False
+    err_msg: str | None = None
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(url, content=raw, headers=headers)
+            status_code = resp.status_code
+            success = 200 <= resp.status_code < 300
+            if not success:
+                err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        logger.debug("Webhook delivery %s -> %s failed: %s", event_type, url, err_msg)
+
+    await ctx.sessions.record_webhook_delivery(
+        webhook_id=webhook_id,
+        event_type=event_type,
+        status_code=status_code,
+        success=success,
+        error=err_msg,
+    )
+    return success, status_code, err_msg
+
+
+async def emit_event(
+    ctx: GatewayContext,
+    event_type: str,
+    payload: dict[str, Any],
+    namespace: str = "*",
+) -> None:
+    """Fan out a signed webhook event asynchronously to all subscribed active webhooks."""
+    hooks = await ctx.sessions.list_matching_webhooks(event_type=event_type, namespace=namespace)
+    if not hooks:
+        return
+    for hook in hooks:
+        asyncio.create_task(
+            deliver_single_webhook(
+                ctx=ctx,
+                webhook_id=hook.id,
+                url=hook.url,
+                secret=hook.secret,
+                event_type=event_type,
+                payload=payload,
+            ),
+            name=f"webhook-{hook.id[:8]}-{event_type}",
+        )

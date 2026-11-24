@@ -1,0 +1,98 @@
+{{- if .Values.livekit.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+data:
+  livekit.yaml: |
+    port: {{ .Values.livekit.service.wsPort }}
+    rtc:
+      tcp_port: {{ .Values.livekit.service.rtcTcpPort }}
+      port_range_start: {{ .Values.livekit.rtcPortRangeStart }}
+      port_range_end: {{ .Values.livekit.rtcPortRangeEnd }}
+      use_external_ip: false
+    keys:
+      {{ .Values.livekit.apiKey }}: {{ .Values.livekit.apiSecret }}
+    {{- if or .Values.livekitSip.enabled .Values.livekitEgress.enabled }}
+    redis:
+      address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+    {{- end }}
+    logging:
+      level: info
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: livekit
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: livekit
+  template:
+    metadata:
+      labels:
+        {{- include "pipecat-k8s.labels" . | nindent 8 }}
+        app.kubernetes.io/component: livekit
+    spec:
+      {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      containers:
+        - name: livekit
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekit.image) | quote }}
+          args: ["--config", "/etc/livekit/livekit.yaml"]
+          ports:
+            - name: ws
+              containerPort: {{ .Values.livekit.service.wsPort }}
+              protocol: TCP
+            - name: rtc-tcp
+              containerPort: {{ .Values.livekit.service.rtcTcpPort }}
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/livekit
+          readinessProbe:
+            httpGet:
+              path: /
+              port: {{ .Values.livekit.service.wsPort }}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pipecat-k8s.fullname" . }}-livekit-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: livekit
+spec:
+  type: {{ .Values.livekit.service.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: livekit
+  ports:
+    - name: ws
+      port: {{ .Values.livekit.service.wsPort }}
+      targetPort: {{ .Values.livekit.service.wsPort }}
+      {{- if eq .Values.livekit.service.type "NodePort" }}
+      nodePort: {{ .Values.livekit.service.wsNodePort }}
+      {{- end }}
+    - name: rtc-tcp
+      port: {{ .Values.livekit.service.rtcTcpPort }}
+      targetPort: {{ .Values.livekit.service.rtcTcpPort }}
+      {{- if eq .Values.livekit.service.type "NodePort" }}
+      nodePort: {{ .Values.livekit.service.rtcTcpNodePort }}
+      {{- end }}
+{{- end }}

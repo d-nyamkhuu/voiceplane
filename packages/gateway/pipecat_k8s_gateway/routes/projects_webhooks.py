@@ -1,0 +1,201 @@
+"""Multi-tenant Projects, Signed Event Webhooks, and Session Analytics routes."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from pipecat_k8s_common.models import (
+    ProjectCreateRequest,
+    ProjectResponse,
+    SessionAnalyticsResponse,
+    WebhookCreatedResponse,
+    WebhookCreateRequest,
+    WebhookDeliveryResponse,
+    WebhookResponse,
+)
+
+from pipecat_k8s_gateway.auth_service import authenticate_private, enforce_namespace_access
+from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.routes.audit import record_audit
+from pipecat_k8s_gateway.webhooks import deliver_single_webhook
+
+router = APIRouter(prefix="/v1", tags=["governance"])
+
+
+def _get_ctx(request: Request) -> GatewayContext:
+    return request.app.state.ctx
+
+
+# ---------- Multi-Tenant Projects (Namespaces) ----------
+
+
+@router.get("/projects", response_model=list[ProjectResponse])
+async def list_projects(
+    request: Request, authorization: str | None = Header(default=None)
+) -> list[ProjectResponse]:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    projects = await ctx.sessions.list_projects()
+    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+        return projects
+    return [p for p in projects if p.namespace in principal.allowed_namespaces]
+
+
+@router.post("/projects", response_model=ProjectResponse)
+async def create_project(
+    req: ProjectCreateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> ProjectResponse:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    await ctx.k8s.ensure_namespace(req.namespace)
+    created = await ctx.sessions.create_project(
+        name=req.name, namespace=req.namespace, description=req.description
+    )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="project.create",
+        resource_type="project",
+        resource_id=created.namespace,
+        details={"name": created.name},
+    )
+    return created
+
+
+@router.delete("/projects/{project_id}")
+async def delete_project(
+    project_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, bool]:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    deleted = await ctx.sessions.delete_project(project_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Project not found")
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="project.delete",
+        resource_type="project",
+        resource_id=project_id,
+    )
+    return {"deleted": True}
+
+
+# ---------- Signed Outbound Webhooks ----------
+
+
+@router.get("/webhooks", response_model=list[WebhookResponse])
+async def list_webhooks(
+    request: Request, authorization: str | None = Header(default=None)
+) -> list[WebhookResponse]:
+    ctx = _get_ctx(request)
+    await authenticate_private(ctx, request, authorization, min_role="viewer")
+    return await ctx.sessions.list_webhooks()
+
+
+@router.post("/webhooks", response_model=WebhookCreatedResponse)
+async def create_webhook(
+    req: WebhookCreateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> WebhookCreatedResponse:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    if req.namespace != "*":
+        enforce_namespace_access(principal, req.namespace)
+    created = await ctx.sessions.create_webhook(
+        name=req.name,
+        url=req.url,
+        events=req.events,
+        namespace=req.namespace,
+        secret=req.secret,
+    )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="webhook.create",
+        resource_type="webhook",
+        resource_id=created.id,
+        details={"name": created.name, "events": created.events},
+    )
+    return created
+
+
+@router.delete("/webhooks/{webhook_id}")
+async def delete_webhook(
+    webhook_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, bool]:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    deleted = await ctx.sessions.delete_webhook(webhook_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="webhook.delete",
+        resource_type="webhook",
+        resource_id=webhook_id,
+    )
+    return {"deleted": True}
+
+
+@router.post("/webhooks/{webhook_id}/test")
+async def test_webhook(
+    webhook_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ctx = _get_ctx(request)
+    await authenticate_private(ctx, request, authorization, min_role="operator")
+    hook = await ctx.sessions.get_webhook(webhook_id)
+    if hook is None:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    ok, code, err = await deliver_single_webhook(
+        ctx=ctx,
+        webhook_id=hook.id,
+        url=hook.url,
+        secret=hook.secret,
+        event_type="webhook.test",
+        payload={"webhookId": hook.id, "message": "Test delivery from pipecat-kubernetes"},
+    )
+    return {"success": ok, "statusCode": code, "error": err}
+
+
+@router.get("/webhooks/{webhook_id}/deliveries", response_model=list[WebhookDeliveryResponse])
+async def list_webhook_deliveries(
+    webhook_id: str,
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+    authorization: str | None = Header(default=None),
+) -> list[WebhookDeliveryResponse]:
+    ctx = _get_ctx(request)
+    await authenticate_private(ctx, request, authorization, min_role="viewer")
+    return await ctx.sessions.list_webhook_deliveries(webhook_id, limit=limit)
+
+
+# ---------- Session Latency & Usage Analytics ----------
+
+
+@router.get("/sessions/analytics", response_model=SessionAnalyticsResponse)
+async def session_analytics(
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+) -> SessionAnalyticsResponse:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    if namespace:
+        enforce_namespace_access(principal, namespace)
+    return await ctx.sessions.compute_session_analytics(namespace=namespace)

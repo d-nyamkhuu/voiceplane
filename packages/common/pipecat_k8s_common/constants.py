@@ -1,0 +1,52 @@
+"""Core Kubernetes labels, CRD identifiers, and state enums."""
+
+from enum import StrEnum
+
+CRD_GROUP = "pipecat.ai"
+CRD_VERSION = "v1alpha1"
+CRD_PLURAL = "pipecatagents"
+CRD_KIND = "PipecatAgent"
+CRD_API_VERSION = f"{CRD_GROUP}/{CRD_VERSION}"
+
+LABEL_MANAGED_BY = "app.kubernetes.io/managed-by"
+MANAGED_BY_VALUE = "pipecat-k8s-operator"
+LABEL_AGENT = "pipecat.ai/agent"
+LABEL_REVISION = "pipecat.ai/revision"
+LABEL_STATE = "pipecat.ai/state"
+LABEL_SESSION_ID = "pipecat.ai/session-id"
+LABEL_SECRET_TYPE = "pipecat.ai/secret-type"
+
+ANNOTATION_SESSION_STARTED_AT = "pipecat.ai/session-started-at"
+ANNOTATION_COOLDOWN_UNTIL = "pipecat.ai/cooldown-until"
+ANNOTATION_DRAIN_STARTED_AT = "pipecat.ai/drain-started-at"
+ANNOTATION_POD_PORT = "pipecat.ai/runner-port"
+
+DEFAULT_RUNNER_PORT = 8080
+DEFAULT_AGENTS_NAMESPACE = "pipecat-agents"
+DEFAULT_SYSTEM_NAMESPACE = "pipecat-system"
+
+
+class PodState(StrEnum):
+    """Finite state machine states for a single Pipecat agent pod."""
+
+    PENDING = "pending"
+    WARM = "warm"
+    ACTIVE = "active"
+    DRAINING = "draining"
+    TERMINATED = "terminated"
+
+
+class ReusePolicy(StrEnum):
+    """Controls whether a pod is recycled or returned to warm pool after a session."""
+
+    NEVER = "Never"
+    COOLDOWN = "Cooldown"
+
+
+class TransportType(StrEnum):
+    """Supported real-time media transports."""
+
+    LIVEKIT = "livekit"
+    DAILY = "daily"
+    WEBSOCKET = "websocket"
+    SMALLWEBRTC = "smallwebrtc"

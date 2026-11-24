@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pipecat-k8s-cli"
+version = "0.1.0"
+description = "CLI for deploying and operating Pipecat agents on self-hosted Kubernetes (pcc-deploy.toml compatible)"
+requires-python = ">=3.11"
+dependencies = [
+  "pipecat-k8s-common>=0.1.0",
+  "typer>=0.12.0",
+  "rich>=13.7.0",
+  "httpx>=0.27.0",
+  "pyyaml>=6.0.1",
+]
+
+[project.scripts]
+pipecat-k8s = "pipecat_k8s_cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pipecat_k8s_cli"]

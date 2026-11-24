@@ -1,0 +1,29 @@
+{{- if .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.gatewayMinAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-active-agents
+  namespace: {{ .Values.global.agentsNamespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/managed-by: pipecat-k8s-operator
+      pipecat.ai/state: active
+{{- end }}

@@ -1,0 +1,149 @@
+"""FastAPI application factory for the Pipecat Kubernetes Session Gateway & Control Plane."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from redis.asyncio import Redis
+
+from pipecat_k8s_gateway.config import GatewaySettings
+from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.db import SessionStore
+from pipecat_k8s_gateway.k8s_client import K8sControlPlane
+from pipecat_k8s_gateway.pool_manager import PoolManager
+from pipecat_k8s_gateway.routes import (
+    audit,
+    auth,
+    internal,
+    pcc_compat,
+    private,
+    projects_webhooks,
+    providers,
+    public,
+)
+from pipecat_k8s_gateway.transports.daily import DailyProvisioner
+from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
+
+logger = logging.getLogger("pipecat_k8s_gateway")
+
+
+def create_gateway_app(
+    settings: GatewaySettings | None = None,
+    redis_client: Redis | None = None,
+    k8s_client: K8sControlPlane | None = None,
+    session_store: SessionStore | None = None,
+) -> FastAPI:
+    cfg = settings or GatewaySettings()
+    owns_redis = redis_client is None
+    owns_k8s = k8s_client is None
+    owns_db = session_store is None
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        redis = redis_client or Redis.from_url(cfg.redis_url, decode_responses=True)
+        k8s = k8s_client or K8sControlPlane(default_namespace=cfg.agents_namespace)
+        if owns_k8s:
+            await k8s.connect()
+        db = session_store or SessionStore(cfg.database_url)
+        await db.init_db()
+        if cfg.local_auth_enabled:
+            await db.ensure_bootstrap_admin(
+                email=cfg.admin_email, password=cfg.admin_password, name=cfg.admin_name
+            )
+
+        app.state.ctx = GatewayContext(
+            settings=cfg,
+            redis=redis,
+            k8s=k8s,
+            pool=PoolManager(redis=redis, k8s=k8s),
+            sessions=db,
+            livekit=LiveKitProvisioner(
+                client_url=cfg.livekit_url,
+                internal_url=cfg.livekit_internal_url,
+                api_key=cfg.livekit_api_key,
+                api_secret=cfg.livekit_api_secret,
+            ),
+            daily=DailyProvisioner(api_key=cfg.daily_api_key, api_url=cfg.daily_api_url),
+        )
+        yield
+        if owns_redis:
+            await redis.aclose()
+        if owns_k8s:
+            await k8s.close()
+        if owns_db:
+            await db.close()
+
+    app = FastAPI(
+        title="pipecat-kubernetes Gateway",
+        version="0.1.0",
+        description="Self-hosted Kubernetes Session Gateway & Control Plane for Pipecat Agents",
+        lifespan=lifespan,
+    )
+
+    origins = [o.strip() for o in cfg.cors_origins.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins or ["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(auth.router)
+    app.include_router(audit.router)
+    app.include_router(projects_webhooks.router)
+    app.include_router(providers.router)
+    app.include_router(public.router)
+    app.include_router(private.router)
+    app.include_router(pcc_compat.router)
+    app.include_router(internal.router)
+
+    @app.exception_handler(HTTPException)
+    async def pipecat_cloud_http_exception_handler(
+        _request: Request, exc: HTTPException
+    ) -> JSONResponse:
+        msg = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            headers=exc.headers,
+            content={
+                "detail": exc.detail,
+                "error": msg,
+                "code": f"PCC-{exc.status_code}",
+                "status": str(exc.status_code),
+            },
+        )
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        return PlainTextResponse(generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)
+
+    # Mount compiled React dashboard if present
+    dist_path = Path(cfg.dashboard_dist_dir)
+    if dist_path.is_dir() and (dist_path / "index.html").is_file():
+        assets_dir = dist_path / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> FileResponse:
+            candidate = dist_path / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(dist_path / "index.html"))
+
+    return app
+
+
+app = create_gateway_app()
