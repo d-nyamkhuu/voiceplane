@@ -1,19 +1,23 @@
 {{- if .Values.livekitEgress.enabled }}
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
     app.kubernetes.io/component: livekit-egress
-data:
+type: Opaque
+stringData:
   config.yaml: |
     api_key: {{ .Values.livekit.apiKey | quote }}
     api_secret: {{ .Values.livekit.apiSecret | quote }}
     ws_url: "ws://{{ include "pipecat-k8s.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
     redis:
       address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+      {{- if .Values.redis.password }}
+      password: {{ .Values.redis.password | quote }}
+      {{- end }}
     {{- if and (eq .Values.livekitEgress.storage.type "s3") .Values.livekitEgress.storage.bucket }}
     s3:
       bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
@@ -49,6 +53,7 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: livekit-egress
     spec:
+      automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: livekit-egress
@@ -64,10 +69,12 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/livekit-egress
+              readOnly: true
           resources:
             {{- toYaml .Values.livekitEgress.resources | nindent 12 }}
       volumes:
         - name: config
-          configMap:
-            name: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
+          secret:
+            secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
+            defaultMode: 0400
 {{- end }}

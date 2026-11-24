@@ -25,6 +25,17 @@ DEFAULT_RUNNER_PORT = 8080
 DEFAULT_AGENTS_NAMESPACE = "pipecat-agents"
 DEFAULT_SYSTEM_NAMESPACE = "pipecat-system"
 
+# Namespaces reserved for Kubernetes / Pipecat control plane; agent workloads and
+# tenant secrets must never be deployed into or mutated within these namespaces.
+RESERVED_SYSTEM_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "kube-system",
+        "kube-public",
+        "kube-node-lease",
+        DEFAULT_SYSTEM_NAMESPACE,
+    }
+)
+
 
 class PodState(StrEnum):
     """Finite state machine states for a single Pipecat agent pod."""

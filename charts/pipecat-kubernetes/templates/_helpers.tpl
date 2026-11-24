@@ -19,6 +19,8 @@ app.kubernetes.io/part-of: pipecat-kubernetes
 {{- define "pipecat-k8s.redisUrl" -}}
 {{- if .Values.redis.externalUrl -}}
 {{ .Values.redis.externalUrl }}
+{{- else if .Values.redis.password -}}
+redis://:$(REDIS_PASSWORD)@{{ include "pipecat-k8s.fullname" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}/0
 {{- else -}}
 redis://{{ include "pipecat-k8s.fullname" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}/0
 {{- end -}}

@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from pipecat_k8s_common.auth import sign_internal_request
 from pipecat_k8s_common.constants import ReusePolicy
 from pipecat_k8s_common.crd import PipecatAgentSpec, ScalingSpec, SessionSpec
 from pipecat_k8s_common.models import AgentResponse
@@ -21,7 +22,9 @@ from pipecat_k8s_common.profiles import AGENT_PROFILES
 from pipecat_k8s_gateway.auth_service import (
     Principal,
     authenticate_private,
+    can_manage_scoped_resource,
     enforce_namespace_access,
+    enforce_workload_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
@@ -51,6 +54,7 @@ async def _resolve_org_namespace(ctx: GatewayContext, principal: Principal, org:
     else:
         proj = await ctx.sessions.get_project_by_org(org)
         target_ns = proj.namespace if proj is not None else org
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
     return target_ns
 
@@ -208,7 +212,16 @@ async def pcc_revoke_api_key(
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    await _resolve_org_namespace(ctx, principal, org)
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    target_key = await ctx.sessions.get_api_key(key_id)
+    if target_key is None:
+        raise HTTPException(status_code=404, detail="API key not found")
+    if not can_manage_scoped_resource(principal, target_key.role, target_key.allowedNamespaces) or (
+        not principal.is_system_admin and target_ns not in target_key.allowedNamespaces
+    ):
+        raise HTTPException(
+            status_code=403, detail="Insufficient permissions to revoke this API key"
+        )
     revoked = await ctx.sessions.revoke_api_key(key_id)
     if revoked is None:
         raise HTTPException(status_code=404, detail="API key not found")
@@ -439,8 +452,13 @@ async def pcc_terminate_service_session(
     claimed = await ctx.pool.get_session_pod(session_id)
     if claimed is not None:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                await client.post(f"{claimed.base_url}/stop")
+            stop_headers = {}
+            if ctx.settings.internal_auth_secret:
+                stop_headers = sign_internal_request(
+                    ctx.settings.internal_auth_secret, b"", method="POST", path="/stop"
+                )
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                await client.post(f"{claimed.base_url}/stop", headers=stop_headers)
         except Exception:
             pass
         reuse_policy = ReusePolicy.NEVER

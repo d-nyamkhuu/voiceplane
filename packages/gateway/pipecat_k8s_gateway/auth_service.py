@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -14,11 +15,13 @@ from urllib.parse import urlencode
 import httpx
 import jwt
 from fastapi import HTTPException, Request
-from pipecat_k8s_common.auth import verify_bearer_token
+from pipecat_k8s_common.auth import constant_time_compare, verify_bearer_token
+from pipecat_k8s_common.constants import RESERVED_SYSTEM_NAMESPACES
 
 from pipecat_k8s_gateway.context import GatewayContext
 
 SESSION_COOKIE_NAME = "pipecat_session"
+OAUTH_STATE_COOKIE_NAME = "pipecat_oauth_state"
 ROLE_LEVEL = {"viewer": 1, "operator": 2, "admin": 3, "system_admin": 4}
 
 
@@ -36,6 +39,21 @@ class Principal:
     @property
     def is_system_admin(self) -> bool:
         return self.role == "system_admin"
+
+
+def is_reserved_system_namespace(namespace: str) -> bool:
+    """Return True if ``namespace`` is a Kubernetes or Pipecat control-plane namespace."""
+    pod_ns = os.getenv("POD_NAMESPACE", "pipecat-system")
+    return namespace in RESERVED_SYSTEM_NAMESPACES or namespace == pod_ns
+
+
+def enforce_workload_namespace(namespace: str) -> None:
+    """Prevent deploying agent pods or mutating tenant secrets in control-plane namespaces."""
+    if is_reserved_system_namespace(namespace):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Namespace '{namespace}' is reserved for cluster control-plane workloads",
+        )
 
 
 def enforce_namespace_access(principal: Principal, namespace: str) -> None:
@@ -56,6 +74,72 @@ def enforce_namespace_access(principal: Principal, namespace: str) -> None:
         )
 
 
+def enforce_role_ceiling(principal: Principal, target_role: str) -> None:
+    """Prevent vertical privilege escalation: callers cannot assign roles above their own."""
+    caller_lvl = ROLE_LEVEL.get(principal.role, 0)
+    target_lvl = ROLE_LEVEL.get(target_role, 99)
+    if target_role == "system_admin" and not principal.is_system_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Only 'system_admin' may assign or manage the 'system_admin' role",
+        )
+    if target_lvl > caller_lvl:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Cannot assign role '{target_role}' exceeding your own role '{principal.role}'"
+            ),
+        )
+
+
+def resolve_and_validate_namespaces(
+    principal: Principal,
+    requested: list[str] | None,
+    *,
+    target_role: str,
+    default_namespace: str,
+) -> list[str]:
+    """Validate requested allowedNamespaces against caller's scope (no horizontal escalation)."""
+    if requested is None:
+        if target_role == "system_admin" and principal.is_system_admin:
+            return ["*"]
+        if principal.is_system_admin or "*" in principal.allowed_namespaces:
+            return [default_namespace]
+        return list(principal.allowed_namespaces)
+
+    cleaned = list(dict.fromkeys(ns.strip() for ns in requested if ns and ns.strip()))
+    if not cleaned:
+        raise HTTPException(
+            status_code=400, detail="allowedNamespaces must contain at least one namespace"
+        )
+    for ns in cleaned:
+        if ns == "*":
+            if not principal.is_system_admin:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only 'system_admin' may grant cluster-wide ('*') namespace access",
+                )
+        else:
+            enforce_workload_namespace(ns)
+            enforce_namespace_access(principal, ns)
+    return cleaned
+
+
+def can_manage_scoped_resource(
+    principal: Principal, resource_role: str, resource_namespaces: list[str]
+) -> bool:
+    """Return True if caller has both sufficient role level and namespace scope over resource."""
+    if principal.is_system_admin:
+        return True
+    if ROLE_LEVEL.get(resource_role, 99) > ROLE_LEVEL.get(principal.role, 0):
+        return False
+    if "*" in resource_namespaces:
+        return False
+    if "*" in principal.allowed_namespaces:
+        return True
+    return all(ns in principal.allowed_namespaces for ns in resource_namespaces)
+
+
 def map_oidc_groups(
     groups: list[str],
     group_role_map: dict[str, str],
@@ -72,7 +156,7 @@ def map_oidc_groups(
             best_level = ROLE_LEVEL[mapped_role]
         for ns in group_ns_map.get(g, []):
             namespaces.add(ns)
-    if best_role == "system_admin" or (best_role == "admin" and not namespaces):
+    if best_role == "system_admin":
         return best_role, ["*"]
     return best_role, sorted(namespaces) if namespaces else None
 
@@ -175,18 +259,19 @@ async def authenticate_public(
     # 2. Dashboard cookie JWT (e.g. browser Voice Playground)
     if cookie_jwt:
         claims = verify_user_jwt(ctx.settings.jwt_secret, cookie_jwt)
-        if claims is not None:
-            user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
-            if user is None or not user.is_active:
-                raise HTTPException(status_code=401, detail="User account is inactive")
-            return Principal(
-                user.id,
-                user.email,
-                user.name,
-                user.role,
-                "user_jwt",
-                user.parsed_namespaces(),
-            )
+        if claims is None:
+            raise HTTPException(status_code=401, detail="Session expired or invalid")
+        user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
+        if user is None or not user.is_active:
+            raise HTTPException(status_code=401, detail="User account is inactive")
+        return Principal(
+            user.id,
+            user.email,
+            user.name,
+            user.role,
+            "user_jwt",
+            user.parsed_namespaces(),
+        )
 
     # 3. No credentials provided
     env_public = ctx.settings.parsed_public_keys()
@@ -252,23 +337,27 @@ async def authenticate_private(
                     )
     elif cookie_jwt:
         claims = verify_user_jwt(ctx.settings.jwt_secret, cookie_jwt)
-        if claims is not None:
-            user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
-            if user is not None and user.is_active:
-                principal = Principal(
-                    user.id,
-                    user.email,
-                    user.name,
-                    user.role,
-                    "user_jwt",
-                    user.parsed_namespaces(),
-                )
-        if principal is None and ctx.settings.auth_mode == "enforced":
+        if claims is None:
             raise HTTPException(status_code=401, detail="Session expired; please sign in")
+        user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
+        if user is None or not user.is_active:
+            raise HTTPException(status_code=401, detail="User account is inactive")
+        principal = Principal(
+            user.id,
+            user.email,
+            user.name,
+            user.role,
+            "user_jwt",
+            user.parsed_namespaces(),
+        )
 
     if principal is None:
         env_private = ctx.settings.parsed_private_keys()
-        if ctx.settings.auth_mode == "enforced" or env_private:
+        if (
+            ctx.settings.auth_mode == "enforced"
+            or env_private
+            or await ctx.sessions.has_active_keys("private")
+        ):
             raise HTTPException(status_code=401, detail="Authentication required")
         principal = Principal(
             "dev-admin", "admin@pipecat.local", "Dev Admin", "system_admin", "dev_open"
@@ -319,8 +408,8 @@ async def resolve_oauth2_endpoints(ctx: GatewayContext) -> tuple[str, str, str]:
     return auth_url, token_url, userinfo_url
 
 
-async def build_oauth2_authorize_redirect(ctx: GatewayContext) -> str:
-    """Create PKCE verifier + CSRF state stored in Redis and return IdP authorize URL."""
+async def build_oauth2_authorize_redirect(ctx: GatewayContext) -> tuple[str, str]:
+    """Create PKCE verifier + CSRF state stored in Redis and return (authorize_url, state)."""
     auth_url, _, _ = await resolve_oauth2_endpoints(ctx)
     state = secrets.token_urlsafe(24)
     verifier = secrets.token_urlsafe(48)
@@ -344,17 +433,23 @@ async def build_oauth2_authorize_redirect(ctx: GatewayContext) -> str:
         "code_challenge_method": "S256",
     }
     sep = "&" if "?" in auth_url else "?"
-    return f"{auth_url}{sep}{urlencode(params)}"
+    return f"{auth_url}{sep}{urlencode(params)}", state
 
 
 async def exchange_oauth2_callback(
-    ctx: GatewayContext, code: str, state: str
+    ctx: GatewayContext,
+    code: str,
+    state: str,
+    state_cookie: str | None = None,
 ) -> tuple[str, str, str, list[str]]:
-    """Validate CSRF state, exchange code+PKCE for token, and fetch (email, name, subject)."""
-    raw_state = await ctx.redis.get(_oauth_state_key(state))
+    """Validate browser-bound CSRF state, exchange code+PKCE for token, and verify email."""
+    if not state_cookie or not constant_time_compare(state, state_cookie):
+        raise HTTPException(status_code=400, detail="OAuth2 state mismatch (CSRF check failed)")
+
+    state_key = _oauth_state_key(state)
+    raw_state = await ctx.redis.getdel(state_key)
     if not raw_state:
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth2 state")
-    await ctx.redis.delete(_oauth_state_key(state))
     verifier = json.loads(raw_state)["verifier"]
 
     _, token_url, userinfo_url = await resolve_oauth2_endpoints(ctx)
@@ -388,9 +483,9 @@ async def exchange_oauth2_callback(
             raise HTTPException(status_code=401, detail="Failed to fetch OAuth2 user profile")
         profile: dict[str, Any] = ui_resp.json()
 
-        email = profile.get("email")
-        # GitHub fallback: fetch primary verified email if /user omitted private email
-        if not email and "api.github.com" in userinfo_url:
+        email: str | None = None
+        if "api.github.com" in userinfo_url:
+            # Always verify email via GitHub's /user/emails endpoint (primary + verified)
             em_resp = await client.get(
                 "https://api.github.com/user/emails",
                 headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
@@ -400,10 +495,17 @@ async def exchange_oauth2_callback(
                     if entry.get("primary") and entry.get("verified"):
                         email = entry.get("email")
                         break
+        else:
+            if profile.get("email_verified") is not True:
+                raise HTTPException(
+                    status_code=403,
+                    detail="OAuth2/OIDC provider did not assert a verified email address",
+                )
+            email = profile.get("email")
 
     if not email:
         raise HTTPException(
-            status_code=400, detail="OAuth2 profile did not provide an email address"
+            status_code=400, detail="OAuth2 profile did not provide a verified email address"
         )
 
     allowed_domains = ctx.settings.parsed_oauth2_allowed_domains()

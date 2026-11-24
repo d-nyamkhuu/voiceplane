@@ -87,13 +87,14 @@ def create_gateway_app(
         lifespan=lifespan,
     )
 
-    origins = [o.strip() for o in cfg.cors_origins.split(",") if o.strip()]
+    origins = cfg.parsed_cors_origins()
+    has_wildcard = "*" in origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=origins or ["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=origins,
+        allow_credentials=not has_wildcard,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
     )
 
     app.include_router(auth.router)
@@ -132,16 +133,18 @@ def create_gateway_app(
     # Mount compiled React dashboard if present
     dist_path = Path(cfg.dashboard_dist_dir)
     if dist_path.is_dir() and (dist_path / "index.html").is_file():
-        assets_dir = dist_path / "assets"
+        dist_root = dist_path.resolve()
+        assets_dir = dist_root / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str) -> FileResponse:
-            candidate = dist_path / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(dist_path / "index.html"))
+            if full_path and not full_path.startswith("/") and "\\" not in full_path:
+                candidate = (dist_root / full_path).resolve()
+                if candidate.is_relative_to(dist_root) and candidate.is_file():
+                    return FileResponse(str(candidate))
+            return FileResponse(str(dist_root / "index.html"))
 
     return app
 

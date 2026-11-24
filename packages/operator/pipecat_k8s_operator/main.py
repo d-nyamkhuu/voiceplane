@@ -21,6 +21,7 @@ from pipecat_k8s_common.constants import (
     LABEL_MANAGED_BY,
     LABEL_STATE,
     MANAGED_BY_VALUE,
+    RESERVED_SYSTEM_NAMESPACES,
     PodState,
 )
 from pipecat_k8s_common.crd import PipecatAgentSpec
@@ -53,6 +54,10 @@ _default_image_registry: str | None = os.getenv("PIPECAT_DEFAULT_IMAGE_REGISTRY"
 _default_image_pull_secrets: list[str] = [
     s.strip() for s in os.getenv("PIPECAT_DEFAULT_IMAGE_PULL_SECRETS", "").split(",") if s.strip()
 ]
+_allow_custom_service_accounts: bool = (
+    os.getenv("PIPECAT_ALLOW_CUSTOM_SERVICE_ACCOUNTS", "false").lower() == "true"
+)
+_operator_namespace: str = os.getenv("POD_NAMESPACE", "pipecat-system")
 
 
 async def _init_clients() -> None:
@@ -79,6 +84,16 @@ async def reconcile_agent(
     """Execute one full reconciliation cycle for a PipecatAgent."""
     if _leader_elector is not None and not _leader_elector.is_leader:
         return None
+    if namespace in RESERVED_SYSTEM_NAMESPACES or namespace == _operator_namespace:
+        logger.error(
+            "Refusing to reconcile PipecatAgent '%s' in reserved control-plane namespace '%s'",
+            name,
+            namespace,
+        )
+        return {
+            "phase": "Rejected",
+            "message": f"Reserved system namespace '{namespace}' is not permitted for agent pods",
+        }
     assert _core_v1 is not None and _redis_sync is not None
 
     spec = PipecatAgentSpec.model_validate(spec_dict)
@@ -174,6 +189,7 @@ async def reconcile_agent(
             internal_auth_secret=_internal_auth_secret,
             default_image_registry=_default_image_registry,
             default_image_pull_secrets=_default_image_pull_secrets,
+            allow_custom_service_account=_allow_custom_service_accounts,
         )
         await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
         logger.info(

@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 
 logger = logging.getLogger("pipecat_k8s_gateway.webhooks")
 
@@ -51,15 +52,22 @@ async def deliver_single_webhook(
     err_msg: str | None = None
 
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        await validate_outbound_url(
+            url,
+            allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
+        )
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
             resp = await client.post(url, content=raw, headers=headers)
             status_code = resp.status_code
             success = 200 <= resp.status_code < 300
             if not success:
-                err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                err_msg = f"HTTP {resp.status_code}"
+    except SSRFBlockedError as exc:
+        err_msg = f"Blocked by SSRF policy: {exc}"
+        logger.warning("Blocked webhook SSRF attempt %s -> %s: %s", event_type, url, exc)
     except Exception as exc:
-        err_msg = f"{type(exc).__name__}: {exc}"
-        logger.debug("Webhook delivery %s -> %s failed: %s", event_type, url, err_msg)
+        err_msg = f"Delivery failed ({type(exc).__name__})"
+        logger.debug("Webhook delivery %s -> %s failed: %s", event_type, url, exc)
 
     await ctx.sessions.record_webhook_delivery(
         webhook_id=webhook_id,

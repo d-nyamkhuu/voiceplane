@@ -142,6 +142,18 @@ class SessionStore:
             row = await db.get(SessionRow, session_id)
             return row.to_response() if row else None
 
+    async def update_session_metadata(
+        self, session_id: str, extra_metadata: dict[str, Any]
+    ) -> None:
+        async with self.session_factory() as db:
+            row = await db.get(SessionRow, session_id)
+            if row is None:
+                return
+            existing = json.loads(row.metadata_json or "{}")
+            existing.update(extra_metadata)
+            row.metadata_json = json.dumps(existing)
+            await db.commit()
+
     async def list_sessions(
         self,
         agent_name: str | None = None,
@@ -252,15 +264,40 @@ class SessionStore:
         default_role: str = "operator",
         synced_role: str | None = None,
         allowed_namespaces: list[str] | None = None,
+        default_namespace: str = "pipecat-agents",
+        sync_role: bool = False,
+        sync_namespaces: bool = False,
     ) -> UserResponse:
         norm_email = email.strip().lower()
         async with self.session_factory() as db:
-            res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
+            # 1. Match returning OAuth2 user by immutable subject first
+            res = await db.execute(
+                select(UserRow).where(
+                    (UserRow.auth_provider == "oauth2") & (UserRow.oauth_subject == subject)
+                )
+            )
             row = res.scalar_one_or_none()
+            if row is None:
+                # 2. Check by email; refuse silent takeover of an existing local account
+                em_res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
+                existing_by_email = em_res.scalar_one_or_none()
+                if existing_by_email is not None:
+                    if existing_by_email.auth_provider == "local":
+                        raise ValueError(
+                            "A local account already exists with this email; "
+                            "OAuth2 auto-linking is disabled for security"
+                        )
+                    row = existing_by_email
+
             now = datetime.now(UTC)
             if row is None:
                 user_count = (await db.execute(select(func.count(UserRow.id)))).scalar_one()
                 role = synced_role or ("system_admin" if user_count == 0 else default_role)
+                resolved_ns = (
+                    ["*"]
+                    if role == "system_admin"
+                    else (allowed_namespaces if allowed_namespaces else [default_namespace])
+                )
                 row = UserRow(
                     id=str(uuid.uuid4()),
                     email=norm_email,
@@ -268,19 +305,29 @@ class SessionStore:
                     role=role,
                     auth_provider="oauth2",
                     oauth_subject=subject,
-                    allowed_namespaces_json=json.dumps(allowed_namespaces or ["*"]),
+                    allowed_namespaces_json=json.dumps(resolved_ns),
                     is_active=True,
                     created_at=now,
                     last_login_at=now,
                 )
                 db.add(row)
             else:
+                row.email = norm_email
                 row.oauth_subject = subject
                 if name.strip():
                     row.name = name.strip()
-                if synced_role:
+                if sync_role:
+                    row.role = synced_role or default_role
+                elif synced_role:
                     row.role = synced_role
-                if allowed_namespaces:
+                if sync_namespaces:
+                    resolved_ns = (
+                        ["*"]
+                        if row.role == "system_admin"
+                        else (allowed_namespaces if allowed_namespaces else [default_namespace])
+                    )
+                    row.allowed_namespaces_json = json.dumps(resolved_ns)
+                elif allowed_namespaces:
                     row.allowed_namespaces_json = json.dumps(allowed_namespaces)
                 row.last_login_at = now
             await db.commit()
@@ -400,6 +447,11 @@ class SessionStore:
             stmt = stmt.where(ApiKeyRow.key_type == key_type)
         async with self.session_factory() as db:
             return int((await db.execute(stmt)).scalar_one()) > 0
+
+    async def get_api_key(self, key_id: str) -> ApiKeyResponse | None:
+        async with self.session_factory() as db:
+            row = await db.get(ApiKeyRow, key_id)
+            return row.to_response() if row else None
 
     async def revoke_api_key(self, key_id: str) -> ApiKeyResponse | None:
         async with self.session_factory() as db:
@@ -602,11 +654,15 @@ class SessionStore:
     # ---------- Session Latency & Usage Analytics ----------
 
     async def compute_session_analytics(
-        self, namespace: str | None = None
+        self,
+        namespace: str | None = None,
+        namespaces: list[str] | None = None,
     ) -> SessionAnalyticsResponse:
         stmt = select(SessionRow)
         if namespace and namespace != "*":
             stmt = stmt.where(SessionRow.namespace == namespace)
+        elif namespaces is not None:
+            stmt = stmt.where(SessionRow.namespace.in_(namespaces))
         async with self.session_factory() as db:
             rows = list((await db.execute(stmt)).scalars().all())
 

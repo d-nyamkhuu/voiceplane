@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import AsyncIterator
 
 import httpx
@@ -28,6 +29,7 @@ from pipecat_k8s_gateway.auth_service import (
     Principal,
     authenticate_private,
     enforce_namespace_access,
+    enforce_workload_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
@@ -113,6 +115,26 @@ async def get_agent(
     return agent
 
 
+_SAFE_RECORDING_PATH_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,180}$")
+
+
+def _sanitize_recording_filepath(
+    namespace: str, session_id: str, room_name: str, audio_only: bool, requested: str | None
+) -> str:
+    ext = "ogg" if audio_only else "mp4"
+    prefix = f"recordings/{namespace}/{session_id}"
+    if not requested:
+        return f"{prefix}/{room_name}.{ext}"
+    cleaned = requested.strip().lstrip("/")
+    if (
+        ".." in cleaned
+        or "\\" in cleaned
+        or not _SAFE_RECORDING_PATH_RE.match(cleaned)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid recording filepath")
+    return f"{prefix}/{cleaned}"
+
+
 @router.post("/agents", response_model=AgentResponse)
 async def upsert_agent(
     req: AgentUpsertRequest,
@@ -127,7 +149,13 @@ async def upsert_agent(
             status_code=400,
             detail="Select a specific organization/namespace to deploy an agent",
         )
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    if req.spec.serviceAccountName and not principal.is_system_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Specifying a custom serviceAccountName requires 'system_admin' role",
+        )
     res = await ctx.k8s.upsert_agent(name=req.name, spec=req.spec, namespace=target_ns)
     await record_audit(
         ctx,
@@ -163,6 +191,7 @@ async def scale_agent(
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
     if req.minAgents > req.maxAgents:
         raise HTTPException(status_code=400, detail="minAgents cannot exceed maxAgents")
@@ -195,6 +224,7 @@ async def delete_agent(
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
     deleted = await ctx.k8s.delete_agent(name, namespace=target_ns)
     if not deleted:
@@ -250,6 +280,7 @@ async def stream_pod_logs(
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
     target_ns = namespace or ctx.settings.agents_namespace
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
 
     async def event_stream() -> AsyncIterator[str]:
@@ -290,10 +321,11 @@ async def get_session(
     session_id: str, request: Request, authorization: str | None = Header(default=None)
 ) -> SessionRecordResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
     session = await ctx.sessions.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
+    enforce_namespace_access(principal, session.namespace)
     return session
 
 
@@ -302,18 +334,21 @@ async def stop_session(
     session_id: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     session = await ctx.sessions.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
+    enforce_namespace_access(principal, session.namespace)
 
     claimed = await ctx.pool.get_session_pod(session_id)
     if claimed is not None:
         try:
             stop_headers = {}
             if ctx.settings.internal_auth_secret:
-                stop_headers = sign_internal_request(ctx.settings.internal_auth_secret, b"")
-            async with httpx.AsyncClient(timeout=5.0) as client:
+                stop_headers = sign_internal_request(
+                    ctx.settings.internal_auth_secret, b"", method="POST", path="/stop"
+                )
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
                 await client.post(f"{claimed.base_url}/stop", headers=stop_headers)
         except Exception:
             logger.debug("Best-effort /stop to pod %s failed", claimed.pod_name)
@@ -336,6 +371,10 @@ async def stop_session(
             cooldown_seconds=cooldown_seconds,
         )
 
+    room_name = (session.metadata or {}).get("roomName")
+    if isinstance(room_name, str) and room_name:
+        await ctx.redis.delete(f"pipecat:lkroom:{room_name}")
+
     if session.status == "active":
         await ctx.sessions.complete_session(
             session_id, status="cancelled", exit_reason="Stopped via Control Plane API"
@@ -343,6 +382,15 @@ async def stop_session(
         SESSIONS_ACTIVE.labels(agent=session.agentName).dec()
         SESSIONS_COMPLETED.labels(agent=session.agentName, status="cancelled").inc()
 
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="session.stop",
+        resource_type="session",
+        resource_id=session_id,
+        details={"agentName": session.agentName, "namespace": session.namespace},
+    )
     return {"stopped": True}
 
 
@@ -362,15 +410,19 @@ async def start_session_recording(
     session = await ctx.sessions.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
+    enforce_namespace_access(principal, session.namespace)
     room_name = (session.metadata or {}).get("roomName")
     if not room_name or not isinstance(room_name, str):
         raise HTTPException(
             status_code=400, detail="Session has no LiveKit room associated with it"
         )
+    safe_filepath = _sanitize_recording_filepath(
+        session.namespace, session_id, room_name, audio_only, filepath
+    )
     try:
         egress_info = await ctx.livekit.start_room_recording(
             room_name=room_name,
-            filepath=filepath,
+            filepath=safe_filepath,
             audio_only=audio_only,
         )
     except Exception as exc:
@@ -378,6 +430,13 @@ async def start_session_recording(
             status_code=502,
             detail=f"LiveKit Egress unavailable or rejected recording request: {exc}",
         ) from exc
+
+    egress_id = egress_info.get("egress_id")
+    if isinstance(egress_id, str) and egress_id:
+        existing_ids = list((session.metadata or {}).get("egressIds") or [])
+        if egress_id not in existing_ids:
+            existing_ids.append(egress_id)
+        await ctx.sessions.update_session_metadata(session_id, {"egressIds": existing_ids})
 
     await record_audit(
         ctx,
@@ -389,7 +448,8 @@ async def start_session_recording(
         details={
             "roomName": room_name,
             "audioOnly": audio_only,
-            "egressId": egress_info.get("egress_id"),
+            "egressId": egress_id,
+            "namespace": session.namespace,
         },
     )
     return egress_info
@@ -407,6 +467,16 @@ async def stop_session_recording(
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     if ctx.livekit is None:
         raise HTTPException(status_code=400, detail="LiveKit is not enabled on this cluster")
+    session = await ctx.sessions.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    enforce_namespace_access(principal, session.namespace)
+    known_ids = (session.metadata or {}).get("egressIds")
+    if isinstance(known_ids, list) and egress_id not in known_ids:
+        raise HTTPException(
+            status_code=404,
+            detail="Recording egress_id does not belong to this session",
+        )
     try:
         egress_info = await ctx.livekit.stop_room_recording(egress_id)
     except Exception as exc:
@@ -422,7 +492,7 @@ async def stop_session_recording(
         action="session.recording_stop",
         resource_type="session",
         resource_id=session_id,
-        details={"egressId": egress_id},
+        details={"egressId": egress_id, "namespace": session.namespace},
     )
     return egress_info
 
@@ -458,6 +528,7 @@ async def upsert_secret(
             status_code=400,
             detail="Select a specific organization/namespace to write secrets",
         )
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
     res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
     await record_audit(
@@ -482,6 +553,7 @@ async def upsert_image_pull_secret(
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
     res = await ctx.k8s.upsert_image_pull_secret(
         name=req.name,
@@ -513,6 +585,7 @@ async def delete_secret(
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
     deleted = await ctx.k8s.delete_secret(name, namespace=target_ns)
     if not deleted:
@@ -529,7 +602,7 @@ async def delete_secret(
     return {"deleted": True}
 
 
-# ---------- LiveKit SIP Trunking & Dispatch Rules ----------
+# ---------- LiveKit SIP Trunking & Dispatch Rules (Cluster-Global: system_admin) ----------
 
 
 @router.get("/sip/trunks")
@@ -537,7 +610,7 @@ async def list_sip_trunks(
     request: Request, authorization: str | None = Header(default=None)
 ) -> list[dict[str, object]]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         return []
     try:
@@ -553,7 +626,7 @@ async def create_sip_trunk(
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:
@@ -585,7 +658,7 @@ async def delete_sip_trunk(
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:
@@ -608,7 +681,7 @@ async def list_sip_dispatch_rules(
     request: Request, authorization: str | None = Header(default=None)
 ) -> list[dict[str, object]]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         return []
     try:
@@ -624,7 +697,7 @@ async def create_sip_dispatch_rule(
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:
@@ -658,7 +731,7 @@ async def delete_sip_dispatch_rule(
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:

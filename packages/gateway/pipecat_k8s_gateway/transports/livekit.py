@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import time
@@ -277,7 +278,7 @@ class LiveKitProvisioner:
             "trunk_ids": trunk_ids or [],
         }
         if agent_name:
-            payload["metadata"] = f'{{"agentName":"{agent_name}"}}'
+            payload["metadata"] = json.dumps({"agentName": agent_name}, separators=(",", ":"))
         return await self._sip_rpc("CreateSIPDispatchRule", payload)
 
     async def delete_sip_dispatch_rule(self, sip_dispatch_rule_id: str) -> dict[str, object]:

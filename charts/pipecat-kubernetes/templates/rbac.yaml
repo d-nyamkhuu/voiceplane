@@ -1,45 +1,130 @@
+# Least-privilege RBAC split: separate ServiceAccounts for Gateway vs. Operator.
+# Neither account grants cluster-wide secret mutation alongside pod creation.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ include "pipecat-k8s.fullname" . }}-controller
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "pipecat-k8s.fullname" . }}-controller
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
 rules:
   - apiGroups: ["pipecat.ai"]
-    resources: ["pipecatagents", "pipecatagents/status"]
+    resources: ["pipecatagents"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "secrets", "events", "namespaces"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["apiextensions.k8s.io"]
-    resources: ["customresourcedefinitions"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
+    resources: ["pods"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "create"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "pipecat-k8s.fullname" . }}-controller
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "pipecat-k8s.fullname" . }}-controller
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
 subjects:
   - kind: ServiceAccount
-    name: {{ include "pipecat-k8s.fullname" . }}-controller
+    name: {{ include "pipecat-k8s.fullname" . }}-gateway
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-operator
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: ["pipecat.ai"]
+    resources: ["pipecatagents", "pipecatagents/status"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-operator
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "pipecat-k8s.fullname" . }}-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "pipecat-k8s.fullname" . }}-operator
+    namespace: {{ .Release.Namespace }}
+---
+# Namespace-scoped Lease permissions for Operator HA leader election
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-operator-leader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-operator-leader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "pipecat-k8s.fullname" . }}-operator-leader
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "pipecat-k8s.fullname" . }}-operator
     namespace: {{ .Release.Namespace }}

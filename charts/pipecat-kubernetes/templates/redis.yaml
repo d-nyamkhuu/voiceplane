@@ -19,10 +19,23 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: redis
     spec:
+      automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: redis
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.redis.image) | quote }}
+          {{- if .Values.redis.password }}
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: redisPassword
+          args:
+            - "redis-server"
+            - "--requirepass"
+            - "$(REDIS_PASSWORD)"
+          {{- end }}
           ports:
             - containerPort: {{ .Values.redis.port }}
               name: redis
@@ -31,6 +44,8 @@ spec:
               port: {{ .Values.redis.port }}
             initialDelaySeconds: 2
             periodSeconds: 5
+          resources:
+            {{- toYaml .Values.redis.resources | nindent 12 }}
 ---
 apiVersion: v1
 kind: Service

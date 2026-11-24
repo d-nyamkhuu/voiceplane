@@ -20,13 +20,17 @@ from pipecat_k8s_common.models import (
 )
 
 from pipecat_k8s_gateway.auth_service import (
+    OAUTH_STATE_COOKIE_NAME,
     SESSION_COOKIE_NAME,
     Principal,
     authenticate_private,
     build_oauth2_authorize_redirect,
+    can_manage_scoped_resource,
+    enforce_role_ceiling,
     exchange_oauth2_callback,
     map_oidc_groups,
     mint_user_jwt,
+    resolve_and_validate_namespaces,
 )
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
@@ -78,6 +82,12 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
         ctx.redis,
         bucket="login",
         identifier=client_ip(request),
+        limit_per_minute=ctx.settings.rate_limit_login_rpm,
+    )
+    await enforce_rate_limit(
+        ctx.redis,
+        bucket="login_email",
+        identifier=req.email.strip().lower(),
         limit_per_minute=ctx.settings.rate_limit_login_rpm,
     )
 
@@ -185,8 +195,18 @@ async def oauth2_login(request: Request) -> RedirectResponse:
     ctx = _get_ctx(request)
     if not ctx.settings.oauth2_enabled:
         raise HTTPException(status_code=400, detail="OAuth2 authentication is not enabled")
-    redirect_url = await build_oauth2_authorize_redirect(ctx)
-    return RedirectResponse(url=redirect_url, status_code=302)
+    redirect_url, state = await build_oauth2_authorize_redirect(ctx)
+    resp = RedirectResponse(url=redirect_url, status_code=302)
+    resp.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=state,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+        secure=ctx.settings.cookie_secure,
+        path="/auth/oauth2/callback",
+    )
+    return resp
 
 
 @router.get("/auth/oauth2/callback")
@@ -195,23 +215,47 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
     if not ctx.settings.oauth2_enabled:
         raise HTTPException(status_code=400, detail="OAuth2 authentication is not enabled")
 
-    email, name, subject, groups = await exchange_oauth2_callback(ctx, code=code, state=state)
+    state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+    email, name, subject, groups = await exchange_oauth2_callback(
+        ctx, code=code, state=state, state_cookie=state_cookie
+    )
+    group_role_map = ctx.settings.parsed_group_role_map()
+    group_ns_map = ctx.settings.parsed_group_namespace_map()
     synced_role, synced_ns = map_oidc_groups(
         groups=groups,
-        group_role_map=ctx.settings.parsed_group_role_map(),
-        group_ns_map=ctx.settings.parsed_group_namespace_map(),
+        group_role_map=group_role_map,
+        group_ns_map=group_ns_map,
     )
-    user = await ctx.sessions.upsert_oauth_user(
-        email=email,
-        name=name,
-        subject=subject,
-        default_role=ctx.settings.oauth2_default_role,
-        synced_role=synced_role,
-        allowed_namespaces=synced_ns,
-    )
+    try:
+        user = await ctx.sessions.upsert_oauth_user(
+            email=email,
+            name=name,
+            subject=subject,
+            default_role=ctx.settings.oauth2_default_role,
+            synced_role=synced_role,
+            allowed_namespaces=synced_ns,
+            default_namespace=ctx.settings.agents_namespace,
+            sync_role=bool(group_role_map),
+            sync_namespaces=bool(group_ns_map),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     if not user.isActive:
         raise HTTPException(status_code=403, detail="User account is disabled")
 
+    principal = Principal(
+        user.id, user.email, user.name, user.role, "oauth2", user.allowedNamespaces
+    )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="auth.oauth2_login",
+        resource_type="user",
+        resource_id=user.id,
+        details={"role": user.role, "allowedNamespaces": user.allowedNamespaces},
+    )
     token = mint_user_jwt(
         secret=ctx.settings.jwt_secret,
         user_id=user.id,
@@ -221,6 +265,7 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
         ttl=ctx.settings.jwt_ttl_seconds,
     )
     resp = RedirectResponse(url="/", status_code=302)
+    resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/auth/oauth2/callback")
     _set_session_cookie(resp, ctx, token)
     return resp
 
@@ -233,8 +278,15 @@ async def list_users(
     request: Request, authorization: str | None = Header(default=None)
 ) -> list[UserResponse]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="admin")
-    return await ctx.sessions.list_users()
+    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    users = await ctx.sessions.list_users()
+    if principal.is_system_admin:
+        return users
+    return [
+        u
+        for u in users
+        if can_manage_scoped_resource(principal, u.role, u.allowedNamespaces)
+    ]
 
 
 @router.post("/v1/admin/users", response_model=UserResponse)
@@ -245,6 +297,13 @@ async def create_user(
 ) -> UserResponse:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    enforce_role_ceiling(principal, req.role)
+    allowed_ns = resolve_and_validate_namespaces(
+        principal,
+        req.allowedNamespaces,
+        target_role=req.role,
+        default_namespace=ctx.settings.agents_namespace,
+    )
     existing = await ctx.sessions.get_user_by_email(req.email)
     if existing is not None:
         raise HTTPException(status_code=409, detail=f"User '{req.email}' already exists")
@@ -254,7 +313,7 @@ async def create_user(
         role=req.role,
         password=req.password,
         auth_provider="local",
-        allowed_namespaces=req.allowedNamespaces,
+        allowed_namespaces=allowed_ns,
     )
     await record_audit(
         ctx,
@@ -263,7 +322,7 @@ async def create_user(
         action="user.create",
         resource_type="user",
         resource_id=created.email,
-        details={"role": created.role},
+        details={"role": created.role, "allowedNamespaces": created.allowedNamespaces},
     )
     return created
 
@@ -276,17 +335,44 @@ async def update_user(
     authorization: str | None = Header(default=None),
 ) -> UserResponse:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="admin")
+    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    target = await ctx.sessions.get_user_by_id(user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not can_manage_scoped_resource(principal, target.role, target.parsed_namespaces()):
+        raise HTTPException(
+            status_code=403,
+            detail="Insufficient permissions to modify this user account",
+        )
+    if req.role is not None:
+        enforce_role_ceiling(principal, req.role)
+    validated_ns: list[str] | None = None
+    if req.allowedNamespaces is not None:
+        validated_ns = resolve_and_validate_namespaces(
+            principal,
+            req.allowedNamespaces,
+            target_role=req.role or target.role,
+            default_namespace=ctx.settings.agents_namespace,
+        )
     updated = await ctx.sessions.update_user(
         user_id=user_id,
         name=req.name,
         role=req.role,
         is_active=req.isActive,
         password=req.password,
-        allowed_namespaces=req.allowedNamespaces,
+        allowed_namespaces=validated_ns,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="User not found")
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="user.update",
+        resource_type="user",
+        resource_id=updated.email,
+        details={"role": updated.role, "isActive": updated.isActive},
+    )
     return updated
 
 
@@ -300,9 +386,25 @@ async def delete_user(
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
     if principal.subject == user_id:
         raise HTTPException(status_code=400, detail="Cannot delete your own active admin account")
+    target = await ctx.sessions.get_user_by_id(user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not can_manage_scoped_resource(principal, target.role, target.parsed_namespaces()):
+        raise HTTPException(
+            status_code=403,
+            detail="Insufficient permissions to delete this user account",
+        )
     deleted = await ctx.sessions.delete_user(user_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="User not found")
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="user.delete",
+        resource_type="user",
+        resource_id=target.email,
+    )
     return {"deleted": True}
 
 
@@ -314,8 +416,22 @@ async def list_api_keys(
     request: Request, authorization: str | None = Header(default=None)
 ) -> list[ApiKeyResponse]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="viewer")
-    return await ctx.sessions.list_api_keys()
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    keys = await ctx.sessions.list_api_keys()
+    if principal.is_system_admin:
+        return keys
+    return [
+        k
+        for k in keys
+        if k.role != "system_admin"
+        and (
+            "*" in principal.allowed_namespaces
+            or (
+                "*" not in k.allowedNamespaces
+                and all(ns in principal.allowed_namespaces for ns in k.allowedNamespaces)
+            )
+        )
+    ]
 
 
 @router.post("/v1/api-keys", response_model=ApiKeyCreatedResponse)
@@ -325,15 +441,27 @@ async def create_api_key(
     authorization: str | None = Header(default=None),
 ) -> ApiKeyCreatedResponse:
     ctx = _get_ctx(request)
-    required_role = "admin" if (req.keyType == "private" or req.role == "admin") else "operator"
+    if req.role == "system_admin":
+        required_role = "system_admin"
+    elif req.keyType == "private" or req.role == "admin":
+        required_role = "admin"
+    else:
+        required_role = "operator"
     principal = await authenticate_private(ctx, request, authorization, min_role=required_role)
+    enforce_role_ceiling(principal, req.role)
+    allowed_ns = resolve_and_validate_namespaces(
+        principal,
+        req.allowedNamespaces,
+        target_role=req.role,
+        default_namespace=ctx.settings.agents_namespace,
+    )
     created = await ctx.sessions.create_api_key(
         name=req.name,
         key_type=req.keyType,
         role=req.role,
         created_by=principal.email,
         expires_in_days=req.expiresInDays,
-        allowed_namespaces=req.allowedNamespaces,
+        allowed_namespaces=allowed_ns,
     )
     await record_audit(
         ctx,
@@ -342,7 +470,12 @@ async def create_api_key(
         action="api_key.create",
         resource_type="api_key",
         resource_id=created.id,
-        details={"name": created.name, "keyType": created.keyType, "role": created.role},
+        details={
+            "name": created.name,
+            "keyType": created.keyType,
+            "role": created.role,
+            "allowedNamespaces": created.allowedNamespaces,
+        },
     )
     return created
 
@@ -355,6 +488,14 @@ async def revoke_api_key(
 ) -> ApiKeyResponse:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    target_key = await ctx.sessions.get_api_key(key_id)
+    if target_key is None:
+        raise HTTPException(status_code=404, detail="API key not found")
+    if not can_manage_scoped_resource(principal, target_key.role, target_key.allowedNamespaces):
+        raise HTTPException(
+            status_code=403,
+            detail="Insufficient permissions to revoke this API key",
+        )
     revoked = await ctx.sessions.revoke_api_key(key_id)
     if revoked is None:
         raise HTTPException(status_code=404, detail="API key not found")

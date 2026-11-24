@@ -309,6 +309,11 @@ class K8sControlPlane:
 
     # ---------- Cluster-Local Secrets ----------
 
+    @staticmethod
+    def _is_managed_secret(secret: Any) -> bool:
+        labels = (secret.metadata.labels or {}) if secret and secret.metadata else {}
+        return labels.get(LABEL_MANAGED_BY) == MANAGED_BY_VALUE
+
     async def list_secrets(self, namespace: str | None = None) -> list[SecretSetSummary]:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
@@ -354,6 +359,10 @@ class K8sControlPlane:
         )
         try:
             existing = await core.read_namespaced_secret(name=name, namespace=ns)
+            if not self._is_managed_secret(existing):
+                raise PermissionError(
+                    f"Secret '{name}' in '{ns}' is not managed by pipecat-k8s-operator"
+                )
             merged = dict(existing.data or {})
             merged.update(encoded)
             secret_body.data = merged
@@ -413,7 +422,11 @@ class K8sControlPlane:
             data={".dockerconfigjson": cfg_b64},
         )
         try:
-            await core.read_namespaced_secret(name=name, namespace=ns)
+            existing = await core.read_namespaced_secret(name=name, namespace=ns)
+            if not self._is_managed_secret(existing):
+                raise PermissionError(
+                    f"Secret '{name}' in '{ns}' is not managed by pipecat-k8s-operator"
+                )
             updated = await core.replace_namespaced_secret(
                 name=name, namespace=ns, body=secret_body
             )
@@ -438,6 +451,9 @@ class K8sControlPlane:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         try:
+            existing = await core.read_namespaced_secret(name=name, namespace=ns)
+            if not self._is_managed_secret(existing):
+                return False
             await core.delete_namespaced_secret(name=name, namespace=ns)
             return True
         except ApiException as exc:
@@ -451,13 +467,15 @@ class K8sControlPlane:
         namespace: str | None = None,
         secret_name: str | None = None,
     ) -> str | None:
-        """Read a single secret key server-side (never exposed to browser clients)."""
+        """Read a single managed secret key server-side (never exposed to browser clients)."""
         if not self.connected or self._core is None:
             return None
         ns = namespace or self.default_namespace
         if secret_name:
             try:
                 sec = await self._core.read_namespaced_secret(name=secret_name, namespace=ns)
+                if not self._is_managed_secret(sec):
+                    return None
                 raw = (sec.data or {}).get(key)
                 if raw:
                     return base64.b64decode(raw).decode("utf-8")
@@ -481,6 +499,8 @@ class K8sControlPlane:
         ns = namespace or self.default_namespace
         try:
             s = await core.read_namespaced_secret(name=name, namespace=ns)
+            if not self._is_managed_secret(s):
+                return None
             created = s.metadata.creation_timestamp
             return SecretSetSummary(
                 name=s.metadata.name,
@@ -513,7 +533,7 @@ class K8sControlPlane:
     async def ensure_project_network_policy(
         self, namespace: str, gateway_namespace: str = "pipecat-system"
     ) -> None:
-        """Apply default ingress isolation NetworkPolicy inside a tenant project namespace."""
+        """Apply default ingress + egress isolation NetworkPolicy inside a tenant namespace."""
         if not self.connected or self._networking is None:
             return
         policy_name = "pipecat-agents-isolation"
@@ -527,7 +547,7 @@ class K8sControlPlane:
                 pod_selector=client.V1LabelSelector(
                     match_labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE}
                 ),
-                policy_types=["Ingress"],
+                policy_types=["Ingress", "Egress"],
                 ingress=[
                     client.V1NetworkPolicyIngressRule(
                         _from=[
@@ -541,6 +561,51 @@ class K8sControlPlane:
                             )
                         ]
                     )
+                ],
+                egress=[
+                    # DNS resolution
+                    client.V1NetworkPolicyEgressRule(
+                        ports=[
+                            client.V1NetworkPolicyPort(protocol="UDP", port=53),
+                            client.V1NetworkPolicyPort(protocol="TCP", port=53),
+                        ]
+                    ),
+                    # Gateway callback & LiveKit internal media/signaling (NOT Redis)
+                    client.V1NetworkPolicyEgressRule(
+                        to=[
+                            client.V1NetworkPolicyPeer(
+                                namespace_selector=client.V1LabelSelector(
+                                    match_labels={"kubernetes.io/metadata.name": gateway_namespace}
+                                ),
+                                pod_selector=client.V1LabelSelector(
+                                    match_expressions=[
+                                        client.V1LabelSelectorRequirement(
+                                            key="app.kubernetes.io/component",
+                                            operator="In",
+                                            values=["gateway", "livekit"],
+                                        )
+                                    ]
+                                ),
+                            )
+                        ]
+                    ),
+                    # External LLM/STT/TTS APIs while blocking private/RFC1918 & cloud metadata IPs
+                    client.V1NetworkPolicyEgressRule(
+                        to=[
+                            client.V1NetworkPolicyPeer(
+                                ip_block=client.V1IPBlock(
+                                    cidr="0.0.0.0/0",
+                                    _except=[
+                                        "10.0.0.0/8",
+                                        "172.16.0.0/12",
+                                        "192.168.0.0/16",
+                                        "169.254.0.0/16",
+                                        "127.0.0.0/8",
+                                    ],
+                                )
+                            )
+                        ]
+                    ),
                 ],
             ),
         )
@@ -570,6 +635,8 @@ class K8sControlPlane:
         ns = namespace or self.default_namespace
         try:
             existing = await core.read_namespaced_secret(name=name, namespace=ns)
+            if not self._is_managed_secret(existing):
+                return False
             data = dict(existing.data or {})
             if key not in data:
                 return False

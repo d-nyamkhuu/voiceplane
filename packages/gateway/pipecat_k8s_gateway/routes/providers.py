@@ -19,9 +19,14 @@ from pipecat_k8s_common.models import (
     ProviderSecretField,
 )
 
-from pipecat_k8s_gateway.auth_service import authenticate_private, enforce_namespace_access
+from pipecat_k8s_gateway.auth_service import (
+    authenticate_private,
+    enforce_namespace_access,
+    enforce_workload_namespace,
+)
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.routes.audit import record_audit
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 
 router = APIRouter(prefix="/v1", tags=["providers"])
 
@@ -455,6 +460,7 @@ async def discover_upstream_models(
     base_url: str,
     api_key: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    allow_internal_hosts: list[str] | None = None,
 ) -> ProviderDiscoverModelsResponse:
     """Query a provider or on-prem endpoint server-side to discover available models/voices."""
     base = base_url.strip().rstrip("/")
@@ -466,12 +472,25 @@ async def discover_upstream_models(
             error="Base URL must start with http:// or https://",
         )
 
+    if transport is None:
+        try:
+            await validate_outbound_url(base, allow_internal_hosts=allow_internal_hosts)
+        except SSRFBlockedError as exc:
+            return ProviderDiscoverModelsResponse(
+                providerId=provider_id,
+                endpoint=base,
+                ok=False,
+                error=str(exc),
+            )
+
     started = time.perf_counter()
     endpoint = base
     models: list[ProviderDiscoveredModel] = []
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:
+        async with httpx.AsyncClient(
+            timeout=10.0, transport=transport, follow_redirects=False
+        ) as client:
             if provider_id in ("openai", "groq", "custom-llm", "custom-stt", "custom-tts"):
                 endpoint = f"{base}/models"
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -511,7 +530,7 @@ async def discover_upstream_models(
                 if not api_key:
                     raise ValueError("Gemini API key is required to query models")
                 endpoint = f"{base}/v1beta/models"
-                resp = await client.get(endpoint, params={"key": api_key})
+                resp = await client.get(endpoint, headers={"x-goog-api-key": api_key})
                 resp.raise_for_status()
                 for item in resp.json().get("models", []):
                     methods = item.get("supportedGenerationMethods") or []
@@ -613,7 +632,7 @@ async def discover_upstream_models(
                     error=f"Dynamic discovery is not supported for '{provider_id}'",
                 )
 
-    except Exception as exc:
+    except httpx.HTTPStatusError as exc:
         elapsed = int((time.perf_counter() - started) * 1000)
         return ProviderDiscoverModelsResponse(
             providerId=provider_id,
@@ -621,7 +640,20 @@ async def discover_upstream_models(
             ok=False,
             latencyMs=elapsed,
             models=[],
-            error=str(exc),
+            error=f"Upstream returned HTTP {exc.response.status_code}",
+        )
+    except Exception as exc:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        msg = str(exc)
+        if api_key and api_key in msg:
+            msg = msg.replace(api_key, "[REDACTED]")
+        return ProviderDiscoverModelsResponse(
+            providerId=provider_id,
+            endpoint=endpoint,
+            ok=False,
+            latencyMs=elapsed,
+            models=[],
+            error=msg,
         )
 
     models.sort(key=lambda m: m.id)
@@ -701,33 +733,54 @@ async def discover_provider_models(
 ) -> ProviderDiscoverModelsResponse:
     """Dynamically fetch live models/voices from a cloud or on-prem provider endpoint."""
     ctx: GatewayContext = request.app.state.ctx
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
+    if target_ns != "*":
+        enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
 
     preset = _PROVIDER_BY_ID.get(provider_id)
     if preset is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider '{provider_id}'")
 
-    api_key = (req.apiKey or "").strip() or None
+    default_url = str(preset.get("defaultBaseUrl") or "").strip()
+    saved_url = ""
+    if preset.get("baseUrlEnvVar") and ctx.k8s.connected:
+        raw_saved = await ctx.k8s.get_secret_value(
+            key=preset["baseUrlEnvVar"], namespace=target_ns, secret_name=req.secretSetName
+        )
+        if raw_saved:
+            saved_url = raw_saved.strip()
+
+    explicit_base_url = (req.baseUrl or "").strip()
+    explicit_api_key = (req.apiKey or "").strip() or None
+
+    # Never transmit a stored Kubernetes Secret to an arbitrary caller-supplied baseUrl
+    if explicit_base_url and not explicit_api_key:
+        trusted_origins = {_origin_of(u) for u in (default_url, saved_url) if u}
+        if _origin_of(explicit_base_url) not in trusted_origins:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Cannot send stored cluster secrets to an unconfigured custom baseUrl; "
+                    "provide an explicit apiKey or save the custom endpoint first"
+                ),
+            )
+
+    api_key = explicit_api_key
     if not api_key and preset.get("secretFields") and ctx.k8s.connected:
         primary_env = preset["secretFields"][0]["envVar"]
         api_key = await ctx.k8s.get_secret_value(
             key=primary_env, namespace=target_ns, secret_name=req.secretSetName
         )
 
-    base_url = (req.baseUrl or "").strip()
-    if not base_url and preset.get("baseUrlEnvVar") and ctx.k8s.connected:
-        saved_url = await ctx.k8s.get_secret_value(
-            key=preset["baseUrlEnvVar"], namespace=target_ns, secret_name=req.secretSetName
-        )
-        if saved_url:
-            base_url = saved_url.strip()
-    if not base_url:
-        base_url = str(preset.get("defaultBaseUrl") or "")
+    base_url = explicit_base_url or saved_url or default_url
 
     return await discover_upstream_models(
-        provider_id=provider_id, base_url=base_url, api_key=api_key
+        provider_id=provider_id,
+        base_url=base_url,
+        api_key=api_key,
+        allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
     )
 
 
@@ -747,6 +800,7 @@ async def configure_provider(
             status_code=400,
             detail="Select a specific organization/namespace to save provider credentials",
         )
+    enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
 
     cleaned_secrets = {k.strip(): v.strip() for k, v in req.secrets.items() if k.strip() and v}

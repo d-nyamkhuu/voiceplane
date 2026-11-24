@@ -70,6 +70,7 @@ class ActivatePodRequest(BaseModel):
     maxDurationSeconds: int = 3600
     idleTimeoutSeconds: int = 300
     gatewayCallbackUrl: str | None = None
+    callbackToken: str | None = None
 
 
 class SessionCompletionRequest(BaseModel):
@@ -185,7 +186,7 @@ class UserCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     password: str = Field(..., min_length=6, max_length=128)
     role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
-    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
+    allowedNamespaces: list[str] | None = None
 
 
 class UserUpdateRequest(BaseModel):
@@ -214,7 +215,7 @@ class ApiKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     keyType: str = Field(default="public", pattern=r"^(public|private)$")
     role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
-    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
+    allowedNamespaces: list[str] | None = None
     expiresInDays: int | None = Field(default=None, ge=1, le=3650)
 
 

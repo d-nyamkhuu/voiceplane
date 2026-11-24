@@ -1,6 +1,8 @@
 global:
   agentsNamespace: pipecat-agents
   createAgentsNamespace: true
+  # Set true in production to fail Helm install/upgrade if placeholder dev secrets remain
+  productionGuard: false
   # Air-gapped VPC mirroring: prefix all control-plane & agent images with your internal registry
   # e.g. "registry.internal.corp/pipecat-mirror"
   imageRegistry: ""
@@ -33,11 +35,15 @@ gateway:
     port: 8000
     nodePort: 30080
   publicUrl: "http://localhost:8000"
+  corsOrigins: "" # Defaults to gateway.publicUrl (never wildcard with credentials)
+  trustedProxies: "" # Comma-separated CIDRs trusted for X-Forwarded-For (e.g. "10.0.0.0/8")
+  allowedInternalHosts: "" # Optional comma-separated allowlist for on-prem internal URLs
   existingSecret: "" # Optional External Secrets / Vault K8s Secret name
   publicApiKeys: ""
   privateApiKeys: ""
   sessionTokenSecret: "dev-insecure-session-secret-change-in-prod"
   internalAuthSecret: "dev-insecure-internal-hmac-secret-change-in-prod"
+  telephonyAuthSecret: "" # Optional shared secret for /ws/{provider} telephony ingress
   rateLimitLoginRpm: 20
   rateLimitStartRpm: 120
   auth:
@@ -89,6 +95,14 @@ redis:
   externalUrl: ""
   image: redis:7-alpine
   port: 6379
+  password: "dev-insecure-redis-password-change-in-prod"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
 
 livekit:
   enabled: true
