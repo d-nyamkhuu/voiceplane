@@ -1,0 +1,239 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, Download, Pause, Play, RefreshCw, Search, WrapText } from "lucide-react";
+import { api, formatApiError } from "../api/client";
+import { SlideOverDrawer } from "./ui";
+
+export interface LogTarget {
+  name: string;
+  namespace: string;
+}
+
+export function PodLogDrawer({
+  target,
+  onClose
+}: {
+  target: LogTarget | null;
+  onClose: () => void;
+}) {
+  const [rawText, setRawText] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [tail, setTail] = useState(300);
+  const [search, setSearch] = useState("");
+  const [wrapLines, setWrapLines] = useState(true);
+  const [follow, setFollow] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const fetchLogs = useCallback(
+    async (silent = false) => {
+      if (!target) return;
+      if (!silent) setLoading(true);
+      try {
+        const txt = await api.getPodLogs(target.name, tail, target.namespace);
+        setRawText(txt || "(no log output yet)");
+      } catch (err) {
+        setRawText(`Error fetching logs: ${formatApiError(err)}`);
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [target, tail]
+  );
+
+  useEffect(() => {
+    if (!target) {
+      setFollow(false);
+      setSearch("");
+      return;
+    }
+    void fetchLogs();
+  }, [target, fetchLogs]);
+
+  useEffect(() => {
+    if (!target || !follow) return;
+    const id = setInterval(() => void fetchLogs(true), 3000);
+    return () => clearInterval(id);
+  }, [target, follow, fetchLogs]);
+
+  useEffect(() => {
+    if (follow && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [rawText, follow]);
+
+  const lines = useMemo(() => {
+    const all = rawText.split("\n");
+    const q = search.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter((line) => line.toLowerCase().includes(q));
+  }, [rawText, search]);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // clipboard unavailable
+    }
+  }
+
+  function handleDownload() {
+    if (!target) return;
+    const blob = new Blob([rawText], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${target.name}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <SlideOverDrawer
+      open={Boolean(target)}
+      title="Pod Logs"
+      subtitle={target ? `${target.namespace} / ${target.name}` : undefined}
+      widthClass="max-w-3xl"
+      onClose={onClose}
+      footer={
+        target && (
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-xs text-slate-500 tabular-nums">
+              {lines.length} line{lines.length === 1 ? "" : "s"}
+              {search.trim() ? " matching filter" : ""}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {copied ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copied ? "Copied" : "Copy"}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownload}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Download className="h-3.5 w-3.5" /> Download
+              </button>
+              <button
+                type="button"
+                onClick={() => void fetchLogs()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        )
+      }
+    >
+      <div className="flex h-full min-h-[460px] flex-col gap-3">
+        {/* Interactive Log Controls */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter logs (e.g. ERROR, livekit, TTFB)..."
+              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400"
+            />
+          </div>
+          <select
+            value={tail}
+            onChange={(e) => setTail(Number(e.target.value))}
+            aria-label="Tail line count"
+            className="rounded-lg border border-slate-300 bg-white py-1.5 pl-2.5 text-xs font-medium text-slate-700"
+          >
+            <option value={100}>Tail 100</option>
+            <option value={300}>Tail 300</option>
+            <option value={1000}>Tail 1000</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => setWrapLines((w) => !w)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              wrapLines
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+            title="Toggle line wrap"
+          >
+            <WrapText className="h-3.5 w-3.5" /> Wrap
+          </button>
+          <button
+            type="button"
+            onClick={() => setFollow((f) => !f)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              follow
+                ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+            title="Auto-refresh every 3 seconds"
+          >
+            {follow ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            {follow ? "Following" : "Follow"}
+          </button>
+        </div>
+
+        {/* Highlighted Log Output */}
+        <div
+          ref={scrollRef}
+          className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed text-slate-200"
+        >
+          {loading && !rawText ? (
+            <div className="text-slate-400">Loading pod logs...</div>
+          ) : lines.length === 0 ? (
+            <div className="text-slate-400">No log lines match &ldquo;{search}&rdquo;.</div>
+          ) : (
+            <div className="space-y-0.5">
+              {lines.map((line, i) => {
+                const isError = /\b(ERROR|CRITICAL|FATAL|Traceback|Exception)\b/i.test(line);
+                const isWarn = !isError && /\b(WARN|WARNING)\b/i.test(line);
+                const isInfo = !isError && !isWarn && /\bINFO\b/.test(line);
+                const cls = isError
+                  ? "bg-rose-950/50 text-rose-300"
+                  : isWarn
+                    ? "bg-amber-950/40 text-amber-200"
+                    : isInfo
+                      ? "text-slate-200"
+                      : "text-slate-300";
+                return (
+                  <div
+                    key={i}
+                    className={`flex gap-3 rounded px-1.5 py-0.5 ${cls} ${
+                      wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+                    }`}
+                  >
+                    <span className="w-7 shrink-0 select-none text-right text-[11px] text-slate-600 tabular-nums">
+                      {i + 1}
+                    </span>
+                    <span className="min-w-0 flex-1">{line || " "}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </SlideOverDrawer>
+  );
+}

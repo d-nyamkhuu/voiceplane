@@ -44,6 +44,11 @@ def code_configmap_name(agent_name: str) -> str:
     return f"pipecat-code-{agent_name}"[:63].rstrip("-")
 
 
+def canary_code_configmap_name(agent_name: str) -> str:
+    base = f"pipecat-code-{agent_name}"[:56].rstrip("-")
+    return f"{base}-canary"
+
+
 def validate_tenant_pod_spec(
     agent_name: str,
     spec: PipecatAgentSpec,
@@ -68,9 +73,11 @@ def validate_tenant_pod_spec(
         key = str(tol.get("key") or "")
         if not key or key not in allowed_toleration_keys:
             raise PodSpecRejected(f"toleration '{key or '<any>'}' is not allowed")
-    if spec.codeConfigMap and spec.codeConfigMap != code_configmap_name(agent_name):
+    allowed_cms = {code_configmap_name(agent_name), canary_code_configmap_name(agent_name)}
+    if spec.codeConfigMap and spec.codeConfigMap not in allowed_cms:
         raise PodSpecRejected(
-            f"codeConfigMap must be the managed '{code_configmap_name(agent_name)}'"
+            f"codeConfigMap must be the managed '{code_configmap_name(agent_name)}' "
+            f"or '{canary_code_configmap_name(agent_name)}'"
         )
 
 

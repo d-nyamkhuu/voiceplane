@@ -28,6 +28,7 @@ from pipecat_k8s_gateway.routes import (
     projects_webhooks,
     providers,
     public,
+    scim,
 )
 from pipecat_k8s_gateway.transports.daily import DailyProvisioner
 from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
@@ -123,6 +124,7 @@ def create_gateway_app(
     )
 
     app.include_router(auth.router)
+    app.include_router(scim.router)
     app.include_router(audit.router)
     app.include_router(projects_webhooks.router)
     app.include_router(providers.router)
@@ -192,7 +194,7 @@ def create_gateway_app(
             @app.get("/{full_path:path}", include_in_schema=False)
             async def serve_spa(full_path: str) -> FileResponse:
                 first_seg = full_path.lstrip("/").split("/", 1)[0].lower()
-                if first_seg in {"v1", "auth", "internal", "ws"}:
+                if first_seg in {"v1", "auth", "scim", "internal", "ws"}:
                     raise HTTPException(status_code=404, detail="Not found")
                 if full_path and not full_path.startswith("/") and "\\" not in full_path:
                     candidate = (dist_root / full_path).resolve()

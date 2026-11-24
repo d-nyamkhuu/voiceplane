@@ -70,7 +70,7 @@ async def test_gateway_readyz_reports_healthy_and_degraded(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_alembic_fresh_and_legacy_db_adoption(tmp_path: Path) -> None:
-    # 1. Fresh DB gets migrated and stamped at 0001_initial_schema
+    # 1. Fresh DB gets migrated and stamped at head
     fresh_url = f"sqlite+aiosqlite:///{tmp_path / 'fresh.db'}"
     store = SessionStore(fresh_url)
     await store.init_db()
@@ -83,10 +83,13 @@ async def test_alembic_fresh_and_legacy_db_adoption(tmp_path: Path) -> None:
             "audit_logs",
             "projects",
             "webhooks",
+            "agent_revisions",
+            "org_quotas",
+            "scim_tokens",
             "alembic_version",
         } <= tables
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0001_initial_schema"
+        assert rev == "0002_enterprise_revisions_quotas_scim"
     await store.close()
 
     # 2. Pre-Alembic DB created via Base.metadata.create_all is stamped cleanly without errors
@@ -100,7 +103,7 @@ async def test_alembic_fresh_and_legacy_db_adoption(tmp_path: Path) -> None:
     await legacy_store.init_db()
     async with legacy_store.engine.connect() as conn:
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0001_initial_schema"
+        assert rev == "0002_enterprise_revisions_quotas_scim"
     await legacy_store.close()
 
 

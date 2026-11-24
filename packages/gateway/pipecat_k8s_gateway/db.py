@@ -10,10 +10,15 @@ from typing import Any
 
 from pipecat_k8s_common.auth import generate_api_key, hash_api_key, hash_password
 from pipecat_k8s_common.models import (
+    AgentRevisionResponse,
     ApiKeyCreatedResponse,
     ApiKeyResponse,
     AuditLogResponse,
+    OrgUsageSummary,
     ProjectResponse,
+    RevisionMetricsSummary,
+    ScimTokenCreatedResponse,
+    ScimTokenResponse,
     SessionAnalyticsResponse,
     SessionRecordResponse,
     UserResponse,
@@ -21,7 +26,7 @@ from pipecat_k8s_common.models import (
     WebhookDeliveryResponse,
     WebhookResponse,
 )
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, select, text, update
+from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -619,6 +624,9 @@ class SessionStore:
                 await db.execute(select(WebhookRow).where(WebhookRow.namespace == namespace))
             ).scalars().all():
                 await db.delete(hook)
+            quota = await db.get(OrgQuotaRow, namespace)
+            if quota is not None:
+                await db.delete(quota)
             await db.delete(row)
             await db.commit()
             return True
@@ -777,6 +785,461 @@ class SessionStore:
             totalTtsChars=tts_chars,
         )
 
+    # ---------- Agent Revision History & Metrics ----------
+
+    async def record_agent_revision(
+        self,
+        namespace: str,
+        agent_name: str,
+        revision: str,
+        spec_dict: dict[str, Any],
+        bot_code: str | None = None,
+        created_by: str | None = None,
+        note: str = "",
+        is_rollback: bool = False,
+    ) -> AgentRevisionRow:
+        async with self.session_factory() as db:
+            max_num_res = await db.execute(
+                select(func.max(AgentRevisionRow.revision_number)).where(
+                    AgentRevisionRow.namespace == namespace,
+                    AgentRevisionRow.agent_name == agent_name,
+                )
+            )
+            next_num = int(max_num_res.scalar_one() or 0) + 1
+            clean_spec = dict(spec_dict)
+            clean_spec.pop("canary", None)
+            row = AgentRevisionRow(
+                id=str(uuid.uuid4()),
+                namespace=namespace,
+                agent_name=agent_name,
+                revision=revision,
+                revision_number=next_num,
+                spec_json=json.dumps(clean_spec),
+                bot_code=bot_code,
+                created_by=created_by,
+                note=note or "",
+                is_rollback=is_rollback,
+                created_at=datetime.now(UTC),
+            )
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            return row
+
+    async def list_agent_revisions(
+        self, namespace: str, agent_name: str, limit: int = 50
+    ) -> list[AgentRevisionRow]:
+        stmt = (
+            select(AgentRevisionRow)
+            .where(
+                AgentRevisionRow.namespace == namespace,
+                AgentRevisionRow.agent_name == agent_name,
+            )
+            .order_by(AgentRevisionRow.revision_number.desc())
+            .limit(limit)
+        )
+        async with self.session_factory() as db:
+            return list((await db.execute(stmt)).scalars().all())
+
+    async def get_agent_revision(
+        self, namespace: str, agent_name: str, revision_or_id: str
+    ) -> AgentRevisionRow | None:
+        async with self.session_factory() as db:
+            by_id = await db.execute(
+                select(AgentRevisionRow).where(
+                    AgentRevisionRow.namespace == namespace,
+                    AgentRevisionRow.agent_name == agent_name,
+                    AgentRevisionRow.id == revision_or_id,
+                )
+            )
+            found = by_id.scalar_one_or_none()
+            if found is not None:
+                return found
+            by_rev = await db.execute(
+                select(AgentRevisionRow)
+                .where(
+                    AgentRevisionRow.namespace == namespace,
+                    AgentRevisionRow.agent_name == agent_name,
+                    AgentRevisionRow.revision == revision_or_id,
+                )
+                .order_by(AgentRevisionRow.revision_number.desc())
+                .limit(1)
+            )
+            return by_rev.scalar_one_or_none()
+
+    async def delete_agent_revisions(self, namespace: str, agent_name: str) -> None:
+        async with self.session_factory() as db:
+            rows = (
+                await db.execute(
+                    select(AgentRevisionRow).where(
+                        AgentRevisionRow.namespace == namespace,
+                        AgentRevisionRow.agent_name == agent_name,
+                    )
+                )
+            ).scalars().all()
+            for r in rows:
+                await db.delete(r)
+            await db.commit()
+
+    async def compute_revision_metrics(
+        self, namespace: str, agent_name: str, revisions: list[str] | None = None
+    ) -> dict[str, RevisionMetricsSummary]:
+        stmt = select(SessionRow).where(
+            SessionRow.namespace == namespace,
+            SessionRow.agent_name == agent_name,
+        )
+        if revisions:
+            stmt = stmt.where(SessionRow.revision.in_(revisions))
+        async with self.session_factory() as db:
+            rows = list((await db.execute(stmt)).scalars().all())
+
+        grouped: dict[str, list[SessionRow]] = {}
+        for r in rows:
+            grouped.setdefault(r.revision, []).append(r)
+
+        out: dict[str, RevisionMetricsSummary] = {}
+        for rev, rev_rows in grouped.items():
+            total = len(rev_rows)
+            active = sum(1 for r in rev_rows if r.status == "active")
+            completed = sum(1 for r in rev_rows if r.status == "completed")
+            errors = sum(1 for r in rev_rows if r.status == "error")
+            durations = [r.duration_ms for r in rev_rows if r.duration_ms is not None]
+            ttfbs: list[float] = []
+            for r in rev_rows:
+                try:
+                    meta = json.loads(r.metadata_json or "{}")
+                except Exception:
+                    meta = {}
+                nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
+                m = nested if isinstance(nested, dict) else meta
+                if isinstance(m.get("ttfbMs"), (int, float)):
+                    ttfbs.append(float(m["ttfbMs"]))
+            finished = completed + errors
+            err_rate = round((errors / finished) * 100.0, 2) if finished > 0 else 0.0
+            out[rev] = RevisionMetricsSummary(
+                totalSessions=total,
+                activeSessions=active,
+                completedSessions=completed,
+                errorSessions=errors,
+                errorRate=err_rate,
+                avgDurationMs=round(sum(durations) / len(durations), 1) if durations else 0.0,
+                avgTtfbMs=round(sum(ttfbs) / len(ttfbs), 1) if ttfbs else None,
+            )
+        return out
+
+    # ---------- Organization Usage Quotas ----------
+
+    async def get_org_quota(self, namespace: str) -> OrgQuotaRow | None:
+        async with self.session_factory() as db:
+            return await db.get(OrgQuotaRow, namespace)
+
+    async def list_org_quotas(self) -> list[OrgQuotaRow]:
+        async with self.session_factory() as db:
+            res = await db.execute(select(OrgQuotaRow).order_by(OrgQuotaRow.namespace.asc()))
+            return list(res.scalars().all())
+
+    async def upsert_org_quota(
+        self,
+        namespace: str,
+        *,
+        max_concurrent_sessions: int | None,
+        max_monthly_minutes: int | None,
+        max_monthly_sessions: int | None,
+        max_agents: int | None,
+    ) -> OrgQuotaRow:
+        now = datetime.now(UTC)
+        async with self.session_factory() as db:
+            row = await db.get(OrgQuotaRow, namespace)
+            if row is None:
+                row = OrgQuotaRow(
+                    namespace=namespace,
+                    max_concurrent_sessions=max_concurrent_sessions,
+                    max_monthly_minutes=max_monthly_minutes,
+                    max_monthly_sessions=max_monthly_sessions,
+                    max_agents=max_agents,
+                    updated_at=now,
+                )
+                db.add(row)
+            else:
+                row.max_concurrent_sessions = max_concurrent_sessions
+                row.max_monthly_minutes = max_monthly_minutes
+                row.max_monthly_sessions = max_monthly_sessions
+                row.max_agents = max_agents
+                row.updated_at = now
+            await db.commit()
+            await db.refresh(row)
+            return row
+
+    async def compute_org_usage(
+        self, namespace: str, *, agent_count: int = 0
+    ) -> OrgUsageSummary:
+        now = datetime.now(UTC)
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        month_str = month_start.strftime("%Y-%m")
+        async with self.session_factory() as db:
+            active_res = await db.execute(
+                select(SessionRow).where(
+                    SessionRow.namespace == namespace,
+                    SessionRow.status == "active",
+                )
+            )
+            active_rows = list(active_res.scalars().all())
+            month_res = await db.execute(
+                select(SessionRow).where(
+                    SessionRow.namespace == namespace,
+                    SessionRow.started_at >= month_start,
+                )
+            )
+            month_rows = list(month_res.scalars().all())
+
+        total_ms = 0
+        for r in month_rows:
+            if r.duration_ms is not None:
+                total_ms += max(0, r.duration_ms)
+            elif r.status == "active":
+                started = r.started_at
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=UTC)
+                total_ms += max(0, int((now - started).total_seconds() * 1000))
+
+        return OrgUsageSummary(
+            month=month_str,
+            activeSessions=len(active_rows),
+            monthlyMinutes=round(total_ms / 60000.0, 2),
+            monthlySessions=len(month_rows),
+            agentCount=agent_count,
+        )
+
+    # ---------- SAML 2.0 & SCIM 2.0 Users + SCIM Tokens ----------
+
+    async def upsert_saml_user(
+        self,
+        email: str,
+        name: str,
+        subject: str,
+        default_role: str = "viewer",
+        synced_role: str | None = None,
+        allowed_namespaces: list[str] | None = None,
+        default_namespace: str = "pipecat-agents",
+        sync_role: bool = False,
+        sync_namespaces: bool = False,
+        admin_emails: list[str] | None = None,
+    ) -> UserResponse:
+        """Upsert a SAML 2.0 user keyed by immutable NameID (or linking an unbound SCIM user)."""
+        norm_email = email.strip().lower()
+        async with self.session_factory() as db:
+            res = await db.execute(
+                select(UserRow).where(
+                    UserRow.auth_provider.in_(("saml", "scim")),
+                    UserRow.oauth_subject == subject,
+                )
+            )
+            row = res.scalar_one_or_none()
+            if row is None:
+                em_res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
+                existing = em_res.scalar_one_or_none()
+                if existing is not None:
+                    # Allow binding a pre-provisioned SCIM user on first SAML login;
+                    # never hijack a local or oauth2 account.
+                    if existing.auth_provider == "scim" and not existing.oauth_subject:
+                        row = existing
+                        row.oauth_subject = subject
+                    else:
+                        raise ValueError(
+                            "An account already exists with this email; it cannot be linked to a "
+                            "different identity automatically"
+                        )
+
+            now = datetime.now(UTC)
+            if row is None:
+                is_admin = norm_email in {e.lower() for e in (admin_emails or [])}
+                role = "system_admin" if is_admin else (synced_role or default_role)
+                resolved_ns = (
+                    ["*"]
+                    if role == "system_admin"
+                    else (allowed_namespaces if allowed_namespaces else [default_namespace])
+                )
+                row = UserRow(
+                    id=str(uuid.uuid4()),
+                    email=norm_email,
+                    name=name.strip() or norm_email.split("@", 1)[0],
+                    role=role,
+                    auth_provider="saml",
+                    oauth_subject=subject,
+                    allowed_namespaces_json=json.dumps(resolved_ns),
+                    is_active=True,
+                    created_at=now,
+                    last_login_at=now,
+                )
+                db.add(row)
+            else:
+                if row.email != norm_email:
+                    clash = await db.execute(
+                        select(UserRow).where(
+                            (UserRow.email == norm_email) & (UserRow.id != row.id)
+                        )
+                    )
+                    if clash.scalar_one_or_none() is not None:
+                        raise ValueError("Another account already uses this email")
+                    row.email = norm_email
+                if name.strip():
+                    row.name = name.strip()
+                if sync_role:
+                    row.role = synced_role or default_role
+                elif synced_role:
+                    row.role = synced_role
+                if sync_namespaces:
+                    resolved_ns = (
+                        ["*"]
+                        if row.role == "system_admin"
+                        else (allowed_namespaces if allowed_namespaces else [default_namespace])
+                    )
+                    row.allowed_namespaces_json = json.dumps(resolved_ns)
+                elif allowed_namespaces:
+                    row.allowed_namespaces_json = json.dumps(allowed_namespaces)
+                row.last_login_at = now
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
+
+    async def list_user_rows(self) -> list[UserRow]:
+        async with self.session_factory() as db:
+            res = await db.execute(select(UserRow).order_by(UserRow.created_at.asc()))
+            return list(res.scalars().all())
+
+    async def get_user_by_external_id(self, external_id: str) -> UserRow | None:
+        async with self.session_factory() as db:
+            res = await db.execute(select(UserRow).where(UserRow.external_id == external_id))
+            return res.scalar_one_or_none()
+
+    async def create_scim_user(
+        self,
+        *,
+        email: str,
+        name: str,
+        role: str = "viewer",
+        allowed_namespaces: list[str] | None = None,
+        external_id: str | None = None,
+        is_active: bool = True,
+    ) -> UserResponse:
+        now = datetime.now(UTC)
+        row = UserRow(
+            id=str(uuid.uuid4()),
+            email=email.strip().lower(),
+            name=name.strip() or email.strip().split("@", 1)[0],
+            role=role,
+            auth_provider="scim",
+            external_id=external_id,
+            allowed_namespaces_json=json.dumps(allowed_namespaces or ["pipecat-agents"]),
+            is_active=is_active,
+            created_at=now,
+        )
+        async with self.session_factory() as db:
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
+
+    async def update_scim_user(
+        self,
+        user_id: str,
+        *,
+        email: str | None = None,
+        name: str | None = None,
+        role: str | None = None,
+        is_active: bool | None = None,
+        external_id: str | None = None,
+        allowed_namespaces: list[str] | None = None,
+    ) -> UserResponse | None:
+        async with self.session_factory() as db:
+            row = await db.get(UserRow, user_id)
+            if row is None:
+                return None
+            if email is not None:
+                norm = email.strip().lower()
+                if norm != row.email:
+                    clash = await db.execute(
+                        select(UserRow).where((UserRow.email == norm) & (UserRow.id != row.id))
+                    )
+                    if clash.scalar_one_or_none() is not None:
+                        raise ValueError(f"User '{norm}' already exists")
+                    row.email = norm
+            if name is not None:
+                row.name = name
+            if role is not None:
+                row.role = role
+            if is_active is not None:
+                row.is_active = is_active
+            if external_id is not None:
+                row.external_id = external_id
+            if allowed_namespaces is not None:
+                row.allowed_namespaces_json = json.dumps(allowed_namespaces)
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
+
+    async def create_scim_token(
+        self,
+        name: str,
+        created_by: str | None = None,
+        expires_in_days: int | None = None,
+    ) -> ScimTokenCreatedResponse:
+        plaintext = f"scim_{secrets.token_urlsafe(32)}"
+        prefix = plaintext[:13] + "..."
+        now = datetime.now(UTC)
+        expires_at = (now + timedelta(days=expires_in_days)) if expires_in_days else None
+        row = ScimTokenRow(
+            id=str(uuid.uuid4()),
+            name=name,
+            token_prefix=prefix,
+            token_hash=hash_api_key(plaintext),
+            created_by=created_by,
+            created_at=now,
+            expires_at=expires_at,
+        )
+        async with self.session_factory() as db:
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            return ScimTokenCreatedResponse(**row.to_response().model_dump(), token=plaintext)
+
+    async def list_scim_tokens(self) -> list[ScimTokenResponse]:
+        async with self.session_factory() as db:
+            res = await db.execute(select(ScimTokenRow).order_by(ScimTokenRow.created_at.desc()))
+            return [r.to_response() for r in res.scalars().all()]
+
+    async def revoke_scim_token(self, token_id: str) -> ScimTokenResponse | None:
+        async with self.session_factory() as db:
+            row = await db.get(ScimTokenRow, token_id)
+            if row is None:
+                return None
+            if row.revoked_at is None:
+                row.revoked_at = datetime.now(UTC)
+                await db.commit()
+                await db.refresh(row)
+            return row.to_response()
+
+    async def verify_scim_token(self, plaintext: str) -> ScimTokenResponse | None:
+        token_hash = hash_api_key(plaintext)
+        async with self.session_factory() as db:
+            res = await db.execute(
+                select(ScimTokenRow).where(ScimTokenRow.token_hash == token_hash)
+            )
+            row = res.scalar_one_or_none()
+            if row is None or row.revoked_at is not None:
+                return None
+            now = datetime.now(UTC)
+            if row.expires_at is not None:
+                exp = row.expires_at
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=UTC)
+                if exp < now:
+                    return None
+            row.last_used_at = now
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
+
 
 class UserRow(Base):
     __tablename__ = "users"
@@ -787,6 +1250,7 @@ class UserRow(Base):
     role: Mapped[str] = mapped_column(String(32), default="operator")
     auth_provider: Mapped[str] = mapped_column(String(32), default="local")
     oauth_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    external_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     allowed_namespaces_json: Mapped[str] = mapped_column(Text, default='["*"]')
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -811,6 +1275,7 @@ class UserRow(Base):
             authProvider=self.auth_provider,
             allowedNamespaces=self.parsed_namespaces(),
             isActive=self.is_active,
+            externalId=self.external_id,
             createdAt=self.created_at,
             lastLoginAt=self.last_login_at,
         )
@@ -965,4 +1430,102 @@ class WebhookDeliveryRow(Base):
             success=self.success,
             error=self.error,
             createdAt=self.created_at,
+        )
+
+
+class AgentRevisionRow(Base):
+    __tablename__ = "agent_revisions"
+    __table_args__ = (
+        Index("ix_agent_revisions_ns_agent_num", "namespace", "agent_name", "revision_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    namespace: Mapped[str] = mapped_column(String(128), index=True)
+    agent_name: Mapped[str] = mapped_column(String(128), index=True)
+    revision: Mapped[str] = mapped_column(String(32), index=True)
+    revision_number: Mapped[int] = mapped_column(Integer)
+    spec_json: Mapped[str] = mapped_column(Text, default="{}")
+    bot_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+    is_rollback: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+    def parsed_spec(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.spec_json or "{}")
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def to_response(
+        self,
+        *,
+        is_current: bool = False,
+        is_canary: bool = False,
+        metrics: RevisionMetricsSummary | None = None,
+    ) -> AgentRevisionResponse:
+        spec = self.parsed_spec()
+        return AgentRevisionResponse(
+            id=self.id,
+            namespace=self.namespace,
+            agentName=self.agent_name,
+            revision=self.revision,
+            revisionNumber=self.revision_number,
+            image=str(spec.get("image") or ""),
+            agentProfile=str(spec.get("agentProfile") or "agent-1x"),
+            codeSha256=spec.get("codeSha256"),
+            hasBotCode=self.bot_code is not None,
+            createdBy=self.created_by,
+            note=self.note or "",
+            isRollback=self.is_rollback,
+            isCurrent=is_current,
+            isCanary=is_canary,
+            createdAt=self.created_at,
+            spec=spec,
+            metrics=metrics or RevisionMetricsSummary(),
+        )
+
+
+class OrgQuotaRow(Base):
+    __tablename__ = "org_quotas"
+
+    namespace: Mapped[str] = mapped_column(String(128), primary_key=True)
+    max_concurrent_sessions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_monthly_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_monthly_sessions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_agents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+
+class ScimTokenRow(Base):
+    __tablename__ = "scim_tokens"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    token_prefix: Mapped[str] = mapped_column(String(32))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    def to_response(self) -> ScimTokenResponse:
+        return ScimTokenResponse(
+            id=self.id,
+            name=self.name,
+            tokenPrefix=self.token_prefix,
+            createdBy=self.created_by,
+            createdAt=self.created_at,
+            lastUsedAt=self.last_used_at,
+            expiresAt=self.expires_at,
+            revokedAt=self.revoked_at,
+            isRevoked=self.revoked_at is not None,
         )

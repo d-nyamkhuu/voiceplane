@@ -8,6 +8,7 @@ import hmac
 import logging
 import posixpath
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from pipecat_k8s_common.auth import (
 )
 from pipecat_k8s_common.constants import TELEPHONY_PROVIDERS as _TELEPHONY_PROVIDER_TUPLE
 from pipecat_k8s_common.constants import TransportType
+from pipecat_k8s_common.crd import compute_revision
 from pipecat_k8s_common.models import (
     ActivatePodRequest,
     StartSessionRequest,
@@ -321,6 +323,115 @@ async def _activate_claimed_pod(
             )
 
 
+async def _enforce_org_session_quotas(ctx: GatewayContext, namespace: str) -> None:
+    """Enforce per-organization concurrent session and monthly usage quotas (HTTP 429)."""
+    quota = await ctx.sessions.get_org_quota(namespace)
+    if quota is None:
+        return
+    usage = await ctx.sessions.compute_org_usage(namespace)
+    if (
+        quota.max_concurrent_sessions is not None
+        and usage.activeSessions >= quota.max_concurrent_sessions
+    ):
+        await emit_event(
+            ctx,
+            "quota.exceeded",
+            {
+                "namespace": namespace,
+                "quota": "maxConcurrentSessions",
+                "limit": quota.max_concurrent_sessions,
+                "used": usage.activeSessions,
+            },
+            namespace=namespace,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Organization '{namespace}' reached maxConcurrentSessions quota "
+                f"({usage.activeSessions}/{quota.max_concurrent_sessions})"
+            ),
+            headers={
+                "X-Quota-Type": "maxConcurrentSessions",
+                "X-Quota-Limit": str(quota.max_concurrent_sessions),
+                "X-Quota-Used": str(usage.activeSessions),
+            },
+        )
+    if (
+        quota.max_monthly_sessions is not None
+        and usage.monthlySessions >= quota.max_monthly_sessions
+    ):
+        await emit_event(
+            ctx,
+            "quota.exceeded",
+            {
+                "namespace": namespace,
+                "quota": "maxMonthlySessions",
+                "limit": quota.max_monthly_sessions,
+                "used": usage.monthlySessions,
+            },
+            namespace=namespace,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Organization '{namespace}' reached maxMonthlySessions quota "
+                f"({usage.monthlySessions}/{quota.max_monthly_sessions} for {usage.month})"
+            ),
+            headers={
+                "X-Quota-Type": "maxMonthlySessions",
+                "X-Quota-Limit": str(quota.max_monthly_sessions),
+                "X-Quota-Used": str(usage.monthlySessions),
+            },
+        )
+    if (
+        quota.max_monthly_minutes is not None
+        and usage.monthlyMinutes >= float(quota.max_monthly_minutes)
+    ):
+        await emit_event(
+            ctx,
+            "quota.exceeded",
+            {
+                "namespace": namespace,
+                "quota": "maxMonthlyMinutes",
+                "limit": quota.max_monthly_minutes,
+                "used": usage.monthlyMinutes,
+            },
+            namespace=namespace,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Organization '{namespace}' reached maxMonthlyMinutes quota "
+                f"({usage.monthlyMinutes:.1f}/{quota.max_monthly_minutes} min for {usage.month})"
+            ),
+            headers={
+                "X-Quota-Type": "maxMonthlyMinutes",
+                "X-Quota-Limit": str(quota.max_monthly_minutes),
+                "X-Quota-Used": str(usage.monthlyMinutes),
+            },
+        )
+
+
+def _select_release_track(
+    spec: Any, canary_header: str | None = None
+) -> tuple[str | None, str]:
+    """Choose (target_revision_override, release_track) based on canary weight or header."""
+    canary = getattr(spec, "canary", None)
+    stable_rev = compute_revision(spec)
+    if canary is None or canary.weight <= 0 or canary.revision == stable_rev:
+        return None, "stable"
+
+    override = (canary_header or "").strip().lower()
+    if override in ("always", "canary", "true", "1"):
+        return canary.revision, "canary"
+    if override in ("never", "stable", "false", "0"):
+        return stable_rev, "stable"
+
+    if canary.weight >= 100 or secrets.randbelow(100) < canary.weight:
+        return canary.revision, "canary"
+    return stable_rev, "stable"
+
+
 async def _start_agent_session(
     ctx: GatewayContext,
     agent_name: str,
@@ -328,10 +439,12 @@ async def _start_agent_session(
     namespace: str | None = None,
     telephony_provider: str | None = None,
     call_data: dict[str, Any] | None = None,
+    canary_header: str | None = None,
 ) -> tuple[StartSessionResponse, ClaimedPod]:
     ns = namespace or ctx.settings.agents_namespace
     enforce_workload_namespace(ns)
     await enforce_registered_namespace(ctx, ns)
+    await _enforce_org_session_quotas(ctx, ns)
     agent = await ctx.k8s.get_agent(agent_name, namespace=ns)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_name}' not found")
@@ -376,11 +489,21 @@ async def _start_agent_session(
             detail=f"Transport '{transport.value}' is not enabled for '{agent_name}'",
         )
 
+    target_revision, release_track = _select_release_track(spec, canary_header=canary_header)
     session_id = str(uuid.uuid4())
     try:
-        claimed = await ctx.pool.claim_pod(
-            namespace=ns, agent=agent_name, spec=spec, session_id=session_id
-        )
+        try:
+            claimed = await ctx.pool.claim_pod(
+                namespace=ns,
+                agent=agent_name,
+                spec=spec,
+                session_id=session_id,
+                target_revision=target_revision,
+            )
+        except TypeError:
+            claimed = await ctx.pool.claim_pod(
+                namespace=ns, agent=agent_name, spec=spec, session_id=session_id
+            )
     except PoolSaturatedError as exc:
         await emit_event(
             ctx,
@@ -424,6 +547,7 @@ async def _start_agent_session(
         transport=transport,
         podName=claimed.pod_name,
         revision=claimed.revision,
+        releaseTrack=release_track,
         sessionToken=client_token,
     )
 
@@ -732,6 +856,7 @@ async def _start_agent_session(
         transport=transport.value,
         metadata={
             "claimType": claimed.claim_type,
+            "releaseTrack": release_track,
             "roomName": response.roomName,
             "telephonyProvider": telephony_provider,
         },
@@ -748,6 +873,8 @@ async def _start_agent_session(
             "agentName": agent_name,
             "namespace": ns,
             "podName": claimed.pod_name,
+            "revision": claimed.revision,
+            "releaseTrack": release_track,
             "transport": transport.value,
             "claimType": claimed.claim_type,
         },
@@ -764,6 +891,7 @@ async def start_session(
     namespace: str | None = Query(default=None),
     org: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
+    x_pipecat_canary: str | None = Header(default=None, alias="X-Pipecat-Canary"),
 ) -> StartSessionResponse:
     ctx = _get_ctx(request)
     principal = await _require_public_auth(ctx, request, authorization)
@@ -782,7 +910,9 @@ async def start_session(
         identifier=f"{principal.subject}:{client_ip(request)}",
         limit_per_minute=ctx.settings.rate_limit_start_rpm,
     )
-    response, _ = await _start_agent_session(ctx, agent_name, req, namespace=target_ns)
+    response, _ = await _start_agent_session(
+        ctx, agent_name, req, namespace=target_ns, canary_header=x_pipecat_canary
+    )
     return response
 
 
@@ -793,6 +923,7 @@ async def start_org_session(
     req: StartSessionRequest,
     request: Request,
     authorization: str | None = Header(default=None),
+    x_pipecat_canary: str | None = Header(default=None, alias="X-Pipecat-Canary"),
 ) -> StartSessionResponse:
     """Explicit organization-scoped session start endpoint."""
     return await start_session(
@@ -802,6 +933,7 @@ async def start_org_session(
         namespace=None,
         org=org,
         authorization=authorization,
+        x_pipecat_canary=x_pipecat_canary,
     )
 
 

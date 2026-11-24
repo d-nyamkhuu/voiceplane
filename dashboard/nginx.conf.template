@@ -57,6 +57,12 @@ server {
         proxy_pass ${GATEWAY_UPSTREAM};
     }
 
+    location /scim/ {
+        include /etc/nginx/snippets/security-headers.conf;
+        include /etc/nginx/snippets/proxy-gateway.conf;
+        proxy_pass ${GATEWAY_UPSTREAM};
+    }
+
     # Proxy WebSockets (session proxy + telephony media streams)
     location /ws/ {
         include /etc/nginx/snippets/security-headers.conf;

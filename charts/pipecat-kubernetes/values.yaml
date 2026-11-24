@@ -159,6 +159,29 @@ gateway:
       groupsClaim: "groups"
       groupRoleMapJson: "{}"
       groupNamespaceMapJson: "{}"
+    saml:
+      enabled: false
+      providerName: "Enterprise SSO"
+      spEntityId: ""
+      acsUrl: ""
+      idpEntityId: ""
+      idpSsoUrl: ""
+      idpX509Cert: ""
+      attributeEmail: "email"
+      attributeName: "name"
+      attributeGroups: "groups"
+      allowedDomains: ""
+      defaultRole: "viewer"
+      adminEmails: ""
+      allowOpenRegistration: false
+      groupRoleMapJson: "{}"
+      groupNamespaceMapJson: "{}"
+      clockSkewSeconds: 120
+    scim:
+      enabled: true
+      bearerToken: ""
+      defaultRole: "viewer"
+      defaultNamespace: ""
   # External database URL (e.g. postgresql+asyncpg://...). Stored in the gateway Secret.
   # Empty = SQLite on the gateway PVC (sqlite+aiosqlite:////data/pipecat.db).
   databaseUrl: ""

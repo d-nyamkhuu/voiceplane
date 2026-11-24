@@ -24,7 +24,7 @@ from pipecat_k8s_common.constants import (
     RESERVED_SYSTEM_NAMESPACES,
     PodState,
 )
-from pipecat_k8s_common.crd import PipecatAgentSpec
+from pipecat_k8s_common.crd import PipecatAgentSpec, build_canary_pod_spec
 from prometheus_client import Gauge, start_http_server
 from redis.asyncio import Redis
 
@@ -197,8 +197,10 @@ async def reconcile_agent(
             if exc.status != 404:
                 raise
 
-    # Spawn new pre-warmed pods to satisfy minAgents + demand
-    if plan.pods_to_create and not await _namespace_isolated(namespace):
+    # Spawn new pre-warmed pods to satisfy minAgents + demand (stable + canary tracks)
+    if (plan.pods_to_create or plan.canary_pods_to_create) and not await _namespace_isolated(
+        namespace
+    ):
         logger.error(
             "Refusing to create pods for %s/%s: NetworkPolicy '%s' is missing",
             namespace,
@@ -207,6 +209,7 @@ async def reconcile_agent(
         )
         return {
             "currentRevision": plan.current_revision,
+            "canaryRevision": plan.canary_revision,
             "phase": "Blocked",
             "counts": plan.counts.model_dump(),
             "message": (
@@ -214,40 +217,51 @@ async def reconcile_agent(
                 "agent pods are not started without network isolation"
             ),
         }
-    for _ in range(plan.pods_to_create):
-        if not uid:
-            break
-        try:
-            manifest = build_agent_pod_manifest(
-                agent_name=name,
-                namespace=namespace,
-                revision=plan.current_revision,
-                spec=spec,
-                owner_uid=uid,
-                default_otlp_endpoint=_default_otlp_endpoint,
-                internal_auth_secret=_internal_auth_secret,
-                default_image_registry=_default_image_registry,
-                default_image_pull_secrets=_default_image_pull_secrets,
-                allowed_service_accounts=_allowed_service_accounts,
-                allowed_toleration_keys=_allowed_toleration_keys,
-                allowed_node_selector_keys=_allowed_node_selector_keys,
-                force_image_pull_always=_force_image_pull_always,
-            )
-        except PodSpecRejected as exc:
-            logger.error("Rejected PipecatAgent %s/%s: %s", namespace, name, exc)
-            return {
-                "currentRevision": plan.current_revision,
-                "phase": "Rejected",
-                "counts": plan.counts.model_dump(),
-                "message": str(exc),
-            }
-        await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
-        logger.info(
-            "Created pre-warm pod %s/%s (rev=%s)",
-            namespace,
-            manifest["metadata"]["name"],
-            plan.current_revision,
+
+    create_batches: list[tuple[int, str, PipecatAgentSpec]] = [
+        (plan.pods_to_create, plan.current_revision, spec)
+    ]
+    if plan.canary_pods_to_create and plan.canary_revision:
+        create_batches.append(
+            (plan.canary_pods_to_create, plan.canary_revision, build_canary_pod_spec(spec))
         )
+
+    for count, rev, pod_spec in create_batches:
+        for _ in range(count):
+            if not uid:
+                break
+            try:
+                manifest = build_agent_pod_manifest(
+                    agent_name=name,
+                    namespace=namespace,
+                    revision=rev,
+                    spec=pod_spec,
+                    owner_uid=uid,
+                    default_otlp_endpoint=_default_otlp_endpoint,
+                    internal_auth_secret=_internal_auth_secret,
+                    default_image_registry=_default_image_registry,
+                    default_image_pull_secrets=_default_image_pull_secrets,
+                    allowed_service_accounts=_allowed_service_accounts,
+                    allowed_toleration_keys=_allowed_toleration_keys,
+                    allowed_node_selector_keys=_allowed_node_selector_keys,
+                    force_image_pull_always=_force_image_pull_always,
+                )
+            except PodSpecRejected as exc:
+                logger.error("Rejected PipecatAgent %s/%s: %s", namespace, name, exc)
+                return {
+                    "currentRevision": plan.current_revision,
+                    "canaryRevision": plan.canary_revision,
+                    "phase": "Rejected",
+                    "counts": plan.counts.model_dump(),
+                    "message": str(exc),
+                }
+            await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
+            logger.info(
+                "Created pre-warm pod %s/%s (rev=%s)",
+                namespace,
+                manifest["metadata"]["name"],
+                rev,
+            )
 
     # Update Prometheus gauges
     for state_name in ("pending", "warm", "active", "draining"):
@@ -255,11 +269,14 @@ async def reconcile_agent(
             getattr(plan.counts, state_name)
         )
 
-    return {
+    status_out: dict[str, Any] = {
         "currentRevision": plan.current_revision,
         "phase": plan.phase,
         "counts": plan.counts.model_dump(),
     }
+    if plan.canary_revision:
+        status_out["canaryRevision"] = plan.canary_revision
+    return status_out
 
 
 def _is_owned_by(pod: Any, uid: str | None) -> bool:

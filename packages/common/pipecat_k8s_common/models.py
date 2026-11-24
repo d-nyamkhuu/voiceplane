@@ -51,6 +51,7 @@ class StartSessionResponse(BaseModel):
     transport: TransportType
     podName: str
     revision: str
+    releaseTrack: Literal["stable", "canary"] = "stable"
     # Session-scoped bearer credential for the session proxy (offerUrl / whipUrl / bot RPC).
     # Send as "Authorization: Bearer <sessionToken>"; dashboard cookies are not accepted there.
     sessionToken: str | None = None
@@ -152,6 +153,77 @@ class AgentUpsertRequest(BaseModel):
         default=False,
         description="Set true when switching an agent from inline bot.py back to a custom image",
     )
+    note: str = Field(
+        default="",
+        max_length=512,
+        description="Optional deployment note recorded in revision history",
+    )
+
+
+class RevisionMetricsSummary(BaseModel):
+    totalSessions: int = 0
+    activeSessions: int = 0
+    completedSessions: int = 0
+    errorSessions: int = 0
+    errorRate: float = 0.0
+    avgDurationMs: float = 0.0
+    avgTtfbMs: float | None = None
+
+
+class AgentRevisionResponse(BaseModel):
+    id: str
+    namespace: str
+    agentName: str
+    revision: str
+    revisionNumber: int
+    image: str
+    agentProfile: str
+    codeSha256: str | None = None
+    hasBotCode: bool = False
+    createdBy: str | None = None
+    note: str = ""
+    isRollback: bool = False
+    isCurrent: bool = False
+    isCanary: bool = False
+    createdAt: datetime
+    spec: dict[str, Any] = Field(default_factory=dict)
+    metrics: RevisionMetricsSummary = Field(default_factory=RevisionMetricsSummary)
+
+
+class AgentRollbackRequest(BaseModel):
+    revision: str = Field(..., min_length=1, max_length=64)
+    note: str = Field(default="", max_length=512)
+
+
+class AgentCanaryRequest(BaseModel):
+    weight: int = Field(..., ge=0, le=100)
+    revision: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Existing revision hash or ID to target for canary traffic",
+    )
+    spec: PipecatAgentSpec | None = Field(
+        default=None,
+        description="Optional new spec to deploy directly as a canary revision",
+    )
+    botCode: str | None = Field(
+        default=None,
+        description="Optional inline bot.py source code for a new canary revision",
+    )
+    note: str = Field(default="", max_length=512)
+
+
+class CanaryStatusResponse(BaseModel):
+    agentName: str
+    namespace: str
+    active: bool = False
+    stableRevision: str
+    canaryRevision: str | None = None
+    weight: int = 0
+    canaryImage: str | None = None
+    canaryNote: str = ""
+    stableMetrics: RevisionMetricsSummary = Field(default_factory=RevisionMetricsSummary)
+    canaryMetrics: RevisionMetricsSummary = Field(default_factory=RevisionMetricsSummary)
 
 
 class AgentCodeResponse(BaseModel):
@@ -250,9 +322,10 @@ class UserResponse(BaseModel):
     email: str
     name: str
     role: str  # system_admin | admin | operator | viewer
-    authProvider: str  # local | oauth2
+    authProvider: str  # local | oauth2 | saml | scim
     allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     isActive: bool
+    externalId: str | None = None
     createdAt: datetime
     lastLoginAt: datetime | None = None
 
@@ -290,6 +363,36 @@ class AuthConfigResponse(BaseModel):
     oauth2Enabled: bool
     oauth2ProviderName: str | None = None
     oauth2LoginUrl: str | None = None
+    samlEnabled: bool = False
+    samlProviderName: str | None = None
+    samlLoginUrl: str | None = None
+    samlMetadataUrl: str | None = None
+    samlAcsUrl: str | None = None
+    scimEnabled: bool = True
+    scimBaseUrl: str | None = None
+
+
+class ScimTokenCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    expiresInDays: int | None = Field(default=None, ge=1, le=3650)
+
+
+class ScimTokenResponse(BaseModel):
+    id: str
+    name: str
+    tokenPrefix: str
+    createdBy: str | None = None
+    createdAt: datetime
+    lastUsedAt: datetime | None = None
+    expiresAt: datetime | None = None
+    revokedAt: datetime | None = None
+    isRevoked: bool = False
+
+
+class ScimTokenCreatedResponse(ScimTokenResponse):
+    """Returned ONCE on creation; includes the full plaintext SCIM bearer token."""
+
+    token: str
 
 
 class ApiKeyCreateRequest(BaseModel):
@@ -484,3 +587,32 @@ class SessionAnalyticsResponse(BaseModel):
     avgTtfaMs: float | None = None
     totalLlmTokens: int = 0
     totalTtsChars: int = 0
+
+
+# ---------- Organization Usage Quotas ----------
+
+
+class OrgQuotaUpdateRequest(BaseModel):
+    maxConcurrentSessions: int | None = Field(default=None, ge=0, le=100000)
+    maxMonthlyMinutes: int | None = Field(default=None, ge=0, le=100_000_000)
+    maxMonthlySessions: int | None = Field(default=None, ge=0, le=100_000_000)
+    maxAgents: int | None = Field(default=None, ge=0, le=10000)
+
+
+class OrgUsageSummary(BaseModel):
+    month: str  # YYYY-MM (UTC)
+    activeSessions: int = 0
+    monthlyMinutes: float = 0.0
+    monthlySessions: int = 0
+    agentCount: int = 0
+
+
+class OrgQuotaResponse(BaseModel):
+    namespace: str
+    projectName: str | None = None
+    maxConcurrentSessions: int | None = None
+    maxMonthlyMinutes: int | None = None
+    maxMonthlySessions: int | None = None
+    maxAgents: int | None = None
+    usage: OrgUsageSummary
+    updatedAt: datetime | None = None

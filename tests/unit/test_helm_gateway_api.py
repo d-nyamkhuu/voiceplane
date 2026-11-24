@@ -57,9 +57,9 @@ def test_httproute_gateway_and_dashboard_split_defaults() -> None:
     assert rules[0]["timeouts"] == {"request": "0s"}
     assert rules[0]["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
 
-    # Rule 2: API/Auth/Healthz — /metrics not exposed by default
+    # Rule 2: API/Auth/SCIM/Healthz — /metrics not exposed by default
     api_paths = [m["path"]["value"] for m in rules[1]["matches"]]
-    assert api_paths == ["/v1", "/auth", "/healthz"]
+    assert api_paths == ["/v1", "/auth", "/scim", "/healthz"]
     assert "/metrics" not in api_paths
     assert rules[1]["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
 
@@ -82,7 +82,7 @@ def test_httproute_dashboard_disabled_routes_only_public_gateway_paths() -> None
     route = next(d for d in yaml.safe_load_all(res.stdout) if d)
     paths = [m["path"]["value"] for rule in route["spec"]["rules"] for m in rule["matches"]]
     # Never a catch-all "/" to the gateway (would expose /internal/* and /metrics).
-    assert sorted(paths) == sorted(["/ws", "/v1", "/auth", "/healthz"])
+    assert sorted(paths) == sorted(["/ws", "/v1", "/auth", "/scim", "/healthz"])
     for rule in route["spec"]["rules"]:
         assert rule["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
 
@@ -98,7 +98,7 @@ def test_ingress_dashboard_disabled_routes_only_public_gateway_paths() -> None:
     )
     ing = next(d for d in yaml.safe_load_all(res.stdout) if d and d.get("kind") == "Ingress")
     paths = ing["spec"]["rules"][0]["http"]["paths"]
-    assert [p["path"] for p in paths] == ["/v1", "/auth", "/ws", "/healthz"]
+    assert [p["path"] for p in paths] == ["/v1", "/auth", "/scim", "/ws", "/healthz"]
     assert {p["backend"]["service"]["name"] for p in paths} == {"pipecat-gateway"}
 
 

@@ -105,11 +105,14 @@ class PoolManager:
         agent: str,
         spec: PipecatAgentSpec,
         session_id: str,
+        target_revision: str | None = None,
     ) -> ClaimedPod:
         """Atomically claim a pre-warmed pod, or trigger and wait for a cold-start pod."""
         t0 = time.perf_counter()
-        revision = await self.redis.get(agent_revision_key(namespace, agent)) or compute_revision(
-            spec
+        revision = (
+            target_revision
+            or await self.redis.get(agent_revision_key(namespace, agent))
+            or compute_revision(spec)
         )
         session_ttl = spec.session.maxDurationSeconds + 120
 
@@ -149,13 +152,25 @@ class PoolManager:
             )
 
         # Cold-start path: signal Operator and wait for a pod to become WARM
-        logger.info("No warm pods for %s/%s; triggering cold-start demand", namespace, agent)
+        logger.info(
+            "No warm pods for %s/%s (rev=%s); triggering cold-start demand",
+            namespace,
+            agent,
+            revision,
+        )
         demand_key = demand_counter_key(namespace, agent)
         await self.redis.incr(demand_key)
         await self.redis.expire(demand_key, spec.scaling.coldStartTimeoutSeconds + 30)
         await self.redis.publish(
             DEMAND_CHANNEL,
-            json.dumps({"namespace": namespace, "agent": agent, "sessionId": session_id}),
+            json.dumps(
+                {
+                    "namespace": namespace,
+                    "agent": agent,
+                    "sessionId": session_id,
+                    "revision": revision,
+                }
+            ),
         )
 
         pubsub = self.redis.pubsub()
@@ -164,9 +179,11 @@ class PoolManager:
         deadline = time.monotonic() + spec.scaling.coldStartTimeoutSeconds
         try:
             while time.monotonic() < deadline:
-                # Re-check revision in case an update occurred during cold start
+                # Re-check revision in case an update occurred during cold start (unless pinned)
                 current_rev = (
-                    await self.redis.get(agent_revision_key(namespace, agent)) or revision
+                    target_revision
+                    or await self.redis.get(agent_revision_key(namespace, agent))
+                    or revision
                 )
                 status, meta = await self._try_claim_once(
                     namespace=namespace,

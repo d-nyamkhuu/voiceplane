@@ -151,6 +151,31 @@ class ObservabilitySpec(BaseModel):
     enableMetrics: bool = True
 
 
+class CanarySpec(BaseModel):
+    """Canary traffic-splitting configuration for gradual agent rollouts."""
+
+    revision: str = Field(..., min_length=1, max_length=32)
+    weight: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description="Percentage of new sessions routed to the canary revision (0-100)",
+    )
+    image: str = Field(..., min_length=1)
+    imagePullPolicy: Literal["Always", "IfNotPresent", "Never"] | None = None
+    imagePullSecrets: list[str] | None = None
+    command: list[str] | None = None
+    args: list[str] | None = None
+    runnerPort: int | None = Field(default=None, ge=1, le=65535)
+    agentProfile: str | None = None
+    resources: dict[str, Any] | None = None
+    secretRefs: list[str] | None = None
+    env: list[EnvVarSpec] | None = None
+    codeConfigMap: str | None = None
+    codeSha256: str | None = None
+    note: str = ""
+
+
 class PipecatAgentSpec(BaseModel):
     """Desired state of a PipecatAgent CRD."""
 
@@ -182,6 +207,38 @@ class PipecatAgentSpec(BaseModel):
         description="SHA-256 digest of mounted bot.py for zero-downtime rolling updates",
     )
     observability: ObservabilitySpec = Field(default_factory=ObservabilitySpec)
+    canary: CanarySpec | None = Field(
+        default=None,
+        description="Optional canary release configuration for weighted traffic splitting",
+    )
+
+
+def build_canary_pod_spec(spec: PipecatAgentSpec) -> PipecatAgentSpec:
+    """Materialize a standalone PipecatAgentSpec for spawning canary pods."""
+    if spec.canary is None:
+        return spec
+    c = spec.canary
+    return spec.model_copy(
+        update={
+            "image": c.image,
+            "imagePullPolicy": c.imagePullPolicy or spec.imagePullPolicy,
+            "imagePullSecrets": (
+                list(c.imagePullSecrets)
+                if c.imagePullSecrets is not None
+                else spec.imagePullSecrets
+            ),
+            "command": c.command if c.command is not None else spec.command,
+            "args": c.args if c.args is not None else spec.args,
+            "runnerPort": c.runnerPort if c.runnerPort is not None else spec.runnerPort,
+            "agentProfile": c.agentProfile or spec.agentProfile,
+            "resources": c.resources if c.resources is not None else spec.resources,
+            "secretRefs": list(c.secretRefs) if c.secretRefs is not None else spec.secretRefs,
+            "env": list(c.env) if c.env is not None else spec.env,
+            "codeConfigMap": c.codeConfigMap,
+            "codeSha256": c.codeSha256,
+            "canary": None,
+        }
+    )
 
 
 class PoolCounts(BaseModel):
@@ -195,6 +252,7 @@ class PoolCounts(BaseModel):
 class PipecatAgentStatus(BaseModel):
     observedGeneration: int = 0
     currentRevision: str = ""
+    canaryRevision: str | None = None
     phase: str = "Pending"
     counts: PoolCounts = Field(default_factory=PoolCounts)
     message: str = ""

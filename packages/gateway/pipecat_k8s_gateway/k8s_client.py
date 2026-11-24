@@ -186,6 +186,11 @@ class K8sControlPlane:
     def code_configmap_name(agent_name: str) -> str:
         return f"pipecat-code-{agent_name}"[:63].rstrip("-")
 
+    @staticmethod
+    def canary_code_configmap_name(agent_name: str) -> str:
+        base = f"pipecat-code-{agent_name}"[:56].rstrip("-")
+        return f"{base}-canary"
+
     async def get_agent_uid(self, name: str, namespace: str | None = None) -> str | None:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
@@ -209,10 +214,11 @@ class K8sControlPlane:
         code: str,
         namespace: str | None = None,
         owner_uid: str | None = None,
+        cm_name_override: str | None = None,
     ) -> str:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        cm_name = self.code_configmap_name(agent_name)
+        cm_name = cm_name_override or self.code_configmap_name(agent_name)
         owner_refs = (
             [
                 client.V1OwnerReference(
@@ -257,11 +263,15 @@ class K8sControlPlane:
         return cm_name
 
     async def attach_code_configmap_owner(
-        self, agent_name: str, owner_uid: str, namespace: str | None = None
+        self,
+        agent_name: str,
+        owner_uid: str,
+        namespace: str | None = None,
+        cm_name_override: str | None = None,
     ) -> None:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        cm_name = self.code_configmap_name(agent_name)
+        cm_name = cm_name_override or self.code_configmap_name(agent_name)
         patch = {
             "metadata": {
                 "ownerReferences": [
@@ -283,11 +293,11 @@ class K8sControlPlane:
                 raise
 
     async def get_agent_code(
-        self, agent_name: str, namespace: str | None = None
+        self, agent_name: str, namespace: str | None = None, cm_name_override: str | None = None
     ) -> tuple[str, str] | None:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        cm_name = self.code_configmap_name(agent_name)
+        cm_name = cm_name_override or self.code_configmap_name(agent_name)
         try:
             cm = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
             code = (cm.data or {}).get("bot.py")
@@ -300,11 +310,11 @@ class K8sControlPlane:
             raise
 
     async def delete_agent_code_configmap(
-        self, agent_name: str, namespace: str | None = None
+        self, agent_name: str, namespace: str | None = None, cm_name_override: str | None = None
     ) -> bool:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        cm_name = self.code_configmap_name(agent_name)
+        cm_name = cm_name_override or self.code_configmap_name(agent_name)
         try:
             existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
             labels = (existing.metadata.labels or {}) if existing.metadata else {}

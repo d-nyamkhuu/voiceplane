@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -14,6 +15,9 @@ from pipecat_k8s_common.models import (
     AuthConfigResponse,
     ChangePasswordRequest,
     LocalLoginRequest,
+    ScimTokenCreatedResponse,
+    ScimTokenCreateRequest,
+    ScimTokenResponse,
     UserCreateRequest,
     UserResponse,
     UserUpdateRequest,
@@ -36,6 +40,11 @@ from pipecat_k8s_gateway.auth_service import (
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
 from pipecat_k8s_gateway.routes.audit import record_audit
+from pipecat_k8s_gateway.saml import (
+    build_authn_request_redirect,
+    build_sp_metadata_xml,
+    validate_saml_response,
+)
 
 router = APIRouter(tags=["auth"])
 
@@ -70,6 +79,13 @@ async def auth_config(request: Request) -> AuthConfigResponse:
         oauth2Enabled=cfg.oauth2_enabled,
         oauth2ProviderName=cfg.oauth2_provider_name if cfg.oauth2_enabled else None,
         oauth2LoginUrl="/auth/oauth2/login" if cfg.oauth2_enabled else None,
+        samlEnabled=cfg.saml_enabled,
+        samlProviderName=cfg.saml_provider_name if cfg.saml_enabled else None,
+        samlLoginUrl="/auth/saml/login" if cfg.saml_enabled else None,
+        samlMetadataUrl=cfg.resolved_saml_sp_entity_id(),
+        samlAcsUrl=cfg.resolved_saml_acs_url(),
+        scimEnabled=cfg.scim_enabled,
+        scimBaseUrl=cfg.resolved_scim_base_url() if cfg.scim_enabled else None,
     )
 
 
@@ -283,6 +299,176 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
     resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/auth/oauth2/callback")
     _set_session_cookie(resp, ctx, token)
     return resp
+
+
+# ---------- Enterprise SAML 2.0 SSO ----------
+
+
+@router.get("/auth/saml/metadata")
+async def saml_metadata(request: Request) -> Response:
+    ctx = _get_ctx(request)
+    xml = build_sp_metadata_xml(ctx.settings)
+    return Response(content=xml, media_type="application/samlmetadata+xml")
+
+
+@router.get("/auth/saml/login")
+async def saml_login(request: Request, relay_state: str | None = None) -> RedirectResponse:
+    ctx = _get_ctx(request)
+    if not ctx.settings.saml_enabled:
+        raise HTTPException(status_code=400, detail="SAML 2.0 authentication is not enabled")
+    safe_relay = (
+        relay_state
+        if relay_state and relay_state.startswith("/") and not relay_state.startswith("//")
+        else None
+    )
+    redirect_url, _ = await build_authn_request_redirect(ctx, relay_state=safe_relay)
+    return RedirectResponse(url=redirect_url, status_code=302)
+
+
+@router.post("/auth/saml/acs")
+async def saml_acs(request: Request) -> RedirectResponse:
+    ctx = _get_ctx(request)
+    if not ctx.settings.saml_enabled:
+        raise HTTPException(status_code=400, detail="SAML 2.0 authentication is not enabled")
+
+    await enforce_rate_limit(
+        ctx.redis,
+        bucket="saml_acs",
+        identifier=client_ip(request),
+        limit_per_minute=ctx.settings.rate_limit_login_rpm,
+    )
+
+    raw_body = await request.body()
+    if len(raw_body) > 512 * 1024:
+        raise HTTPException(status_code=413, detail="SAML ACS payload too large")
+    form = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=False)
+    saml_response_vals = form.get("SAMLResponse") or []
+    if not saml_response_vals or not saml_response_vals[0].strip():
+        raise HTTPException(status_code=400, detail="Missing SAMLResponse form parameter")
+    saml_response_b64 = saml_response_vals[0]
+    relay_vals = form.get("RelayState") or []
+    RelayState = relay_vals[0] if relay_vals else None
+
+    assertion = await validate_saml_response(ctx, saml_response_b64)
+    group_role_map = ctx.settings.parsed_saml_group_role_map()
+    group_ns_map = ctx.settings.parsed_saml_group_namespace_map()
+    synced_role, synced_ns = map_oidc_groups(
+        groups=assertion.groups,
+        group_role_map=group_role_map,
+        group_ns_map=group_ns_map,
+    )
+    try:
+        user = await ctx.sessions.upsert_saml_user(
+            email=assertion.email,
+            name=assertion.name,
+            subject=assertion.subject,
+            default_role=ctx.settings.saml_default_role,
+            synced_role=synced_role,
+            allowed_namespaces=synced_ns,
+            default_namespace=ctx.settings.agents_namespace,
+            sync_role=bool(group_role_map),
+            sync_namespaces=bool(group_ns_map),
+            admin_emails=ctx.settings.parsed_saml_admin_emails(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if not user.isActive:
+        raise HTTPException(status_code=403, detail="User account is disabled")
+
+    principal = Principal(
+        user.id, user.email, user.name, user.role, "saml", user.allowedNamespaces
+    )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="auth.saml_login",
+        resource_type="user",
+        resource_id=user.id,
+        details={
+            "role": user.role,
+            "allowedNamespaces": user.allowedNamespaces,
+            "assertionId": assertion.assertion_id,
+        },
+    )
+    token = mint_user_jwt(
+        secret=ctx.settings.jwt_secret,
+        user_id=user.id,
+        email=user.email,
+        name=user.name,
+        role=user.role,
+        ttl=ctx.settings.jwt_ttl_seconds,
+        password_hash=None,
+    )
+    redirect_to = (
+        RelayState
+        if RelayState and RelayState.startswith("/") and not RelayState.startswith("//")
+        else "/"
+    )
+    resp = RedirectResponse(url=redirect_to, status_code=302)
+    _set_session_cookie(resp, ctx, token)
+    return resp
+
+
+# ---------- SCIM 2.0 Bearer Tokens CRUD (system_admin) ----------
+
+
+@router.get("/v1/admin/scim-tokens", response_model=list[ScimTokenResponse])
+async def list_scim_tokens(
+    request: Request, authorization: str | None = Header(default=None)
+) -> list[ScimTokenResponse]:
+    ctx = _get_ctx(request)
+    await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    return await ctx.sessions.list_scim_tokens()
+
+
+@router.post("/v1/admin/scim-tokens", response_model=ScimTokenCreatedResponse)
+async def create_scim_token(
+    req: ScimTokenCreateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> ScimTokenCreatedResponse:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    created = await ctx.sessions.create_scim_token(
+        name=req.name,
+        created_by=principal.email,
+        expires_in_days=req.expiresInDays,
+    )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="scim_token.create",
+        resource_type="scim_token",
+        resource_id=created.id,
+        details={"name": created.name},
+    )
+    return created
+
+
+@router.delete("/v1/admin/scim-tokens/{token_id}", response_model=ScimTokenResponse)
+async def revoke_scim_token(
+    token_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> ScimTokenResponse:
+    ctx = _get_ctx(request)
+    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    revoked = await ctx.sessions.revoke_scim_token(token_id)
+    if revoked is None:
+        raise HTTPException(status_code=404, detail="SCIM token not found")
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="scim_token.revoke",
+        resource_type="scim_token",
+        resource_id=token_id,
+        details={"name": revoked.name},
+    )
+    return revoked
 
 
 # ---------- User Management (Admin RBAC) ----------

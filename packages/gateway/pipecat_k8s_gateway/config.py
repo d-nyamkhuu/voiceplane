@@ -95,6 +95,31 @@ class GatewaySettings(BaseSettings):
     oauth2_group_role_map_json: str = "{}"  # e.g. {"voice-admins":"admin","voice-devs":"operator"}
     oauth2_group_namespace_map_json: str = "{}"  # e.g. {"team-sales":["pipecat-sales"]}
 
+    # Enterprise SAML 2.0 SP (Okta, Microsoft Entra ID, Google Workspace, Ping, Keycloak)
+    saml_enabled: bool = False
+    saml_provider_name: str = "Enterprise SSO"
+    saml_sp_entity_id: str = ""  # Defaults to {gateway_public_url}/auth/saml/metadata
+    saml_acs_url: str = ""  # Defaults to {gateway_public_url}/auth/saml/acs
+    saml_idp_entity_id: str = ""
+    saml_idp_sso_url: str = ""
+    saml_idp_x509_cert: str = ""  # Pinned IdP X.509 signing certificate (PEM or base64)
+    saml_attribute_email: str = "email"
+    saml_attribute_name: str = "name"
+    saml_attribute_groups: str = "groups"
+    saml_allowed_domains: str = ""
+    saml_default_role: Literal["viewer", "operator", "admin"] = "viewer"
+    saml_admin_emails: str = ""
+    saml_allow_open_registration: bool = False
+    saml_group_role_map_json: str = "{}"
+    saml_group_namespace_map_json: str = "{}"
+    saml_clock_skew_seconds: int = 120
+
+    # SCIM 2.0 Automated User Provisioning (Okta, Entra ID, JumpCloud)
+    scim_enabled: bool = True
+    scim_bearer_token: str = ""  # Optional static SCIM bearer token (DB tokens also supported)
+    scim_default_role: Literal["viewer", "operator", "admin"] = "viewer"
+    scim_default_namespace: str = ""  # Defaults to agents_namespace
+
     # Infrastructure
     redis_url: str = "redis://localhost:6379/0"
     database_url: str = "sqlite+aiosqlite:///./pipecat_sessions.db"
@@ -203,6 +228,7 @@ class GatewaySettings(BaseSettings):
             "PIPECAT_TELEPHONY_AUTH_SECRET": self.telephony_auth_secret,
             "PIPECAT_PROXY_SHARED_SECRET": self.proxy_shared_secret,
             "PIPECAT_TURN_SHARED_SECRET": self.turn_shared_secret,
+            "PIPECAT_SCIM_BEARER_TOKEN": self.scim_bearer_token,
         }
         for name, value in required.items():
             if not value:
@@ -230,6 +256,27 @@ class GatewaySettings(BaseSettings):
                 "PIPECAT_OAUTH2_ADMIN_EMAILS (set PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION=true "
                 "to admit every IdP account deliberately)"
             )
+        if self.saml_enabled:
+            if not self.saml_idp_sso_url or not self.saml_idp_entity_id:
+                problems.append(
+                    "SAML is enabled without PIPECAT_SAML_IDP_SSO_URL and "
+                    "PIPECAT_SAML_IDP_ENTITY_ID"
+                )
+            if not self.saml_idp_x509_cert.strip():
+                problems.append(
+                    "SAML is enabled without a pinned PIPECAT_SAML_IDP_X509_CERT certificate"
+                )
+            if (
+                not self.saml_allow_open_registration
+                and not self.parsed_saml_allowed_domains()
+                and not self.parsed_saml_group_role_map()
+                and not self.parsed_saml_admin_emails()
+            ):
+                problems.append(
+                    "SAML is enabled without PIPECAT_SAML_ALLOWED_DOMAINS, a SAML group role map "
+                    "or PIPECAT_SAML_ADMIN_EMAILS (set PIPECAT_SAML_ALLOW_OPEN_REGISTRATION=true "
+                    "to admit every IdP account deliberately)"
+                )
         return problems
 
     def enforce_security(self) -> None:
@@ -298,6 +345,45 @@ class GatewaySettings(BaseSettings):
     def parsed_group_namespace_map(self) -> dict[str, list[str]]:
         try:
             data = json.loads(self.oauth2_group_namespace_map_json)
+            if not isinstance(data, dict):
+                return {}
+            return {
+                str(k): [str(ns) for ns in v]
+                for k, v in data.items()
+                if isinstance(v, list)
+            }
+        except Exception:
+            return {}
+
+    def resolved_saml_sp_entity_id(self) -> str:
+        if self.saml_sp_entity_id.strip():
+            return self.saml_sp_entity_id.strip()
+        return f"{self.gateway_public_url.rstrip('/')}/auth/saml/metadata"
+
+    def resolved_saml_acs_url(self) -> str:
+        if self.saml_acs_url.strip():
+            return self.saml_acs_url.strip()
+        return f"{self.gateway_public_url.rstrip('/')}/auth/saml/acs"
+
+    def resolved_scim_base_url(self) -> str:
+        return f"{self.gateway_public_url.rstrip('/')}/scim/v2"
+
+    def parsed_saml_allowed_domains(self) -> list[str]:
+        return [d.strip().lower() for d in self.saml_allowed_domains.split(",") if d.strip()]
+
+    def parsed_saml_admin_emails(self) -> list[str]:
+        return [e.strip().lower() for e in self.saml_admin_emails.split(",") if e.strip()]
+
+    def parsed_saml_group_role_map(self) -> dict[str, str]:
+        try:
+            data = json.loads(self.saml_group_role_map_json)
+            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def parsed_saml_group_namespace_map(self) -> dict[str, list[str]]:
+        try:
+            data = json.loads(self.saml_group_namespace_map_json)
             if not isinstance(data, dict):
                 return {}
             return {

@@ -85,7 +85,9 @@ class ReconcilePlan:
     """Concrete actions to apply to Kubernetes and Redis during one reconcile pass."""
 
     current_revision: str
+    canary_revision: str | None = None
     pods_to_create: int = 0
+    canary_pods_to_create: int = 0
     pods_to_delete: list[str] = field(default_factory=list)
     pods_to_mark_warm: list[PodSnapshot] = field(default_factory=list)
     pods_to_mark_draining: list[str] = field(default_factory=list)
@@ -93,6 +95,18 @@ class ReconcilePlan:
     pods_to_remove_warm_redis: list[tuple[str, str]] = field(default_factory=list)  # (pod, rev)
     counts: PoolCounts = field(default_factory=PoolCounts)
     phase: str = "Ready"
+
+
+def _split_canary_buffer(total_buffer: int, canary_weight: int) -> tuple[int, int]:
+    """Split desired warm buffer into (stable_desired, canary_desired)."""
+    if total_buffer <= 0 or canary_weight <= 0:
+        return total_buffer, 0
+    if canary_weight >= 100:
+        return 0, total_buffer
+    if total_buffer == 1:
+        return (0, 1) if canary_weight >= 50 else (1, 0)
+    canary_desired = max(1, min(total_buffer - 1, round(total_buffer * (canary_weight / 100.0))))
+    return total_buffer - canary_desired, canary_desired
 
 
 def plan_reconciliation(
@@ -105,16 +119,30 @@ def plan_reconciliation(
 
     Guarantees:
     - Active pods are NEVER evicted on rolling updates (transitioned to DRAINING instead).
+    - Active canary pods stay ACTIVE while their canary revision is enabled.
     - Old-revision warm/pending pods are replaced immediately.
     - Idle warm pool is replenished up to `minAgents + demand`, capped by `maxAgents`.
+    - When canary is active (weight > 0), warm capacity is split across stable and canary tracks.
     - Excess warm pods are scaled down only after cooldown expires.
     - Runaway active/draining pods exceeding maxDuration/drainGrace are terminated.
     """
     current_rev = compute_revision(spec)
-    plan = ReconcilePlan(current_revision=current_rev)
+    canary_rev: str | None = None
+    canary_weight = 0
+    if spec.canary is not None and spec.canary.weight > 0 and spec.canary.revision != current_rev:
+        canary_rev = spec.canary.revision
+        canary_weight = spec.canary.weight
+
+    valid_revs = {current_rev}
+    if canary_rev:
+        valid_revs.add(canary_rev)
+
+    plan = ReconcilePlan(current_revision=current_rev, canary_revision=canary_rev)
 
     current_pending: list[PodSnapshot] = []
     current_warm: list[PodSnapshot] = []
+    canary_pending: list[PodSnapshot] = []
+    canary_warm: list[PodSnapshot] = []
     active_count = 0
     draining_count = 0
 
@@ -138,7 +166,7 @@ def plan_reconciliation(
                 plan.pods_to_delete.append(pod.name)
                 continue
 
-            if pod.revision != current_rev:
+            if pod.revision not in valid_revs:
                 # Zero-downtime rolling update: drain active old-revision pod without killing call
                 plan.pods_to_mark_draining.append(pod.name)
                 draining_count += 1
@@ -162,60 +190,92 @@ def plan_reconciliation(
             continue
 
         # 3. Old revision non-active pods (pending or warm) -> recycle immediately
-        if pod.revision != current_rev:
+        if pod.revision not in valid_revs:
             plan.pods_to_delete.append(pod.name)
             plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
             continue
 
-        # 4. Current revision PENDING -> promote to WARM once ready with IP
+        target_pending = canary_pending if pod.revision == canary_rev else current_pending
+        target_warm = canary_warm if pod.revision == canary_rev else current_warm
+
+        # 4. Valid revision PENDING -> promote to WARM once ready with IP
         if pod.state == PodState.PENDING:
             if pod.ready and pod.pod_ip:
                 plan.pods_to_mark_warm.append(pod)
-                current_warm.append(pod)
+                target_warm.append(pod)
             else:
-                current_pending.append(pod)
+                target_pending.append(pod)
             continue
 
-        # 5. Current revision WARM -> keep in sync with Redis
+        # 5. Valid revision WARM -> keep in sync with Redis
         if pod.state == PodState.WARM:
             if pod.ready and pod.pod_ip:
                 plan.pods_to_sync_warm_redis.append(pod)
-                current_warm.append(pod)
+                target_warm.append(pod)
             else:
                 plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
-                current_pending.append(pod)
+                target_pending.append(pod)
 
     # 6. Capacity math: keep minAgents + cold-start demand warm, never exceed maxAgents
     occupied = active_count + draining_count
     headroom = max(0, spec.scaling.maxAgents - occupied)
-    desired_buffer = min(spec.scaling.minAgents + max(0, demand), headroom)
-    current_buffer = len(current_warm) + len(current_pending)
+    desired_total_buffer = min(spec.scaling.minAgents + max(0, demand), headroom)
 
-    if current_buffer < desired_buffer:
-        plan.pods_to_create = desired_buffer - current_buffer
-    elif len(current_warm) > desired_buffer:
-        # Scale down excess warm pods whose cooldown has elapsed
-        excess = len(current_warm) - desired_buffer
-        candidates = [
-            p
-            for p in current_warm
-            if p not in plan.pods_to_mark_warm
-            and (p.cooldown_until is None or now >= p.cooldown_until)
-        ]
-        for pod in candidates[:excess]:
-            plan.pods_to_delete.append(pod.name)
-            plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
-            current_warm.remove(pod)
+    if canary_rev:
+        # Ensure canary gets at least 1 warm pod when minAgents >= 1 and headroom allows >= 2
+        if (
+            desired_total_buffer == 1
+            and spec.scaling.minAgents >= 1
+            and headroom >= 2
+            and canary_weight < 100
+        ):
+            stable_desired, canary_desired = 1, 1
+        else:
+            stable_desired, canary_desired = _split_canary_buffer(
+                desired_total_buffer, canary_weight
+            )
+    else:
+        stable_desired, canary_desired = desired_total_buffer, 0
+
+    def _reconcile_track(
+        desired: int,
+        warm_list: list[PodSnapshot],
+        pending_list: list[PodSnapshot],
+    ) -> int:
+        buf = len(warm_list) + len(pending_list)
+        if buf < desired:
+            return desired - buf
+        if len(warm_list) > desired:
+            excess = len(warm_list) - desired
+            candidates = [
+                p
+                for p in warm_list
+                if p not in plan.pods_to_mark_warm
+                and (p.cooldown_until is None or now >= p.cooldown_until)
+            ]
+            for pod in candidates[:excess]:
+                plan.pods_to_delete.append(pod.name)
+                plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
+                warm_list.remove(pod)
+        return 0
+
+    plan.pods_to_create = _reconcile_track(stable_desired, current_warm, current_pending)
+    if canary_rev:
+        plan.canary_pods_to_create = _reconcile_track(canary_desired, canary_warm, canary_pending)
+
+    total_pending = len(current_pending) + len(canary_pending)
+    total_warm = len(current_warm) + len(canary_warm)
+    total_to_create = plan.pods_to_create + plan.canary_pods_to_create
 
     plan.counts = PoolCounts(
-        pending=len(current_pending) + plan.pods_to_create,
-        warm=len(current_warm),
+        pending=total_pending + total_to_create,
+        warm=total_warm,
         active=active_count,
         draining=draining_count,
-        total=len(current_pending) + len(current_warm) + active_count + draining_count,
+        total=total_pending + total_warm + active_count + draining_count,
     )
 
-    if plan.pods_to_create > 0 or len(current_pending) > 0:
+    if total_to_create > 0 or total_pending > 0:
         plan.phase = "Scaling"
     elif draining_count > 0:
         plan.phase = "Draining"

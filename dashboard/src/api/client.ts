@@ -49,6 +49,16 @@ export interface AgentTransportsSpec {
   };
 }
 
+export interface CanarySpec {
+  revision: string;
+  weight: number;
+  image: string;
+  agentProfile?: string | null;
+  codeConfigMap?: string | null;
+  codeSha256?: string | null;
+  note?: string;
+}
+
 export interface AgentSpec {
   image: string;
   imagePullPolicy: string;
@@ -71,6 +81,85 @@ export interface AgentSpec {
   env?: Array<{ name: string; value: string }>;
   codeConfigMap?: string | null;
   codeSha256?: string | null;
+  canary?: CanarySpec | null;
+}
+
+export interface RevisionMetricsSummary {
+  totalSessions: number;
+  activeSessions: number;
+  completedSessions: number;
+  errorSessions: number;
+  errorRate: number;
+  avgDurationMs: number;
+  avgTtfbMs?: number | null;
+}
+
+export interface AgentRevisionRecord {
+  id: string;
+  namespace: string;
+  agentName: string;
+  revision: string;
+  revisionNumber: number;
+  image: string;
+  agentProfile: string;
+  codeSha256?: string | null;
+  hasBotCode: boolean;
+  createdBy?: string | null;
+  note: string;
+  isRollback: boolean;
+  isCurrent: boolean;
+  isCanary: boolean;
+  createdAt: string;
+  spec: Record<string, unknown>;
+  metrics: RevisionMetricsSummary;
+}
+
+export interface CanaryStatusResponse {
+  agentName: string;
+  namespace: string;
+  active: boolean;
+  stableRevision: string;
+  canaryRevision?: string | null;
+  weight: number;
+  canaryImage?: string | null;
+  canaryNote: string;
+  stableMetrics: RevisionMetricsSummary;
+  canaryMetrics: RevisionMetricsSummary;
+}
+
+export interface OrgUsageSummary {
+  month: string;
+  activeSessions: number;
+  monthlyMinutes: number;
+  monthlySessions: number;
+  agentCount: number;
+}
+
+export interface OrgQuotaRecord {
+  namespace: string;
+  projectName?: string | null;
+  maxConcurrentSessions?: number | null;
+  maxMonthlyMinutes?: number | null;
+  maxMonthlySessions?: number | null;
+  maxAgents?: number | null;
+  usage: OrgUsageSummary;
+  updatedAt?: string | null;
+}
+
+export interface ScimTokenRecord {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  createdBy?: string | null;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  expiresAt?: string | null;
+  revokedAt?: string | null;
+  isRevoked: boolean;
+}
+
+export interface ScimTokenCreated extends ScimTokenRecord {
+  token: string;
 }
 
 export interface AgentCodeResponse {
@@ -177,6 +266,13 @@ export interface AuthConfig {
   oauth2Enabled: boolean;
   oauth2ProviderName?: string | null;
   oauth2LoginUrl?: string | null;
+  samlEnabled?: boolean;
+  samlProviderName?: string | null;
+  samlLoginUrl?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAcsUrl?: string | null;
+  scimEnabled?: boolean;
+  scimBaseUrl?: string | null;
 }
 
 export type UserRole = "system_admin" | "admin" | "operator" | "viewer";
@@ -204,6 +300,7 @@ export interface UserRecord {
   role: UserRole;
   authProvider: string;
   isActive: boolean;
+  externalId?: string | null;
   allowedNamespaces?: string[];
   createdAt: string;
   lastLoginAt?: string | null;
@@ -362,6 +459,11 @@ function sessionProxyInit(
   return { method, credentials: "omit", headers, body: JSON.stringify(payload) };
 }
 
+export function formatApiError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
+  return raw.replace(/^Error:\s*/i, "").replace(/^\d{3}:\s*/, "");
+}
+
 async function req<T>(url: string, init?: RequestInit, isPublic = false): Promise<T> {
   const res = await fetch(url, {
     credentials: "include",
@@ -373,10 +475,21 @@ async function req<T>(url: string, init?: RequestInit, isPublic = false): Promis
   });
   if (!res.ok) {
     const txt = await res.text();
-    let msg = txt;
+    let msg = txt || res.statusText || "Request failed";
     try {
       const parsed = JSON.parse(txt);
-      msg = parsed.error || parsed.detail || txt;
+      if (typeof parsed.error === "string") {
+        msg = parsed.error;
+      } else if (typeof parsed.detail === "string") {
+        msg = parsed.detail;
+      } else if (Array.isArray(parsed.detail)) {
+        msg = parsed.detail
+          .map((d: { loc?: unknown[]; msg?: string }) => {
+            const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+            return loc ? `${loc}: ${d.msg || "invalid value"}` : d.msg || "invalid value";
+          })
+          .join("; ");
+      }
     } catch {
       // keep raw text
     }
@@ -431,6 +544,36 @@ export const api = {
   deleteUser: (userId: string) =>
     req<{ deleted: boolean }>(`/v1/admin/users/${encodeURIComponent(userId)}`, {
       method: "DELETE"
+    }),
+
+  // SCIM 2.0 Tokens (system_admin)
+  listScimTokens: () => req<ScimTokenRecord[]>("/v1/admin/scim-tokens"),
+  createScimToken: (payload: { name: string; expiresInDays?: number | null }) =>
+    req<ScimTokenCreated>("/v1/admin/scim-tokens", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  revokeScimToken: (tokenId: string) =>
+    req<ScimTokenRecord>(`/v1/admin/scim-tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE"
+    }),
+
+  // Organization Usage Quotas
+  listOrgQuotas: () => req<OrgQuotaRecord[]>("/v1/quotas"),
+  getOrgQuota: (namespace: string) =>
+    req<OrgQuotaRecord>(`/v1/quotas/${encodeURIComponent(namespace)}`),
+  updateOrgQuota: (
+    namespace: string,
+    payload: {
+      maxConcurrentSessions: number | null;
+      maxMonthlyMinutes: number | null;
+      maxMonthlySessions: number | null;
+      maxAgents: number | null;
+    }
+  ) =>
+    req<OrgQuotaRecord>(`/v1/quotas/${encodeURIComponent(namespace)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload)
     }),
 
   // API Keys CRUD
@@ -543,6 +686,37 @@ export const api = {
     }),
   getAgentCode: (name: string, namespace?: string) =>
     req<AgentCodeResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/code`, namespace)),
+  listAgentRevisions: (name: string, namespace?: string) =>
+    req<AgentRevisionRecord[]>(
+      withNs(`/v1/agents/${encodeURIComponent(name)}/revisions`, namespace)
+    ),
+  rollbackAgent: (name: string, revision: string, note = "", namespace?: string) =>
+    req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/rollback`, namespace), {
+      method: "POST",
+      body: JSON.stringify({ revision, note })
+    }),
+  getAgentCanary: (name: string, namespace?: string) =>
+    req<CanaryStatusResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/canary`, namespace)),
+  updateAgentCanary: (
+    name: string,
+    payload: {
+      weight: number;
+      revision?: string | null;
+      spec?: (Partial<AgentSpec> & { image: string }) | null;
+      botCode?: string | null;
+      note?: string;
+    },
+    namespace?: string
+  ) =>
+    req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/canary`, namespace), {
+      method: "PUT",
+      body: JSON.stringify(payload)
+    }),
+  promoteAgentCanary: (name: string, namespace?: string) =>
+    req<AgentResponse>(
+      withNs(`/v1/agents/${encodeURIComponent(name)}/canary/promote`, namespace),
+      { method: "POST" }
+    ),
   scaleAgent: (name: string, minAgents: number, maxAgents: number, namespace?: string) =>
     req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/scale`, namespace), {
       method: "PATCH",

@@ -2,11 +2,16 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
+  Check,
+  Copy,
   Mic,
   MicOff,
   PhoneCall,
   PhoneOff,
+  Plus,
   Send,
+  Terminal,
+  Trash2,
   Volume2,
   VolumeX
 } from "lucide-react";
@@ -70,7 +75,12 @@ import { CopyChip, ScopeGuardBanner, type OrgOption } from "../components/ui";
 interface Props {
   agents: AgentResponse[];
   organizations: OrgOption[];
+  initialAgent?: string | null;
+  onConsumeInitialAgent?: () => void;
+  onActiveCallChange?: (active: boolean) => void;
   onSwitchOrg: (ns: string) => void;
+  onNavigate?: (tab: string, opts?: { openDeploy?: boolean }) => void;
+  onInspectPodLogs?: (podName: string, podNamespace: string) => void;
   onRefresh: () => void;
 }
 
@@ -123,11 +133,23 @@ function downsampleToInt16(input: Float32Array, inputRate: number, targetRate: n
   return out;
 }
 
-export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Props) {
+export function Playground({
+  agents,
+  organizations,
+  initialAgent,
+  onConsumeInitialAgent,
+  onActiveCallChange,
+  onSwitchOrg,
+  onNavigate,
+  onInspectPodLogs,
+  onRefresh
+}: Props) {
   const activeNamespace = getActiveNamespace();
   const isAllOrgs = activeNamespace === "*";
 
-  const [selectedAgent, setSelectedAgent] = useState(agents[0]?.name || "");
+  const [selectedAgent, setSelectedAgent] = useState(initialAgent || agents[0]?.name || "");
+  const [copiedLogs, setCopiedLogs] = useState(false);
+  const consoleRef = useRef<HTMLDivElement | null>(null);
   const [transport, setTransport] = useState<PlaygroundMode>("livekit");
   const [telephonyCarrier, setTelephonyCarrier] = useState<TelephonyProviderName>("twilio");
   const [sipDomain, setSipDomain] = useState("");
@@ -193,10 +215,26 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
   }, [speakerMuted, speakerVolume]);
 
   useEffect(() => {
-    if (!selectedAgent && agents.length > 0) {
+    if (initialAgent) {
+      setSelectedAgent(initialAgent);
+      const found = agents.find((a) => a.name === initialAgent);
+      if (found) setTransport(found.spec.transports.default);
+      onConsumeInitialAgent?.();
+    } else if (!selectedAgent && agents.length > 0) {
       setSelectedAgent(agents[0].name);
     }
-  }, [agents, selectedAgent]);
+  }, [agents, selectedAgent, initialAgent, onConsumeInitialAgent]);
+
+  useEffect(() => {
+    onActiveCallChange?.(connected || session !== null);
+    return () => onActiveCallChange?.(false);
+  }, [connected, session, onActiveCallChange]);
+
+  useEffect(() => {
+    if (consoleRef.current) {
+      consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
+    }
+  }, [logs]);
 
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -1257,20 +1295,34 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
         )}
       </div>
 
-      {/* Polar Ref 4: 1/3 Session Controls + 2/3 Audio & Event Console */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+      {/* 1/3 Session Controls + 2/3 Audio & Event Console */}
+      <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-3">
         {/* Session Controls */}
         <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="space-y-4">
             <h2 className="text-base font-semibold text-slate-900">Session Controls</h2>
 
-            <label className="block text-xs">
-              <span className="font-semibold text-slate-700">Target Agent</span>
+            <div className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <label htmlFor="pg-agent-select" className="font-semibold text-slate-700">
+                  Target Agent
+                </label>
+                {agents.length === 0 && onNavigate && !isAllOrgs && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("agents", { openDeploy: true })}
+                    className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700"
+                  >
+                    <Plus className="h-3 w-3" /> Deploy Agent
+                  </button>
+                )}
+              </div>
               <select
+                id="pg-agent-select"
                 value={selectedAgent}
                 onChange={(e) => setSelectedAgent(e.target.value)}
                 disabled={hasActiveSession || isAllOrgs}
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
+                className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-500"
               >
                 {agents.length === 0 && <option value="">No agents deployed</option>}
                 {agents.map((a) => (
@@ -1279,39 +1331,82 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
                   </option>
                 ))}
               </select>
-            </label>
+            </div>
 
-            <div className="text-xs">
+            {/* Clean Grouped Transport Picker (No orphan row, no 2-line wrapping) */}
+            <div className="space-y-2 text-xs">
               <span className="block font-semibold text-slate-700">Transport</span>
-              <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1">
-                {(
-                  [
-                    { id: "livekit", label: "LiveKit" },
-                    { id: "smallwebrtc", label: "WebRTC (Generic)" },
-                    { id: "websocket", label: "WebSocket" },
-                    { id: "telephony", label: "Telephony" },
-                    { id: "daily", label: "Daily" },
-                    { id: "sip", label: "SIP" },
-                    { id: "moq", label: "MOQ" }
-                  ] as const
-                ).map((t) => {
-                  const active = transport === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      disabled={hasActiveSession || isAllOrgs}
-                      onClick={() => setTransport(t.id)}
-                      className={`rounded-md px-2 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
-                        active
-                          ? "bg-indigo-600 text-white shadow-2xs"
-                          : "text-slate-600 hover:text-slate-900"
-                      }`}
-                    >
-                      {t.label}
-                    </button>
-                  );
-                })}
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2">
+                <div>
+                  <div className="mb-1 px-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    WebRTC
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { id: "livekit", label: "LiveKit" },
+                        { id: "smallwebrtc", label: "WebRTC" },
+                        { id: "daily", label: "Daily" }
+                      ] as const
+                    ).map((t) => {
+                      const active = transport === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          disabled={hasActiveSession || isAllOrgs}
+                          onClick={() => setTransport(t.id)}
+                          className={`whitespace-nowrap rounded-lg border px-2 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                            active
+                              ? "border-indigo-600 bg-indigo-600 text-white shadow-2xs"
+                              : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:text-slate-900"
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div>
+                  <div className="mb-1 px-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    Streaming &amp; PSTN
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        { id: "websocket", label: "WS" },
+                        { id: "telephony", label: "PSTN" },
+                        { id: "sip", label: "SIP" },
+                        { id: "moq", label: "MOQ" }
+                      ] as const
+                    ).map((t) => {
+                      const active = transport === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          disabled={hasActiveSession || isAllOrgs}
+                          onClick={() => setTransport(t.id)}
+                          title={
+                            t.id === "websocket"
+                              ? "WebSocket PCM"
+                              : t.id === "telephony"
+                                ? "Telephony Carrier Simulator"
+                                : t.label
+                          }
+                          className={`whitespace-nowrap rounded-lg border px-2 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                            active
+                              ? "border-indigo-600 bg-indigo-600 text-white shadow-2xs"
+                              : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:text-slate-900"
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1368,16 +1463,16 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
                 </label>
                 {connected && (
                   <div>
-                    <div className="mb-1 text-[11px] font-semibold text-slate-600">
+                    <div className="mb-1.5 text-[11px] font-semibold text-slate-600">
                       DTMF Keypad
                     </div>
-                    <div className="grid grid-cols-6 gap-1">
+                    <div className="mx-auto grid max-w-[180px] grid-cols-3 gap-1.5">
                       {["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"].map((d) => (
                         <button
                           key={d}
                           type="button"
                           onClick={() => sendTelephonyDtmf(d)}
-                          className="rounded border border-slate-300 bg-white py-1 font-mono text-xs font-semibold text-slate-800 hover:border-indigo-500 hover:bg-indigo-50 hover:text-indigo-700"
+                          className="rounded-lg border border-slate-300 bg-white py-1.5 font-mono text-xs font-semibold text-slate-800 shadow-2xs hover:border-indigo-500 hover:bg-indigo-50 hover:text-indigo-700"
                         >
                           {d}
                         </button>
@@ -1564,7 +1659,25 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
               <div className="flex items-center justify-between gap-2 py-2.5">
                 <span className="text-slate-500">Pod Name</span>
                 {session ? (
-                  <CopyChip value={session.podName} />
+                  <div className="flex items-center gap-1.5">
+                    <CopyChip value={session.podName} maxWidthClass="max-w-[140px]" />
+                    {onInspectPodLogs && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onInspectPodLogs(
+                            session.podName,
+                            agents.find((a) => a.name === selectedAgent)?.namespace || activeNamespace
+                          )
+                        }
+                        title="View live pod logs"
+                        aria-label="View pod logs"
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                      >
+                        <Terminal className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 ) : (
                   <span className="font-mono text-slate-400">—</span>
                 )}
@@ -1619,7 +1732,7 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
                 </span>
               </div>
             </div>
-            <div className="mt-3 flex h-32 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-[radial-gradient(#e2e8f0_1px,transparent_1px)] [background-size:14px_14px] px-4">
+            <div className="mt-3 flex h-32 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:14px_14px] px-4">
               {bars.map((heightPct, idx) => {
                 const isAgentHalf = idx >= HALF_BARS;
                 return (
@@ -1628,7 +1741,7 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
                     style={{ height: `${heightPct}%` }}
                     className={`w-1 rounded-full transition-[height] duration-75 ${
                       !connected
-                        ? "bg-slate-200"
+                        ? "bg-slate-300/90"
                         : isAgentHalf
                           ? "bg-emerald-500"
                           : "bg-indigo-600"
@@ -1674,21 +1787,67 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
 
           {/* Session Event Console */}
           <div className="flex flex-1 flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
-            <h2 className="text-base font-semibold text-slate-900">Session Event Console</h2>
-            <div className="mt-3 h-56 flex-1 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-900">Session Event Console</h2>
+              {logs.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const txt = logs.map((l) => `${l.time} ${l.message}`).join("\n");
+                      void navigator.clipboard.writeText(txt).then(() => {
+                        setCopiedLogs(true);
+                        setTimeout(() => setCopiedLogs(false), 1500);
+                      });
+                    }}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-indigo-700"
+                  >
+                    {copiedLogs ? (
+                      <Check className="h-3 w-3 text-emerald-600" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {copiedLogs ? "Copied" : "Copy"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLogs([])}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-600"
+                  >
+                    <Trash2 className="h-3 w-3" /> Clear
+                  </button>
+                </div>
+              )}
+            </div>
+            <div
+              ref={consoleRef}
+              className="mt-3 min-h-[220px] flex-1 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs"
+            >
               {logs.length === 0 ? (
-                <div className="text-slate-400">
+                <div className="text-slate-500">
                   Ready to connect. Select an agent and click Start &amp; Connect — you will hear a
                   greeting chime and can speak into your microphone.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-200/70">
-                  {logs.map((row, idx) => (
-                    <div key={idx} className="flex gap-4 py-1.5">
-                      <span className="shrink-0 text-slate-400 tabular-nums">{row.time}</span>
-                      <span className="text-slate-800">{row.message}</span>
-                    </div>
-                  ))}
+                  {logs.map((row, idx) => {
+                    const isErr = /error|failed|blocked|warning/i.test(row.message);
+                    const isIn = row.message.startsWith("←");
+                    const isOut = row.message.startsWith("→");
+                    const msgCls = isErr
+                      ? "text-rose-700 font-medium"
+                      : isIn
+                        ? "text-emerald-700"
+                        : isOut
+                          ? "text-indigo-700"
+                          : "text-slate-800";
+                    return (
+                      <div key={idx} className="flex gap-4 py-1.5">
+                        <span className="shrink-0 text-slate-400 tabular-nums">{row.time}</span>
+                        <span className={`break-words ${msgCls}`}>{row.message}</span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

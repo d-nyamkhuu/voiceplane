@@ -171,7 +171,7 @@ def test_nginx_template_never_proxies_metrics_or_internal_and_sets_proxy_headers
 
     # M7: every proxied location uses the shared proxy snippet (XFF overwrite + proxy secret).
     proxied = {k: v for k, v in locations.items() if "proxy_pass" in v}
-    assert set(proxied) == {"/v1/", "/auth/", "/ws/", "= /healthz"}
+    assert set(proxied) == {"/v1/", "/auth/", "/scim/", "/ws/", "= /healthz"}
     for body in proxied.values():
         assert "include /etc/nginx/snippets/proxy-gateway.conf;" in body
     assert "$proxy_add_x_forwarded_for" not in conf + proxy
