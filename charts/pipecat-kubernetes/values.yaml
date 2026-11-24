@@ -41,7 +41,7 @@ gateway:
   rateLimitLoginRpm: 20
   rateLimitStartRpm: 120
   auth:
-    mode: "optional" # "optional" (dev/kind) or "enforced" (production)
+    mode: "enforced" # "enforced" (default/production) or "optional" (dev bypass)
     jwtSecret: "dev-insecure-jwt-secret-change-in-prod"
     cookieSecure: false
     localEnabled: true
