@@ -1,0 +1,12 @@
+apiVersion: v2
+name: pipecat-kubernetes
+description: Open-source self-hosted Kubernetes platform for Pipecat voice and multimodal AI agents
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - pipecat
+  - voice-ai
+  - livekit
+  - kubernetes-operator
+  - webrtc

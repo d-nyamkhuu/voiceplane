@@ -1,0 +1,344 @@
+"""Unified Authentication (OAuth2/OIDC + Local Login + DB/Env API Keys) and RBAC enforcement."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+import jwt
+from fastapi import HTTPException, Request
+from pipecat_k8s_common.auth import verify_bearer_token
+
+from pipecat_k8s_gateway.context import GatewayContext
+
+SESSION_COOKIE_NAME = "pipecat_session"
+ROLE_LEVEL = {"viewer": 1, "operator": 2, "admin": 3}
+
+
+@dataclass
+class Principal:
+    """Authenticated caller identity (user session, DB API key, static env key, or dev fallback)."""
+
+    subject: str
+    email: str
+    name: str
+    role: str  # viewer | operator | admin
+    auth_type: str  # user_jwt | api_key | env_key | dev_open
+
+
+def mint_user_jwt(secret: str, user_id: str, email: str, name: str, role: str, ttl: int) -> str:
+    now = int(time.time())
+    return jwt.encode(
+        {
+            "sub": user_id,
+            "email": email,
+            "name": name,
+            "role": role,
+            "iat": now,
+            "exp": now + ttl,
+            "typ": "dashboard",
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+
+def verify_user_jwt(secret: str, token: str) -> dict[str, Any] | None:
+    try:
+        payload = jwt.decode(token, secret, algorithms=["HS256"])
+        if payload.get("typ") != "dashboard":
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def _extract_bearer(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return authorization.strip()
+
+
+async def authenticate_public(
+    ctx: GatewayContext,
+    request: Request,
+    authorization: str | None,
+) -> Principal:
+    """Authenticate a client calling /v1/public/* endpoints.
+
+    Accepts:
+    - Static env public/private keys (PIPECAT_PUBLIC_API_KEYS / PIPECAT_PRIVATE_API_KEYS)
+    - DB-managed `pk_...` or `sk_...` API keys
+    - Logged-in Dashboard user session cookie / JWT (for Voice Playground!)
+    - Open access only when auth_mode == 'optional' AND no static public keys are configured
+      AND no invalid Bearer token was supplied.
+    """
+    token = _extract_bearer(authorization)
+    cookie_jwt = request.cookies.get(SESSION_COOKIE_NAME)
+
+    # 1. Explicit Bearer token supplied -> must be valid
+    if token:
+        env_keys = ctx.settings.parsed_public_keys() + ctx.settings.parsed_private_keys()
+        if env_keys and verify_bearer_token(f"Bearer {token}", env_keys):
+            return Principal("env-public", "env@local", "Env Key", "operator", "env_key")
+
+        db_key = await ctx.sessions.verify_api_key(token, allowed_types=("public", "private"))
+        if db_key is not None:
+            return Principal(
+                db_key.id, db_key.createdBy or "api-key", db_key.name, db_key.role, "api_key"
+            )
+
+        claims = verify_user_jwt(ctx.settings.jwt_secret, token)
+        if claims is not None:
+            return Principal(
+                str(claims["sub"]),
+                str(claims.get("email", "")),
+                str(claims.get("name", "")),
+                str(claims.get("role", "operator")),
+                "user_jwt",
+            )
+
+        # In optional mode with no static keys and no DB keys, allow arbitrary dev token
+        # (e.g. official pipecatcloud Session(api_key="pk_dev_test") on local kind)
+        if (
+            ctx.settings.auth_mode != "enforced"
+            and not env_keys
+            and not await ctx.sessions.has_active_keys("public")
+        ):
+            return Principal("dev-open", "dev@pipecat.local", "Dev Caller", "operator", "dev_open")
+
+        raise HTTPException(status_code=401, detail="Invalid or revoked public API key")
+
+    # 2. Dashboard cookie JWT (e.g. browser Voice Playground)
+    if cookie_jwt:
+        claims = verify_user_jwt(ctx.settings.jwt_secret, cookie_jwt)
+        if claims is not None:
+            return Principal(
+                str(claims["sub"]),
+                str(claims.get("email", "")),
+                str(claims.get("name", "")),
+                str(claims.get("role", "operator")),
+                "user_jwt",
+            )
+
+    # 3. No credentials provided
+    env_public = ctx.settings.parsed_public_keys()
+    if ctx.settings.auth_mode == "enforced" or env_public:
+        raise HTTPException(status_code=401, detail="Missing public API key")
+
+    return Principal("dev-open", "dev@pipecat.local", "Dev Caller", "operator", "dev_open")
+
+
+async def authenticate_private(
+    ctx: GatewayContext,
+    request: Request,
+    authorization: str | None,
+    min_role: str = "viewer",
+) -> Principal:
+    """Authenticate and RBAC-authorize a management/dashboard call (/v1/*)."""
+    token = _extract_bearer(authorization)
+    cookie_jwt = request.cookies.get(SESSION_COOKIE_NAME)
+    principal: Principal | None = None
+
+    if token:
+        env_private = ctx.settings.parsed_private_keys()
+        if env_private and verify_bearer_token(f"Bearer {token}", env_private):
+            principal = Principal("env-admin", "env@local", "Env Private Key", "admin", "env_key")
+        else:
+            db_key = await ctx.sessions.verify_api_key(token, allowed_types=("private",))
+            if db_key is not None:
+                principal = Principal(
+                    db_key.id,
+                    db_key.createdBy or "api-key",
+                    db_key.name,
+                    db_key.role,
+                    "api_key",
+                )
+            else:
+                claims = verify_user_jwt(ctx.settings.jwt_secret, token)
+                if claims is not None:
+                    user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
+                    if user is None or not user.is_active:
+                        raise HTTPException(status_code=401, detail="User account is inactive")
+                    principal = Principal(user.id, user.email, user.name, user.role, "user_jwt")
+                elif (
+                    ctx.settings.auth_mode != "enforced"
+                    and not env_private
+                    and not await ctx.sessions.has_active_keys("private")
+                ):
+                    principal = Principal(
+                        "dev-admin", "admin@pipecat.local", "Dev Admin", "admin", "dev_open"
+                    )
+                else:
+                    raise HTTPException(
+                        status_code=401, detail="Invalid or missing private API key"
+                    )
+    elif cookie_jwt:
+        claims = verify_user_jwt(ctx.settings.jwt_secret, cookie_jwt)
+        if claims is not None:
+            user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
+            if user is not None and user.is_active:
+                principal = Principal(user.id, user.email, user.name, user.role, "user_jwt")
+        if principal is None and ctx.settings.auth_mode == "enforced":
+            raise HTTPException(status_code=401, detail="Session expired; please sign in")
+
+    if principal is None:
+        env_private = ctx.settings.parsed_private_keys()
+        if ctx.settings.auth_mode == "enforced" or env_private:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        principal = Principal("dev-admin", "admin@pipecat.local", "Dev Admin", "admin", "dev_open")
+
+    if ROLE_LEVEL.get(principal.role, 0) < ROLE_LEVEL.get(min_role, 1):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Insufficient permissions: requires '{min_role}' role "
+                f"(current: '{principal.role}')"
+            ),
+        )
+    return principal
+
+
+# ---------- OAuth2 / OIDC PKCE Helpers ----------
+
+
+def _oauth_state_key(state: str) -> str:
+    return f"pipecat:oauth_state:{state}"
+
+
+async def resolve_oauth2_endpoints(ctx: GatewayContext) -> tuple[str, str, str]:
+    """Resolve (authorize_url, token_url, userinfo_url) via explicit config or OIDC discovery."""
+    cfg = ctx.settings
+    auth_url = cfg.oauth2_authorize_url
+    token_url = cfg.oauth2_token_url
+    userinfo_url = cfg.oauth2_userinfo_url
+
+    if cfg.oauth2_issuer_url and not (auth_url and token_url and userinfo_url):
+        discovery_url = (
+            f"{cfg.oauth2_issuer_url.rstrip('/')}/.well-known/openid-configuration"
+        )
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(discovery_url)
+            resp.raise_for_status()
+            doc = resp.json()
+        auth_url = auth_url or doc["authorization_endpoint"]
+        token_url = token_url or doc["token_endpoint"]
+        userinfo_url = userinfo_url or doc.get("userinfo_endpoint", "")
+
+    if not (auth_url and token_url and userinfo_url):
+        raise HTTPException(
+            status_code=500,
+            detail="OAuth2 endpoints not configured (set issuer URL or explicit URLs)",
+        )
+    return auth_url, token_url, userinfo_url
+
+
+async def build_oauth2_authorize_redirect(ctx: GatewayContext) -> str:
+    """Create PKCE verifier + CSRF state stored in Redis and return IdP authorize URL."""
+    auth_url, _, _ = await resolve_oauth2_endpoints(ctx)
+    state = secrets.token_urlsafe(24)
+    verifier = secrets.token_urlsafe(48)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    await ctx.redis.set(
+        _oauth_state_key(state),
+        json.dumps({"verifier": verifier}),
+        ex=600,
+    )
+    params = {
+        "client_id": ctx.settings.oauth2_client_id,
+        "redirect_uri": ctx.settings.resolved_oauth2_redirect_uri(),
+        "response_type": "code",
+        "scope": ctx.settings.oauth2_scopes,
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    sep = "&" if "?" in auth_url else "?"
+    return f"{auth_url}{sep}{urlencode(params)}"
+
+
+async def exchange_oauth2_callback(
+    ctx: GatewayContext, code: str, state: str
+) -> tuple[str, str, str]:
+    """Validate CSRF state, exchange code+PKCE for token, and fetch (email, name, subject)."""
+    raw_state = await ctx.redis.get(_oauth_state_key(state))
+    if not raw_state:
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth2 state")
+    await ctx.redis.delete(_oauth_state_key(state))
+    verifier = json.loads(raw_state)["verifier"]
+
+    _, token_url, userinfo_url = await resolve_oauth2_endpoints(ctx)
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        tok_resp = await client.post(
+            token_url,
+            headers={"Accept": "application/json"},
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": ctx.settings.resolved_oauth2_redirect_uri(),
+                "client_id": ctx.settings.oauth2_client_id,
+                "client_secret": ctx.settings.oauth2_client_secret,
+                "code_verifier": verifier,
+            },
+        )
+        if tok_resp.status_code >= 400:
+            raise HTTPException(status_code=401, detail="OAuth2 token exchange failed")
+        tok_data = tok_resp.json()
+        access_token = tok_data.get("access_token")
+        if not access_token:
+            raise HTTPException(
+                status_code=401, detail="OAuth2 provider did not return access_token"
+            )
+
+        ui_resp = await client.get(
+            userinfo_url,
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+        )
+        if ui_resp.status_code >= 400:
+            raise HTTPException(status_code=401, detail="Failed to fetch OAuth2 user profile")
+        profile: dict[str, Any] = ui_resp.json()
+
+        email = profile.get("email")
+        # GitHub fallback: fetch primary verified email if /user omitted private email
+        if not email and "api.github.com" in userinfo_url:
+            em_resp = await client.get(
+                "https://api.github.com/user/emails",
+                headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            )
+            if em_resp.status_code == 200:
+                for entry in em_resp.json():
+                    if entry.get("primary") and entry.get("verified"):
+                        email = entry.get("email")
+                        break
+
+    if not email:
+        raise HTTPException(
+            status_code=400, detail="OAuth2 profile did not provide an email address"
+        )
+
+    allowed_domains = ctx.settings.parsed_oauth2_allowed_domains()
+    if allowed_domains:
+        domain = str(email).split("@")[-1].lower()
+        if domain not in allowed_domains:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Email domain '{domain}' is not permitted for this cluster",
+            )
+
+    subject = str(profile.get("sub") or profile.get("id") or email)
+    name = str(profile.get("name") or profile.get("login") or email.split("@", 1)[0])
+    return str(email).lower(), name, subject

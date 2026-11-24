@@ -1,0 +1,65 @@
+"""Internal runner callback endpoints (cluster-internal only)."""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, Request
+from pipecat_k8s_common.constants import ReusePolicy
+from pipecat_k8s_common.models import SessionCompletionRequest
+
+from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
+
+logger = logging.getLogger("pipecat_k8s_gateway.routes.internal")
+
+router = APIRouter(prefix="/internal")
+
+
+@router.post("/sessions/{session_id}/complete")
+async def session_complete(
+    session_id: str,
+    payload: SessionCompletionRequest,
+    request: Request,
+) -> dict[str, bool]:
+    ctx: GatewayContext = request.app.state.ctx
+    session = await ctx.sessions.get_session(session_id)
+    if session is None:
+        return {"recorded": False}
+
+    reuse_policy = ReusePolicy.NEVER
+    cooldown_seconds = 300
+    if ctx.k8s.connected:
+        agent = await ctx.k8s.get_agent(session.agentName, namespace=session.namespace)
+        if agent is not None:
+            reuse_policy = agent.spec.scaling.reusePolicy
+            cooldown_seconds = agent.spec.scaling.cooldownSeconds
+
+    await ctx.pool.release_pod(
+        session_id=session_id,
+        namespace=session.namespace,
+        agent=session.agentName,
+        pod_name=payload.podName or session.podName,
+        revision=session.revision,
+        reuse_policy=reuse_policy,
+        cooldown_seconds=cooldown_seconds,
+    )
+
+    if session.status == "active":
+        await ctx.sessions.complete_session(
+            session_id=session_id,
+            status=payload.status,
+            exit_reason=payload.exitReason,
+            extra_metadata=payload.metrics,
+        )
+        SESSIONS_ACTIVE.labels(agent=session.agentName).dec()
+        SESSIONS_COMPLETED.labels(agent=session.agentName, status=payload.status).inc()
+
+    logger.info(
+        "Session %s (%s) completed with status=%s (pod=%s)",
+        session_id,
+        session.agentName,
+        payload.status,
+        payload.podName,
+    )
+    return {"recorded": True}

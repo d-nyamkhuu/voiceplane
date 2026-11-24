@@ -1,0 +1,111 @@
+"""Authentication helpers: API key verification and signed one-time WebSocket session tokens."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from typing import Any
+
+
+def constant_time_compare(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def verify_bearer_token(header_value: str | None, valid_keys: list[str]) -> bool:
+    """Validate an Authorization: Bearer <key> header against configured keys."""
+    if not valid_keys:
+        return True
+    if not header_value:
+        return False
+    parts = header_value.strip().split(" ", 1)
+    token = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else header_value
+    return any(constant_time_compare(token, k) for k in valid_keys if k)
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    padding = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode(encoded + padding)
+
+
+def mint_session_token(
+    secret: str,
+    session_id: str,
+    agent_name: str,
+    ttl_seconds: int = 120,
+) -> str:
+    """Mint a short-lived HMAC-SHA256 signed token for WebSocket/session authentication."""
+    payload = {
+        "sid": session_id,
+        "ag": agent_name,
+        "exp": int(time.time()) + ttl_seconds,
+        "jti": secrets.token_hex(8),
+    }
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{payload_b64}.{_b64url_encode(sig)}"
+
+
+def verify_session_token(secret: str, token: str) -> dict[str, Any] | None:
+    """Verify an HMAC-SHA256 session token and return its payload if valid and unexpired."""
+    try:
+        payload_b64, sig_b64 = token.split(".", 1)
+        expected_sig = hmac.new(
+            secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256
+        ).digest()
+        provided_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(expected_sig, provided_sig):
+            return None
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def hash_password(password: str) -> str:
+    """Hash a plaintext password using memory-hard scrypt with a random 16-byte salt."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str | None) -> bool:
+    """Verify a plaintext password against a stored scrypt hash in constant time."""
+    if not stored_hash or not stored_hash.startswith("scrypt$"):
+        return False
+    try:
+        _, salt_hex, hash_hex = stored_hash.split("$", 2)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(hash_hex)
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def generate_api_key(key_type: str = "public") -> tuple[str, str, str]:
+    """Generate a new API key returning (plaintext_key, prefix, sha256_hash).
+
+    - public keys start with `pk_`
+    - private keys start with `sk_`
+    """
+    prefix_tag = "pk_" if key_type == "public" else "sk_"
+    raw_secret = secrets.token_hex(24)
+    plaintext = f"{prefix_tag}{raw_secret}"
+    key_prefix = plaintext[:11]
+    key_hash = hash_api_key(plaintext)
+    return plaintext, key_prefix, key_hash
+
+
+def hash_api_key(plaintext_key: str) -> str:
+    """Return SHA-256 hex digest of an API key for secure storage and lookup."""
+    return hashlib.sha256(plaintext_key.encode("utf-8")).hexdigest()

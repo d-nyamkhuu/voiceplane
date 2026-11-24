@@ -1,0 +1,25 @@
+[project]
+name = "pipecat-kubernetes-workspace"
+version = "0.1.0"
+description = "Open-source self-hosted Kubernetes platform for Pipecat real-time voice and multimodal AI agents"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = [
+  "packages/common",
+  "packages/operator",
+  "packages/gateway",
+  "packages/runner",
+  "packages/cli",
+]

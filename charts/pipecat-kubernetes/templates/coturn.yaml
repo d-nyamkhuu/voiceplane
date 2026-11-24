@@ -1,0 +1,57 @@
+{{- if .Values.coturn.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-coturn
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coturn
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: coturn
+  template:
+    metadata:
+      labels:
+        {{- include "pipecat-k8s.labels" . | nindent 8 }}
+        app.kubernetes.io/component: coturn
+    spec:
+      containers:
+        - name: coturn
+          image: {{ .Values.coturn.image }}
+          args:
+            - "-n"
+            - "--lt-cred-mech"
+            - "--realm={{ .Values.coturn.realm }}"
+            - "--user={{ .Values.coturn.username }}:{{ .Values.coturn.password }}"
+          ports:
+            - name: turn-udp
+              containerPort: 3478
+              protocol: UDP
+            - name: turn-tcp
+              containerPort: 3478
+              protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-coturn
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coturn
+spec:
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: coturn
+  ports:
+    - name: turn-udp
+      port: 3478
+      protocol: UDP
+    - name: turn-tcp
+      port: 3478
+      protocol: TCP
+{{- end }}

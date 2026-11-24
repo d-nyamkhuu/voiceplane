@@ -1,0 +1,309 @@
+"""Kopf entrypoint for the Pipecat Kubernetes Operator."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from typing import Any
+
+import kopf
+from kubernetes_asyncio import client, config
+from kubernetes_asyncio.client.exceptions import ApiException
+from pipecat_k8s_common.constants import (
+    ANNOTATION_DRAIN_STARTED_AT,
+    CRD_GROUP,
+    CRD_PLURAL,
+    CRD_VERSION,
+    LABEL_AGENT,
+    LABEL_MANAGED_BY,
+    LABEL_STATE,
+    MANAGED_BY_VALUE,
+    PodState,
+)
+from pipecat_k8s_common.crd import PipecatAgentSpec
+from prometheus_client import Gauge, start_http_server
+from redis.asyncio import Redis
+
+from pipecat_k8s_operator.pod_builder import build_agent_pod_manifest
+from pipecat_k8s_operator.reconciler import PodSnapshot, plan_reconciliation
+from pipecat_k8s_operator.redis_sync import OperatorRedisSync
+
+logger = logging.getLogger("pipecat_k8s_operator")
+
+POOL_GAUGE = Gauge(
+    "pipecat_operator_pool_pods",
+    "Number of Pipecat agent pods by agent and state",
+    ["namespace", "agent", "state"],
+)
+
+_core_v1: client.CoreV1Api | None = None
+_custom_api: client.CustomObjectsApi | None = None
+_redis: Redis | None = None
+_redis_sync: OperatorRedisSync | None = None
+_demand_task: asyncio.Task[Any] | None = None
+_default_otlp_endpoint: str | None = os.getenv("DEFAULT_OTLP_ENDPOINT")
+
+
+async def _init_clients() -> None:
+    global _core_v1, _custom_api, _redis, _redis_sync
+    try:
+        config.load_incluster_config()
+    except config.ConfigException:
+        await config.load_kube_config()
+
+    _core_v1 = client.CoreV1Api()
+    _custom_api = client.CustomObjectsApi()
+
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    _redis = Redis.from_url(redis_url, decode_responses=True)
+    _redis_sync = OperatorRedisSync(_redis)
+
+
+async def reconcile_agent(
+    name: str,
+    namespace: str,
+    spec_dict: dict[str, Any],
+    uid: str | None = None,
+) -> dict[str, Any]:
+    """Execute one full reconciliation cycle for a PipecatAgent."""
+    assert _core_v1 is not None and _redis_sync is not None
+
+    spec = PipecatAgentSpec.model_validate(spec_dict)
+    pod_list = await _core_v1.list_namespaced_pod(
+        namespace=namespace,
+        label_selector=f"{LABEL_AGENT}={name},{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}",
+    )
+    snapshots = [PodSnapshot.from_k8s_pod(p.to_dict()) for p in pod_list.items]
+    demand = await _redis_sync.get_demand(namespace, name)
+    plan = plan_reconciliation(spec=spec, pods=snapshots, now=time.time(), demand=demand)
+
+    await _redis_sync.set_current_revision(namespace, name, plan.current_revision)
+
+    # Remove stale pods from Redis warm set BEFORE deleting from K8s
+    for pod_name, rev in plan.pods_to_remove_warm_redis:
+        await _redis_sync.remove_warm_pod(namespace, name, rev, pod_name)
+
+    # Mark old-revision active pods as DRAINING (never kill active calls!)
+    for pod_name in plan.pods_to_mark_draining:
+        try:
+            await _core_v1.patch_namespaced_pod(
+                name=pod_name,
+                namespace=namespace,
+                body={
+                    "metadata": {
+                        "labels": {LABEL_STATE: PodState.DRAINING.value},
+                        "annotations": {ANNOTATION_DRAIN_STARTED_AT: str(time.time())},
+                    }
+                },
+            )
+            logger.info("Marked old-revision active pod %s/%s as DRAINING", namespace, pod_name)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    # Promote newly ready pending pods to WARM and publish cold-start wakeup
+    for pod in plan.pods_to_mark_warm:
+        try:
+            await _core_v1.patch_namespaced_pod(
+                name=pod.name,
+                namespace=namespace,
+                body={"metadata": {"labels": {LABEL_STATE: PodState.WARM.value}}},
+            )
+            if pod.pod_ip:
+                await _redis_sync.register_warm_pod(
+                    namespace=namespace,
+                    agent=name,
+                    revision=pod.revision,
+                    pod_name=pod.name,
+                    pod_ip=pod.pod_ip,
+                    runner_port=pod.runner_port,
+                    publish_ready=True,
+                )
+            logger.info("Promoted pod %s/%s to WARM (ip=%s)", namespace, pod.name, pod.pod_ip)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    # Keep existing warm pods synchronized in Redis (self-healing)
+    for pod in plan.pods_to_sync_warm_redis:
+        if pod.pod_ip:
+            await _redis_sync.register_warm_pod(
+                namespace=namespace,
+                agent=name,
+                revision=pod.revision,
+                pod_name=pod.name,
+                pod_ip=pod.pod_ip,
+                runner_port=pod.runner_port,
+                publish_ready=False,
+            )
+
+    # Delete terminated / failed / old-warm / excess pods
+    for pod_name in plan.pods_to_delete:
+        try:
+            await _core_v1.delete_namespaced_pod(name=pod_name, namespace=namespace)
+            logger.info("Deleted pod %s/%s", namespace, pod_name)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    # Spawn new pre-warmed pods to satisfy minAgents + demand
+    for _ in range(plan.pods_to_create):
+        manifest = build_agent_pod_manifest(
+            agent_name=name,
+            namespace=namespace,
+            revision=plan.current_revision,
+            spec=spec,
+            owner_uid=uid,
+            default_otlp_endpoint=_default_otlp_endpoint,
+        )
+        await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
+        logger.info(
+            "Created pre-warm pod %s/%s (rev=%s)",
+            namespace,
+            manifest["metadata"]["name"],
+            plan.current_revision,
+        )
+
+    # Update Prometheus gauges
+    for state_name in ("pending", "warm", "active", "draining"):
+        POOL_GAUGE.labels(namespace=namespace, agent=name, state=state_name).set(
+            getattr(plan.counts, state_name)
+        )
+
+    return {
+        "currentRevision": plan.current_revision,
+        "phase": plan.phase,
+        "counts": plan.counts.model_dump(),
+    }
+
+
+async def _demand_listener_loop() -> None:
+    """Listen to Redis cold-start demand notifications for instant scale-from-zero reaction."""
+    assert _redis is not None and _custom_api is not None
+    pubsub = _redis.pubsub()
+    await pubsub.subscribe("pipecat:demand")
+    logger.info("Subscribed to Redis cold-start demand channel")
+    try:
+        async for message in pubsub.listen():
+            if message.get("type") != "message":
+                continue
+            try:
+                payload = json.loads(message["data"])
+                ns = payload["namespace"]
+                agent_name = payload["agent"]
+                crd = await _custom_api.get_namespaced_custom_object(
+                    group=CRD_GROUP,
+                    version=CRD_VERSION,
+                    namespace=ns,
+                    plural=CRD_PLURAL,
+                    name=agent_name,
+                )
+                status = await reconcile_agent(
+                    name=agent_name,
+                    namespace=ns,
+                    spec_dict=crd["spec"],
+                    uid=crd["metadata"].get("uid"),
+                )
+                await _patch_crd_status(ns, agent_name, status)
+            except Exception:
+                logger.exception("Error processing cold-start demand wakeup")
+    except asyncio.CancelledError:
+        await pubsub.unsubscribe("pipecat:demand")
+        await pubsub.aclose()
+
+
+async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -> None:
+    assert _custom_api is not None
+    try:
+        await _custom_api.patch_namespaced_custom_object_status(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=namespace,
+            plural=CRD_PLURAL,
+            name=name,
+            body={"status": status},
+            _content_type="application/merge-patch+json",
+        )
+    except ApiException as exc:
+        if exc.status != 404:
+            logger.warning("Failed to patch CRD status for %s/%s: %s", namespace, name, exc)
+
+
+@kopf.on.startup()
+async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
+    global _demand_task
+    settings.posting.level = logging.WARNING
+    settings.watching.connect_timeout = 30
+    settings.watching.server_timeout = 60
+
+    metrics_port = int(os.getenv("OPERATOR_METRICS_PORT", "9090"))
+    start_http_server(metrics_port)
+    logger.info("Operator Prometheus metrics listening on :%d", metrics_port)
+
+    await _init_clients()
+    _demand_task = asyncio.create_task(_demand_listener_loop(), name="redis-demand-listener")
+
+
+@kopf.on.cleanup()
+async def on_cleanup(**_kwargs: Any) -> None:
+    if _demand_task is not None:
+        _demand_task.cancel()
+    if _redis is not None:
+        await _redis.aclose()
+
+
+@kopf.on.create(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
+@kopf.on.update(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
+@kopf.on.resume(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
+async def on_agent_change(
+    name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
+) -> None:
+    status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
+    await _patch_crd_status(namespace, name, status)
+
+
+@kopf.timer(CRD_GROUP, CRD_VERSION, CRD_PLURAL, interval=5.0)
+async def on_agent_timer(
+    name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
+) -> None:
+    status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
+    await _patch_crd_status(namespace, name, status)
+
+
+@kopf.on.delete(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
+async def on_agent_delete(
+    name: str, namespace: str, status: dict[str, Any], **_kwargs: Any
+) -> None:
+    if _redis_sync is not None:
+        await _redis_sync.cleanup_agent(namespace, name, status.get("currentRevision", ""))
+
+
+@kopf.on.event("", "v1", "pods", labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE})
+async def on_pod_event(
+    meta: dict[str, Any], namespace: str, **_kwargs: Any
+) -> None:
+    """Immediately reconcile the owning PipecatAgent whenever a managed pod changes state."""
+    agent_name = (meta.get("labels") or {}).get(LABEL_AGENT)
+    if not agent_name or _custom_api is None:
+        return
+    try:
+        crd = await _custom_api.get_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=namespace,
+            plural=CRD_PLURAL,
+            name=agent_name,
+        )
+        status = await reconcile_agent(
+            name=agent_name,
+            namespace=namespace,
+            spec_dict=crd["spec"],
+            uid=crd["metadata"].get("uid"),
+        )
+        await _patch_crd_status(namespace, agent_name, status)
+    except ApiException as exc:
+        if exc.status != 404:
+            logger.warning("Pod event reconcile failed for %s/%s: %s", namespace, agent_name, exc)

@@ -1,0 +1,34 @@
+"""Prometheus observability metrics for the Session Gateway."""
+
+from prometheus_client import Counter, Gauge, Histogram
+
+SESSIONS_STARTED = Counter(
+    "pipecat_gateway_sessions_started_total",
+    "Total agent sessions started",
+    ["agent", "transport", "claim_type"],  # claim_type: warm | cold
+)
+
+SESSIONS_COMPLETED = Counter(
+    "pipecat_gateway_sessions_completed_total",
+    "Total agent sessions completed",
+    ["agent", "status"],
+)
+
+SESSIONS_ACTIVE = Gauge(
+    "pipecat_gateway_sessions_active",
+    "Currently active agent sessions",
+    ["agent"],
+)
+
+REJECTED_429 = Counter(
+    "pipecat_gateway_rejected_429_total",
+    "Session start requests rejected due to maxAgents saturation",
+    ["agent"],
+)
+
+POD_CLAIM_DURATION = Histogram(
+    "pipecat_gateway_pod_claim_seconds",
+    "Time taken to claim a warm or cold-start pod",
+    ["agent", "claim_type"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0),
+)

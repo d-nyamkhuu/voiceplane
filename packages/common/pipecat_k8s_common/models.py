@@ -1,0 +1,271 @@
+"""Public (Pipecat Cloud-compatible) and Private Control Plane API schemas."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from pipecat_k8s_common.constants import TransportType
+from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts
+
+
+class StartSessionRequest(BaseModel):
+    """Pipecat Cloud-compatible POST /v1/public/{agent_name}/start request payload."""
+
+    createDailyRoom: bool = False
+    dailyRoomProperties: dict[str, Any] | None = None
+    createLiveKitRoom: bool = False
+    livekitRoomName: str | None = None
+    livekitParticipantIdentity: str | None = None
+    transport: TransportType | None = None
+    body: dict[str, Any] = Field(default_factory=dict)
+
+
+class StartSessionResponse(BaseModel):
+    """Pipecat Cloud-compatible /start response extended with LiveKit & SmallWebRTC fields."""
+
+    sessionId: str
+    agentName: str
+    transport: TransportType
+    podName: str
+    revision: str
+    # LiveKit fields
+    livekitUrl: str | None = None
+    livekitToken: str | None = None
+    roomName: str | None = None
+    # Daily fields (Pipecat Cloud compatibility)
+    dailyRoom: str | None = None
+    dailyToken: str | None = None
+    # WebSocket fields
+    wsUrl: str | None = None
+    wsToken: str | None = None
+    # SmallWebRTC fields
+    offerUrl: str | None = None
+    iceServers: list[dict[str, Any]] | None = None
+
+
+class ActivatePodRequest(BaseModel):
+    """Internal Gateway -> Runner pod activation payload."""
+
+    sessionId: str
+    agentName: str
+    transport: TransportType
+    body: dict[str, Any] = Field(default_factory=dict)
+    # LiveKit
+    livekitUrl: str | None = None
+    livekitToken: str | None = None
+    roomName: str | None = None
+    # Daily
+    dailyRoom: str | None = None
+    dailyToken: str | None = None
+    # WebSocket / Telephony
+    wsToken: str | None = None
+    telephonyProvider: str | None = None
+    callData: dict[str, Any] | None = None
+    # SmallWebRTC
+    iceServers: list[dict[str, Any]] | None = None
+    # Watchdog / callbacks
+    maxDurationSeconds: int = 3600
+    idleTimeoutSeconds: int = 300
+    gatewayCallbackUrl: str | None = None
+
+
+class SessionCompletionRequest(BaseModel):
+    """Internal Runner -> Gateway completion callback."""
+
+    podName: str
+    status: str = "completed"  # completed | error | timeout | cancelled
+    exitReason: str | None = None
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentUpsertRequest(BaseModel):
+    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    namespace: str | None = None
+    spec: PipecatAgentSpec
+
+
+class AgentScaleRequest(BaseModel):
+    minAgents: int = Field(..., ge=0)
+    maxAgents: int = Field(..., ge=1)
+
+
+class PodSummary(BaseModel):
+    name: str
+    namespace: str
+    agentName: str
+    revision: str
+    state: str
+    podIp: str | None = None
+    sessionId: str | None = None
+    ready: bool = False
+    phase: str = "Pending"
+    createdAt: str | None = None
+    nodeName: str | None = None
+
+
+class AgentResponse(BaseModel):
+    name: str
+    namespace: str
+    revision: str
+    phase: str
+    spec: PipecatAgentSpec
+    counts: PoolCounts
+    createdAt: str | None = None
+
+
+class SessionRecordResponse(BaseModel):
+    sessionId: str
+    agentName: str
+    namespace: str
+    podName: str
+    revision: str
+    transport: str
+    status: str
+    exitReason: str | None = None
+    startedAt: datetime
+    endedAt: datetime | None = None
+    durationMs: int | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SecretSetUpsertRequest(BaseModel):
+    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    data: dict[str, str] = Field(default_factory=dict)
+
+
+class ImagePullSecretRequest(BaseModel):
+    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    server: str = Field(..., min_length=1)
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+    email: str | None = None
+
+
+class SecretSetSummary(BaseModel):
+    name: str
+    namespace: str
+    type: str
+    keys: list[str]
+    createdAt: str | None = None
+
+
+class ClusterOverviewResponse(BaseModel):
+    totalAgents: int
+    totalPods: int
+    warmPods: int
+    activePods: int
+    drainingPods: int
+    pendingPods: int
+    activeSessions: int
+    totalSessions: int
+    livekitEnabled: bool
+    livekitUrl: str | None = None
+
+
+# ---------- Auth, Users (RBAC), API Keys & AI Providers ----------
+
+
+class UserResponse(BaseModel):
+    id: str
+    email: str
+    name: str
+    role: str  # admin | operator | viewer
+    authProvider: str  # local | oauth2
+    isActive: bool
+    createdAt: datetime
+    lastLoginAt: datetime | None = None
+
+
+class UserCreateRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    name: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=6, max_length=128)
+    role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
+
+
+class UserUpdateRequest(BaseModel):
+    name: str | None = None
+    role: str | None = Field(default=None, pattern=r"^(admin|operator|viewer)$")
+    isActive: bool | None = None
+    password: str | None = Field(default=None, min_length=6, max_length=128)
+
+
+class LocalLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AuthConfigResponse(BaseModel):
+    authMode: str  # optional | enforced
+    authRequired: bool
+    localLoginEnabled: bool
+    oauth2Enabled: bool
+    oauth2ProviderName: str | None = None
+    oauth2LoginUrl: str | None = None
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    keyType: str = Field(default="public", pattern=r"^(public|private)$")
+    role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
+    expiresInDays: int | None = Field(default=None, ge=1, le=3650)
+
+
+class ApiKeyResponse(BaseModel):
+    id: str
+    name: str
+    keyType: str  # public | private
+    keyPrefix: str
+    role: str
+    createdBy: str | None = None
+    createdAt: datetime
+    lastUsedAt: datetime | None = None
+    expiresAt: datetime | None = None
+    revokedAt: datetime | None = None
+    isRevoked: bool = False
+
+
+class ApiKeyCreatedResponse(ApiKeyResponse):
+    """Returned ONCE on creation; includes the full plaintext secret key."""
+
+    key: str
+
+
+class ProviderSecretField(BaseModel):
+    envVar: str
+    label: str
+    placeholder: str = ""
+    required: bool = True
+    configured: bool = False
+
+
+class ProviderConfigField(BaseModel):
+    envVar: str
+    label: str
+    default: str = ""
+    options: list[str] = Field(default_factory=list)
+
+
+class ProviderPresetResponse(BaseModel):
+    id: str
+    name: str
+    category: str  # llm | stt | tts | transport
+    description: str
+    docsUrl: str
+    secretFields: list[ProviderSecretField]
+    configFields: list[ProviderConfigField] = Field(default_factory=list)
+    configured: bool = False
+
+
+class ProviderConfigureRequest(BaseModel):
+    secretSetName: str = Field(
+        default="ai-provider-secrets",
+        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        max_length=63,
+    )
+    secrets: dict[str, str] = Field(default_factory=dict)
+    attachToAgent: str | None = None
+    agentEnv: dict[str, str] = Field(default_factory=dict)

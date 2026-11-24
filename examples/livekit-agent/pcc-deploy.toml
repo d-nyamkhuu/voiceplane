@@ -1,0 +1,16 @@
+agent_name = "example-livekit-agent"
+image = "pipecat-k8s/example-livekit-agent:dev"
+agent_profile = "agent-1x"
+
+[scaling]
+min_agents = 1
+max_agents = 5
+cooldown_seconds = 300
+reuse_policy = "Never"
+
+[session]
+max_session_duration = 3600
+idle_timeout_seconds = 300
+
+[transports]
+default = "livekit"

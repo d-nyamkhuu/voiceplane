@@ -1,0 +1,165 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+  template:
+    metadata:
+      labels:
+        {{- include "pipecat-k8s.labels" . | nindent 8 }}
+        app.kubernetes.io/component: gateway
+    spec:
+      serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-controller
+      containers:
+        - name: gateway
+          image: "{{ .Values.gateway.image.repository }}:{{ .Values.gateway.image.tag }}"
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          env:
+            - name: PIPECAT_REDIS_URL
+              value: {{ include "pipecat-k8s.redisUrl" . | quote }}
+            - name: PIPECAT_AGENTS_NAMESPACE
+              value: {{ .Values.global.agentsNamespace | quote }}
+            - name: PIPECAT_DATABASE_URL
+              value: {{ .Values.gateway.databaseUrl | quote }}
+            - name: PIPECAT_GATEWAY_PUBLIC_URL
+              value: {{ .Values.gateway.publicUrl | quote }}
+            - name: PIPECAT_GATEWAY_INTERNAL_URL
+              value: "http://{{ include "pipecat-k8s.fullname" . }}-gateway.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.gateway.service.port }}"
+            - name: PIPECAT_PUBLIC_API_KEYS
+              value: {{ .Values.gateway.publicApiKeys | quote }}
+            - name: PIPECAT_PRIVATE_API_KEYS
+              value: {{ .Values.gateway.privateApiKeys | quote }}
+            - name: PIPECAT_SESSION_TOKEN_SECRET
+              value: {{ .Values.gateway.sessionTokenSecret | quote }}
+            - name: PIPECAT_AUTH_MODE
+              value: {{ .Values.gateway.auth.mode | quote }}
+            - name: PIPECAT_JWT_SECRET
+              value: {{ .Values.gateway.auth.jwtSecret | quote }}
+            - name: PIPECAT_COOKIE_SECURE
+              value: {{ .Values.gateway.auth.cookieSecure | quote }}
+            - name: PIPECAT_LOCAL_AUTH_ENABLED
+              value: {{ .Values.gateway.auth.localEnabled | quote }}
+            - name: PIPECAT_ADMIN_EMAIL
+              value: {{ .Values.gateway.auth.adminEmail | quote }}
+            - name: PIPECAT_ADMIN_PASSWORD
+              value: {{ .Values.gateway.auth.adminPassword | quote }}
+            - name: PIPECAT_ADMIN_NAME
+              value: {{ .Values.gateway.auth.adminName | quote }}
+            - name: PIPECAT_OAUTH2_ENABLED
+              value: {{ .Values.gateway.auth.oauth2.enabled | quote }}
+            - name: PIPECAT_OAUTH2_PROVIDER_NAME
+              value: {{ .Values.gateway.auth.oauth2.providerName | quote }}
+            - name: PIPECAT_OAUTH2_ISSUER_URL
+              value: {{ .Values.gateway.auth.oauth2.issuerUrl | quote }}
+            - name: PIPECAT_OAUTH2_AUTHORIZE_URL
+              value: {{ .Values.gateway.auth.oauth2.authorizeUrl | quote }}
+            - name: PIPECAT_OAUTH2_TOKEN_URL
+              value: {{ .Values.gateway.auth.oauth2.tokenUrl | quote }}
+            - name: PIPECAT_OAUTH2_USERINFO_URL
+              value: {{ .Values.gateway.auth.oauth2.userinfoUrl | quote }}
+            - name: PIPECAT_OAUTH2_CLIENT_ID
+              value: {{ .Values.gateway.auth.oauth2.clientId | quote }}
+            - name: PIPECAT_OAUTH2_CLIENT_SECRET
+              value: {{ .Values.gateway.auth.oauth2.clientSecret | quote }}
+            - name: PIPECAT_OAUTH2_REDIRECT_URI
+              value: {{ .Values.gateway.auth.oauth2.redirectUri | quote }}
+            - name: PIPECAT_OAUTH2_SCOPES
+              value: {{ .Values.gateway.auth.oauth2.scopes | quote }}
+            - name: PIPECAT_OAUTH2_ALLOWED_DOMAINS
+              value: {{ .Values.gateway.auth.oauth2.allowedDomains | quote }}
+            - name: PIPECAT_OAUTH2_DEFAULT_ROLE
+              value: {{ .Values.gateway.auth.oauth2.defaultRole | quote }}
+            - name: PIPECAT_LIVEKIT_ENABLED
+              value: {{ .Values.livekit.enabled | quote }}
+            - name: PIPECAT_LIVEKIT_URL
+              value: {{ .Values.livekit.clientUrl | quote }}
+            - name: PIPECAT_LIVEKIT_INTERNAL_URL
+              value: "ws://{{ include "pipecat-k8s.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+            - name: PIPECAT_LIVEKIT_API_KEY
+              value: {{ .Values.livekit.apiKey | quote }}
+            - name: PIPECAT_LIVEKIT_API_SECRET
+              value: {{ .Values.livekit.apiSecret | quote }}
+            - name: PIPECAT_DAILY_API_KEY
+              value: {{ .Values.gateway.dailyApiKey | quote }}
+            - name: PIPECAT_ICE_SERVERS_JSON
+              value: {{ .Values.gateway.iceServersJson | quote }}
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  type: {{ .Values.gateway.service.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: http
+      port: {{ .Values.gateway.service.port }}
+      targetPort: 8000
+      {{- if eq .Values.gateway.service.type "NodePort" }}
+      nodePort: {{ .Values.gateway.service.nodePort }}
+      {{- end }}
+{{- if .Values.gateway.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.gateway.ingress.className }}
+  ingressClassName: {{ .Values.gateway.ingress.className }}
+  {{- end }}
+  {{- if .Values.gateway.ingress.tls }}
+  tls:
+    {{- toYaml .Values.gateway.ingress.tls | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.gateway.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "pipecat-k8s.fullname" $ }}-gateway
+                port:
+                  number: {{ $.Values.gateway.service.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}

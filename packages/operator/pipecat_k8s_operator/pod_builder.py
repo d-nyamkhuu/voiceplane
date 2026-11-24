@@ -1,0 +1,151 @@
+"""Builds Kubernetes Pod manifests for PipecatAgent pool instances."""
+
+from __future__ import annotations
+
+import secrets
+from typing import Any
+
+from pipecat_k8s_common.constants import (
+    ANNOTATION_POD_PORT,
+    LABEL_AGENT,
+    LABEL_MANAGED_BY,
+    LABEL_REVISION,
+    LABEL_STATE,
+    MANAGED_BY_VALUE,
+    PodState,
+)
+from pipecat_k8s_common.crd import PipecatAgentSpec
+from pipecat_k8s_common.profiles import resolve_resources
+
+
+def build_agent_pod_manifest(
+    agent_name: str,
+    namespace: str,
+    revision: str,
+    spec: PipecatAgentSpec,
+    owner_uid: str | None = None,
+    default_otlp_endpoint: str | None = None,
+) -> dict[str, Any]:
+    """Build a Pod manifest for a single pre-warmed Pipecat agent instance."""
+    suffix = secrets.token_hex(3)
+    pod_name = f"{agent_name}-{revision[:6]}-{suffix}"
+    resources = resolve_resources(spec.agentProfile, spec.resources)
+
+    env_list: list[dict[str, Any]] = [
+        {
+            "name": "POD_NAME",
+            "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+        },
+        {
+            "name": "POD_NAMESPACE",
+            "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}},
+        },
+        {
+            "name": "POD_IP",
+            "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}},
+        },
+        {"name": "PIPECAT_AGENT_NAME", "value": agent_name},
+        {"name": "PIPECAT_REVISION", "value": revision},
+        {"name": "RUNNER_PORT", "value": str(spec.runnerPort)},
+        {"name": "PIPECAT_REUSE_POLICY", "value": spec.scaling.reusePolicy.value},
+        {"name": "PIPECAT_IDLE_TIMEOUT_SECONDS", "value": str(spec.session.idleTimeoutSeconds)},
+        {
+            "name": "PIPECAT_DRAIN_GRACE_SECONDS",
+            "value": str(spec.session.drainGracePeriodSeconds),
+        },
+    ]
+
+    if spec.observability.enableOtel:
+        otlp = spec.observability.otlpEndpoint or default_otlp_endpoint
+        if otlp:
+            env_list.append({"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": otlp})
+            env_list.append({"name": "OTEL_SERVICE_NAME", "value": f"pipecat-{agent_name}"})
+            env_list.append({"name": "PIPECAT_ENABLE_TRACING", "value": "true"})
+
+    for env_var in spec.env:
+        env_list.append({"name": env_var.name, "value": env_var.value})
+
+    env_from: list[dict[str, Any]] = [
+        {"secretRef": {"name": secret_name, "optional": False}}
+        for secret_name in spec.secretRefs
+    ]
+
+    container: dict[str, Any] = {
+        "name": "agent",
+        "image": spec.image,
+        "imagePullPolicy": spec.imagePullPolicy,
+        "ports": [{"name": "runner", "containerPort": spec.runnerPort, "protocol": "TCP"}],
+        "env": env_list,
+        "resources": resources,
+        "livenessProbe": {
+            "httpGet": {"path": "/healthz/live", "port": spec.runnerPort},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+            "failureThreshold": 3,
+        },
+        "readinessProbe": {
+            "httpGet": {"path": "/healthz/ready", "port": spec.runnerPort},
+            "initialDelaySeconds": 2,
+            "periodSeconds": 2,
+            "failureThreshold": 30,
+        },
+        "securityContext": {
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+        },
+    }
+
+    if env_from:
+        container["envFrom"] = env_from
+    if spec.command:
+        container["command"] = spec.command
+    if spec.args:
+        container["args"] = spec.args
+
+    pod_spec: dict[str, Any] = {
+        "restartPolicy": "Never",
+        "terminationGracePeriodSeconds": spec.session.drainGracePeriodSeconds,
+        "containers": [container],
+    }
+
+    if spec.imagePullSecrets:
+        pod_spec["imagePullSecrets"] = [{"name": s} for s in spec.imagePullSecrets]
+    if spec.nodeSelector:
+        pod_spec["nodeSelector"] = dict(spec.nodeSelector)
+    if spec.tolerations:
+        pod_spec["tolerations"] = list(spec.tolerations)
+    if spec.serviceAccountName:
+        pod_spec["serviceAccountName"] = spec.serviceAccountName
+
+    metadata: dict[str, Any] = {
+        "name": pod_name,
+        "namespace": namespace,
+        "labels": {
+            LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+            LABEL_AGENT: agent_name,
+            LABEL_REVISION: revision,
+            LABEL_STATE: PodState.PENDING.value,
+        },
+        "annotations": {
+            ANNOTATION_POD_PORT: str(spec.runnerPort),
+        },
+    }
+
+    if owner_uid:
+        metadata["ownerReferences"] = [
+            {
+                "apiVersion": "pipecat.ai/v1alpha1",
+                "kind": "PipecatAgent",
+                "name": agent_name,
+                "uid": owner_uid,
+                "controller": True,
+                "blockOwnerDeletion": True,
+            }
+        ]
+
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": metadata,
+        "spec": pod_spec,
+    }

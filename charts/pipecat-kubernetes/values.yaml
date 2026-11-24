@@ -1,0 +1,111 @@
+global:
+  agentsNamespace: pipecat-agents
+  createAgentsNamespace: true
+
+operator:
+  replicas: 1
+  image:
+    repository: pipecat-k8s/operator
+    tag: dev
+    pullPolicy: IfNotPresent
+  metricsPort: 9090
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+gateway:
+  replicas: 1
+  image:
+    repository: pipecat-k8s/gateway
+    tag: dev
+    pullPolicy: IfNotPresent
+  service:
+    type: NodePort
+    port: 8000
+    nodePort: 30080
+  publicUrl: "http://localhost:8000"
+  publicApiKeys: ""
+  privateApiKeys: ""
+  sessionTokenSecret: "dev-insecure-session-secret-change-in-prod"
+  auth:
+    mode: "optional" # "optional" (dev/kind) or "enforced" (production)
+    jwtSecret: "dev-insecure-jwt-secret-change-in-prod"
+    cookieSecure: false
+    localEnabled: true
+    adminEmail: "admin@pipecat.local"
+    adminPassword: "admin123"
+    adminName: "Cluster Admin"
+    oauth2:
+      enabled: false
+      providerName: "SSO"
+      issuerUrl: ""
+      authorizeUrl: ""
+      tokenUrl: ""
+      userinfoUrl: ""
+      clientId: ""
+      clientSecret: ""
+      redirectUri: ""
+      scopes: "openid email profile"
+      allowedDomains: ""
+      defaultRole: "operator"
+  databaseUrl: "sqlite+aiosqlite:////tmp/pipecat_sessions.db"
+  dailyApiKey: ""
+  iceServersJson: '[{"urls":["stun:stun.l.google.com:19302"]}]'
+  ingress:
+    enabled: false
+    className: ""
+    hosts:
+      - host: pipecat.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+redis:
+  enabled: true
+  externalUrl: ""
+  image: redis:7-alpine
+  port: 6379
+
+livekit:
+  enabled: true
+  image: livekit/livekit-server:v1.8.2
+  apiKey: "devkey"
+  apiSecret: "secret-dev-livekit-key-at-least-32-chars"
+  clientUrl: "ws://localhost:7880"
+  service:
+    type: NodePort
+    wsPort: 7880
+    wsNodePort: 30880
+    rtcTcpPort: 7881
+    rtcTcpNodePort: 30881
+  rtcPortRangeStart: 50000
+  rtcPortRangeEnd: 50020
+
+coturn:
+  enabled: false
+  image: coturn/coturn:4.6.2
+  username: "pipecat"
+  password: "changeme"
+  realm: "pipecat.local"
+
+observability:
+  defaultOtlpEndpoint: ""
+  serviceMonitor:
+    enabled: false
+  grafanaDashboard:
+    enabled: true
+
+networkPolicy:
+  enabled: true
