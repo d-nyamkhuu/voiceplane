@@ -51,33 +51,54 @@ export function formatRelativeTime(iso?: string | null): string {
 
 /* ---------- Shared Dialog Accessibility Hook ---------- */
 
+const openDialogStack: symbol[] = [];
+let savedBodyOverflow: string | null = null;
+
 function useDialogA11y(
   open: boolean,
   onClose: () => void,
   containerRef: React.RefObject<HTMLDivElement | null>
 ) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
+    const dialogId = Symbol("dialog");
+    if (openDialogStack.length === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    openDialogStack.push(dialogId);
+
     const prevFocused = document.activeElement as HTMLElement | null;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
 
     const focusFirst = () => {
+      if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
       const root = containerRef.current;
-      if (!root) return;
-      const focusable = root.querySelectorAll<HTMLElement>(
-        'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])'
-      );
-      if (focusable.length > 0 && !root.contains(document.activeElement)) {
-        focusable[0].focus();
-      }
+      if (!root || root.contains(document.activeElement)) return;
+      const isVisible = (el: HTMLElement) => el.offsetParent !== null;
+      const target =
+        Array.from(root.querySelectorAll<HTMLElement>("[autofocus]")).find(isVisible) ??
+        Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled])'
+          )
+        ).find(isVisible) ??
+        Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+          )
+        ).find(isVisible);
+      target?.focus();
     };
     const raf = requestAnimationFrame(focusFirst);
 
     const onKey = (e: KeyboardEvent) => {
+      if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key === "Tab" && containerRef.current) {
@@ -102,12 +123,17 @@ function useDialogA11y(
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prevOverflow;
-      if (prevFocused && typeof prevFocused.focus === "function") {
+      const idx = openDialogStack.lastIndexOf(dialogId);
+      if (idx !== -1) openDialogStack.splice(idx, 1);
+      if (openDialogStack.length === 0 && savedBodyOverflow !== null) {
+        document.body.style.overflow = savedBodyOverflow;
+        savedBodyOverflow = null;
+      }
+      if (prevFocused && document.contains(prevFocused) && typeof prevFocused.focus === "function") {
         prevFocused.focus();
       }
     };
-  }, [open, onClose, containerRef]);
+  }, [open, containerRef]);
 }
 
 /* ---------- Slide-Over Drawer (Right-edge) ---------- */
@@ -341,6 +367,14 @@ export function OneTimeSecretModal({
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [activeTab, setActiveTab] = useState(0);
 
+  useEffect(() => {
+    if (open) {
+      setCopied(false);
+      setCopiedSnippet(false);
+      setActiveTab(0);
+    }
+  }, [open, secretValue]);
+
   async function copyVal(text: string, isSnippet = false) {
     try {
       await navigator.clipboard.writeText(text);
@@ -526,7 +560,7 @@ export function ScopeGuardBanner({
       </div>
       {organizations.length > 0 && (
         <select
-          defaultValue=""
+          value=""
           onChange={(e) => {
             if (e.target.value) onSwitchOrg(e.target.value);
           }}
@@ -1083,6 +1117,15 @@ export function KeyValueEditor({
   }
 
   function removeRow(idx: number) {
+    setRevealed((prev) => {
+      const next: Record<number, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const num = Number(k);
+        if (num < idx) next[num] = v;
+        else if (num > idx) next[num - 1] = v;
+      }
+      return next;
+    });
     onChange(rows.filter((_, i) => i !== idx));
   }
 

@@ -82,10 +82,18 @@ export function Overview({
   );
 
   useEffect(() => {
+    let cancelled = false;
     api
       .getSessionAnalytics()
-      .then(setAnalytics)
-      .catch(() => setAnalytics(null));
+      .then((res) => {
+        if (!cancelled) setAnalytics(res);
+      })
+      .catch(() => {
+        if (!cancelled) setAnalytics(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeNs, overview?.totalSessions]);
 
   const checklistSteps = useMemo(

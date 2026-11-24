@@ -46,14 +46,17 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
   const [confirmPromote, setConfirmPromote] = useState(false);
   const [confirmAbort, setConfirmAbort] = useState(false);
 
+  const agentName = agent?.name ?? null;
+  const agentNamespace = agent?.namespace ?? null;
+
   const load = useCallback(async () => {
-    if (!agent) return;
+    if (!agentName || !agentNamespace) return;
     setLoading(true);
     setError(null);
     try {
       const [revs, canaryStatus] = await Promise.all([
-        api.listAgentRevisions(agent.name, agent.namespace),
-        api.getAgentCanary(agent.name, agent.namespace)
+        api.listAgentRevisions(agentName, agentNamespace),
+        api.getAgentCanary(agentName, agentNamespace)
       ]);
       setRevisions(revs);
       setCanary(canaryStatus);
@@ -72,11 +75,17 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
     } finally {
       setLoading(false);
     }
-  }, [agent]);
+  }, [agentName, agentNamespace]);
 
   useEffect(() => {
-    if (agent) void load();
-  }, [agent, load]);
+    if (!agentName || !agentNamespace) {
+      setRevisions([]);
+      setCanary(null);
+      setError(null);
+      return;
+    }
+    void load();
+  }, [agentName, agentNamespace, load]);
 
   async function applyCanary() {
     if (!agent) return;

@@ -31,6 +31,7 @@ import {
   type TelephonyProviderName,
   type TransportName
 } from "../api/client";
+import { CopyChip, ScopeGuardBanner, type OrgOption } from "../components/ui";
 
 type PlaygroundMode = TransportName | "telephony";
 
@@ -70,7 +71,6 @@ function base64ToUint8Array(b64: string): Uint8Array {
   }
   return out;
 }
-import { CopyChip, ScopeGuardBanner, type OrgOption } from "../components/ui";
 
 interface Props {
   agents: AgentResponse[];
@@ -220,10 +220,14 @@ export function Playground({
       const found = agents.find((a) => a.name === initialAgent);
       if (found) setTransport(found.spec.transports.default);
       onConsumeInitialAgent?.();
-    } else if (!selectedAgent && agents.length > 0) {
-      setSelectedAgent(agents[0].name);
+    } else if (!session && !connecting) {
+      if (agents.length === 0) {
+        if (selectedAgent) setSelectedAgent("");
+      } else if (!selectedAgent || !agents.some((a) => a.name === selectedAgent)) {
+        setSelectedAgent(agents[0].name);
+      }
     }
-  }, [agents, selectedAgent, initialAgent, onConsumeInitialAgent]);
+  }, [agents, selectedAgent, initialAgent, onConsumeInitialAgent, session, connecting]);
 
   useEffect(() => {
     onActiveCallChange?.(connected || session !== null);
@@ -1604,6 +1608,7 @@ export function Playground({
             <div className="flex gap-2.5 pt-1">
               {!hasActiveSession ? (
                 <button
+                  type="button"
                   onClick={handleConnect}
                   disabled={!selectedAgent || connecting || isAllOrgs}
                   className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
@@ -1615,6 +1620,7 @@ export function Playground({
                 <>
                   {connected && (
                     <button
+                      type="button"
                       onClick={handleToggleMic}
                       className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 text-xs font-semibold text-white shadow-2xs transition ${
                         micEnabled
@@ -1627,6 +1633,7 @@ export function Playground({
                     </button>
                   )}
                   <button
+                    type="button"
                     onClick={handleDisconnect}
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3 py-2.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-rose-700"
                   >

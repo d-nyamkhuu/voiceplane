@@ -112,13 +112,8 @@ function writeRouteToUrl(tab: string, org: string, replace = false) {
 
 export default function App() {
   const toast = useToast();
-  const initialRoute = useMemo(() => readRouteFromUrl(), []);
 
-  if (initialRoute.org && initialRoute.org !== getActiveNamespace()) {
-    setActiveNamespace(initialRoute.org);
-  }
-
-  const [tab, setTabState] = useState(initialRoute.tab);
+  const [tab, setTabState] = useState(() => readRouteFromUrl().tab);
   const [openDeployFlag, setOpenDeployFlag] = useState(false);
   const [playgroundAgent, setPlaygroundAgent] = useState<string | null>(null);
   const [sessionsStatusFilter, setSessionsStatusFilter] = useState<string | null>(null);
@@ -132,7 +127,15 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [secrets, setSecrets] = useState<SecretSetSummary[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [activeNs, setActiveNs] = useState<string>(getActiveNamespace());
+  const [activeNs, setActiveNs] = useState<string>(() => {
+    const urlOrg = readRouteFromUrl().org;
+    if (urlOrg) {
+      setActiveNamespace(urlOrg);
+      return urlOrg;
+    }
+    return getActiveNamespace();
+  });
+  const refreshReqIdRef = useRef(0);
   const [initialLoading, setInitialLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [liveSyncPaused, setLiveSyncPaused] = useState(false);
@@ -281,6 +284,7 @@ export default function App() {
   const refresh = useCallback(
     async (manual = false) => {
       if (showLogin) return;
+      const reqId = ++refreshReqIdRef.current;
       if (manual) setSyncing(true);
       try {
         const [ov, ag, pd, se, sc] = await Promise.all([
@@ -290,6 +294,7 @@ export default function App() {
           api.listSessions().catch(() => []),
           canOperate ? api.listSecrets().catch(() => []) : Promise.resolve([])
         ]);
+        if (reqId !== refreshReqIdRef.current) return;
         setOverview(ov);
         setAgents(ag);
         setPods(pd);
@@ -298,6 +303,7 @@ export default function App() {
         setError(null);
         setLastSyncedAt(new Date());
       } catch (err) {
+        if (reqId !== refreshReqIdRef.current) return;
         const raw = err instanceof Error ? err.message : String(err);
         if (raw.startsWith("401:")) {
           setShowLogin(true);
@@ -305,8 +311,10 @@ export default function App() {
           setError(formatApiError(err));
         }
       } finally {
-        setInitialLoading(false);
-        if (manual) setSyncing(false);
+        if (reqId === refreshReqIdRef.current) {
+          setInitialLoading(false);
+          if (manual) setSyncing(false);
+        }
       }
     },
     [showLogin, canOperate]
@@ -337,6 +345,7 @@ export default function App() {
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
+    if (showLogin) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -347,10 +356,11 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [showLogin]);
 
   async function handleLogout() {
     await api.logout();
+    setCmdOpen(false);
     setAuthMe(null);
     setShowLogin(true);
   }
@@ -409,11 +419,12 @@ export default function App() {
   const flatNavItems = useMemo(() => navGroups.flatMap((g) => g.items), [navGroups]);
 
   useEffect(() => {
+    if (!authMe) return;
     if (!flatNavItems.some((item) => item.id === tab)) {
       setTabState("overview");
       writeRouteToUrl("overview", activeNs, true);
     }
-  }, [flatNavItems, tab, activeNs]);
+  }, [authMe, flatNavItems, tab, activeNs]);
 
   const defaultNs = authMe?.defaultNamespace || "pipecat-agents";
   const allowedNs = authMe?.user.allowedNamespaces || ["*"];
@@ -574,7 +585,6 @@ export default function App() {
         onSuccess={async () => {
           setShowLogin(false);
           await checkAuth();
-          await refresh();
         }}
         onCancel={!authConfig?.authRequired ? () => setShowLogin(false) : undefined}
       />
@@ -1151,10 +1161,10 @@ export default function App() {
             />
           </label>
           <label className="block text-xs">
-            <span className="font-medium text-slate-700">New password (min 6 chars)</span>
+            <span className="font-medium text-slate-700">New password (min 12 chars)</span>
             <input
               type="password"
-              minLength={6}
+              minLength={12}
               value={newPw}
               onChange={(e) => setNewPw(e.target.value)}
               required

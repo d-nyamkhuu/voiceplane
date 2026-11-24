@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, Eye, FileText, RefreshCw, Search } from "lucide-react";
 import { api, formatApiError, type AuditLogEntry } from "../api/client";
 import { StatusBadge } from "../components/Badges";
@@ -37,6 +37,7 @@ export function AuditLogs() {
   const [inspectRow, setInspectRow] = useState<AuditLogEntry | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadReqIdRef = useRef(0);
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -48,6 +49,7 @@ export function AuditLogs() {
 
   const load = useCallback(
     async (manual = false) => {
+      const reqId = ++loadReqIdRef.current;
       if (manual) setRefreshing(true);
       try {
         const data = await api.listAuditLogs({
@@ -55,13 +57,17 @@ export function AuditLogs() {
           actor: debouncedActor || undefined,
           limit: 200
         });
+        if (reqId !== loadReqIdRef.current) return;
         setRows(data);
         setError(null);
       } catch (err) {
+        if (reqId !== loadReqIdRef.current) return;
         setError(formatApiError(err));
       } finally {
-        setLoading(false);
-        if (manual) setRefreshing(false);
+        if (reqId === loadReqIdRef.current) {
+          setLoading(false);
+          if (manual) setRefreshing(false);
+        }
       }
     },
     [debouncedAction, debouncedActor]

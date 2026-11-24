@@ -239,6 +239,7 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
   }
 
   function openEditOrgs(user: UserRecord) {
+    setError(null);
     setEditOrgsUser(user);
     setEditOrgsList(user.allowedNamespaces || ["*"]);
   }
@@ -861,12 +862,13 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
           </label>
           <label className="block text-xs">
             <span className="font-semibold text-slate-800">
-              New Password <span className="font-normal text-slate-400">(leave blank to keep)</span>
+              New Password{" "}
+              <span className="font-normal text-slate-400">(min 12 chars, leave blank to keep)</span>
             </span>
             <input
               type="password"
-              minLength={6}
-              placeholder="••••••••"
+              minLength={12}
+              placeholder="••••••••••••"
               value={editPassword}
               onChange={(e) => setEditPassword(e.target.value)}
               className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
@@ -902,12 +904,19 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
           </>
         }
       >
-        <OrgChipsPicker
-          selected={editOrgsList}
-          organizations={organizations}
-          allowWildcard={isSystemAdmin}
-          onChange={setEditOrgsList}
-        />
+        <div className="space-y-3">
+          {error && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+              {error}
+            </div>
+          )}
+          <OrgChipsPicker
+            selected={editOrgsList}
+            organizations={organizations}
+            allowWildcard={isSystemAdmin}
+            onChange={setEditOrgsList}
+          />
+        </div>
       </Modal>
 
       {/* Confirm Enable / Disable */}

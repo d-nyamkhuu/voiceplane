@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -37,6 +37,7 @@ const ALL_EVENTS = [
   "session.completed",
   "session.error",
   "pool.saturated_429",
+  "quota.exceeded",
   "agent.deployed"
 ];
 
@@ -66,6 +67,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
   const [createdWh, setCreatedWh] = useState<WebhookCreated | null>(null);
   const [activeDeliveriesWh, setActiveDeliveriesWh] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryRecord[]>([]);
+  const deliveriesReqIdRef = useRef(0);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WebhookRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -134,12 +136,18 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
   }
 
   async function handleToggleDeliveries(id: string) {
+    const reqId = ++deliveriesReqIdRef.current;
     if (activeDeliveriesWh === id) {
       setActiveDeliveriesWh(null);
+      setDeliveries([]);
       return;
     }
     setActiveDeliveriesWh(id);
-    setDeliveries(await api.listWebhookDeliveries(id).catch(() => []));
+    setDeliveries([]);
+    const list = await api.listWebhookDeliveries(id).catch(() => []);
+    if (reqId === deliveriesReqIdRef.current) {
+      setDeliveries(list);
+    }
   }
 
   async function confirmDelete() {

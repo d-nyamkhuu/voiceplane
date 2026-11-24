@@ -118,6 +118,7 @@ export function Agents({
   const activeNs = getActiveNamespace();
   const isAllOrgs = activeNs === "*";
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const codeReqIdRef = useRef(0);
 
   const [query, setQuery] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -206,6 +207,7 @@ export function Agents({
 
   function openNewDrawer() {
     if (isAllOrgs || !canOperate) return;
+    codeReqIdRef.current++;
     setEditing(false);
     setHadCodeBefore(false);
     setDrawerTab("general");
@@ -318,14 +320,23 @@ export function Agents({
     setDrawerOpen(true);
     void fetchClusterSecrets(agent.namespace);
 
+    const codeReqId = ++codeReqIdRef.current;
     if (isCodeAgent) {
       setCodeLoading(true);
       setBotCode("# Loading bot.py from Kubernetes ConfigMap...");
       api
         .getAgentCode(agent.name, agent.namespace)
-        .then((res) => setBotCode(res.code))
-        .catch((err) => setError(`Failed to load bot.py: ${formatApiError(err)}`))
-        .finally(() => setCodeLoading(false));
+        .then((res) => {
+          if (codeReqId === codeReqIdRef.current) setBotCode(res.code);
+        })
+        .catch((err) => {
+          if (codeReqId === codeReqIdRef.current) {
+            setError(`Failed to load bot.py: ${formatApiError(err)}`);
+          }
+        })
+        .finally(() => {
+          if (codeReqId === codeReqIdRef.current) setCodeLoading(false);
+        });
     } else {
       setBotCode(BOT_TEMPLATES[0].code);
       setCodeLoading(false);
@@ -358,6 +369,22 @@ export function Agents({
 
   async function handleDeploy(e: React.FormEvent) {
     e.preventDefault();
+    if (codeLoading) return;
+    if (!name.trim()) {
+      setDrawerTab("general");
+      setError("Agent Name is required.");
+      return;
+    }
+    if (deployMode === "code" && !botCode.trim()) {
+      setDrawerTab("general");
+      setError("bot.py source code is required.");
+      return;
+    }
+    if (deployMode === "image" && !image.trim()) {
+      setDrawerTab("general");
+      setError("Container Image is required.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -851,10 +878,10 @@ export function Agents({
               <button
                 type="submit"
                 form="deploy-agent-form"
-                disabled={busy}
+                disabled={busy || codeLoading}
                 className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:opacity-50"
               >
-                {busy ? "Deploying..." : editing ? "Save & Roll Out" : "Deploy Agent"}
+                {busy ? "Deploying..." : codeLoading ? "Loading code..." : editing ? "Save & Roll Out" : "Deploy Agent"}
               </button>
             </div>
           </div>

@@ -122,6 +122,10 @@ export function Secrets({
           (a.spec.imagePullSecrets || []).includes(s.name))
     );
 
+  const secretsSignature = secrets
+    .map((s) => `${s.namespace}/${s.name}:${s.keys.join(",")}`)
+    .join("|");
+
   const loadProviders = useCallback(async () => {
     try {
       setProviders(await api.listProviders());
@@ -132,7 +136,7 @@ export function Secrets({
 
   useEffect(() => {
     void loadProviders();
-  }, [loadProviders, secrets]);
+  }, [loadProviders, secretsSignature]);
 
   function openProvider(p: ProviderPreset) {
     if (isAllOrgs) return;

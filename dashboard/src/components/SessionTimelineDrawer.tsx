@@ -70,38 +70,49 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 
-  const load = useCallback(async () => {
-    if (!session) return;
-    setLoading(true);
-    try {
-      const res = await api.getSessionTimeline(session.sessionId);
-      setData(res);
-      setError(null);
-    } catch (err) {
-      setError(formatApiError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [session]);
+  const sessionId = session?.sessionId ?? null;
+  const sessionStatus = session?.status ?? null;
+
+  const load = useCallback(
+    async (silent = false) => {
+      if (!sessionId) return;
+      if (!silent) setLoading(true);
+      try {
+        const res = await api.getSessionTimeline(sessionId);
+        setData(res);
+        setError(null);
+      } catch (err) {
+        setError(formatApiError(err));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [sessionId]
+  );
 
   useEffect(() => {
-    if (!session) {
+    if (!sessionId) {
       setData(null);
       setSelectedEventId(null);
+      setExpandedTools({});
+      setError(null);
       return;
     }
+    setData(null);
+    setSelectedEventId(null);
+    setExpandedTools({});
     setViewTab("timeline");
     setCategoryFilter("all");
     setSearch("");
     void load();
-  }, [session, load]);
+  }, [sessionId, load]);
 
   // Auto-poll live calls every 3s while drawer is open
   useEffect(() => {
-    if (!session || (data?.session.status ?? session.status) !== "active") return;
-    const id = window.setInterval(() => void load(), 3000);
+    if (!sessionId || (data?.session.status ?? sessionStatus) !== "active") return;
+    const id = window.setInterval(() => void load(true), 3000);
     return () => window.clearInterval(id);
-  }, [session, data?.session.status, load]);
+  }, [sessionId, data?.session.status, sessionStatus, load]);
 
   const events = data?.events ?? [];
   const summary = data?.summary;

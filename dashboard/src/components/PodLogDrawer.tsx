@@ -23,37 +23,46 @@ export function PodLogDrawer({
   const [follow, setFollow] = useState(false);
   const [copied, setCopied] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const reqIdRef = useRef(0);
+  const targetName = target?.name ?? null;
+  const targetNamespace = target?.namespace ?? null;
 
   const fetchLogs = useCallback(
     async (silent = false) => {
-      if (!target) return;
+      if (!targetName || !targetNamespace) return;
+      const reqId = ++reqIdRef.current;
       if (!silent) setLoading(true);
       try {
-        const txt = await api.getPodLogs(target.name, tail, target.namespace);
+        const txt = await api.getPodLogs(targetName, tail, targetNamespace);
+        if (reqId !== reqIdRef.current) return;
         setRawText(txt || "(no log output yet)");
       } catch (err) {
+        if (reqId !== reqIdRef.current) return;
         setRawText(`Error fetching logs: ${formatApiError(err)}`);
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && reqId === reqIdRef.current) setLoading(false);
       }
     },
-    [target, tail]
+    [targetName, targetNamespace, tail]
   );
 
   useEffect(() => {
-    if (!target) {
+    reqIdRef.current++;
+    if (!targetName || !targetNamespace) {
       setFollow(false);
       setSearch("");
+      setRawText("");
       return;
     }
+    setRawText("");
     void fetchLogs();
-  }, [target, fetchLogs]);
+  }, [targetName, targetNamespace, fetchLogs]);
 
   useEffect(() => {
-    if (!target || !follow) return;
+    if (!targetName || !targetNamespace || !follow) return;
     const id = setInterval(() => void fetchLogs(true), 3000);
     return () => clearInterval(id);
-  }, [target, follow, fetchLogs]);
+  }, [targetName, targetNamespace, follow, fetchLogs]);
 
   useEffect(() => {
     if (follow && scrollRef.current) {
