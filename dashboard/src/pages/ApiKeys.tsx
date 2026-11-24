@@ -7,6 +7,7 @@ export function ApiKeys() {
   const [name, setName] = useState("");
   const [keyType, setKeyType] = useState<"public" | "private">("public");
   const [role, setRole] = useState<"operator" | "admin" | "viewer">("operator");
+  const [namespacesInput, setNamespacesInput] = useState("*");
   const [expiresInDays, setExpiresInDays] = useState("");
   const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
   const [copied, setCopied] = useState(false);
@@ -31,15 +32,21 @@ export function ApiKeys() {
     setBusy(true);
     setError(null);
     try {
+      const allowedNamespaces = namespacesInput
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
       const created = await api.createApiKey({
         name: name.trim(),
         keyType,
         role,
-        expiresInDays: expiresInDays ? Number(expiresInDays) : null
+        expiresInDays: expiresInDays ? Number(expiresInDays) : null,
+        allowedNamespaces: allowedNamespaces.length > 0 ? allowedNamespaces : ["*"]
       });
       setCreatedKey(created);
       setCopied(false);
       setName("");
+      setNamespacesInput("*");
       await load();
     } catch (err) {
       setError(String(err));
@@ -106,7 +113,7 @@ export function ApiKeys() {
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
           <Key className="h-4 w-4 text-amber-400" /> Generate New API Key
         </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <input
             placeholder="Key label (e.g. web-client-prod)"
             value={name}
@@ -131,6 +138,13 @@ export function ApiKeys() {
             <option value="viewer">Role: viewer</option>
             <option value="admin">Role: admin</option>
           </select>
+          <input
+            placeholder="Namespaces (* or ns1,ns2)"
+            value={namespacesInput}
+            onChange={(e) => setNamespacesInput(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+            title="Comma-separated Kubernetes namespaces or * for all"
+          />
           <input
             type="number"
             min={1}
@@ -157,6 +171,7 @@ export function ApiKeys() {
               <th className="px-4 py-3 font-medium">Prefix</th>
               <th className="px-4 py-3 font-medium">Type</th>
               <th className="px-4 py-3 font-medium">Role</th>
+              <th className="px-4 py-3 font-medium">Namespaces</th>
               <th className="px-4 py-3 font-medium">Last Used</th>
               <th className="px-4 py-3 font-medium">Status</th>
               <th className="px-4 py-3 text-right font-medium">Action</th>
@@ -165,7 +180,7 @@ export function ApiKeys() {
           <tbody className="divide-y divide-slate-800/70">
             {keys.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                   No API keys created yet.
                 </td>
               </tr>
@@ -176,6 +191,9 @@ export function ApiKeys() {
                   <td className="px-4 py-3 font-mono text-slate-300">{k.keyPrefix}••••</td>
                   <td className="px-4 py-3 uppercase text-indigo-300">{k.keyType}</td>
                   <td className="px-4 py-3 text-slate-300">{k.role}</td>
+                  <td className="px-4 py-3 font-mono text-[11px] text-indigo-300">
+                    {(k.allowedNamespaces || ["*"]).join(", ")}
+                  </td>
                   <td className="px-4 py-3 text-slate-400">
                     {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : "Never"}
                   </td>

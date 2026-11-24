@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -51,6 +52,9 @@ async def create_project(
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
     await ctx.k8s.ensure_namespace(req.namespace)
+    await ctx.k8s.ensure_project_network_policy(
+        req.namespace, gateway_namespace=os.getenv("POD_NAMESPACE", "pipecat-system")
+    )
     created = await ctx.sessions.create_project(
         name=req.name, namespace=req.namespace, description=req.description
     )

@@ -128,17 +128,26 @@ async def authenticate_public(
         db_key = await ctx.sessions.verify_api_key(token, allowed_types=("public", "private"))
         if db_key is not None:
             return Principal(
-                db_key.id, db_key.createdBy or "api-key", db_key.name, db_key.role, "api_key"
+                db_key.id,
+                db_key.createdBy or "api-key",
+                db_key.name,
+                db_key.role,
+                "api_key",
+                db_key.allowedNamespaces,
             )
 
         claims = verify_user_jwt(ctx.settings.jwt_secret, token)
         if claims is not None:
+            user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
+            if user is None or not user.is_active:
+                raise HTTPException(status_code=401, detail="User account is inactive")
             return Principal(
-                str(claims["sub"]),
-                str(claims.get("email", "")),
-                str(claims.get("name", "")),
-                str(claims.get("role", "operator")),
+                user.id,
+                user.email,
+                user.name,
+                user.role,
                 "user_jwt",
+                user.parsed_namespaces(),
             )
 
         # In optional mode with no static keys and no DB keys, allow arbitrary dev token
@@ -156,12 +165,16 @@ async def authenticate_public(
     if cookie_jwt:
         claims = verify_user_jwt(ctx.settings.jwt_secret, cookie_jwt)
         if claims is not None:
+            user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
+            if user is None or not user.is_active:
+                raise HTTPException(status_code=401, detail="User account is inactive")
             return Principal(
-                str(claims["sub"]),
-                str(claims.get("email", "")),
-                str(claims.get("name", "")),
-                str(claims.get("role", "operator")),
+                user.id,
+                user.email,
+                user.name,
+                user.role,
                 "user_jwt",
+                user.parsed_namespaces(),
             )
 
     # 3. No credentials provided

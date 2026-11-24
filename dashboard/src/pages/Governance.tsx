@@ -69,7 +69,8 @@ export function Governance() {
     await api.createProject({ name: projName.trim(), namespace: projNs.trim() });
     setProjName("");
     setProjNs("");
-    setNotice("Created multi-tenant project & Kubernetes namespace.");
+    setNotice("Created multi-tenant project, Kubernetes namespace, and ingress NetworkPolicy.");
+    window.dispatchEvent(new Event("pipecat:projects-changed"));
     await load();
   }
 
@@ -230,6 +231,7 @@ export function Governance() {
                 <button
                   onClick={async () => {
                     await api.deleteProject(p.id);
+                    window.dispatchEvent(new Event("pipecat:projects-changed"));
                     await load();
                   }}
                   className="rounded p-1 text-rose-400 hover:bg-rose-500/10"

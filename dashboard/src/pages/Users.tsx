@@ -8,8 +8,17 @@ export function Users() {
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<"admin" | "operator" | "viewer">("operator");
+  const [namespacesInput, setNamespacesInput] = useState("*");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  function parseNamespaces(raw: string): string[] {
+    const items = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return items.length > 0 ? items : ["*"];
+  }
 
   const load = useCallback(async () => {
     try {
@@ -29,10 +38,17 @@ export function Users() {
     setBusy(true);
     setError(null);
     try {
-      await api.createUser({ email: email.trim(), name: name.trim(), password, role });
+      await api.createUser({
+        email: email.trim(),
+        name: name.trim(),
+        password,
+        role,
+        allowedNamespaces: parseNamespaces(namespacesInput)
+      });
       setEmail("");
       setName("");
       setPassword("");
+      setNamespacesInput("*");
       await load();
     } catch (err) {
       setError(String(err));
@@ -43,6 +59,17 @@ export function Users() {
 
   async function handleRoleChange(user: UserRecord, newRole: string) {
     await api.updateUser(user.id, { role: newRole });
+    await load();
+  }
+
+  async function handleNamespacesEdit(user: UserRecord) {
+    const current = (user.allowedNamespaces || ["*"]).join(", ");
+    const next = prompt(
+      `Allowed namespaces for '${user.email}' (comma-separated, or * for all):`,
+      current
+    );
+    if (next === null) return;
+    await api.updateUser(user.id, { allowedNamespaces: parseNamespaces(next) });
     await load();
   }
 
@@ -84,7 +111,7 @@ export function Users() {
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
           <UserPlus className="h-4 w-4 text-sky-400" /> Add Local User
         </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <input
             type="email"
             placeholder="user@company.com"
@@ -118,6 +145,13 @@ export function Users() {
             <option value="operator">Operator (Deploy &amp; Secrets)</option>
             <option value="admin">Admin (Full Control)</option>
           </select>
+          <input
+            placeholder="Allowed namespaces (* or ns1,ns2)"
+            value={namespacesInput}
+            onChange={(e) => setNamespacesInput(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+            title="Comma-separated Kubernetes namespaces or * for all"
+          />
         </div>
         <button
           type="submit"
@@ -135,6 +169,7 @@ export function Users() {
               <th className="px-4 py-3 font-medium">User</th>
               <th className="px-4 py-3 font-medium">Provider</th>
               <th className="px-4 py-3 font-medium">Role</th>
+              <th className="px-4 py-3 font-medium">Namespaces</th>
               <th className="px-4 py-3 font-medium">Status</th>
               <th className="px-4 py-3 font-medium">Last Login</th>
               <th className="px-4 py-3 text-right font-medium">Actions</th>
@@ -163,6 +198,15 @@ export function Users() {
                     <option value="operator">operator</option>
                     <option value="admin">admin</option>
                   </select>
+                </td>
+                <td className="px-4 py-3">
+                  <button
+                    onClick={() => handleNamespacesEdit(u)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-indigo-300 hover:border-indigo-500"
+                    title="Click to edit allowed namespaces"
+                  >
+                    {(u.allowedNamespaces || ["*"]).join(", ")}
+                  </button>
                 </td>
                 <td className="px-4 py-3">
                   <button

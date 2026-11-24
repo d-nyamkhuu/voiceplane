@@ -146,6 +146,7 @@ class SessionStore:
         self,
         agent_name: str | None = None,
         status: str | None = None,
+        namespace: str | None = None,
         limit: int = 100,
     ) -> list[SessionRecordResponse]:
         stmt = select(SessionRow).order_by(SessionRow.started_at.desc()).limit(limit)
@@ -153,19 +154,24 @@ class SessionStore:
             stmt = stmt.where(SessionRow.agent_name == agent_name)
         if status:
             stmt = stmt.where(SessionRow.status == status)
+        if namespace:
+            stmt = stmt.where(SessionRow.namespace == namespace)
         async with self.session_factory() as db:
             result = await db.execute(stmt)
             return [r.to_response() for r in result.scalars().all()]
 
-    async def count_sessions(self) -> tuple[int, int]:
+    async def count_sessions(self, namespace: str | None = None) -> tuple[int, int]:
         """Return (active_sessions, total_sessions)."""
         async with self.session_factory() as db:
-            total = (await db.execute(select(func.count(SessionRow.session_id)))).scalar_one()
-            active = (
-                await db.execute(
-                    select(func.count(SessionRow.session_id)).where(SessionRow.status == "active")
-                )
-            ).scalar_one()
+            total_stmt = select(func.count(SessionRow.session_id))
+            active_stmt = select(func.count(SessionRow.session_id)).where(
+                SessionRow.status == "active"
+            )
+            if namespace:
+                total_stmt = total_stmt.where(SessionRow.namespace == namespace)
+                active_stmt = active_stmt.where(SessionRow.namespace == namespace)
+            total = (await db.execute(total_stmt)).scalar_one()
+            active = (await db.execute(active_stmt)).scalar_one()
             return int(active), int(total)
 
     # ---------- Users & RBAC ----------

@@ -129,12 +129,14 @@ async def auth_me(
     return {
         "authenticated": principal.auth_type != "dev_open",
         "authMode": ctx.settings.auth_mode,
+        "defaultNamespace": ctx.settings.agents_namespace,
         "user": {
             "id": principal.subject,
             "email": principal.email,
             "name": principal.name,
             "role": principal.role,
             "authType": principal.auth_type,
+            "allowedNamespaces": principal.allowed_namespaces,
         },
     }
 

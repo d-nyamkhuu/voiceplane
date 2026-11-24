@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pipecat_k8s_common.crd import EnvVarSpec
 from pipecat_k8s_common.models import (
     ProviderConfigField,
@@ -13,7 +13,7 @@ from pipecat_k8s_common.models import (
     ProviderSecretField,
 )
 
-from pipecat_k8s_gateway.auth_service import authenticate_private
+from pipecat_k8s_gateway.auth_service import authenticate_private, enforce_namespace_access
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.routes.audit import record_audit
 
@@ -233,15 +233,19 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
 
 @router.get("/providers", response_model=list[ProviderPresetResponse])
 async def list_providers(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[ProviderPresetResponse]:
     """Return LLM/STT/TTS/Transport presets annotated with K8s Secret configuration status."""
     ctx: GatewayContext = request.app.state.ctx
-    await authenticate_private(ctx, request, authorization, min_role="viewer")
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
 
     configured_keys: set[str] = set()
     if ctx.k8s.connected:
-        for secret in await ctx.k8s.list_secrets():
+        for secret in await ctx.k8s.list_secrets(namespace=target_ns):
             configured_keys.update(secret.keys)
 
     presets: list[ProviderPresetResponse] = []
@@ -277,22 +281,25 @@ async def list_providers(
 async def configure_provider(
     req: ProviderConfigureRequest,
     request: Request,
+    namespace: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Save LLM/STT/TTS tokens to a cluster-local K8s Secret and optionally bind to an Agent."""
     ctx: GatewayContext = request.app.state.ctx
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
 
     cleaned_secrets = {k.strip(): v for k, v in req.secrets.items() if k.strip() and v}
     secret_summary = None
     if cleaned_secrets:
         secret_summary = await ctx.k8s.upsert_secret_set(
-            name=req.secretSetName, data=cleaned_secrets
+            name=req.secretSetName, data=cleaned_secrets, namespace=target_ns
         )
 
     attached_agent = None
     if req.attachToAgent:
-        agent = await ctx.k8s.get_agent(req.attachToAgent)
+        agent = await ctx.k8s.get_agent(req.attachToAgent, namespace=target_ns)
         if agent is None:
             raise HTTPException(status_code=404, detail=f"Agent '{req.attachToAgent}' not found")
         spec = agent.spec
@@ -306,7 +313,9 @@ async def configure_provider(
                     env_map[k.strip()] = v
             spec.env = [EnvVarSpec(name=k, value=v) for k, v in sorted(env_map.items())]
 
-        attached_agent = await ctx.k8s.upsert_agent(name=agent.name, spec=spec)
+        attached_agent = await ctx.k8s.upsert_agent(
+            name=agent.name, spec=spec, namespace=target_ns
+        )
 
     await record_audit(
         ctx,
@@ -316,6 +325,7 @@ async def configure_provider(
         resource_type="secret",
         resource_id=req.secretSetName,
         details={
+            "namespace": target_ns,
             "secretKeys": sorted(cleaned_secrets.keys()),
             "attachedAgent": req.attachToAgent,
             "envKeys": sorted(req.agentEnv.keys()),

@@ -20,10 +20,16 @@ class _MultiNsK8s(K8sControlPlane):
         super().__init__(default_namespace="pipecat-agents")
         self.connected = True
         self.namespaces: set[str] = {"pipecat-agents"}
+        self.network_policies: set[str] = set()
         self.agents: dict[tuple[str, str], AgentResponse] = {}
 
     async def ensure_namespace(self, name: str) -> None:
         self.namespaces.add(name)
+
+    async def ensure_project_network_policy(
+        self, namespace: str, gateway_namespace: str = "pipecat-system"
+    ) -> None:
+        self.network_policies.add(namespace)
 
     async def list_agents(self, namespace: str | None = None) -> list[AgentResponse]:
         ns = namespace or self.default_namespace
@@ -105,6 +111,7 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
             )
             assert p1.status_code == 200
             assert "team-sales" in k8s.namespaces
+            assert "team-sales" in k8s.network_policies
 
             # 2. Create a team-sales scoped operator -> allowed in team-sales, 403 in team-hr!
             u = await client.post(
@@ -125,6 +132,10 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
             )
             sales_hdr = {"Authorization": f"Bearer {s_login.json()['accessToken']}"}
 
+            me = (await client.get("/auth/me", headers=sales_hdr)).json()
+            assert me["user"]["allowedNamespaces"] == ["team-sales"]
+            assert me["defaultNamespace"] == "pipecat-agents"
+
             ok_dep = await client.post(
                 "/v1/agents",
                 headers=sales_hdr,
@@ -135,6 +146,12 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
                 },
             )
             assert ok_dep.status_code == 200
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=sales_hdr)
+            ).status_code == 200
+            assert (
+                await client.get("/v1/providers?namespace=team-sales", headers=sales_hdr)
+            ).status_code == 200
 
             denied_dep = await client.post(
                 "/v1/agents",
@@ -146,6 +163,26 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
                 },
             )
             assert denied_dep.status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=team-hr", headers=sales_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/providers?namespace=team-hr", headers=sales_hdr)
+            ).status_code == 403
+            assert (
+                await client.patch(
+                    "/v1/agents/hr-bot/scale?namespace=team-hr",
+                    headers=sales_hdr,
+                    json={"minAgents": 1, "maxAgents": 2},
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/v1/public/hr-bot/start?namespace=team-hr",
+                    headers=sales_hdr,
+                    json={"transport": "livekit"},
+                )
+            ).status_code == 403
 
             # 3. Webhook CRUD
             wh = await client.post(

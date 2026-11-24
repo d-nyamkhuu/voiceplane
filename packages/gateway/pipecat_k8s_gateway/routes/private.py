@@ -52,13 +52,17 @@ async def _require_private_auth(
 
 @router.get("/overview", response_model=ClusterOverviewResponse)
 async def cluster_overview(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> ClusterOverviewResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    agents = await ctx.k8s.list_agents() if ctx.k8s.connected else []
-    pods = await ctx.k8s.list_pods() if ctx.k8s.connected else []
-    active_sessions, total_sessions = await ctx.sessions.count_sessions()
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    agents = await ctx.k8s.list_agents(namespace=target_ns) if ctx.k8s.connected else []
+    pods = await ctx.k8s.list_pods(namespace=target_ns) if ctx.k8s.connected else []
+    active_sessions, total_sessions = await ctx.sessions.count_sessions(namespace=target_ns)
 
     return ClusterOverviewResponse(
         totalAgents=len(agents),
@@ -146,13 +150,16 @@ async def scale_agent(
     name: str,
     req: AgentScaleRequest,
     request: Request,
+    namespace: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> AgentResponse:
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
     if req.minAgents > req.maxAgents:
         raise HTTPException(status_code=400, detail="minAgents cannot exceed maxAgents")
-    agent = await ctx.k8s.scale_agent(name, req.minAgents, req.maxAgents)
+    agent = await ctx.k8s.scale_agent(name, req.minAgents, req.maxAgents, namespace=target_ns)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
     await record_audit(
@@ -162,57 +169,86 @@ async def scale_agent(
         action="agent.scale",
         resource_type="agent",
         resource_id=name,
-        details={"minAgents": req.minAgents, "maxAgents": req.maxAgents},
+        details={
+            "minAgents": req.minAgents,
+            "maxAgents": req.maxAgents,
+            "namespace": target_ns,
+        },
     )
     return agent
 
 
 @router.delete("/agents/{name}")
 async def delete_agent(
-    name: str, request: Request, authorization: str | None = Header(default=None)
+    name: str,
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    deleted = await ctx.k8s.delete_agent(name)
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    deleted = await ctx.k8s.delete_agent(name, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
     await record_audit(
-        ctx, request, principal, action="agent.delete", resource_type="agent", resource_id=name
+        ctx,
+        request,
+        principal,
+        action="agent.delete",
+        resource_type="agent",
+        resource_id=name,
+        details={"namespace": target_ns},
     )
     return {"deleted": True}
 
 
 @router.get("/agents/{name}/pods", response_model=list[PodSummary])
 async def list_agent_pods(
-    name: str, request: Request, authorization: str | None = Header(default=None)
+    name: str,
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[PodSummary]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    return await ctx.k8s.list_pods(agent_name=name)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    return await ctx.k8s.list_pods(agent_name=name, namespace=target_ns)
 
 
 @router.get("/pods", response_model=list[PodSummary])
 async def list_all_pods(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[PodSummary]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    return await ctx.k8s.list_pods()
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    return await ctx.k8s.list_pods(namespace=target_ns)
 
 
 @router.get("/pods/{pod_name}/logs")
 async def stream_pod_logs(
     pod_name: str,
     request: Request,
+    namespace: str | None = Query(default=None),
     tail: int = Query(default=200, ge=1, le=5000),
     follow: bool = Query(default=False),
     authorization: str | None = Header(default=None),
 ) -> StreamingResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
 
     async def event_stream() -> AsyncIterator[str]:
-        async for line in ctx.k8s.stream_pod_logs(pod_name, tail_lines=tail, follow=follow):
+        async for line in ctx.k8s.stream_pod_logs(
+            pod_name, namespace=target_ns, tail_lines=tail, follow=follow
+        ):
             yield f"{line}\n"
 
     return StreamingResponse(event_stream(), media_type="text/plain")
@@ -226,12 +262,20 @@ async def list_sessions(
     request: Request,
     agent: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    namespace: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
     authorization: str | None = Header(default=None),
 ) -> list[SessionRecordResponse]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    return await ctx.sessions.list_sessions(agent_name=agent, status=status, limit=limit)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    if namespace:
+        enforce_namespace_access(principal, namespace)
+    sessions = await ctx.sessions.list_sessions(
+        agent_name=agent, status=status, namespace=namespace, limit=limit
+    )
+    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+        return sessions
+    return [s for s in sessions if s.namespace in principal.allowed_namespaces]
 
 
 @router.get("/sessions/{session_id}", response_model=SessionRecordResponse)
@@ -381,22 +425,29 @@ async def stop_session_recording(
 
 @router.get("/secrets", response_model=list[SecretSetSummary])
 async def list_secrets(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[SecretSetSummary]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    return await ctx.k8s.list_secrets()
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    return await ctx.k8s.list_secrets(namespace=target_ns)
 
 
 @router.post("/secrets", response_model=SecretSetSummary)
 async def upsert_secret(
     req: SecretSetUpsertRequest,
     request: Request,
+    namespace: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> SecretSetSummary:
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data)
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
     await record_audit(
         ctx,
         request,
@@ -404,7 +455,7 @@ async def upsert_secret(
         action="secret.upsert",
         resource_type="secret",
         resource_id=req.name,
-        details={"keys": sorted(req.data.keys())},
+        details={"keys": sorted(req.data.keys()), "namespace": target_ns},
     )
     return res
 
@@ -413,16 +464,20 @@ async def upsert_secret(
 async def upsert_image_pull_secret(
     req: ImagePullSecretRequest,
     request: Request,
+    namespace: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> SecretSetSummary:
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
     res = await ctx.k8s.upsert_image_pull_secret(
         name=req.name,
         server=req.server,
         username=req.username,
         password=req.password,
         email=req.email,
+        namespace=target_ns,
     )
     await record_audit(
         ctx,
@@ -431,21 +486,32 @@ async def upsert_image_pull_secret(
         action="secret.image_pull_upsert",
         resource_type="secret",
         resource_id=req.name,
-        details={"server": req.server},
+        details={"server": req.server, "namespace": target_ns},
     )
     return res
 
 
 @router.delete("/secrets/{name}")
 async def delete_secret(
-    name: str, request: Request, authorization: str | None = Header(default=None)
+    name: str,
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    deleted = await ctx.k8s.delete_secret(name)
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    deleted = await ctx.k8s.delete_secret(name, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Secret '{name}' not found")
     await record_audit(
-        ctx, request, principal, action="secret.delete", resource_type="secret", resource_id=name
+        ctx,
+        request,
+        principal,
+        action="secret.delete",
+        resource_type="secret",
+        resource_id=name,
+        details={"namespace": target_ns},
     )
     return {"deleted": True}

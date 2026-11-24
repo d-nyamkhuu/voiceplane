@@ -41,6 +41,7 @@ class K8sControlPlane:
         self.default_namespace = default_namespace
         self._core: client.CoreV1Api | None = None
         self._custom: client.CustomObjectsApi | None = None
+        self._networking: client.NetworkingV1Api | None = None
         self._api_client: client.ApiClient | None = None
         self.connected: bool = False
 
@@ -56,6 +57,7 @@ class K8sControlPlane:
         self._api_client = client.ApiClient()
         self._core = client.CoreV1Api(self._api_client)
         self._custom = client.CustomObjectsApi(self._api_client)
+        self._networking = client.NetworkingV1Api(self._api_client)
         self.connected = True
 
     async def close(self) -> None:
@@ -468,6 +470,59 @@ class K8sControlPlane:
                 )
             )
             await self._core.create_namespace(body=body)
+
+    async def ensure_project_network_policy(
+        self, namespace: str, gateway_namespace: str = "pipecat-system"
+    ) -> None:
+        """Apply default ingress isolation NetworkPolicy inside a tenant project namespace."""
+        if not self.connected or self._networking is None:
+            return
+        policy_name = "pipecat-agents-isolation"
+        policy_body = client.V1NetworkPolicy(
+            metadata=client.V1ObjectMeta(
+                name=policy_name,
+                namespace=namespace,
+                labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE},
+            ),
+            spec=client.V1NetworkPolicySpec(
+                pod_selector=client.V1LabelSelector(
+                    match_labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE}
+                ),
+                policy_types=["Ingress"],
+                ingress=[
+                    client.V1NetworkPolicyIngressRule(
+                        _from=[
+                            client.V1NetworkPolicyPeer(
+                                namespace_selector=client.V1LabelSelector(
+                                    match_labels={"kubernetes.io/metadata.name": gateway_namespace}
+                                ),
+                                pod_selector=client.V1LabelSelector(
+                                    match_labels={"app.kubernetes.io/component": "gateway"}
+                                ),
+                            )
+                        ]
+                    )
+                ],
+            ),
+        )
+        try:
+            await self._networking.read_namespaced_network_policy(
+                name=policy_name, namespace=namespace
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                logger.warning(
+                    "Failed reading NetworkPolicy in namespace %s: %s", namespace, exc
+                )
+                return
+            try:
+                await self._networking.create_namespaced_network_policy(
+                    namespace=namespace, body=policy_body
+                )
+            except ApiException as create_exc:
+                logger.warning(
+                    "Failed creating NetworkPolicy in namespace %s: %s", namespace, create_exc
+                )
 
     async def delete_secret_key(
         self, name: str, key: str, namespace: str | None = None

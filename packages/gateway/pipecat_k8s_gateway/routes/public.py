@@ -21,7 +21,11 @@ from pipecat_k8s_common.models import (
 )
 from pipecat_k8s_common.state import ws_token_used_key
 
-from pipecat_k8s_gateway.auth_service import Principal, authenticate_public
+from pipecat_k8s_gateway.auth_service import (
+    Principal,
+    authenticate_public,
+    enforce_namespace_access,
+)
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_STARTED
 from pipecat_k8s_gateway.pool_manager import (
@@ -88,10 +92,11 @@ async def _start_agent_session(
     ctx: GatewayContext,
     agent_name: str,
     req: StartSessionRequest,
+    namespace: str | None = None,
     telephony_provider: str | None = None,
     call_data: dict[str, Any] | None = None,
 ) -> tuple[StartSessionResponse, ClaimedPod]:
-    ns = ctx.settings.agents_namespace
+    ns = namespace or ctx.settings.agents_namespace
     agent = await ctx.k8s.get_agent(agent_name, namespace=ns)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_name}' not found")
@@ -242,17 +247,20 @@ async def start_session(
     agent_name: str,
     req: StartSessionRequest,
     request: Request,
+    namespace: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> StartSessionResponse:
     ctx = _get_ctx(request)
     principal = await _require_public_auth(ctx, request, authorization)
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
     await enforce_rate_limit(
         ctx.redis,
-        bucket=f"start:{agent_name}",
+        bucket=f"start:{target_ns}:{agent_name}",
         identifier=f"{principal.subject}:{client_ip(request)}",
         limit_per_minute=ctx.settings.rate_limit_start_rpm,
     )
-    response, _ = await _start_agent_session(ctx, agent_name, req)
+    response, _ = await _start_agent_session(ctx, agent_name, req, namespace=target_ns)
     return response
 
 

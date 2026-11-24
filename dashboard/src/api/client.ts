@@ -120,11 +120,13 @@ export interface CurrentUser {
   name: string;
   role: "admin" | "operator" | "viewer";
   authType: string;
+  allowedNamespaces?: string[];
 }
 
 export interface AuthMeResponse {
   authenticated: boolean;
   authMode: string;
+  defaultNamespace?: string;
   user: CurrentUser;
 }
 
@@ -135,6 +137,7 @@ export interface UserRecord {
   role: "admin" | "operator" | "viewer";
   authProvider: string;
   isActive: boolean;
+  allowedNamespaces?: string[];
   createdAt: string;
   lastLoginAt?: string | null;
 }
@@ -145,6 +148,7 @@ export interface ApiKeyRecord {
   keyType: "public" | "private";
   keyPrefix: string;
   role: "admin" | "operator" | "viewer";
+  allowedNamespaces?: string[];
   createdBy?: string | null;
   createdAt: string;
   lastUsedAt?: string | null;
@@ -228,6 +232,24 @@ export interface SessionAnalytics {
   totalTtsChars: number;
 }
 
+let activeNamespace: string = localStorage.getItem("pipecat_active_namespace") || "pipecat-agents";
+
+export function getActiveNamespace(): string {
+  return activeNamespace;
+}
+
+export function setActiveNamespace(ns: string): void {
+  activeNamespace = ns || "pipecat-agents";
+  localStorage.setItem("pipecat_active_namespace", activeNamespace);
+}
+
+function withNs(path: string, ns?: string): string {
+  const target = ns || activeNamespace;
+  if (!target) return path;
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}namespace=${encodeURIComponent(target)}`;
+}
+
 function authHeaders(isPublic = false): Record<string, string> {
   const key = localStorage.getItem(isPublic ? "pipecat_public_key" : "pipecat_private_key") || "";
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -273,14 +295,26 @@ export const api = {
 
   // Users (Admin RBAC)
   listUsers: () => req<UserRecord[]>("/v1/admin/users"),
-  createUser: (payload: { email: string; name: string; password: string; role: string }) =>
+  createUser: (payload: {
+    email: string;
+    name: string;
+    password: string;
+    role: string;
+    allowedNamespaces?: string[];
+  }) =>
     req<UserRecord>("/v1/admin/users", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
   updateUser: (
     userId: string,
-    payload: { name?: string; role?: string; isActive?: boolean; password?: string }
+    payload: {
+      name?: string;
+      role?: string;
+      isActive?: boolean;
+      password?: string;
+      allowedNamespaces?: string[];
+    }
   ) =>
     req<UserRecord>(`/v1/admin/users/${encodeURIComponent(userId)}`, {
       method: "PATCH",
@@ -298,6 +332,7 @@ export const api = {
     keyType: "public" | "private";
     role: string;
     expiresInDays?: number | null;
+    allowedNamespaces?: string[];
   }) =>
     req<ApiKeyCreated>("/v1/api-keys", {
       method: "POST",
@@ -324,7 +359,7 @@ export const api = {
   deleteWebhook: (id: string) =>
     req<{ deleted: boolean }>(`/v1/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  getSessionAnalytics: () => req<SessionAnalytics>("/v1/sessions/analytics"),
+  getSessionAnalytics: () => req<SessionAnalytics>(withNs("/v1/sessions/analytics")),
 
   // Audit Logs
   listAuditLogs: (params?: { action?: string; actor?: string; limit?: number }) => {
@@ -337,7 +372,7 @@ export const api = {
   },
 
   // AI Providers (LLM / STT / TTS / Transport)
-  listProviders: () => req<ProviderPreset[]>("/v1/providers"),
+  listProviders: () => req<ProviderPreset[]>(withNs("/v1/providers")),
   configureProvider: (payload: {
     secretSetName: string;
     secrets: Record<string, string>;
@@ -345,7 +380,7 @@ export const api = {
     agentEnv?: Record<string, string>;
   }) =>
     req<{ secretSet: SecretSetSummary | null; attachedAgent: string | null; newRevision: string | null }>(
-      "/v1/providers/configure",
+      withNs("/v1/providers/configure"),
       {
         method: "POST",
         body: JSON.stringify(payload)
@@ -353,26 +388,28 @@ export const api = {
     ),
 
   // Cluster & Agents
-  getOverview: () => req<ClusterOverview>("/v1/overview"),
-  listAgents: () => req<AgentResponse[]>("/v1/agents"),
+  getOverview: () => req<ClusterOverview>(withNs("/v1/overview")),
+  listAgents: () => req<AgentResponse[]>(withNs("/v1/agents")),
   upsertAgent: (name: string, spec: Partial<AgentSpec> & { image: string }) =>
     req<AgentResponse>("/v1/agents", {
       method: "POST",
-      body: JSON.stringify({ name, spec })
+      body: JSON.stringify({ name, namespace: activeNamespace, spec })
     }),
   scaleAgent: (name: string, minAgents: number, maxAgents: number) =>
-    req<AgentResponse>(`/v1/agents/${encodeURIComponent(name)}/scale`, {
+    req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/scale`), {
       method: "PATCH",
       body: JSON.stringify({ minAgents, maxAgents })
     }),
   deleteAgent: (name: string) =>
-    req<{ deleted: boolean }>(`/v1/agents/${encodeURIComponent(name)}`, { method: "DELETE" }),
+    req<{ deleted: boolean }>(withNs(`/v1/agents/${encodeURIComponent(name)}`), {
+      method: "DELETE"
+    }),
   listPods: (agentName?: string) =>
     req<PodSummary[]>(
-      agentName ? `/v1/agents/${encodeURIComponent(agentName)}/pods` : "/v1/pods"
+      withNs(agentName ? `/v1/agents/${encodeURIComponent(agentName)}/pods` : "/v1/pods")
     ),
   getPodLogs: async (podName: string, tail = 200): Promise<string> => {
-    const res = await fetch(`/v1/pods/${encodeURIComponent(podName)}/logs?tail=${tail}`, {
+    const res = await fetch(withNs(`/v1/pods/${encodeURIComponent(podName)}/logs?tail=${tail}`), {
       credentials: "include",
       headers: authHeaders(false)
     });
@@ -380,14 +417,16 @@ export const api = {
     return await res.text();
   },
   listSessions: (agent?: string) =>
-    req<SessionRecord[]>(agent ? `/v1/sessions?agent=${encodeURIComponent(agent)}` : "/v1/sessions"),
+    req<SessionRecord[]>(
+      withNs(agent ? `/v1/sessions?agent=${encodeURIComponent(agent)}` : "/v1/sessions")
+    ),
   stopSession: (sessionId: string) =>
     req<{ stopped: boolean }>(`/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {
       method: "POST"
     }),
-  listSecrets: () => req<SecretSetSummary[]>("/v1/secrets"),
+  listSecrets: () => req<SecretSetSummary[]>(withNs("/v1/secrets")),
   upsertSecret: (name: string, data: Record<string, string>) =>
-    req<SecretSetSummary>("/v1/secrets", {
+    req<SecretSetSummary>(withNs("/v1/secrets"), {
       method: "POST",
       body: JSON.stringify({ name, data })
     }),
@@ -397,19 +436,21 @@ export const api = {
     username: string;
     password: string;
   }) =>
-    req<SecretSetSummary>("/v1/secrets/image-pull", {
+    req<SecretSetSummary>(withNs("/v1/secrets/image-pull"), {
       method: "POST",
       body: JSON.stringify(payload)
     }),
   deleteSecret: (name: string) =>
-    req<{ deleted: boolean }>(`/v1/secrets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+    req<{ deleted: boolean }>(withNs(`/v1/secrets/${encodeURIComponent(name)}`), {
+      method: "DELETE"
+    }),
   startSession: (
     agentName: string,
     transport: "livekit" | "websocket" | "daily" | "smallwebrtc",
     body: Record<string, unknown> = {}
   ) =>
     req<StartSessionResponse>(
-      `/v1/public/${encodeURIComponent(agentName)}/start`,
+      withNs(`/v1/public/${encodeURIComponent(agentName)}/start`),
       {
         method: "POST",
         body: JSON.stringify({
