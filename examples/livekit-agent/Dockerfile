@@ -29,8 +29,10 @@ RUN apt-get update && \
     useradd -u 10001 -g appgroup -m -d /home/appuser -s /usr/sbin/nologin appuser
 
 WORKDIR /app
-COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
-COPY --chown=10001:10001 examples/livekit-agent/bot.py /app/bot.py
+# Code and virtualenv stay root-owned and read-only for the runtime user (UID 10001).
+COPY --from=builder /app/.venv /app/.venv
+COPY examples/livekit-agent/bot.py /app/bot.py
+RUN chmod -R a+rX,go-w /app
 
 USER 10001:10001
 EXPOSE 8080

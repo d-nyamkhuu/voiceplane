@@ -21,14 +21,10 @@ stringData:
       {{- if .Values.livekit.nodeIp }}
       node_ip: {{ .Values.livekit.nodeIp | quote }}
       {{- end }}
-    keys:
-      {{ .Values.livekit.apiKey }}: {{ .Values.livekit.apiSecret }}
+    # API keys come from LIVEKIT_KEYS and the Redis password from REDIS_PASSWORD (env, chart Secret).
     {{- if or .Values.livekitSip.enabled .Values.livekitEgress.enabled }}
     redis:
       address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
-      {{- if .Values.redis.password }}
-      password: {{ .Values.redis.password | quote }}
-      {{- end }}
     {{- end }}
     logging:
       level: info
@@ -52,6 +48,8 @@ spec:
       labels:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: livekit
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
@@ -64,8 +62,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: livekit
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekit.image) | quote }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekit.image "digest" .Values.livekit.imageDigest) | quote }}
           args: ["--config", "/etc/livekit/livekit.yaml"]
+          env:
+            {{- include "pipecat-k8s.livekitKeyEnv" . | nindent 12 }}
+            - name: LIVEKIT_KEYS
+              value: "$(LIVEKIT_API_KEY): $(LIVEKIT_API_SECRET)"
+            {{- if and (or .Values.livekitSip.enabled .Values.livekitEgress.enabled) (include "pipecat-k8s.redisPasswordEnabled" .) }}
+            {{- include "pipecat-k8s.redisPasswordEnv" . | nindent 12 }}
+            {{- end }}
           ports:
             - name: ws
               containerPort: {{ .Values.livekit.service.wsPort }}
@@ -77,6 +82,8 @@ spec:
             - name: config
               mountPath: /etc/livekit
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /
@@ -91,13 +98,19 @@ spec:
             periodSeconds: 10
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.livekit.resources | nindent 12 }}
       volumes:
         - name: config
           secret:
             secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-config
             defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
 ---
 apiVersion: v1
 kind: Service

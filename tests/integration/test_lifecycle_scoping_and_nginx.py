@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 from pathlib import Path
 
@@ -75,13 +76,15 @@ async def test_all_organizations_wildcard_denied_for_org_scoped_endpoints(tmp_pa
     )
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # https base URL so the client keeps the Secure session cookie (cookie-only browser auth).
+        async with httpx.AsyncClient(transport=transport, base_url="https://test") as client:
             login = await client.post(
                 "/auth/login",
                 json={"email": "sys@test.local", "password": "SysPassword123!"},
             )
             assert login.status_code == 200
-            hdr = {"Authorization": f"Bearer {login.json()['accessToken']}"}
+            assert "accessToken" not in login.json()
+            hdr: dict[str, str] = {}
 
             checks = [
                 ("POST", "/v1/public/my-bot/start?namespace=*", {"transport": "livekit"}),
@@ -138,6 +141,75 @@ def test_helm_chart_renders_nginx_dashboard_and_split_ingress() -> None:
     rendered = res.stdout
     assert "name: web-dashboard" in rendered
     assert "GATEWAY_UPSTREAM" in rendered
+    assert "PIPECAT_PROXY_SHARED_SECRET" in rendered
     assert "path: /nginx-healthz" in rendered
     assert "path: /v1" in rendered
     assert "name: web-gateway" in rendered
+
+
+DASHBOARD_DIR = Path(__file__).resolve().parents[2] / "dashboard"
+
+
+def _nginx_locations(conf: str) -> dict[str, str]:
+    """Map 'location <spec>' -> body for the (non-nested) location blocks of the server."""
+    blocks: dict[str, str] = {}
+    for match in re.finditer(r"location\s+([^{]+)\{(.*?)\n    \}", conf, re.S):
+        blocks[match.group(1).strip()] = match.group(2)
+    return blocks
+
+
+def test_nginx_template_never_proxies_metrics_or_internal_and_sets_proxy_headers() -> None:
+    conf = (DASHBOARD_DIR / "nginx.conf.template").read_text(encoding="utf-8")
+    proxy = (DASHBOARD_DIR / "proxy-gateway.conf.template").read_text(encoding="utf-8")
+    locations = _nginx_locations(conf)
+
+    # M6: /metrics and /internal are answered by nginx itself, never proxied.
+    assert "return 404" in locations["= /metrics"]
+    assert "proxy_pass" not in locations["= /metrics"]
+    assert "return 404" in locations["^~ /internal"]
+    assert "server_tokens off;" in conf
+
+    # M7: every proxied location uses the shared proxy snippet (XFF overwrite + proxy secret).
+    proxied = {k: v for k, v in locations.items() if "proxy_pass" in v}
+    assert set(proxied) == {"/v1/", "/auth/", "/ws/", "= /healthz"}
+    for body in proxied.values():
+        assert "include /etc/nginx/snippets/proxy-gateway.conf;" in body
+    assert "$proxy_add_x_forwarded_for" not in conf + proxy
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" in proxy
+    assert 'proxy_set_header X-Pipecat-Proxy-Secret "${PIPECAT_PROXY_SHARED_SECRET}";' in proxy
+
+
+def test_nginx_security_headers_in_every_location() -> None:
+    conf = (DASHBOARD_DIR / "nginx.conf.template").read_text(encoding="utf-8")
+    headers = (DASHBOARD_DIR / "security-headers.conf.template").read_text(encoding="utf-8")
+    for spec, body in _nginx_locations(conf).items():
+        assert "include /etc/nginx/snippets/security-headers.conf;" in body, spec
+    csp = next(line for line in headers.splitlines() if "Content-Security-Policy" in line)
+    for directive in (
+        "default-src 'self'",
+        "frame-ancestors 'none'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "${PIPECAT_CSP_CONNECT_SRC}",
+    ):
+        assert directive in csp
+    for name in (
+        "Strict-Transport-Security",
+        "Permissions-Policy",
+        'X-Frame-Options "DENY"',
+        "X-Content-Type-Options",
+        "Referrer-Policy",
+    ):
+        assert name in headers
+    assert "microphone=(self)" in headers
+
+
+def test_dashboard_dockerfile_envsubst_filter_and_plain_npm_ci() -> None:
+    dockerfile = (DASHBOARD_DIR / "Dockerfile").read_text(encoding="utf-8")
+    assert "npm ci || npm install" not in dockerfile
+    assert "RUN npm ci\n" in dockerfile
+    for var in ("GATEWAY_UPSTREAM", "PIPECAT_PROXY_SHARED_SECRET", "PIPECAT_CSP_CONNECT_SRC"):
+        assert var in dockerfile.split("NGINX_ENVSUBST_FILTER=")[1].splitlines()[0]
+    assert "/etc/nginx/templates/snippets/security-headers.conf.template" in dockerfile

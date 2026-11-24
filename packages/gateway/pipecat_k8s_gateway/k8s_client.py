@@ -12,6 +12,7 @@ from typing import Any
 from kubernetes_asyncio import client, config
 from kubernetes_asyncio.client.exceptions import ApiException
 from pipecat_k8s_common.constants import (
+    AGENT_NETWORK_POLICY_NAME,
     ANNOTATION_COOLDOWN_UNTIL,
     ANNOTATION_SESSION_STARTED_AT,
     CRD_API_VERSION,
@@ -25,6 +26,7 @@ from pipecat_k8s_common.constants import (
     LABEL_SECRET_TYPE,
     LABEL_SESSION_ID,
     LABEL_STATE,
+    LABEL_TENANT_NAMESPACE,
     MANAGED_BY_VALUE,
     PodState,
 )
@@ -42,6 +44,7 @@ class K8sControlPlane:
         self._core: client.CoreV1Api | None = None
         self._custom: client.CustomObjectsApi | None = None
         self._networking: client.NetworkingV1Api | None = None
+        self._rbac: client.RbacAuthorizationV1Api | None = None
         self._api_client: client.ApiClient | None = None
         self.connected: bool = False
 
@@ -58,6 +61,7 @@ class K8sControlPlane:
         self._core = client.CoreV1Api(self._api_client)
         self._custom = client.CustomObjectsApi(self._api_client)
         self._networking = client.NetworkingV1Api(self._api_client)
+        self._rbac = client.RbacAuthorizationV1Api(self._api_client)
         self.connected = True
 
     async def close(self) -> None:
@@ -342,12 +346,12 @@ class K8sControlPlane:
         selector = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
         if agent_name:
             selector = f"{LABEL_AGENT}={agent_name},{selector}"
-        if ns == "*":
-            pod_list = await core.list_pod_for_all_namespaces(label_selector=selector)
-        else:
-            pod_list = await core.list_namespaced_pod(namespace=ns, label_selector=selector)
+        pods: list[Any] = []
+        for target in await self._expand_namespaces(ns):
+            pod_list = await core.list_namespaced_pod(namespace=target, label_selector=selector)
+            pods.extend(pod_list.items)
         summaries: list[PodSummary] = []
-        for pod in pod_list.items:
+        for pod in pods:
             d = pod.to_dict()
             meta = d.get("metadata") or {}
             labels = meta.get("labels") or {}
@@ -422,6 +426,16 @@ class K8sControlPlane:
     ) -> AsyncIterator[str]:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
+        # L6: only pods this platform manages; never arbitrary pods in the namespace.
+        try:
+            pod = await core.read_namespaced_pod(name=pod_name, namespace=ns)
+        except ApiException as exc:
+            if exc.status == 404:
+                raise PermissionError(f"Pod '{pod_name}' not found") from exc
+            raise
+        labels = (pod.metadata.labels or {}) if pod.metadata else {}
+        if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE or not labels.get(LABEL_AGENT):
+            raise PermissionError(f"Pod '{pod_name}' is not a managed agent pod")
         if not follow:
             logs = await core.read_namespaced_pod_log(
                 name=pod_name, namespace=ns, tail_lines=tail_lines
@@ -457,15 +471,15 @@ class K8sControlPlane:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         selector = None if include_external else f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
-        if ns == "*":
-            res = await core.list_secret_for_all_namespaces(label_selector=selector)
-        else:
-            res = await core.list_namespaced_secret(namespace=ns, label_selector=selector)
+        found: list[Any] = []
+        for target in await self._expand_namespaces(ns):
+            res = await core.list_namespaced_secret(namespace=target, label_selector=selector)
+            found.extend(res.items)
         from pipecat_k8s_gateway.auth_service import is_reserved_system_namespace
 
         attachable_types = {"Opaque", "kubernetes.io/dockerconfigjson"}
         items: list[SecretSetSummary] = []
-        for s in res.items:
+        for s in found:
             secret_ns = s.metadata.namespace or ""
             if is_reserved_system_namespace(secret_ns):
                 continue
@@ -694,125 +708,300 @@ class K8sControlPlane:
                 return None
             raise
 
+    # ---------- Tenant namespace provisioning (H2, H7, M1, M2) ----------
+
+    async def _expand_namespaces(self, namespace: str) -> list[str]:
+        """``*`` means every tenant namespace (label-selected), never the whole cluster."""
+        if namespace != "*":
+            return [namespace]
+        if self._core is None:
+            return []
+        res = await self._core.list_namespace(label_selector=f"{LABEL_TENANT_NAMESPACE}=true")
+        return [n.metadata.name for n in res.items]
+
+    async def get_secret_type(self, name: str, namespace: str) -> str | None:
+        if not self.connected or self._core is None:
+            return None
+        try:
+            sec = await self._core.read_namespaced_secret(name=name, namespace=namespace)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return sec.type or "Opaque"
+
     async def ensure_namespace(self, name: str) -> None:
-        """Create a Kubernetes Namespace for a multi-tenant project if it does not exist."""
+        """Create a tenant namespace, or accept an existing one only if it is a tenant (M1).
+
+        Existing namespaces without the ``pipecat.ai/tenant=true`` label (default, argocd,
+        vault, monitoring, ...) are never adopted.
+        """
         if not self.connected or self._core is None:
             return
         try:
-            await self._core.read_namespace(name=name)
+            existing = await self._core.read_namespace(name=name)
         except ApiException as exc:
             if exc.status != 404:
                 raise
-            body = client.V1Namespace(
-                metadata=client.V1ObjectMeta(
-                    name=name, labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE}
-                )
-            )
+            body = {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": name,
+                    "labels": {
+                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                        LABEL_TENANT_NAMESPACE: "true",
+                        "pod-security.kubernetes.io/enforce": "restricted",
+                        "pod-security.kubernetes.io/audit": "restricted",
+                        "pod-security.kubernetes.io/warn": "restricted",
+                    },
+                },
+            }
             await self._core.create_namespace(body=body)
+            return
+        labels = (existing.metadata.labels or {}) if existing.metadata else {}
+        if labels.get(LABEL_TENANT_NAMESPACE) != "true":
+            raise PermissionError(
+                f"Namespace '{name}' exists and is not a Pipecat tenant namespace; "
+                "refusing to adopt it"
+            )
+
+    async def ensure_tenant_isolation(self, namespace: str, settings: Any) -> None:
+        """Bind tenant roles and apply NetworkPolicy, ResourceQuota and LimitRange.
+
+        Fails closed: any error propagates so callers do not activate a project (or deploy an
+        agent) in a namespace without isolation.
+        """
+        if not self.connected:
+            return
+        await self._ensure_role_bindings(namespace, settings)
+        await self.ensure_project_network_policy(
+            namespace,
+            gateway_namespace=settings.control_plane_namespace,
+            spec=settings.parsed_agent_network_policy_spec(),
+        )
+        quota = settings.parsed_tenant_resource_quota()
+        if quota:
+            await self._apply_core_object(
+                "resource_quota",
+                namespace,
+                {
+                    "apiVersion": "v1",
+                    "kind": "ResourceQuota",
+                    "metadata": {
+                        "name": "pipecat-tenant-quota",
+                        "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE},
+                    },
+                    "spec": {"hard": quota},
+                },
+            )
+        limits = settings.parsed_tenant_limit_range()
+        if limits:
+            await self._apply_core_object(
+                "limit_range",
+                namespace,
+                {
+                    "apiVersion": "v1",
+                    "kind": "LimitRange",
+                    "metadata": {
+                        "name": "pipecat-tenant-limits",
+                        "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE},
+                    },
+                    "spec": {"limits": limits},
+                },
+            )
+
+    async def _apply_core_object(self, kind: str, namespace: str, body: dict[str, Any]) -> None:
+        assert self._core is not None
+        name = body["metadata"]["name"]
+        read = getattr(self._core, f"read_namespaced_{kind}")
+        create = getattr(self._core, f"create_namespaced_{kind}")
+        replace = getattr(self._core, f"replace_namespaced_{kind}")
+        try:
+            current = await read(name=name, namespace=namespace)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            await create(namespace=namespace, body=body)
+            return
+        body["metadata"]["resourceVersion"] = current.metadata.resource_version
+        await replace(name=name, namespace=namespace, body=body)
+
+    async def _ensure_role_bindings(self, namespace: str, settings: Any) -> None:
+        """Bind the gateway/operator tenant ClusterRoles in this namespace only (H2)."""
+        if self._rbac is None:
+            return
+        pairs = [
+            (settings.gateway_tenant_clusterrole, settings.gateway_service_account),
+            (settings.operator_tenant_clusterrole, settings.operator_service_account),
+        ]
+        for role, account in pairs:
+            if not role or not account:
+                continue
+            body = {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {
+                    "name": role,
+                    "namespace": namespace,
+                    "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE},
+                },
+                "roleRef": {
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "kind": "ClusterRole",
+                    "name": role,
+                },
+                "subjects": [
+                    {
+                        "kind": "ServiceAccount",
+                        "name": account,
+                        "namespace": settings.control_plane_namespace,
+                    }
+                ],
+            }
+            try:
+                await self._rbac.read_namespaced_role_binding(name=role, namespace=namespace)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                await self._rbac.create_namespaced_role_binding(namespace=namespace, body=body)
+
+    @staticmethod
+    def default_agent_network_policy_spec(gateway_namespace: str) -> dict[str, Any]:
+        """Fallback agent isolation policy when the chart does not supply one (M4).
+
+        DNS only to kube-dns; control-plane access only to named components on their
+        service ports; public internet minus private, CGNAT, metadata and reserved ranges.
+        """
+        cp_ns = {"kubernetes.io/metadata.name": gateway_namespace}
+
+        def component(name: str, ports: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "to": [
+                    {
+                        "namespaceSelector": {"matchLabels": cp_ns},
+                        "podSelector": {"matchLabels": {"app.kubernetes.io/component": name}},
+                    }
+                ],
+                "ports": ports,
+            }
+
+        return {
+            "podSelector": {"matchLabels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE}},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [
+                {
+                    "from": [
+                        {
+                            "namespaceSelector": {"matchLabels": cp_ns},
+                            "podSelector": {
+                                "matchLabels": {"app.kubernetes.io/component": "gateway"}
+                            },
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": 8080}],
+                }
+            ],
+            "egress": [
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                            },
+                            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+                },
+                component("gateway", [{"protocol": "TCP", "port": 8000}]),
+                component(
+                    "livekit",
+                    [
+                        {"protocol": "TCP", "port": 7880},
+                        {"protocol": "TCP", "port": 7881},
+                        {"protocol": "UDP", "port": 50000, "endPort": 60000},
+                    ],
+                ),
+                component(
+                    "coturn",
+                    [
+                        {"protocol": "UDP", "port": 3478},
+                        {"protocol": "TCP", "port": 3478},
+                        {"protocol": "UDP", "port": 49152, "endPort": 65535},
+                    ],
+                ),
+                {
+                    "to": [
+                        {
+                            "ipBlock": {
+                                "cidr": "0.0.0.0/0",
+                                "except": [
+                                    "0.0.0.0/8",
+                                    "10.0.0.0/8",
+                                    "100.64.0.0/10",
+                                    "127.0.0.0/8",
+                                    "169.254.0.0/16",
+                                    "172.16.0.0/12",
+                                    "192.0.0.0/24",
+                                    "192.168.0.0/16",
+                                    "198.18.0.0/15",
+                                    "224.0.0.0/4",
+                                    "240.0.0.0/4",
+                                ],
+                            }
+                        }
+                    ]
+                },
+            ],
+        }
 
     async def ensure_project_network_policy(
-        self, namespace: str, gateway_namespace: str = "pipecat-system"
+        self,
+        namespace: str,
+        gateway_namespace: str = "pipecat-system",
+        spec: dict[str, Any] | None = None,
     ) -> None:
-        """Apply default ingress + egress isolation NetworkPolicy inside a tenant namespace."""
+        """Apply (create or correct) the agent isolation NetworkPolicy; fail closed (H7).
+
+        An existing policy with the right name but different contents is overwritten, so a
+        same-named permissive policy cannot stand in for the real one.
+        """
         if not self.connected or self._networking is None:
             return
-        policy_name = "pipecat-agents-isolation"
-        policy_body = client.V1NetworkPolicy(
-            metadata=client.V1ObjectMeta(
-                name=policy_name,
-                namespace=namespace,
-                labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE},
-            ),
-            spec=client.V1NetworkPolicySpec(
-                pod_selector=client.V1LabelSelector(
-                    match_labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE}
-                ),
-                policy_types=["Ingress", "Egress"],
-                ingress=[
-                    client.V1NetworkPolicyIngressRule(
-                        _from=[
-                            client.V1NetworkPolicyPeer(
-                                namespace_selector=client.V1LabelSelector(
-                                    match_labels={"kubernetes.io/metadata.name": gateway_namespace}
-                                ),
-                                pod_selector=client.V1LabelSelector(
-                                    match_labels={"app.kubernetes.io/component": "gateway"}
-                                ),
-                            )
-                        ]
-                    )
-                ],
-                egress=[
-                    # DNS resolution
-                    client.V1NetworkPolicyEgressRule(
-                        ports=[
-                            client.V1NetworkPolicyPort(protocol="UDP", port=53),
-                            client.V1NetworkPolicyPort(protocol="TCP", port=53),
-                        ]
-                    ),
-                    # Gateway callback & LiveKit internal media/signaling (NOT Redis)
-                    client.V1NetworkPolicyEgressRule(
-                        to=[
-                            client.V1NetworkPolicyPeer(
-                                namespace_selector=client.V1LabelSelector(
-                                    match_labels={"kubernetes.io/metadata.name": gateway_namespace}
-                                ),
-                                pod_selector=client.V1LabelSelector(
-                                    match_expressions=[
-                                        client.V1LabelSelectorRequirement(
-                                            key="app.kubernetes.io/component",
-                                            operator="In",
-                                            values=[
-                                                "gateway",
-                                                "livekit",
-                                                "coturn",
-                                                "livekit-sip",
-                                                "moq-relay",
-                                            ],
-                                        )
-                                    ]
-                                ),
-                            )
-                        ]
-                    ),
-                    # External LLM/STT/TTS APIs while blocking private/RFC1918 & cloud metadata IPs
-                    client.V1NetworkPolicyEgressRule(
-                        to=[
-                            client.V1NetworkPolicyPeer(
-                                ip_block=client.V1IPBlock(
-                                    cidr="0.0.0.0/0",
-                                    _except=[
-                                        "10.0.0.0/8",
-                                        "172.16.0.0/12",
-                                        "192.168.0.0/16",
-                                        "169.254.0.0/16",
-                                        "127.0.0.0/8",
-                                    ],
-                                )
-                            )
-                        ]
-                    ),
-                ],
-            ),
-        )
+        desired_spec = spec or self.default_agent_network_policy_spec(gateway_namespace)
+        body = {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {
+                "name": AGENT_NETWORK_POLICY_NAME,
+                "namespace": namespace,
+                "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE},
+            },
+            "spec": desired_spec,
+        }
         try:
-            await self._networking.read_namespaced_network_policy(
-                name=policy_name, namespace=namespace
+            current = await self._networking.read_namespaced_network_policy(
+                name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
             )
         except ApiException as exc:
             if exc.status != 404:
-                logger.warning(
-                    "Failed reading NetworkPolicy in namespace %s: %s", namespace, exc
-                )
-                return
-            try:
-                await self._networking.create_namespaced_network_policy(
-                    namespace=namespace, body=policy_body
-                )
-            except ApiException as create_exc:
-                logger.warning(
-                    "Failed creating NetworkPolicy in namespace %s: %s", namespace, create_exc
-                )
+                raise
+            await self._networking.create_namespaced_network_policy(
+                namespace=namespace, body=body
+            )
+            return
+        current_spec = self._api_client.sanitize_for_serialization(current.spec)
+        if current_spec != desired_spec:
+            logger.warning(
+                "NetworkPolicy %s/%s differs from the platform policy; replacing it",
+                namespace,
+                AGENT_NETWORK_POLICY_NAME,
+            )
+            body["metadata"]["resourceVersion"] = current.metadata.resource_version
+            await self._networking.replace_namespaced_network_policy(
+                name=AGENT_NETWORK_POLICY_NAME, namespace=namespace, body=body
+            )
 
     async def delete_secret_key(
         self, name: str, key: str, namespace: str | None = None

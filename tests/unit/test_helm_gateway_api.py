@@ -68,23 +68,38 @@ def test_httproute_gateway_and_dashboard_split_defaults() -> None:
     assert rules[2]["backendRefs"] == [{"name": "pipecat-dashboard", "port": 80}]
 
 
-def test_httproute_expose_metrics_and_dashboard_disabled_fallback() -> None:
+def test_httproute_dashboard_disabled_routes_only_public_gateway_paths() -> None:
     res = _helm_template(
         "--set",
         "gateway.httpRoute.enabled=true",
         "--set",
         "gateway.httpRoute.parentRefs[0].name=main-gateway",
         "--set",
-        "gateway.httpRoute.exposeMetrics=true",
-        "--set",
         "dashboard.enabled=false",
         "--show-only",
         "templates/httproute.yaml",
     )
     route = next(d for d in yaml.safe_load_all(res.stdout) if d)
-    api_paths = [m["path"]["value"] for m in route["spec"]["rules"][1]["matches"]]
-    assert "/metrics" in api_paths
-    assert route["spec"]["rules"][2]["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
+    paths = [m["path"]["value"] for rule in route["spec"]["rules"] for m in rule["matches"]]
+    # Never a catch-all "/" to the gateway (would expose /internal/* and /metrics).
+    assert sorted(paths) == sorted(["/ws", "/v1", "/auth", "/healthz"])
+    for rule in route["spec"]["rules"]:
+        assert rule["backendRefs"] == [{"name": "pipecat-gateway", "port": 8000}]
+
+
+def test_ingress_dashboard_disabled_routes_only_public_gateway_paths() -> None:
+    res = _helm_template(
+        "--set",
+        "gateway.ingress.enabled=true",
+        "--set",
+        "dashboard.enabled=false",
+        "--show-only",
+        "templates/gateway.yaml",
+    )
+    ing = next(d for d in yaml.safe_load_all(res.stdout) if d and d.get("kind") == "Ingress")
+    paths = ing["spec"]["rules"][0]["http"]["paths"]
+    assert [p["path"] for p in paths] == ["/v1", "/auth", "/ws", "/healthz"]
+    assert {p["backend"]["service"]["name"] for p in paths} == {"pipecat-gateway"}
 
 
 def test_httproute_livekit_signaling() -> None:
@@ -119,5 +134,8 @@ def test_legacy_ingress_annotations_and_metrics_guard() -> None:
     assert ing["metadata"]["annotations"]["cert-manager.io/cluster-issuer"] == "letsencrypt"
     paths = [p["path"] for p in ing["spec"]["rules"][0]["http"]["paths"]]
     assert "/metrics" not in paths
+    assert not any(p.startswith("/internal") for p in paths)
     assert "/ws" in paths
     assert "/" in paths
+    root = next(p for p in ing["spec"]["rules"][0]["http"]["paths"] if p["path"] == "/")
+    assert root["backend"]["service"]["name"] == "pipecat-dashboard"

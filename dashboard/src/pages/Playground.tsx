@@ -931,7 +931,11 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
           if (!remoteSet || !pcId || pendingCandidates.length === 0) return;
           const batch = pendingCandidates.splice(0, pendingCandidates.length);
           try {
-            await api.patchSmallWebRtcCandidates(offerUrl, { pc_id: pcId, candidates: batch });
+            await api.patchSmallWebRtcCandidates(
+              offerUrl,
+              { pc_id: pcId, candidates: batch },
+              startResp.sessionToken
+            );
           } catch (candErr) {
             log(`ICE trickle note: ${String(candErr)}`);
           }
@@ -1016,10 +1020,14 @@ export function Playground({ agents, organizations, onSwitchOrg, onRefresh }: Pr
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         log(`Sending SmallWebRTC SDP offer to ${offerUrl}`);
-        const answer = await api.sendSmallWebRtcOffer(offerUrl, {
-          sdp: pc.localDescription?.sdp || offer.sdp || "",
-          type: "offer"
-        });
+        const answer = await api.sendSmallWebRtcOffer(
+          offerUrl,
+          {
+            sdp: pc.localDescription?.sdp || offer.sdp || "",
+            type: "offer"
+          },
+          startResp.sessionToken
+        );
         pcId = answer.pc_id || "";
         await pc.setRemoteDescription({ type: answer.type || "answer", sdp: answer.sdp });
         remoteSet = true;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import re
 import time
@@ -77,10 +78,26 @@ def client_ip(request: Request | WebSocket, trusted_proxies: list[str] | None = 
     returning the rightmost untrusted hop.
     """
     peer = request.client.host if request.client else "unknown"
+    app = request.scope.get("app")
+    ctx = getattr(getattr(app, "state", None), "ctx", None)
     proxies = trusted_proxies
     if proxies is None:
-        ctx = getattr(request.app.state, "ctx", None)
         proxies = ctx.settings.parsed_trusted_proxies() if ctx is not None else []
+
+    # M7: when the dashboard proxy authenticates itself with a shared secret, X-Forwarded-For
+    # is honoured only on requests carrying it. nginx overwrites (never appends) the header
+    # with $remote_addr, so the last hop is the real client. Any other caller -- including
+    # in-cluster pods inside a "trusted" CIDR -- gets its TCP peer address.
+    proxy_secret = ctx.settings.proxy_shared_secret if ctx is not None else ""
+    if proxy_secret:
+        presented = request.headers.get("x-pipecat-proxy-secret", "")
+        if presented and hmac.compare_digest(presented.encode(), proxy_secret.encode()):
+            hops = [h for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+            if hops:
+                normalized = _normalize_ip(hops[-1])
+                if normalized:
+                    return normalized[:64]
+        return peer[:64]
 
     if proxies and _ip_in_trusted(peer, proxies):
         xff = request.headers.get("x-forwarded-for", "")

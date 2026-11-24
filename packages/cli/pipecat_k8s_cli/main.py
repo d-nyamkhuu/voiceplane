@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 from pathlib import Path
 
 import httpx
@@ -12,7 +14,9 @@ import yaml
 from pipecat_k8s_common.constants import TransportType
 from pipecat_k8s_common.crd import PipecatAgentSpec, ScalingSpec
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from pipecat_k8s_cli.config import load_pcc_deploy_toml, to_crd_manifest
 
@@ -39,6 +43,58 @@ app.add_typer(webhooks_app, name="webhooks")
 app.add_typer(audit_app, name="audit")
 
 console = Console()
+err_console = Console(stderr=True)
+
+DEFAULT_NAMESPACE = "pipecat-agents"
+
+# CSI/OSC/other ESC sequences, then any remaining C0/C1 control characters except tab.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI ... final byte
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC ... BEL / ST
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"  # DCS/SOS/PM/APC ... ST
+    r"|\x1b[@-Z\\-_]"  # 2-byte ESC sequences
+    r"|\x9b[0-?]*[ -/]*[@-~]"  # 8-bit CSI
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal_text(value: object) -> str:
+    """Strip terminal escape sequences and control characters from untrusted server data."""
+    text = "" if value is None else str(value)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    return _CONTROL_RE.sub("", text)
+
+
+def _safe(value: object) -> str:
+    """Untrusted value for interpolation into a Rich markup string."""
+    return escape(sanitize_terminal_text(value))
+
+
+def _cell(value: object) -> Text:
+    """Table cell for untrusted data: no Rich markup interpretation, no control characters."""
+    return Text(sanitize_terminal_text(value))
+
+
+def _add_row(table: Table, *values: object) -> None:
+    table.add_row(*(_cell(v) for v in values))
+
+
+def _print_untrusted(line: object) -> None:
+    """Print one line of untrusted text (pod logs) verbatim: no markup, emoji or highlighting."""
+    console.print(
+        sanitize_terminal_text(line), markup=False, highlight=False, emoji=False, soft_wrap=True
+    )
+
+
+def _default_namespace() -> str:
+    return os.getenv("PIPECAT_NAMESPACE") or DEFAULT_NAMESPACE
+
+
+def _read_secret_value(key: str, *, allow_stdin: bool) -> str:
+    """Read a secret value without putting it on argv: stdin when piped, else a hidden prompt."""
+    if allow_stdin and not sys.stdin.isatty():
+        return sys.stdin.read().rstrip("\r\n")
+    return typer.prompt(f"Value for {key}", hide_input=True)
 
 
 def _ns_params(namespace: str | None) -> dict[str, str]:
@@ -148,8 +204,8 @@ def deploy(
     resp.raise_for_status()
     data = resp.json()
     console.print(
-        f"[green]Deployed agent '{data['name']}'[/green] "
-        f"(ns={data['namespace']}, revision={data['revision']}, "
+        f"[green]Deployed agent '{_safe(data['name'])}'[/green] "
+        f"(ns={_safe(data['namespace'])}, revision={_safe(data['revision'])}, "
         f"min={data['spec']['scaling']['minAgents']}, "
         f"max={data['spec']['scaling']['maxAgents']})"
     )
@@ -174,7 +230,8 @@ def agent_list(
     for item in resp.json():
         c = item["counts"]
         s = item["spec"]["scaling"]
-        table.add_row(
+        _add_row(
+            table,
             item["name"],
             item["phase"],
             item["revision"],
@@ -255,7 +312,7 @@ def agent_logs(
     ) as resp:
         resp.raise_for_status()
         for line in resp.iter_lines():
-            console.print(line)
+            _print_untrusted(line)
 
 
 @agent_app.command("delete")
@@ -272,7 +329,7 @@ def agent_delete(
         timeout=10.0,
     )
     resp.raise_for_status()
-    console.print(f"[yellow]Deleted agent '{name}'[/yellow]")
+    console.print(f"[yellow]Deleted agent '{_safe(name)}'[/yellow]")
 
 
 # ---------- Secrets ----------
@@ -295,31 +352,59 @@ def secrets_list(
     for col in ("Name", "Namespace", "Type", "Keys"):
         table.add_column(col)
     for s in resp.json():
-        table.add_row(s["name"], s.get("namespace", "-"), s["type"], ", ".join(s["keys"]))
+        _add_row(table, s["name"], s.get("namespace", "-"), s["type"], ", ".join(s["keys"]))
     console.print(table)
 
 
 @secrets_app.command("set")
 def secrets_set(
     name: str,
-    pairs: list[str] = typer.Argument(None, help="KEY=VALUE pairs"),
-    env_file: Path | None = typer.Option(None, "--file", help="Load KEY=VALUE from .env file"),
+    keys: list[str] = typer.Argument(
+        None,
+        help=(
+            "Secret KEY names. Values are read from stdin (single key, piped) or a hidden prompt. "
+            "Legacy KEY=VALUE is still accepted but exposes the value in the process list."
+        ),
+    ),
+    env_file: Path | None = typer.Option(
+        None, "--file", "--env-file", help="Load KEY=VALUE from .env file"
+    ),
+    from_file: list[str] = typer.Option(
+        None, "--from-file", help="KEY=PATH: read the value of KEY from a file (repeatable)"
+    ),
     namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Create or update a cluster-local Kubernetes Secret set."""
     data: dict[str, str] = {}
-    if env_file and env_file.exists():
+    if env_file:
+        if not env_file.exists():
+            raise typer.BadParameter(f"File not found: {env_file}")
         for line in env_file.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("#") and "=" in stripped:
                 k, v = stripped.split("=", 1)
                 data[k.strip()] = v.strip().strip('"').strip("'")
-    for pair in pairs or []:
-        if "=" not in pair:
-            raise typer.BadParameter(f"Expected KEY=VALUE, got: {pair}")
-        k, v = pair.split("=", 1)
-        data[k] = v
+    for spec in from_file or []:
+        if "=" not in spec:
+            raise typer.BadParameter(f"Expected KEY=PATH for --from-file, got: {spec}")
+        k, path = spec.split("=", 1)
+        data[k.strip()] = Path(path).expanduser().read_text(encoding="utf-8").rstrip("\r\n")
+    bare_keys = [k for k in (keys or []) if "=" not in k]
+    for item in keys or []:
+        if "=" in item:
+            err_console.print(
+                "[yellow]Warning:[/yellow] passing KEY=VALUE on the command line exposes the "
+                "value in shell history and the process list; pass only the KEY and enter the "
+                "value at the prompt, pipe it on stdin, or use --from-file.",
+                highlight=False,
+            )
+            k, v = item.split("=", 1)
+            data[k] = v
+    for k in bare_keys:
+        data[k] = _read_secret_value(k, allow_stdin=len(bare_keys) == 1)
+    if not data:
+        raise typer.BadParameter("No secret values given (KEY, --from-file or --file)")
 
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/secrets",
@@ -329,7 +414,7 @@ def secrets_set(
         timeout=10.0,
     )
     resp.raise_for_status()
-    console.print(f"[green]Updated secret set '{name}' ({len(data)} keys)[/green]")
+    console.print(f"[green]Updated secret set '{escape(name)}' ({len(data)} keys)[/green]")
 
 
 @secrets_app.command("image-pull-secret")
@@ -337,11 +422,30 @@ def secrets_image_pull(
     name: str,
     server: str = typer.Option(..., "--server"),
     username: str = typer.Option(..., "--username"),
-    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    password: str | None = typer.Option(
+        None,
+        "--password",
+        help=(
+            "DEPRECATED: visible in the process list. Omit to be prompted, or use --password-stdin."
+        ),
+    ),
+    password_stdin: bool = typer.Option(
+        False, "--password-stdin", help="Read the password from stdin"
+    ),
     namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Create or update a Kubernetes dockerconfigjson image pull secret."""
+    if password is not None:
+        err_console.print(
+            "[yellow]Warning:[/yellow] --password exposes the value in shell history and the "
+            "process list; prefer the prompt or --password-stdin.",
+            highlight=False,
+        )
+    elif password_stdin:
+        password = sys.stdin.read().rstrip("\r\n")
+    else:
+        password = typer.prompt("Registry password", hide_input=True)
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/secrets/image-pull",
         headers=_private_headers(),
@@ -350,7 +454,7 @@ def secrets_image_pull(
         timeout=10.0,
     )
     resp.raise_for_status()
-    console.print(f"[green]Updated image pull secret '{name}' for {server}[/green]")
+    console.print(f"[green]Updated image pull secret '{escape(name)}' for {escape(server)}[/green]")
 
 
 # ---------- Sessions ----------
@@ -379,7 +483,8 @@ def sessions_list(
     for col in ("Session ID", "Agent", "Transport", "Status", "Pod", "Duration (ms)"):
         table.add_column(col)
     for s in resp.json():
-        table.add_row(
+        _add_row(
+            table,
             s["sessionId"][:12],
             s["agentName"],
             s["transport"],
@@ -421,7 +526,8 @@ def keys_list(gateway_url: str | None = typer.Option(None, "--gateway-url")) -> 
     for col in ("ID", "Name", "Type", "Prefix", "Role", "Status"):
         table.add_column(col)
     for k in resp.json():
-        table.add_row(
+        _add_row(
+            table,
             k["id"][:12],
             k["name"],
             k["keyType"],
@@ -437,12 +543,20 @@ def keys_create(
     name: str,
     key_type: str = typer.Option("public", "--type", help="public or private"),
     role: str = typer.Option("operator", "--role", help="viewer, operator, or admin"),
-    namespaces: str = typer.Option("*", "--namespaces", help="Comma-separated namespaces or *"),
+    namespaces: str | None = typer.Option(
+        None,
+        "--namespaces",
+        help=(
+            "Comma-separated namespaces the key may act in. Defaults to the current namespace "
+            "($PIPECAT_NAMESPACE or pipecat-agents). Pass '*' explicitly for all namespaces."
+        ),
+    ),
     expires_in_days: int | None = typer.Option(None, "--expires-days"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Create a new API key (printed once)."""
-    allowed = [ns.strip() for ns in namespaces.split(",") if ns.strip()] or ["*"]
+    raw = namespaces if namespaces is not None else _default_namespace()
+    allowed = [ns.strip() for ns in raw.split(",") if ns.strip()] or [_default_namespace()]
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/api-keys",
         headers=_private_headers(),
@@ -457,8 +571,10 @@ def keys_create(
     )
     resp.raise_for_status()
     data = resp.json()
-    console.print(f"[green]Created {data['keyType']} API key '{data['name']}'[/green]")
-    console.print(f"[bold yellow]Key (shown once):[/bold yellow] {data['key']}")
+    console.print(
+        f"[green]Created {_safe(data['keyType'])} API key '{_safe(data['name'])}'[/green]"
+    )
+    console.print(f"[bold yellow]Key (shown once):[/bold yellow] {_safe(data['key'])}")
 
 
 @keys_app.command("revoke")
@@ -490,7 +606,7 @@ def projects_list(gateway_url: str | None = typer.Option(None, "--gateway-url"))
     for col in ("ID", "Name", "Namespace", "Description"):
         table.add_column(col)
     for p in resp.json():
-        table.add_row(p["id"][:12], p["name"], p["namespace"], p.get("description", ""))
+        _add_row(table, p["id"][:12], p["name"], p["namespace"], p.get("description", ""))
     console.print(table)
 
 
@@ -509,7 +625,7 @@ def projects_create(
         timeout=10.0,
     )
     resp.raise_for_status()
-    console.print(f"[green]Created project '{name}' (namespace={namespace})[/green]")
+    console.print(f"[green]Created project '{_safe(name)}' (namespace={_safe(namespace)})[/green]")
 
 
 @projects_app.command("delete")
@@ -546,7 +662,7 @@ def webhooks_list(
     for col in ("ID", "Name", "Namespace", "URL", "Events"):
         table.add_column(col)
     for w in resp.json():
-        table.add_row(w["id"][:12], w["name"], w["namespace"], w["url"], ", ".join(w["events"]))
+        _add_row(table, w["id"][:12], w["name"], w["namespace"], w["url"], ", ".join(w["events"]))
     console.print(table)
 
 
@@ -554,20 +670,24 @@ def webhooks_list(
 def webhooks_create(
     name: str,
     url: str = typer.Option(..., "--url"),
-    namespace: str = typer.Option("*", "-n", "--namespace"),
+    namespace: str | None = typer.Option(
+        None, "-n", "--namespace", help="Defaults to $PIPECAT_NAMESPACE or pipecat-agents"
+    ),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Register a signed event webhook (signing secret printed once)."""
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/webhooks",
         headers=_private_headers(),
-        json={"name": name, "url": url, "namespace": namespace},
+        json={"name": name, "url": url, "namespace": namespace or _default_namespace()},
         timeout=10.0,
     )
     resp.raise_for_status()
     data = resp.json()
-    console.print(f"[green]Created webhook '{data['name']}'[/green]")
-    console.print(f"[bold yellow]Signing secret (shown once):[/bold yellow] {data['secret']}")
+    console.print(f"[green]Created webhook '{_safe(data['name'])}'[/green]")
+    console.print(
+        f"[bold yellow]Signing secret (shown once):[/bold yellow] {_safe(data['secret'])}"
+    )
 
 
 @webhooks_app.command("test")
@@ -611,7 +731,8 @@ def audit_list(
     for col in ("Timestamp", "Actor", "Action", "Resource", "Outcome"):
         table.add_column(col)
     for row in resp.json():
-        table.add_row(
+        _add_row(
+            table,
             row["timestamp"],
             row["actorEmail"],
             row["action"],

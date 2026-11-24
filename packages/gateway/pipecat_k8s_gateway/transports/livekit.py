@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import httpx
 import jwt
 
+from pipecat_k8s_gateway.ssrf import safe_async_client
+
 logger = logging.getLogger("pipecat_k8s_gateway.transports.livekit")
 
 
@@ -110,11 +112,22 @@ class LiveKitProvisioner:
         internal_url: str,
         api_key: str,
         api_secret: str,
+        *,
+        restrict_outbound: bool = False,
+        allow_internal_hosts: list[str] | None = None,
     ) -> None:
         self.client_url = client_url.rstrip("/")
         self.internal_url = (internal_url or client_url).rstrip("/")
         self.api_key = api_key
         self.api_secret = api_secret
+        # Tenant-supplied LiveKit servers are reached only through the SSRF-checked client (H9)
+        self.restrict_outbound = restrict_outbound
+        self.allow_internal_hosts = allow_internal_hosts
+
+    def _client(self, timeout: float) -> httpx.AsyncClient:
+        if self.restrict_outbound:
+            return safe_async_client(self.allow_internal_hosts, timeout=timeout)
+        return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
     async def provision(
         self,
@@ -169,7 +182,7 @@ class LiveKitProvisioner:
             algorithm="HS256",
         )
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with self._client(3.0) as client:
                 await client.post(
                     f"{http_base}/twirp/livekit.RoomService/CreateRoom",
                     headers={"Authorization": f"Bearer {admin_token}"},
@@ -192,7 +205,7 @@ class LiveKitProvisioner:
             algorithm="HS256",
         )
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with self._client(3.0) as client:
                 await client.post(
                     f"{http_base}/twirp/livekit.RoomService/DeleteRoom",
                     headers={"Authorization": f"Bearer {admin_token}"},
@@ -218,7 +231,7 @@ class LiveKitProvisioner:
                 "filepath": filepath or f"recordings/{room_name}.{'ogg' if audio_only else 'mp4'}",
             },
         }
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with self._client(10.0) as client:
             resp = await client.post(
                 f"{http_base}/twirp/livekit.Egress/StartRoomCompositeEgress",
                 headers={"Authorization": f"Bearer {token}"},
@@ -231,7 +244,7 @@ class LiveKitProvisioner:
         """Stop an active LiveKit Egress recording via Twirp RPC."""
         http_base = _ws_to_http(self.internal_url)
         token = mint_livekit_egress_token(self.api_key, self.api_secret)
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with self._client(10.0) as client:
             resp = await client.post(
                 f"{http_base}/twirp/livekit.Egress/StopEgress",
                 headers={"Authorization": f"Bearer {token}"},
@@ -245,7 +258,7 @@ class LiveKitProvisioner:
     async def _sip_rpc(self, method: str, payload: dict[str, object]) -> dict[str, object]:
         http_base = _ws_to_http(self.internal_url)
         token = mint_livekit_sip_token(self.api_key, self.api_secret)
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with self._client(10.0) as client:
             resp = await client.post(
                 f"{http_base}/twirp/livekit.SIP/{method}",
                 headers={"Authorization": f"Bearer {token}"},

@@ -1,12 +1,70 @@
 global:
   agentsNamespace: pipecat-agents
+  # Create (and label) the Helm agents namespace. If false, label it yourself with
+  #   pipecat.ai/tenant=true and pod-security.kubernetes.io/enforce=restricted
   createAgentsNamespace: true
-  # Set true in production to fail Helm install/upgrade if placeholder dev secrets remain
-  productionGuard: false
+  # Fail Helm install/upgrade if any credential is a known development default, too short,
+  # or (with gateway.existingSecret) missing from the referenced Secret.
+  productionGuard: true
+  # Passed to the gateway as PIPECAT_ALLOW_INSECURE_DEFAULTS. Only for throwaway local
+  # experiments; never needed when the chart generates the secrets (the default).
+  allowInsecureDefaults: false
   # Air-gapped VPC mirroring: prefix all control-plane & agent images with your internal registry
   # e.g. "registry.internal.corp/pipecat-mirror"
   imageRegistry: ""
   imagePullSecrets: []
+
+# Per-tenant-namespace defaults. Rendered as ResourceQuota/LimitRange in the agents namespace
+# and passed to the gateway (PIPECAT_TENANT_RESOURCE_QUOTA_JSON / PIPECAT_TENANT_LIMIT_RANGE_JSON)
+# so every tenant namespace it provisions gets the same limits.
+tenantDefaults:
+  resourceQuota:
+    # ResourceQuota spec.hard
+    hard:
+      pods: "100"
+      requests.cpu: "32"
+      requests.memory: 64Gi
+      limits.cpu: "64"
+      limits.memory: 128Gi
+      configmaps: "200"
+      secrets: "200"
+      services: "0"
+      services.loadbalancers: "0"
+      services.nodeports: "0"
+      persistentvolumeclaims: "0"
+  limitRange:
+    # LimitRange spec.limits
+    limits:
+      - type: Container
+        default:
+          cpu: "1"
+          memory: 1Gi
+        defaultRequest:
+          cpu: 250m
+          memory: 512Mi
+        max:
+          cpu: "8"
+          memory: 16Gi
+      - type: Pod
+        max:
+          cpu: "8"
+          memory: 16Gi
+
+rbac:
+  admissionPolicy:
+    # ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1, Kubernetes >= 1.30) that limits
+    # the gateway ServiceAccount to RoleBindings/Namespaces labelled pipecat.ai/tenant=true.
+    enabled: true
+
+agents:
+  # ServiceAccounts tenant agents may run as (PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS). Empty = none.
+  allowedServiceAccounts: []
+  # Toleration / nodeSelector keys tenant agent specs may set. Empty = none.
+  allowedTolerationKeys: []
+  allowedNodeSelectorKeys: []
+  # Force imagePullPolicy: Always on agent pods (PIPECAT_FORCE_IMAGE_PULL_ALWAYS) so tenants
+  # cannot run another tenant's cached private image. deploy/kind sets false (locally loaded images).
+  forceImagePullAlways: true
 
 operator:
   replicas: 1
@@ -14,6 +72,8 @@ operator:
   image:
     repository: pipecat-k8s/operator
     tag: dev
+    # Optional image digest (sha256:...). When set the image is referenced as repo@digest.
+    digest: ""
     pullPolicy: IfNotPresent
   metricsPort: 9090
   resources:
@@ -29,7 +89,10 @@ gateway:
   image:
     repository: pipecat-k8s/gateway
     tag: dev
+    digest: ""
     pullPolicy: IfNotPresent
+  # Prometheus metrics are served on a separate, unrouted port (PIPECAT_METRICS_PORT).
+  metricsPort: 9090
   service:
     type: ClusterIP
     port: 8000
@@ -38,25 +101,42 @@ gateway:
     externalTrafficPolicy: Local
   publicUrl: "http://localhost:8000"
   corsOrigins: "" # Defaults to gateway.publicUrl (never wildcard with credentials)
-  # Trusted reverse-proxy / K8s pod / LB CIDRs allowed to supply X-Forwarded-For / Forwarded / X-Real-IP.
-  # Narrow to your exact Ingress/Gateway/LB subnet in strict zero-trust clusters, or set "" to disable.
-  trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128"
+  # CIDRs of reverse proxies allowed to supply X-Forwarded-For (in addition to the dashboard
+  # nginx, which authenticates with the generated proxy shared secret). Empty = trust none.
+  # Set to your exact Ingress/Gateway/LB subnet if one sits in front of the gateway.
+  trustedProxies: ""
   allowedInternalHosts: "" # Optional comma-separated allowlist for on-prem internal URLs
-  existingSecret: "" # Optional External Secrets / Vault K8s Secret name
+  # Optional pre-created Secret (External Secrets / Vault) holding the gateway application keys:
+  #   jwtSecret, sessionTokenSecret, internalAuthSecret, adminPassword (when auth.localEnabled),
+  #   and optionally telephonyAuthSecret, oauth2ClientSecret, dailyApiKey, publicApiKeys,
+  #   privateApiKeys, databaseUrl (see databaseFromSecret).
+  # Infrastructure credentials (LiveKit, Redis, TURN, proxy secret) always live in the
+  # chart-managed <release>-secrets Secret.
+  existingSecret: ""
   publicApiKeys: ""
   privateApiKeys: ""
-  sessionTokenSecret: "dev-insecure-session-secret-change-in-prod"
-  internalAuthSecret: "dev-insecure-internal-hmac-secret-change-in-prod"
+  # Comma-separated namespaces the static env public/private keys and the telephony shared secret
+  # may act in (PIPECAT_STATIC_KEY_NAMESPACES). Empty = only global.agentsNamespace.
+  staticKeyNamespaces: ""
+  # Empty = generated (randAlphaNum 48) and kept stable across upgrades.
+  sessionTokenSecret: ""
+  internalAuthSecret: ""
   telephonyAuthSecret: "" # Optional shared secret for /ws/{provider} telephony ingress
+  # Shared secret the dashboard nginx sends as X-Pipecat-Proxy-Secret so the gateway trusts its
+  # X-Forwarded-For. Empty = generated.
+  proxySharedSecret: ""
   rateLimitLoginRpm: 20
   rateLimitStartRpm: 120
   auth:
     mode: "enforced" # "enforced" (default/production) or "optional" (dev bypass)
-    jwtSecret: "dev-insecure-jwt-secret-change-in-prod"
-    cookieSecure: false
+    jwtSecret: "" # Empty = generated
+    # Secure cookies also work on http://localhost (browsers treat localhost as a secure context).
+    cookieSecure: true
     localEnabled: true
     adminEmail: "admin@pipecat.local"
-    adminPassword: "admin123"
+    # Empty = generated. Read it with:
+    #   kubectl -n <ns> get secret <release>-secrets -o jsonpath='{.data.adminPassword}' | base64 -d
+    adminPassword: ""
     adminName: "Cluster Admin"
     oauth2:
       enabled: false
@@ -70,22 +150,48 @@ gateway:
       redirectUri: ""
       scopes: "openid email profile"
       allowedDomains: ""
-      defaultRole: "operator"
+      defaultRole: "viewer"
+      # Comma-separated emails that receive the admin role on first OAuth login.
+      adminEmails: ""
+      # Allow any identity the provider authenticates to self-register. Required to enable
+      # OAuth without allowedDomains or groupRoleMapJson.
+      allowOpenRegistration: false
       groupsClaim: "groups"
       groupRoleMapJson: "{}"
       groupNamespaceMapJson: "{}"
-  databaseUrl: "sqlite+aiosqlite:////tmp/pipecat_sessions.db"
+  # External database URL (e.g. postgresql+asyncpg://...). Stored in the gateway Secret.
+  # Empty = SQLite on the gateway PVC (sqlite+aiosqlite:////data/pipecat.db).
+  databaseUrl: ""
+  # Read databaseUrl from gateway.existingSecret instead of using the PVC SQLite database.
+  databaseFromSecret: false
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClass: ""
+    existingClaim: ""
+    accessModes:
+      - ReadWriteOnce
   dailyApiKey: ""
   dailyApiUrl: "https://api.daily.co/v1"
   defaultRunnerImage: "pipecat-k8s/runner-base:dev"
   # Runtime-extensible AI provider catalog entries merged with the built-in Pipecat catalog
   # without code changes or image rebuilds.
   extraProviders: []
+  # STUN only. TURN credentials are minted per session by the gateway from the coturn shared
+  # secret (PIPECAT_TURN_SHARED_SECRET); never put static TURN credentials here.
   iceServersJson: '[{"urls":["stun:stun.l.google.com:19302"]}]'
   # Optional pod-facing ICE/TURN servers for SmallWebRTC behind NAT/kind (defaults to iceServersJson)
   internalIceServersJson: ""
   # Optional dynamic HTTPS ICE/TURN credentials URL (e.g. Metered.ca Open Relay or custom TURN API)
   iceCredentialsUrl: ""
+  turn:
+    # Public turn:/turns: URLs handed to browsers (PIPECAT_TURN_URLS), e.g.
+    # "turn:turn.example.com:3478?transport=udp". Must be reachable by browsers; empty = none.
+    urls: []
+    # Pod-facing turn: URLs (PIPECAT_INTERNAL_TURN_URLS). Empty with coturn.enabled defaults to
+    # the coturn Service DNS name.
+    internalUrls: []
+    credentialTtlSeconds: 3600
   # Optional SIP Direct (Pipecat SIPTransport / baresip) defaults
   sipDefaultDomain: ""
   sipDefaultUser: "pipecat"
@@ -106,8 +212,6 @@ gateway:
     #     sectionName: https
     hostnames:
       - pipecat.local
-    # Keep false in production; prefer in-cluster Prometheus scraping via ServiceMonitor.
-    exposeMetrics: false
     timeouts:
       # Optional Gateway API timeouts for REST/SPA rules (/v1, /auth, /healthz, /).
       # Leave empty ("") to inherit Gateway defaults (recommended if streaming /v1/pods/*/logs).
@@ -118,15 +222,12 @@ gateway:
   ingress:
     # Legacy networking.k8s.io/v1 Ingress fallback for clusters without Gateway API CRDs.
     # Prefer gateway.httpRoute (Gateway API) for new deployments; community ingress-nginx is retired.
+    # Only /v1, /auth, /ws and /healthz are routed to the gateway (never /internal or /metrics).
     enabled: false
     className: ""
     annotations: {}
-    exposeMetrics: false
     hosts:
       - host: pipecat.local
-        paths:
-          - path: /
-            pathType: Prefix
     tls: []
   resources:
     requests:
@@ -142,13 +243,18 @@ dashboard:
   image:
     repository: pipecat-k8s/dashboard
     tag: dev
+    digest: ""
     pullPolicy: IfNotPresent
   service:
-    type: NodePort
+    # Use an HTTPRoute/Ingress (with TLS) to expose the dashboard; deploy/kind overrides to NodePort.
+    type: ClusterIP
     port: 80
     nodePort: 30080
     # Preserves external client IP without kube-proxy SNAT on NodePort / LoadBalancer
     externalTrafficPolicy: Local
+  # Extra Content-Security-Policy connect-src sources (e.g. external LiveKit/MOQ URLs used by
+  # per-agent transport overrides). livekit.clientUrl and gateway.moqRelayUrl are added automatically.
+  cspConnectSrc: []
   resources:
     requests:
       cpu: 50m
@@ -162,8 +268,10 @@ redis:
   externalUrl: ""
   # Valkey (BSD-3 Linux Foundation fork) is a 100% wire-compatible drop-in replacement for Redis OSS.
   image: valkey/valkey:9.2-alpine
+  # Optional image digest (sha256:...); used as image@digest when set.
+  imageDigest: ""
   port: 6379
-  password: "dev-insecure-redis-password-change-in-prod"
+  password: "" # Empty = generated
   resources:
     requests:
       cpu: 50m
@@ -175,23 +283,31 @@ redis:
 livekit:
   enabled: true
   image: livekit/livekit-server:v1.13.11
-  apiKey: "devkey"
-  apiSecret: "secret-dev-livekit-key-at-least-32-chars"
+  imageDigest: ""
+  apiKey: "" # Empty = generated
+  apiSecret: "" # Empty = generated
   clientUrl: "ws://localhost:7880"
   service:
-    type: NodePort
+    # deploy/kind overrides to NodePort. Use LoadBalancer/hostNetwork or TURN for real media.
+    type: ClusterIP
     wsPort: 7880
     wsNodePort: 30880
     rtcTcpPort: 7881
     rtcTcpNodePort: 30881
   rtcPortRangeStart: 50000
   rtcPortRangeEnd: 50020
-  # Enable loopback ICE candidate (127.0.0.1) so browsers on localhost can complete WebRTC media
-  # through kind's TCP 7881 mapping while in-cluster agent pods still use the Pod IP.
-  # Set to false (and useExternalIp: true) in production cloud Kubernetes clusters.
-  enableLoopbackCandidate: true
+  # Advertise a loopback (127.0.0.1) ICE candidate. Only useful for local kind clusters where
+  # browsers reach LiveKit through localhost port mappings (deploy/kind enables it).
+  enableLoopbackCandidate: false
   useExternalIp: false
   nodeIp: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
   httpRoute:
     # Optional Gateway API HTTPRoute for LiveKit WebSocket signaling (wsPort 7880).
     # WebRTC media still requires direct UDP/TCP (hostNetwork/NodePort/LoadBalancer) or TURN.
@@ -206,12 +322,32 @@ livekit:
 coturn:
   enabled: false
   image: coturn/coturn:4.19.2
-  username: "pipecat"
-  password: "changeme"
+  imageDigest: ""
+  # TURN REST API shared secret (use-auth-secret). Empty = generated. The gateway mints
+  # time-limited credentials from it; there is no static TURN user.
+  sharedSecret: ""
   realm: "pipecat.local"
   externalIp: ""
-  # Allow relaying between external peers and in-cluster agent pods (blocks IMDS & loopback)
+  # Relay port range (min-port/max-port); also used by the agent NetworkPolicy.
+  minPort: 49152
+  maxPort: 65535
+  # Per-user and total allocation quotas (0 = unlimited)
+  userQuota: 10
+  totalQuota: 500
+  # Disable TCP relay allocations (RFC 6062). WebRTC only needs UDP relays.
+  noTcpRelay: true
+  # When true, peers in coturn.allowedPeerCidrs are allowed despite the private-range denies.
   allowClusterPeers: false
+  # Specific ranges coturn may relay to when allowClusterPeers is true, e.g. your pod CIDR
+  # ("10.244.0.0/16") or LiveKit node IPs. IPv4 CIDR, single IP, or "a.b.c.d-e.f.g.h" ranges.
+  allowedPeerCidrs: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: "1"
+      memory: 256Mi
   service:
     type: ClusterIP # Use LoadBalancer or NodePort for external WebRTC clients
     port: 3478
@@ -222,6 +358,7 @@ livekitSip:
   enabled: false
   replicas: 1
   image: livekit/sip:v1.25.0
+  imageDigest: ""
   sipPort: 5060
   rtpPortRangeStart: 10000
   rtpPortRangeEnd: 10100
@@ -242,6 +379,7 @@ livekitEgress:
   enabled: false
   replicas: 1
   image: livekit/egress:v1.15.0
+  imageDigest: ""
   # Headless Chrome requires >64Mi /dev/shm to avoid renderer crashes during composite recording
   shmSize: "512Mi"
   storage:
@@ -269,8 +407,37 @@ observability:
 
 networkPolicy:
   enabled: true
-  # Optional list of private/VPC CIDRs agent pods may reach (e.g. on-prem SIP PBX, TURN, MOQ relay)
+  # Port the agent runner listens on (gateway -> agent ingress). Agents overriding
+  # spec.runnerPort need that port listed in extraRunnerPorts.
+  runnerPort: 8080
+  extraRunnerPorts: []
+  # Cluster DNS pods agents/gateway/operator may query (port 53 UDP/TCP only).
+  dns:
+    namespace: kube-system
+    podLabels:
+      k8s-app: kube-dns
+  # Extra CIDRs to exclude from the public-internet egress rule (e.g. your node/LB public IPs).
+  extraDeniedCidrs: []
+  # Private/VPC CIDRs agent pods may reach on ALL ports (e.g. on-prem SIP PBX, TURN, MOQ relay).
+  # Keep this as narrow as possible (single /32 hosts): anything listed here bypasses the
+  # private-range block, so never include node, apiserver or kubelet addresses.
   allowedEgressCidrs: []
+  # Ports agents may use toward an in-cluster MOQ relay pod (app.kubernetes.io/component=moq-relay
+  # in the release namespace) when gateway.moqRelayUrl / moqInternalRelayUrl is set.
+  moqRelayPorts:
+    - protocol: UDP
+      port: 443
+    - protocol: TCP
+      port: 443
+  # Kubernetes API endpoints for the gateway/operator egress policies (ports 443/6443).
+  # Empty = discovered at install time from the default/kubernetes EndpointSlice; if that lookup
+  # is unavailable (helm template), the rule allows ports 443/6443 to any destination.
+  apiServerCidrs: []
+  apiServerPorts: [443, 6443]
+  # Extra private CIDRs the gateway may reach (on-prem LLM/STT endpoints, webhooks, external DB).
+  gatewayAllowedEgressCidrs: []
+  # Extra CIDRs the operator may reach (e.g. an external Redis).
+  operatorAllowedEgressCidrs: []
 
 pdb:
   enabled: true

@@ -17,6 +17,11 @@ import pytest
 import uvicorn
 from aiortc import RTCPeerConnection
 from fastapi import FastAPI
+from pipecat_k8s_common.auth import (
+    runner_callback_key,
+    runner_command_key,
+    sign_internal_request,
+)
 from pipecat_k8s_common.constants import PodState, TransportType
 from pipecat_k8s_common.crd import (
     LiveKitTransportSpec,
@@ -47,6 +52,8 @@ from pipecat_k8s_gateway.transports.smallwebrtc import (
 )
 from pipecat_k8s_runner.server import AgentRunner, create_runner_app
 from pipecat_k8s_runner.types import SmallWebRTCRunnerArguments
+
+_MASTER = "webrtc-test-internal-master-secret-0123456789"
 
 
 def _free_port() -> int:
@@ -355,6 +362,8 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(tmp_path: Path) -> None
             await args.cancel_event.wait()
 
     runner = AgentRunner(bot_fn=bot_fn, pod_name="whip-pod-1", auto_exit_on_complete=False)
+    runner.command_key = runner_command_key(_MASTER, "pipecat-agents", "whip-pod-1")
+    runner.callback_key = runner_callback_key(_MASTER, "pipecat-agents", "whip-pod-1")
     runner_app = create_runner_app(runner)
     runner_port = _free_port()
     srv = _UvicornThread(runner_app, runner_port)
@@ -366,6 +375,7 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(tmp_path: Path) -> None
 
     settings = GatewaySettings(
         auth_mode="optional",
+        internal_auth_secret=_MASTER,
         gateway_public_url="http://gateway.test",
         gateway_internal_url="http://gateway.test",
     )
@@ -447,10 +457,18 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(tmp_path: Path) -> None
                 await pc.setLocalDescription(offer)
 
                 whip_path = data["whipUrl"].replace("http://gateway.test", "")
-                whip_resp = await client.post(
+                # C3: the session proxy takes the per-session token as Bearer (never a cookie)
+                session_auth = {"Authorization": f"Bearer {data['sessionToken']}"}
+                no_token = await client.post(
                     whip_path,
                     content=pc.localDescription.sdp,
                     headers={"Content-Type": "application/sdp"},
+                )
+                assert no_token.status_code == 401
+                whip_resp = await client.post(
+                    whip_path,
+                    content=pc.localDescription.sdp,
+                    headers={"Content-Type": "application/sdp", **session_auth},
                 )
                 assert whip_resp.status_code == 201, whip_resp.text
                 assert whip_resp.headers["content-type"].startswith("application/sdp")
@@ -476,12 +494,13 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(tmp_path: Path) -> None
                     headers={
                         "Content-Type": "application/trickle-ice-sdpfrag",
                         "If-Match": whip_resp.headers["etag"],
+                        **session_auth,
                     },
                 )
                 assert patch_resp.status_code == 204, patch_resp.text
 
                 # WHIP DELETE tears down session cleanly
-                del_resp = await client.delete(loc)
+                del_resp = await client.delete(loc, headers=session_auth)
                 assert del_resp.status_code == 200
                 await pc.close()
     finally:
@@ -498,6 +517,7 @@ async def test_per_agent_external_livekit_cloud_credentials(tmp_path: Path) -> N
         await args.cancel_event.wait()
 
     runner = AgentRunner(bot_fn=bot_fn, pod_name="lk-ext-pod-1", auto_exit_on_complete=False)
+    runner.command_key = runner_command_key(_MASTER, "pipecat-agents", "lk-ext-pod-1")
     orig_activate = runner.activate
 
     async def spy_activate(req: ActivatePodRequest) -> dict[str, Any]:
@@ -514,7 +534,7 @@ async def test_per_agent_external_livekit_cloud_credentials(tmp_path: Path) -> N
     k8s = _WebRtcFakeK8s()
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'lkext.db'}")
 
-    settings = GatewaySettings(auth_mode="optional")
+    settings = GatewaySettings(auth_mode="optional", internal_auth_secret=_MASTER)
     gw_app = create_gateway_app(
         settings=settings, redis_client=redis, k8s_client=k8s, session_store=store
     )
@@ -585,7 +605,14 @@ async def test_per_agent_external_livekit_cloud_credentials(tmp_path: Path) -> N
                 assert decoded["iss"] == "APIextkey123"
                 assert captured_activate["req"].livekitUrl == "wss://my-free-project.livekit.cloud"
                 async with httpx.AsyncClient() as runner_client:
-                    stop_resp = await runner_client.post(f"http://127.0.0.1:{runner_port}/stop")
+                    unsigned = await runner_client.post(f"http://127.0.0.1:{runner_port}/stop")
+                    assert unsigned.status_code == 401
+                    stop_resp = await runner_client.post(
+                        f"http://127.0.0.1:{runner_port}/stop",
+                        headers=sign_internal_request(
+                            runner.command_key, b"", method="POST", path="/stop"
+                        ),
+                    )
                     assert stop_resp.status_code == 200
     finally:
         srv.stop()

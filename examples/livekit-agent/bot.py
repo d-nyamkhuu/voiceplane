@@ -403,7 +403,11 @@ async def _run_livekit_rtc_agent(args: LiveKitRunnerArguments) -> None:
     @room.on("data_received")
     def on_data_received(packet: Any) -> None:
         text = bytes(packet.data).decode("utf-8", errors="replace")
-        logger.info("Received LiveKit data message in room=%s: %s", args.room_name, text)
+        # Caller data may contain transcripts/PII: log only its size at INFO.
+        logger.info(
+            "Received LiveKit data message in room=%s (%d chars)", args.room_name, len(text)
+        )
+        logger.debug("LiveKit data message content: %s", text)
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict) and parsed.get("command") == "ping_audio":

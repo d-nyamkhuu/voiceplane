@@ -23,13 +23,14 @@ from pipecat_k8s_gateway.auth_service import (
     authenticate_private,
     enforce_concrete_namespace,
     enforce_namespace_access,
+    enforce_registered_namespace,
     enforce_workload_namespace,
     resolve_target_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.provider_registry import load_provider_catalog
 from pipecat_k8s_gateway.routes.audit import record_audit
-from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
 
 router = APIRouter(prefix="/v1", tags=["providers"])
 
@@ -101,9 +102,12 @@ async def discover_upstream_models(
     models: list[ProviderDiscoveredModel] = []
 
     try:
-        async with httpx.AsyncClient(
-            timeout=10.0, transport=transport, follow_redirects=False
-        ) as client:
+        client_cm = (
+            httpx.AsyncClient(timeout=10.0, transport=transport, follow_redirects=False)
+            if transport is not None
+            else safe_async_client(allow_internal_hosts, timeout=10.0)
+        )
+        async with client_cm as client:
             if protocol in ("openai", "ollama"):
                 endpoint = f"{base}/models"
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -289,6 +293,7 @@ async def list_providers(
     if target_ns != "*":
         enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
 
     configured_keys: set[str] = set()
     if ctx.k8s.connected:
@@ -355,6 +360,7 @@ async def discover_provider_models(
     enforce_concrete_namespace(target_ns, "discover provider models")
     enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
 
     by_id = {p["id"]: p for p in _get_catalog(ctx)}
     preset = by_id.get(provider_id)
@@ -417,6 +423,7 @@ async def configure_provider(
     enforce_concrete_namespace(target_ns, "save provider credentials")
     enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
 
     cleaned_secrets = {k.strip(): v.strip() for k, v in req.secrets.items() if k.strip() and v}
     cleaned_env = {k.strip(): v.strip() for k, v in req.agentEnv.items() if k.strip() and v}

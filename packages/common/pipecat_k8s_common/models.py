@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -50,6 +51,9 @@ class StartSessionResponse(BaseModel):
     transport: TransportType
     podName: str
     revision: str
+    # Session-scoped bearer credential for the session proxy (offerUrl / whipUrl / bot RPC).
+    # Send as "Authorization: Bearer <sessionToken>"; dashboard cookies are not accepted there.
+    sessionToken: str | None = None
     # LiveKit fields
     livekitUrl: str | None = None
     livekitToken: str | None = None
@@ -113,15 +117,27 @@ class ActivatePodRequest(BaseModel):
     idleTimeoutSeconds: int = 300
     gatewayCallbackUrl: str | None = None
     callbackToken: str | None = None
+    # Per-session secret the gateway presents on every proxied media/RPC request (M3)
+    sessionAccessToken: str | None = None
 
 
 class SessionCompletionRequest(BaseModel):
     """Internal Runner -> Gateway completion callback."""
 
-    podName: str
-    status: str = "completed"  # completed | error | timeout | cancelled
-    exitReason: str | None = None
+    podName: str = Field(..., max_length=253)
+    status: Literal["completed", "error", "timeout", "cancelled"] = "completed"
+    exitReason: str | None = Field(default=None, max_length=1024)
     metrics: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("metrics")
+    @classmethod
+    def _bound_metrics(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # Runner metrics are tenant-controlled: keep them small and flat.
+        if len(value) > 64:
+            raise ValueError("metrics may contain at most 64 keys")
+        if len(json.dumps(value, default=str)) > 16384:
+            raise ValueError("metrics payload is too large")
+        return value
 
 
 class AgentUpsertRequest(BaseModel):
@@ -241,10 +257,15 @@ class UserResponse(BaseModel):
     lastLoginAt: datetime | None = None
 
 
+# Deliberately simple: one "@", no whitespace/control characters, bounded length (M10).
+EMAIL_PATTERN = r"^[^@\s\x00-\x1f]{1,64}@[^@\s\x00-\x1f]{1,190}$"
+MIN_PASSWORD_LENGTH = 12
+
+
 class UserCreateRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=255)
+    email: str = Field(..., min_length=3, max_length=255, pattern=EMAIL_PATTERN)
     name: str = Field(..., min_length=1, max_length=128)
-    password: str = Field(..., min_length=6, max_length=128)
+    password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=128)
     role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] | None = None
 
@@ -254,12 +275,12 @@ class UserUpdateRequest(BaseModel):
     role: str | None = Field(default=None, pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] | None = None
     isActive: bool | None = None
-    password: str | None = Field(default=None, min_length=6, max_length=128)
+    password: str | None = Field(default=None, min_length=MIN_PASSWORD_LENGTH, max_length=128)
 
 
 class LocalLoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(..., max_length=255, pattern=EMAIL_PATTERN)
+    password: str = Field(..., max_length=128)
 
 
 class AuthConfigResponse(BaseModel):
@@ -365,7 +386,7 @@ class ProviderDiscoverModelsResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     currentPassword: str = Field(..., min_length=1)
-    newPassword: str = Field(..., min_length=6, max_length=128)
+    newPassword: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=128)
 
 
 class SipTrunkCreateRequest(BaseModel):

@@ -1,38 +1,4 @@
 {{- if .Values.livekitEgress.enabled }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: livekit-egress
-type: Opaque
-stringData:
-  config.yaml: |
-    api_key: {{ .Values.livekit.apiKey | quote }}
-    api_secret: {{ .Values.livekit.apiSecret | quote }}
-    ws_url: "ws://{{ include "pipecat-k8s.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
-    redis:
-      address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
-      {{- if .Values.redis.password }}
-      password: {{ .Values.redis.password | quote }}
-      {{- end }}
-    {{- if and (eq .Values.livekitEgress.storage.type "s3") .Values.livekitEgress.storage.bucket }}
-    s3:
-      bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
-      region: {{ .Values.livekitEgress.storage.region | quote }}
-      {{- if .Values.livekitEgress.storage.endpoint }}
-      endpoint: {{ .Values.livekitEgress.storage.endpoint | quote }}
-      force_path_style: true
-      {{- end }}
-    {{- else if and (eq .Values.livekitEgress.storage.type "gcs") .Values.livekitEgress.storage.bucket }}
-    gcp:
-      bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
-    {{- end }}
-    logging:
-      level: info
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -52,6 +18,8 @@ spec:
       labels:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: livekit-egress
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
@@ -61,19 +29,41 @@ spec:
           type: RuntimeDefault
       containers:
         - name: livekit-egress
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitEgress.image) | quote }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitEgress.image "digest" .Values.livekitEgress.imageDigest) | quote }}
           env:
-            - name: EGRESS_CONFIG_FILE
-              value: "/etc/livekit-egress/config.yaml"
+            {{- include "pipecat-k8s.livekitKeyEnv" . | nindent 12 }}
+            {{- include "pipecat-k8s.redisPasswordEnv" . | nindent 12 }}
+            # Credentials are expanded by the kubelet from the Secret-backed env vars above.
+            - name: EGRESS_CONFIG_BODY
+              value: |
+                api_key: "$(LIVEKIT_API_KEY)"
+                api_secret: "$(LIVEKIT_API_SECRET)"
+                ws_url: "ws://{{ include "pipecat-k8s.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+                redis:
+                  address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+                  {{- if include "pipecat-k8s.redisPasswordEnabled" . }}
+                  password: "$(REDIS_PASSWORD)"
+                  {{- end }}
+                {{- if and (eq .Values.livekitEgress.storage.type "s3") .Values.livekitEgress.storage.bucket }}
+                s3:
+                  bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
+                  region: {{ .Values.livekitEgress.storage.region | quote }}
+                  {{- if .Values.livekitEgress.storage.endpoint }}
+                  endpoint: {{ .Values.livekitEgress.storage.endpoint | quote }}
+                  force_path_style: true
+                  {{- end }}
+                {{- else if and (eq .Values.livekitEgress.storage.type "gcs") .Values.livekitEgress.storage.bucket }}
+                gcp:
+                  bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
+                {{- end }}
+                logging:
+                  level: info
           {{- if .Values.livekitEgress.storage.existingSecret }}
           envFrom:
             - secretRef:
                 name: {{ .Values.livekitEgress.storage.existingSecret }}
           {{- end }}
           volumeMounts:
-            - name: config
-              mountPath: /etc/livekit-egress
-              readOnly: true
             - name: dshm
               mountPath: /dev/shm
           securityContext:
@@ -83,10 +73,6 @@ spec:
           resources:
             {{- toYaml .Values.livekitEgress.resources | nindent 12 }}
       volumes:
-        - name: config
-          secret:
-            secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
-            defaultMode: 0440
         - name: dshm
           emptyDir:
             medium: Memory

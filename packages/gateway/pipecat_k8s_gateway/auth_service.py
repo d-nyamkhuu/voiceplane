@@ -21,7 +21,22 @@ from pipecat_k8s_common.constants import RESERVED_SYSTEM_NAMESPACES
 from pipecat_k8s_gateway.context import GatewayContext
 
 SESSION_COOKIE_NAME = "pipecat_session"
+# With Secure cookies the __Host- prefix pins the cookie to this exact origin and path "/".
+SECURE_SESSION_COOKIE_NAME = "__Host-pipecat_session"
 OAUTH_STATE_COOKIE_NAME = "pipecat_oauth_state"
+
+
+def session_cookie_name(ctx: GatewayContext) -> str:
+    return SECURE_SESSION_COOKIE_NAME if ctx.settings.cookie_secure else SESSION_COOKIE_NAME
+
+
+def _session_cookie(ctx: GatewayContext, request: Request) -> str | None:
+    return request.cookies.get(session_cookie_name(ctx))
+
+
+def _dev_mode(ctx: GatewayContext) -> bool:
+    """Anonymous development access only for the exact, explicit value ``optional`` (H4)."""
+    return ctx.settings.auth_mode == "optional"
 ROLE_LEVEL = {"viewer": 1, "operator": 2, "admin": 3, "system_admin": 4}
 
 
@@ -34,7 +49,8 @@ class Principal:
     name: str
     role: str  # viewer | operator | admin | system_admin
     auth_type: str  # user_jwt | api_key | env_key | dev_open
-    allowed_namespaces: list[str] = field(default_factory=lambda: ["*"])
+    # Fail closed: a principal is scoped to nothing unless namespaces are granted explicitly.
+    allowed_namespaces: list[str] = field(default_factory=list)
 
     @property
     def is_system_admin(self) -> bool:
@@ -54,6 +70,23 @@ def enforce_workload_namespace(namespace: str) -> None:
             status_code=403,
             detail=f"Namespace '{namespace}' is reserved for cluster control-plane workloads",
         )
+
+
+async def enforce_registered_namespace(ctx: GatewayContext, namespace: str) -> None:
+    """Tenant operations only target the default agents namespace or a live project (M12).
+
+    A namespace whose project was deleted (or that was never registered) is refused even if a
+    stale credential still lists it.
+    """
+    if namespace in ("*", ctx.settings.agents_namespace):
+        return
+    if await ctx.sessions.is_registered_namespace(namespace):
+        return
+    # 403 (not 404) so the response doesn't reveal which namespaces exist.
+    raise HTTPException(
+        status_code=403,
+        detail=f"Access denied for organization/namespace '{namespace}'",
+    )
 
 
 def enforce_concrete_namespace(namespace: str, action: str = "perform this action") -> None:
@@ -200,7 +233,24 @@ def map_oidc_groups(
     return best_role, sorted(namespaces) if namespaces else None
 
 
-def mint_user_jwt(secret: str, user_id: str, email: str, name: str, role: str, ttl: int) -> str:
+def credential_fingerprint(password_hash: str | None) -> str:
+    """Short fingerprint of the user's credential: changing the password revokes old JWTs."""
+    return hashlib.sha256((password_hash or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _revoked_jwt_key(jti: str) -> str:
+    return f"pipecat:jwt-revoked:{jti}"
+
+
+def mint_user_jwt(
+    secret: str,
+    user_id: str,
+    email: str,
+    name: str,
+    role: str,
+    ttl: int,
+    password_hash: str | None = None,
+) -> str:
     now = int(time.time())
     return jwt.encode(
         {
@@ -211,9 +261,61 @@ def mint_user_jwt(secret: str, user_id: str, email: str, name: str, role: str, t
             "iat": now,
             "exp": now + ttl,
             "typ": "dashboard",
+            "jti": secrets.token_hex(16),
+            "cfp": credential_fingerprint(password_hash),
         },
         secret,
         algorithm="HS256",
+    )
+
+
+async def revoke_user_jwt(ctx: GatewayContext, token: str | None) -> None:
+    """Server-side logout: deny-list the token's jti until it would have expired."""
+    if not token:
+        return
+    claims = verify_user_jwt(ctx.settings.jwt_secret, token)
+    if not claims or not claims.get("jti"):
+        return
+    ttl = max(1, int(claims.get("exp", 0)) - int(time.time()))
+    await ctx.redis.set(_revoked_jwt_key(str(claims["jti"])), "1", ex=ttl)
+
+
+async def _principal_from_user_jwt(
+    ctx: GatewayContext, token: str, *, expired_detail: str
+) -> Principal | None:
+    """Resolve a dashboard JWT to a Principal, re-checking the user row and revocation."""
+    claims = verify_user_jwt(ctx.settings.jwt_secret, token)
+    if claims is None:
+        return None
+    jti = claims.get("jti")
+    if not jti or await ctx.redis.get(_revoked_jwt_key(str(jti))):
+        raise HTTPException(status_code=401, detail=expired_detail)
+    user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="User account is inactive")
+    if not constant_time_compare(
+        str(claims.get("cfp", "")), credential_fingerprint(user.password_hash)
+    ):
+        raise HTTPException(status_code=401, detail=expired_detail)
+    return Principal(
+        user.id,
+        user.email,
+        user.name,
+        user.role,
+        "user_jwt",
+        ["*"] if user.role == "system_admin" else user.parsed_namespaces(),
+    )
+
+
+def static_key_principal(ctx: GatewayContext, subject: str, name: str) -> Principal:
+    """Principal for a static env key: scoped to PIPECAT_STATIC_KEY_NAMESPACES (M8)."""
+    return Principal(
+        subject,
+        "env@local",
+        name,
+        "operator",
+        "env_key",
+        ctx.settings.parsed_static_key_namespaces(),
     )
 
 
@@ -240,24 +342,25 @@ async def authenticate_public(
     ctx: GatewayContext,
     request: Request,
     authorization: str | None,
+    *,
+    allow_cookie: bool = True,
 ) -> Principal:
     """Authenticate a client calling /v1/public/* endpoints.
 
     Accepts:
-    - Static env public/private keys (PIPECAT_PUBLIC_API_KEYS / PIPECAT_PRIVATE_API_KEYS)
+    - Static env public/private keys, scoped to PIPECAT_STATIC_KEY_NAMESPACES
     - DB-managed `pk_...` or `sk_...` API keys
-    - Logged-in Dashboard user session cookie / JWT (for Voice Playground!)
-    - Open access only when auth_mode == 'optional' AND no static public keys are configured
-      AND no invalid Bearer token was supplied.
+    - A dashboard user JWT as Bearer, or (when ``allow_cookie``) the dashboard session cookie
+    - Open access only when auth_mode == 'optional' AND no keys are configured.
     """
     token = _extract_bearer(authorization)
-    cookie_jwt = request.cookies.get(SESSION_COOKIE_NAME)
+    cookie_jwt = _session_cookie(ctx, request) if allow_cookie else None
 
     # 1. Explicit Bearer token supplied -> must be valid
     if token:
         env_keys = ctx.settings.parsed_public_keys() + ctx.settings.parsed_private_keys()
         if env_keys and verify_bearer_token(f"Bearer {token}", env_keys):
-            return Principal("env-public", "env@local", "Env Key", "operator", "env_key")
+            return static_key_principal(ctx, "env-public", "Env Key")
 
         db_key = await ctx.sessions.verify_api_key(token, allowed_types=("public", "private"))
         if db_key is not None:
@@ -267,57 +370,43 @@ async def authenticate_public(
                 db_key.name,
                 db_key.role,
                 "api_key",
-                db_key.allowedNamespaces,
+                list(db_key.allowedNamespaces or []),
             )
 
-        claims = verify_user_jwt(ctx.settings.jwt_secret, token)
-        if claims is not None:
-            user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
-            if user is None or not user.is_active:
-                raise HTTPException(status_code=401, detail="User account is inactive")
-            return Principal(
-                user.id,
-                user.email,
-                user.name,
-                user.role,
-                "user_jwt",
-                user.parsed_namespaces(),
-            )
+        principal = await _principal_from_user_jwt(
+            ctx, token, expired_detail="Session expired or invalid"
+        )
+        if principal is not None:
+            return principal
 
         # In optional mode with no static keys and no DB keys, allow arbitrary dev token
         # (e.g. official pipecatcloud Session(api_key="pk_dev_test") on local kind)
         if (
-            ctx.settings.auth_mode != "enforced"
+            _dev_mode(ctx)
             and not env_keys
             and not await ctx.sessions.has_active_keys("public")
         ):
-            return Principal("dev-open", "dev@pipecat.local", "Dev Caller", "operator", "dev_open")
+            return Principal(
+                "dev-open", "dev@pipecat.local", "Dev Caller", "operator", "dev_open", ["*"]
+            )
 
         raise HTTPException(status_code=401, detail="Invalid or revoked public API key")
 
     # 2. Dashboard cookie JWT (e.g. browser Voice Playground)
     if cookie_jwt:
-        claims = verify_user_jwt(ctx.settings.jwt_secret, cookie_jwt)
-        if claims is None:
-            raise HTTPException(status_code=401, detail="Session expired or invalid")
-        user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
-        if user is None or not user.is_active:
-            raise HTTPException(status_code=401, detail="User account is inactive")
-        return Principal(
-            user.id,
-            user.email,
-            user.name,
-            user.role,
-            "user_jwt",
-            user.parsed_namespaces(),
+        principal = await _principal_from_user_jwt(
+            ctx, cookie_jwt, expired_detail="Session expired or invalid"
         )
+        if principal is None:
+            raise HTTPException(status_code=401, detail="Session expired or invalid")
+        return principal
 
     # 3. No credentials provided
     env_public = ctx.settings.parsed_public_keys()
-    if ctx.settings.auth_mode == "enforced" or env_public:
+    if not _dev_mode(ctx) or env_public:
         raise HTTPException(status_code=401, detail="Missing public API key")
 
-    return Principal("dev-open", "dev@pipecat.local", "Dev Caller", "operator", "dev_open")
+    return Principal("dev-open", "dev@pipecat.local", "Dev Caller", "operator", "dev_open", ["*"])
 
 
 async def authenticate_private(
@@ -328,14 +417,15 @@ async def authenticate_private(
 ) -> Principal:
     """Authenticate and RBAC-authorize a management/dashboard call (/v1/*)."""
     token = _extract_bearer(authorization)
-    cookie_jwt = request.cookies.get(SESSION_COOKIE_NAME)
+    cookie_jwt = _session_cookie(ctx, request)
     principal: Principal | None = None
 
     if token:
         env_private = ctx.settings.parsed_private_keys()
         if env_private and verify_bearer_token(f"Bearer {token}", env_private):
+            # Static private keys are explicit cluster-admin credentials.
             principal = Principal(
-                "env-admin", "env@local", "Env Private Key", "system_admin", "env_key"
+                "env-admin", "env@local", "Env Private Key", "system_admin", "env_key", ["*"]
             )
         else:
             db_key = await ctx.sessions.verify_api_key(token, allowed_types=("private",))
@@ -346,60 +436,47 @@ async def authenticate_private(
                     db_key.name,
                     db_key.role,
                     "api_key",
-                    db_key.allowedNamespaces,
+                    list(db_key.allowedNamespaces or []),
                 )
             else:
-                claims = verify_user_jwt(ctx.settings.jwt_secret, token)
-                if claims is not None:
-                    user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
-                    if user is None or not user.is_active:
-                        raise HTTPException(status_code=401, detail="User account is inactive")
-                    principal = Principal(
-                        user.id,
-                        user.email,
-                        user.name,
-                        user.role,
-                        "user_jwt",
-                        user.parsed_namespaces(),
-                    )
-                elif (
-                    ctx.settings.auth_mode != "enforced"
-                    and not env_private
-                    and not await ctx.sessions.has_active_keys("private")
-                ):
-                    principal = Principal(
-                        "dev-admin", "admin@pipecat.local", "Dev Admin", "system_admin", "dev_open"
-                    )
-                else:
-                    raise HTTPException(
-                        status_code=401, detail="Invalid or missing private API key"
-                    )
+                principal = await _principal_from_user_jwt(
+                    ctx, token, expired_detail="Session expired; please sign in"
+                )
+                if principal is None:
+                    if (
+                        _dev_mode(ctx)
+                        and not env_private
+                        and not await ctx.sessions.has_active_keys("private")
+                    ):
+                        principal = Principal(
+                            "dev-admin",
+                            "admin@pipecat.local",
+                            "Dev Admin",
+                            "system_admin",
+                            "dev_open",
+                            ["*"],
+                        )
+                    else:
+                        raise HTTPException(
+                            status_code=401, detail="Invalid or missing private API key"
+                        )
     elif cookie_jwt:
-        claims = verify_user_jwt(ctx.settings.jwt_secret, cookie_jwt)
-        if claims is None:
-            raise HTTPException(status_code=401, detail="Session expired; please sign in")
-        user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
-        if user is None or not user.is_active:
-            raise HTTPException(status_code=401, detail="User account is inactive")
-        principal = Principal(
-            user.id,
-            user.email,
-            user.name,
-            user.role,
-            "user_jwt",
-            user.parsed_namespaces(),
+        principal = await _principal_from_user_jwt(
+            ctx, cookie_jwt, expired_detail="Session expired; please sign in"
         )
+        if principal is None:
+            raise HTTPException(status_code=401, detail="Session expired; please sign in")
 
     if principal is None:
         env_private = ctx.settings.parsed_private_keys()
         if (
-            ctx.settings.auth_mode == "enforced"
+            not _dev_mode(ctx)
             or env_private
             or await ctx.sessions.has_active_keys("private")
         ):
             raise HTTPException(status_code=401, detail="Authentication required")
         principal = Principal(
-            "dev-admin", "admin@pipecat.local", "Dev Admin", "system_admin", "dev_open"
+            "dev-admin", "admin@pipecat.local", "Dev Admin", "system_admin", "dev_open", ["*"]
         )
 
     if ROLE_LEVEL.get(principal.role, 0) < ROLE_LEVEL.get(min_role, 1):
@@ -547,17 +624,40 @@ async def exchange_oauth2_callback(
             status_code=400, detail="OAuth2 profile did not provide a verified email address"
         )
 
-    allowed_domains = ctx.settings.parsed_oauth2_allowed_domains()
-    if allowed_domains:
-        domain = str(email).split("@")[-1].lower()
-        if domain not in allowed_domains:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Email domain '{domain}' is not permitted for this cluster",
-            )
-
-    subject = str(profile.get("sub") or profile.get("id") or email)
+    subject = str(profile.get("sub") or profile.get("id") or "")
+    if not subject:
+        raise HTTPException(status_code=400, detail="OAuth2 profile did not provide a subject")
     name = str(profile.get("name") or profile.get("login") or email.split("@", 1)[0])
     raw_groups = profile.get(ctx.settings.oauth2_groups_claim) or []
     groups = [str(g) for g in raw_groups] if isinstance(raw_groups, list) else []
-    return str(email).lower(), name, subject, groups
+
+    norm_email = str(email).lower()
+    allowed_domains = ctx.settings.parsed_oauth2_allowed_domains()
+    domain = norm_email.split("@")[-1]
+    if allowed_domains and domain not in allowed_domains:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Email domain '{domain}' is not permitted for this cluster",
+        )
+    if not oauth2_identity_admitted(ctx, norm_email, groups):
+        raise HTTPException(
+            status_code=403,
+            detail="This identity is not authorized for this cluster",
+        )
+    return norm_email, name, subject, groups
+
+
+def oauth2_identity_admitted(ctx: GatewayContext, email: str, groups: list[str]) -> bool:
+    """Only admit identities matched by an allowed domain, a mapped group or an admin email.
+
+    Open registration (any IdP account) requires PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION.
+    """
+    cfg = ctx.settings
+    if cfg.oauth2_allow_open_registration:
+        return True
+    if email in cfg.parsed_oauth2_admin_emails():
+        return True
+    if cfg.parsed_oauth2_allowed_domains():
+        return True  # domain already checked by the caller
+    group_map = cfg.parsed_group_role_map()
+    return bool(group_map) and any(g in group_map for g in groups)

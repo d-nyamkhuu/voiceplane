@@ -27,7 +27,10 @@ class _MultiNsK8s(K8sControlPlane):
         self.namespaces.add(name)
 
     async def ensure_project_network_policy(
-        self, namespace: str, gateway_namespace: str = "pipecat-system"
+        self,
+        namespace: str,
+        gateway_namespace: str = "pipecat-system",
+        spec: dict | None = None,
     ) -> None:
         self.network_policies.add(namespace)
 
@@ -116,7 +119,7 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
                 "/auth/login",
                 json={"email": "admin@tier2.local", "password": "password123"},
             )
-            admin_hdr = {"Authorization": f"Bearer {login.json()['accessToken']}"}
+            admin_hdr = {"Authorization": f"Bearer {login.cookies["__Host-pipecat_session"]}"}
 
             # 1. Create two isolated multi-tenant projects (namespaces)
             p1 = await client.post(
@@ -145,7 +148,7 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
                 "/auth/login",
                 json={"email": "sales@tier2.local", "password": "sales-password"},
             )
-            sales_hdr = {"Authorization": f"Bearer {s_login.json()['accessToken']}"}
+            sales_hdr = {"Authorization": f"Bearer {s_login.cookies["__Host-pipecat_session"]}"}
 
             me = (await client.get("/auth/me", headers=sales_hdr)).json()
             assert me["user"]["allowedNamespaces"] == ["team-sales"]
@@ -223,7 +226,7 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
             await store.complete_session(
                 "s1",
                 status="completed",
-                extra_metadata={
+                runner_metrics={
                     "ttfbMs": 180,
                     "ttfaMs": 260,
                     "llmTokens": 1200,
@@ -264,7 +267,7 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
                 "/auth/login",
                 json={"email": "orgadmin@tier2.local", "password": "orgadmin-password"},
             )
-            oa_hdr = {"Authorization": f"Bearer {oa_login.json()['accessToken']}"}
+            oa_hdr = {"Authorization": f"Bearer {oa_login.cookies["__Host-pipecat_session"]}"}
 
             assert (await client.get("/v1/agents?namespace=*", headers=oa_hdr)).status_code == 403
             assert (await client.get("/v1/audit-logs", headers=oa_hdr)).status_code == 403

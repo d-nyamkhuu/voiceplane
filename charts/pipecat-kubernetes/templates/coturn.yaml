@@ -10,25 +10,49 @@ metadata:
 type: Opaque
 stringData:
   turnserver.conf: |
-    lt-cred-mech
+    # TURN REST API (time-limited credentials minted by the gateway). The shared secret is passed
+    # as --static-auth-secret from the chart Secret; there is no static long-term user.
+    use-auth-secret
     realm={{ .Values.coturn.realm }}
-    user={{ .Values.coturn.username }}:{{ .Values.coturn.password }}
     {{- if .Values.coturn.externalIp }}
     external-ip={{ .Values.coturn.externalIp }}
     {{- end }}
-    no-loopback-peers
+    min-port={{ .Values.coturn.minPort }}
+    max-port={{ .Values.coturn.maxPort }}
+    user-quota={{ .Values.coturn.userQuota }}
+    total-quota={{ .Values.coturn.totalQuota }}
+    {{- if .Values.coturn.noTcpRelay }}
+    no-tcp-relay
+    {{- end }}
+    fingerprint
+    # No certificates are mounted: plain UDP/TCP TURN only.
+    no-tls
+    pidfile=/tmp/turnserver.pid
+    # no-loopback-peers is the coturn default (allow-loopback-peers is never set); the option
+    # itself is deprecated, so loopback is denied explicitly below instead.
     no-multicast-peers
-    {{- if not .Values.coturn.allowClusterPeers }}
+    # Private, loopback, link-local, CGNAT, benchmark and translated ranges are never relay targets.
     denied-peer-ip=10.0.0.0-10.255.255.255
     denied-peer-ip=172.16.0.0-172.31.255.255
     denied-peer-ip=192.168.0.0-192.168.255.255
-    {{- end }}
+    denied-peer-ip=100.64.0.0-100.127.255.255
     denied-peer-ip=169.254.0.0-169.254.255.255
     denied-peer-ip=127.0.0.0-127.255.255.255
     denied-peer-ip=0.0.0.0-0.255.255.255
+    denied-peer-ip=192.0.0.0-192.0.0.255
+    denied-peer-ip=198.18.0.0-198.19.255.255
+    denied-peer-ip=224.0.0.0-255.255.255.255
     denied-peer-ip=::1
+    denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+    denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
     denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
     denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+    {{- if .Values.coturn.allowClusterPeers }}
+    # Explicit exceptions (coturn.allowedPeerCidrs) for in-cluster media peers.
+    {{- range .Values.coturn.allowedPeerCidrs }}
+    allowed-peer-ip={{ include "pipecat-k8s.cidrToRange" . }}
+    {{- end }}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -49,6 +73,8 @@ spec:
       labels:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: coturn
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
@@ -61,11 +87,19 @@ spec:
           type: RuntimeDefault
       containers:
         - name: coturn
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.coturn.image) | quote }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.coturn.image "digest" .Values.coturn.imageDigest) | quote }}
+          env:
+            - name: TURN_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.chartSecretName" . }}
+                  key: turnSharedSecret
+          # Note: no "-n" (that flag makes turnserver ignore the config file and its peer denies).
           args:
-            - "-n"
             - "-c"
             - "/etc/coturn/turnserver.conf"
+            - "--static-auth-secret=$(TURN_SHARED_SECRET)"
+            - "--log-file=stdout"
           ports:
             - name: turn-udp
               containerPort: 3478
@@ -81,6 +115,11 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              # The image's turnserver binary carries file capabilities; exec fails with EPERM
+              # unless NET_BIND_SERVICE is in the bounding set.
+              add: ["NET_BIND_SERVICE"]
+          resources:
+            {{- toYaml .Values.coturn.resources | nindent 12 }}
       volumes:
         - name: config
           secret:

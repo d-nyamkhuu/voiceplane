@@ -433,9 +433,7 @@ export default function App() {
           )}
           <div className="flex items-center justify-between px-1 text-[11px] text-slate-500">
             {isSystemAdmin ? (
-              <a href="/metrics" target="_blank" rel="noreferrer" className="hover:text-indigo-600">
-                Prometheus /metrics ↗
-              </a>
+              <span className="text-[10px] text-slate-400">Cluster administration</span>
             ) : (
               <span className="text-[10px] text-slate-400">
                 {caps.isViewer ? "Read-only mode" : "Tenant workspace"}

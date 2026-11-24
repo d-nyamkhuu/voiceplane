@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -25,11 +25,16 @@ class EnvVarSpec(BaseModel):
 class ScalingSpec(BaseModel):
     """Warm pool and autoscaling controls."""
 
-    minAgents: int = Field(default=0, ge=0, description="Minimum idle warm pods to maintain")
-    maxAgents: int = Field(default=10, ge=1, description="Hard concurrency cap (returns 429)")
+    minAgents: int = Field(
+        default=0, ge=0, le=100, description="Minimum idle warm pods to maintain"
+    )
+    maxAgents: int = Field(
+        default=10, ge=1, le=500, description="Hard concurrency cap (returns 429)"
+    )
     cooldownSeconds: int = Field(
         default=300,
         ge=0,
+        le=3600,
         description="Warm retention window after session completion when reusePolicy=Cooldown",
     )
     reusePolicy: ReusePolicy = Field(
@@ -56,16 +61,19 @@ class SessionSpec(BaseModel):
     maxDurationSeconds: int = Field(
         default=3600,
         ge=30,
+        le=14400,
         description="Hard upper bound for a single call before watchdog termination",
     )
     idleTimeoutSeconds: int = Field(
         default=300,
         ge=10,
+        le=3600,
         description="Pipeline inactivity timeout passed to the runner",
     )
     drainGracePeriodSeconds: int = Field(
         default=3600,
         ge=10,
+        le=14400,
         description="Max grace period to let draining pods finish live calls on rolling update",
     )
 
@@ -106,6 +114,9 @@ class SipTransportSpec(BaseModel):
     user: str | None = None
     transport: str = "udp"  # udp | tcp | tls
     secretRef: str | None = None
+    # Per-session sipDomain/sipPassword/sipDialoutUri from public callers are ignored unless
+    # the agent owner opts in (L7): otherwise a caller could redirect SIP dial-out.
+    allowSessionOverrides: bool = False
 
 
 class MoqTransportSpec(BaseModel):
@@ -113,6 +124,8 @@ class MoqTransportSpec(BaseModel):
     relayUrl: str | None = None
     internalRelayUrl: str | None = None
     verifySsl: bool = True
+    # Per-session moqRelayUrl/moqVerifySsl from public callers are ignored unless enabled (L7).
+    allowSessionOverrides: bool = False
 
 
 class TransportsSpec(BaseModel):
@@ -142,7 +155,7 @@ class PipecatAgentSpec(BaseModel):
     """Desired state of a PipecatAgent CRD."""
 
     image: str = Field(..., min_length=1, description="Container image for the Pipecat bot")
-    imagePullPolicy: str = Field(default="IfNotPresent")
+    imagePullPolicy: Literal["Always", "IfNotPresent", "Never"] = Field(default="Always")
     imagePullSecrets: list[str] = Field(default_factory=list)
     command: list[str] | None = None
     args: list[str] | None = None

@@ -10,10 +10,8 @@ import logging
 import time
 from typing import Any
 
-import httpx
-
 from pipecat_k8s_gateway.context import GatewayContext
-from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
 
 logger = logging.getLogger("pipecat_k8s_gateway.webhooks")
 
@@ -56,7 +54,9 @@ async def deliver_single_webhook(
             url,
             allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
         )
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+        async with safe_async_client(
+            ctx.settings.parsed_allowed_internal_hosts(), timeout=8.0
+        ) as client:
             resp = await client.post(url, content=raw, headers=headers)
             status_code = resp.status_code
             success = 200 <= resp.status_code < 300

@@ -8,6 +8,7 @@ import hmac
 import logging
 import posixpath
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -19,7 +20,6 @@ from pipecat_k8s_common.auth import (
     constant_time_compare,
     mint_callback_token,
     mint_session_token,
-    sign_internal_request,
     verify_bearer_token,
     verify_session_token,
 )
@@ -37,6 +37,7 @@ from pipecat_k8s_gateway.auth_service import (
     authenticate_public,
     enforce_concrete_namespace,
     enforce_namespace_access,
+    enforce_registered_namespace,
     enforce_workload_namespace,
     resolve_target_namespace,
 )
@@ -48,6 +49,13 @@ from pipecat_k8s_gateway.pool_manager import (
     PoolSaturatedError,
 )
 from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
+from pipecat_k8s_gateway.session_lifecycle import (
+    callback_token_secret,
+    client_session_token_key,
+    new_session_secret,
+    runner_access_token_key,
+    runner_command_headers,
+)
 from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 from pipecat_k8s_gateway.transports.daily import DailyProvisioner
 from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
@@ -81,6 +89,8 @@ _STRIPPED_PROXY_HEADERS = frozenset(
         "x-pipecat-nonce",
         "x-pipecat-sig-version",
         "x-pipecat-callback-token",
+        "x-pipecat-session-token",
+        "x-pipecat-proxy-secret",
         "x-forwarded-for",
         "x-forwarded-host",
         "x-forwarded-proto",
@@ -104,7 +114,7 @@ def _verify_twilio_ws_signature(auth_token: str, full_url: str, signature: str |
 @dataclass
 class _TelephonyAuthResult:
     ok: bool
-    allowed_namespaces: tuple[str, ...] = ("*",)
+    allowed_namespaces: tuple[str, ...] = ()
     token_agent: str | None = None
     token_namespace: str | None = None
 
@@ -117,6 +127,7 @@ async def _resolve_org_to_namespace(ctx: GatewayContext, org_or_ns: str | None) 
         proj = await ctx.sessions.get_project_by_org(org_or_ns)
         target_ns = proj.namespace if proj is not None else org_or_ns
     enforce_workload_namespace(target_ns)
+    await enforce_registered_namespace(ctx, target_ns)
     return target_ns
 
 
@@ -134,7 +145,9 @@ async def _authenticate_telephony_ws(
         qs = f"?{websocket.url.query}" if websocket.url.query else ""
         full_url = f"{ws_base}{websocket.url.path}{qs}"
         if _verify_twilio_ws_signature(ctx.settings.twilio_auth_token, full_url, sig):
-            return _TelephonyAuthResult(ok=True)
+            return _TelephonyAuthResult(
+                ok=True, allowed_namespaces=tuple(ctx.settings.parsed_static_key_namespaces())
+            )
 
     # 2. Explicit token query param or Authorization: Bearer header
     candidate = token
@@ -148,41 +161,49 @@ async def _authenticate_telephony_ws(
                 else auth_hdr.strip()
             )
 
+    static_scope = tuple(ctx.settings.parsed_static_key_namespaces())
     if candidate:
         if ctx.settings.telephony_auth_secret and constant_time_compare(
             candidate, ctx.settings.telephony_auth_secret
         ):
-            return _TelephonyAuthResult(ok=True)
+            return _TelephonyAuthResult(ok=True, allowed_namespaces=static_scope)
         env_keys = ctx.settings.parsed_public_keys() + ctx.settings.parsed_private_keys()
         if env_keys and verify_bearer_token(f"Bearer {candidate}", env_keys):
-            return _TelephonyAuthResult(ok=True)
+            return _TelephonyAuthResult(ok=True, allowed_namespaces=static_scope)
         db_key = await ctx.sessions.verify_api_key(candidate, allowed_types=("public", "private"))
         if db_key is not None:
             return _TelephonyAuthResult(
                 ok=True,
-                allowed_namespaces=tuple(db_key.allowedNamespaces or ["*"]),
+                allowed_namespaces=tuple(db_key.allowedNamespaces or []),
             )
         payload = verify_session_token(ctx.settings.session_token_secret, candidate)
         if payload is not None:
             tok_agent = str(payload.get("ag")) if payload.get("ag") else None
             tok_ns = str(payload.get("ns")) if payload.get("ns") else None
+            if not tok_agent or not tok_ns:
+                return _TelephonyAuthResult(ok=False)
+            # Single use: a webhook-minted token cannot be replayed for more calls (L3)
+            jti = str(payload.get("jti") or "")
+            ttl = max(1, int(payload.get("exp", 0)) - int(time.time()))
+            if not jti or not await ctx.redis.set(ws_token_used_key(jti), "1", nx=True, ex=ttl):
+                return _TelephonyAuthResult(ok=False)
             return _TelephonyAuthResult(
                 ok=True,
-                allowed_namespaces=(tok_ns,) if tok_ns else ("*",),
+                allowed_namespaces=(tok_ns,),
                 token_agent=tok_agent,
                 token_namespace=tok_ns,
             )
         return _TelephonyAuthResult(ok=False)
 
-    # 3. No credentials supplied -> deny in enforced mode or whenever any auth is configured
+    # 3. No credentials supplied -> deny unless in explicit development mode with no auth set
     has_auth = (
-        ctx.settings.auth_mode == "enforced"
+        ctx.settings.auth_mode != "optional"
         or bool(ctx.settings.telephony_auth_secret)
         or bool(ctx.settings.twilio_auth_token)
         or bool(ctx.settings.parsed_public_keys())
         or await ctx.sessions.has_active_keys("public")
     )
-    return _TelephonyAuthResult(ok=not has_auth)
+    return _TelephonyAuthResult(ok=not has_auth, allowed_namespaces=("*",))
 
 
 def _get_ctx(request_or_ws: Request | WebSocket) -> GatewayContext:
@@ -201,6 +222,50 @@ def _http_to_ws(url: str) -> str:
     if url.startswith("http://"):
         return "ws://" + url[len("http://") :]
     return url
+
+
+def _ws_to_http_url(url: str) -> str:
+    if url.startswith("wss://"):
+        return "https://" + url[len("wss://") :]
+    if url.startswith("ws://"):
+        return "http://" + url[len("ws://") :]
+    return url
+
+
+def _turn_rest_credentials(secret: str, user: str, ttl_seconds: int) -> tuple[str, str]:
+    """coturn "use-auth-secret" (TURN REST API) time-limited credentials."""
+    username = f"{int(time.time()) + ttl_seconds}:{user}"
+    digest = hmac.new(secret.encode("utf-8"), username.encode("utf-8"), hashlib.sha1).digest()
+    return username, base64.b64encode(digest).decode("ascii")
+
+
+def _with_turn_credentials(
+    ctx: GatewayContext,
+    session_id: str,
+    client_ice: list[dict[str, Any]],
+    pod_ice: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Append per-session, expiring TURN credentials when the platform coturn is configured."""
+    cfg = ctx.settings
+    if not cfg.turn_shared_secret or not cfg.parsed_turn_urls():
+        return client_ice, pod_ice
+    ttl = max(60, cfg.turn_credential_ttl_seconds)
+    user, cred = _turn_rest_credentials(cfg.turn_shared_secret, f"c-{session_id[:12]}", ttl)
+    bot_user, bot_cred = _turn_rest_credentials(
+        cfg.turn_shared_secret, f"b-{session_id[:12]}", ttl
+    )
+    client_entry = {"urls": cfg.parsed_turn_urls(), "username": user, "credential": cred}
+    pod_entry = {
+        "urls": cfg.parsed_internal_turn_urls(),
+        "username": bot_user,
+        "credential": bot_cred,
+    }
+    return [*client_ice, client_entry], [*pod_ice, pod_entry]
+
+
+async def _runner_headers(ctx: GatewayContext, session_id: str) -> dict[str, str]:
+    token = await ctx.redis.get(runner_access_token_key(session_id))
+    return {"X-Pipecat-Session-Token": token} if token else {}
 
 
 async def _collect_agent_transport_config(
@@ -240,12 +305,9 @@ async def _activate_claimed_pod(
 ) -> None:
     raw = activate_req.model_dump_json().encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if ctx.settings.internal_auth_secret:
-        headers.update(
-            sign_internal_request(
-                ctx.settings.internal_auth_secret, raw, method="POST", path="/activate"
-            )
-        )
+    headers.update(
+        runner_command_headers(ctx, claimed.namespace, claimed.pod_name, raw, "/activate")
+    )
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
         resp = await client.post(
             f"{claimed.base_url}/activate",
@@ -269,6 +331,7 @@ async def _start_agent_session(
 ) -> tuple[StartSessionResponse, ClaimedPod]:
     ns = namespace or ctx.settings.agents_namespace
     enforce_workload_namespace(ns)
+    await enforce_registered_namespace(ctx, ns)
     agent = await ctx.k8s.get_agent(agent_name, namespace=ns)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_name}' not found")
@@ -297,6 +360,22 @@ async def _start_agent_session(
     else:
         transport = spec.transports.default
 
+    # M13: every transport honours the agent's enabled flag before any pod or provider
+    # resource is claimed.
+    _transport_enabled = {
+        TransportType.LIVEKIT: spec.transports.livekit.enabled,
+        TransportType.DAILY: spec.transports.daily.enabled,
+        TransportType.WEBSOCKET: spec.transports.websocket.enabled,
+        TransportType.SMALLWEBRTC: spec.transports.smallwebrtc.enabled,
+        TransportType.SIP: spec.transports.sip.enabled,
+        TransportType.MOQ: spec.transports.moq.enabled,
+    }
+    if not _transport_enabled.get(transport, False):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Transport '{transport.value}' is not enabled for '{agent_name}'",
+        )
+
     session_id = str(uuid.uuid4())
     try:
         claimed = await ctx.pool.claim_pod(
@@ -315,13 +394,19 @@ async def _start_agent_session(
 
     internal_base = ctx.settings.gateway_internal_url.rstrip("/")
     callback_url = f"{internal_base}/internal/sessions/{session_id}/complete"
-    cb_secret = ctx.settings.internal_auth_secret or ctx.settings.session_token_secret
+    token_ttl = spec.session.maxDurationSeconds + 600
     callback_token = mint_callback_token(
-        secret=cb_secret,
+        secret=callback_token_secret(ctx),
         session_id=session_id,
         pod_name=claimed.pod_name,
-        ttl_seconds=spec.session.maxDurationSeconds + 600,
+        ttl_seconds=token_ttl,
     )
+    # Two independent per-session secrets: one the gateway presents to the runner on every
+    # proxied request (M3), one the client presents to the session proxy (C3).
+    runner_token = new_session_secret()
+    client_token = new_session_secret()
+    await ctx.redis.set(runner_access_token_key(session_id), runner_token, ex=token_ttl)
+    await ctx.redis.set(client_session_token_key(session_id), client_token, ex=token_ttl)
     activate_req = ActivatePodRequest(
         sessionId=session_id,
         agentName=agent_name,
@@ -331,6 +416,7 @@ async def _start_agent_session(
         idleTimeoutSeconds=spec.session.idleTimeoutSeconds,
         gatewayCallbackUrl=callback_url,
         callbackToken=callback_token,
+        sessionAccessToken=runner_token,
     )
     response = StartSessionResponse(
         sessionId=session_id,
@@ -338,16 +424,12 @@ async def _start_agent_session(
         transport=transport,
         podName=claimed.pod_name,
         revision=claimed.revision,
+        sessionToken=client_token,
     )
 
     locked_lk_room: str | None = None
     try:
         if transport == TransportType.LIVEKIT:
-            if not spec.transports.livekit.enabled:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"LiveKit transport is not enabled for '{agent_name}'",
-                )
             if req.livekitRoomName:
                 raw_room = req.livekitRoomName.strip()
                 if not _ROOM_NAME_RE.match(raw_room):
@@ -405,11 +487,26 @@ async def _start_agent_session(
                     or lk_cfg.get("LIVEKIT_INTERNAL_URL")
                     or custom_lk_url
                 ).strip()
+                allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
+                try:
+                    # Static checks now; every actual connection is re-checked by the
+                    # SSRF-safe client (restrict_outbound) so DNS rebinding can't bypass it.
+                    await validate_outbound_url(
+                        _ws_to_http_url(custom_lk_internal),
+                        allow_internal_hosts=allow_hosts,
+                        resolve_dns=False,
+                    )
+                except SSRFBlockedError as exc:
+                    raise HTTPException(
+                        status_code=400, detail=f"Invalid LiveKit internal URL: {exc}"
+                    ) from exc
                 lk_provisioner = LiveKitProvisioner(
                     client_url=custom_lk_url,
                     internal_url=custom_lk_internal,
                     api_key=custom_lk_key,
                     api_secret=custom_lk_secret,
+                    restrict_outbound=True,
+                    allow_internal_hosts=allow_hosts,
                 )
 
             creds = await lk_provisioner.provision(
@@ -435,21 +532,37 @@ async def _start_agent_session(
             custom_daily_key = (daily_cfg.get("DAILY_API_KEY") or "").strip()
             custom_daily_url = (
                 daily_spec.apiUrl or daily_cfg.get("DAILY_API_URL") or ""
-            ).strip()
-            if custom_daily_url and custom_daily_url.rstrip("/") != "https://api.daily.co/v1":
+            ).strip().rstrip("/")
+            platform_url = ctx.daily.api_url.rstrip("/")
+            if custom_daily_url and custom_daily_url != platform_url:
+                # H1: the platform key is bound to the administrator-configured Daily origin.
+                # A tenant-chosen endpoint must come with the tenant's own key.
+                if not custom_daily_key:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "A custom Daily API URL requires the agent's own DAILY_API_KEY "
+                            "(the platform key is only sent to the platform Daily endpoint)"
+                        ),
+                    )
+                allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
                 try:
                     await validate_outbound_url(
-                        custom_daily_url,
-                        allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
+                        custom_daily_url, allow_internal_hosts=allow_hosts
                     )
                 except SSRFBlockedError as exc:
                     raise HTTPException(
                         status_code=400, detail=f"Invalid Daily API URL: {exc}"
                     ) from exc
-            if custom_daily_key or custom_daily_url:
                 daily_provisioner = DailyProvisioner(
-                    api_key=custom_daily_key or ctx.daily.api_key,
-                    api_url=custom_daily_url or ctx.daily.api_url,
+                    api_key=custom_daily_key,
+                    api_url=custom_daily_url,
+                    restrict_outbound=True,
+                    allow_internal_hosts=allow_hosts,
+                )
+            elif custom_daily_key:
+                daily_provisioner = DailyProvisioner(
+                    api_key=custom_daily_key, api_url=platform_url
                 )
             creds = await daily_provisioner.provision(
                 session_id=session_id,
@@ -477,11 +590,6 @@ async def _start_agent_session(
             response.wsUrl = f"{ws_base}/ws/session/{session_id}?token={ws_token}"
 
         elif transport == TransportType.SMALLWEBRTC:
-            if not spec.transports.smallwebrtc.enabled:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Generic WebRTC transport is not enabled for '{agent_name}'",
-                )
             sw_cfg = await _collect_agent_transport_config(
                 ctx, spec, ns, explicit_secret_ref=spec.transports.smallwebrtc.secretRef
             )
@@ -497,6 +605,7 @@ async def _start_agent_session(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            client_ice, pod_ice = _with_turn_credentials(ctx, session_id, client_ice, pod_ice)
             activate_req.iceServers = pod_ice
             pub = ctx.settings.gateway_public_url.rstrip("/")
             response.offerUrl = f"{pub}/v1/public/{agent_name}/sessions/{session_id}/api/offer"
@@ -504,13 +613,17 @@ async def _start_agent_session(
             response.iceServers = client_ice
 
         elif transport == TransportType.SIP:
-            if not spec.transports.sip.enabled:
+            sip_overrides = spec.transports.sip.allowSessionOverrides
+            if not sip_overrides and (req.sipDomain or req.sipPassword or req.sipDialoutUri):
                 raise HTTPException(
                     status_code=403,
-                    detail=f"SIP transport is not enabled for '{agent_name}'",
+                    detail=(
+                        "Per-session sipDomain/sipPassword/sipDialoutUri overrides are disabled "
+                        f"for '{agent_name}' (spec.transports.sip.allowSessionOverrides)"
+                    ),
                 )
             sip_domain = (
-                req.sipDomain
+                (req.sipDomain if sip_overrides else None)
                 or spec.transports.sip.domain
                 or ctx.settings.sip_default_domain
             )
@@ -541,18 +654,22 @@ async def _start_agent_session(
                 )
             activate_req.sipUser = sip_user
             activate_req.sipDomain = sip_domain
-            activate_req.sipPassword = req.sipPassword
+            activate_req.sipPassword = req.sipPassword if sip_overrides else None
             activate_req.sipTransport = sip_transport
-            activate_req.sipDialoutUri = req.sipDialoutUri
+            activate_req.sipDialoutUri = req.sipDialoutUri if sip_overrides else None
             response.sipUri = f"sip:{sip_user}@{sip_domain}"
             response.sipDomain = sip_domain
             response.sipTransport = sip_transport
 
         elif transport == TransportType.MOQ:
-            if not spec.transports.moq.enabled:
+            moq_overrides = spec.transports.moq.allowSessionOverrides
+            if not moq_overrides and (req.moqRelayUrl or req.moqVerifySsl is not None):
                 raise HTTPException(
                     status_code=403,
-                    detail=f"MOQ transport is not enabled for '{agent_name}'",
+                    detail=(
+                        "Per-session moqRelayUrl/moqVerifySsl overrides are disabled for "
+                        f"'{agent_name}' (spec.transports.moq.allowSessionOverrides)"
+                    ),
                 )
             client_relay = (
                 req.moqRelayUrl
@@ -594,6 +711,9 @@ async def _start_agent_session(
         # Roll back pod claim and room lock if provisioning or activation fails
         if locked_lk_room:
             await ctx.redis.delete(_livekit_room_lock_key(locked_lk_room))
+        await ctx.redis.delete(
+            runner_access_token_key(session_id), client_session_token_key(session_id)
+        )
         await ctx.pool.release_pod(
             session_id=session_id,
             namespace=ns,
@@ -685,6 +805,46 @@ async def start_org_session(
     )
 
 
+# Response media types the session proxy passes through as-is. Everything else is served as an
+# inert download in a CSP sandbox so tenant bot code can never run script on the dashboard origin.
+_PROXY_PASSTHROUGH_TYPES = frozenset(
+    {
+        "application/json",
+        "application/sdp",
+        "application/trickle-ice-sdpfrag",
+        "text/plain",
+    }
+)
+_PROXY_RESPONSE_HEADER_ALLOWLIST = frozenset(
+    {"location", "etag", "accept-patch", "link", "cache-control", "retry-after"}
+)
+
+
+async def _authenticate_session_proxy(
+    ctx: GatewayContext,
+    request: Request,
+    session_id: str,
+    authorization: str | None,
+) -> Principal | None:
+    """Session proxy auth (C3): Bearer only -- never the dashboard cookie.
+
+    Accepts the per-session ``sessionToken`` from the start response (returns ``None``: the
+    token itself is the scope), or an API key / user JWT passed explicitly as Bearer.
+    """
+    bearer = (authorization or "").strip()
+    if bearer.lower().startswith("bearer "):
+        candidate = bearer.split(" ", 1)[1].strip()
+        expected = await ctx.redis.get(client_session_token_key(session_id))
+        if expected and constant_time_compare(candidate, expected):
+            return None
+    if not bearer:
+        raise HTTPException(
+            status_code=401,
+            detail="Session proxy requires 'Authorization: Bearer <sessionToken or API key>'",
+        )
+    return await authenticate_public(ctx, request, authorization, allow_cookie=False)
+
+
 @router.api_route(
     "/v1/public/{agent_name}/sessions/{session_id}/{path:path}",
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
@@ -698,12 +858,13 @@ async def proxy_session_http(
 ) -> Response:
     """Proxy HTTP requests (SmallWebRTC /api/offer or custom bot RPCs) to the active pod."""
     ctx = _get_ctx(request)
-    principal = await _require_public_auth(ctx, request, authorization)
+    principal = await _authenticate_session_proxy(ctx, request, session_id, authorization)
 
     claimed = await ctx.pool.get_session_pod(session_id)
     if claimed is None or claimed.agent_name != agent_name:
         raise HTTPException(status_code=404, detail="Active session not found")
-    enforce_namespace_access(principal, claimed.namespace)
+    if principal is not None:
+        enforce_namespace_access(principal, claimed.namespace)
 
     # Normalize path and block traversal or access to Runner internal control endpoints
     raw_segments = [seg for seg in path.replace("\\", "/").split("/") if seg]
@@ -727,6 +888,7 @@ async def proxy_session_http(
         for k, v in request.headers.items()
         if k.lower() not in _STRIPPED_PROXY_HEADERS
     }
+    forward_headers.update(await _runner_headers(ctx, session_id))
 
     async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
         upstream = await client.request(
@@ -736,20 +898,30 @@ async def proxy_session_http(
             headers=forward_headers,
         )
 
-    excluded = {"content-encoding", "transfer-encoding", "connection", "content-length"}
     proxy_prefix = f"/v1/public/{agent_name}/sessions/{session_id}"
+    raw_type = upstream.headers.get("content-type") or ""
+    base_type = raw_type.split(";", 1)[0].strip().lower()
+    passthrough = base_type in _PROXY_PASSTHROUGH_TYPES
     resp = Response(
         content=upstream.content,
         status_code=upstream.status_code,
-        media_type=upstream.headers.get("content-type"),
+        media_type=raw_type if passthrough else "application/octet-stream",
     )
+    # Allowlisted headers only: Set-Cookie and friends from tenant code are dropped.
     for k, v in upstream.headers.multi_items():
         lk = k.lower()
-        if lk in excluded or lk == "content-type":
+        if lk not in _PROXY_RESPONSE_HEADER_ALLOWLIST:
             continue
-        if lk == "location" and v.startswith("/"):
+        if lk == "location":
+            if not v.startswith("/") or v.startswith("//"):
+                continue
             v = f"{proxy_prefix}{v}"
         resp.headers.append(k, v)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Content-Security-Policy"] = "sandbox; default-src 'none'; frame-ancestors 'none'"
+    resp.headers["Cache-Control"] = "no-store"
+    if not passthrough:
+        resp.headers["Content-Disposition"] = "attachment"
     return resp
 
 
@@ -790,7 +962,11 @@ async def websocket_session_proxy(
         return
 
     await websocket.accept()
-    await proxy_websocket_to_pod(websocket, f"{claimed.ws_base_url}/ws/{session_id}")
+    await proxy_websocket_to_pod(
+        websocket,
+        f"{claimed.ws_base_url}/ws/{session_id}",
+        pod_headers=await _runner_headers(ctx, session_id),
+    )
 
 
 @router.websocket("/ws/{provider}")
@@ -885,6 +1061,7 @@ async def websocket_telephony_proxy(
         websocket,
         f"{claimed.ws_base_url}/ws/{start_resp.sessionId}",
         initial_frames=buffered,
+        pod_headers=await _runner_headers(ctx, start_resp.sessionId),
     )
 
 

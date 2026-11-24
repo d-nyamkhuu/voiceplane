@@ -136,7 +136,7 @@ async def test_bot_code_validation_rolling_revision_and_delete_cleanup(tmp_path:
             login = await client.post(
                 "/auth/login", json={"email": "sys@test.local", "password": "sys-password"}
             )
-            hdr = {"Authorization": f"Bearer {login.json()['accessToken']}"}
+            hdr = {"Authorization": f"Bearer {login.cookies["__Host-pipecat_session"]}"}
 
             # 1. Invalid Python syntax is rejected with 400
             bad_syntax = await client.post(

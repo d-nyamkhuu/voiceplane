@@ -10,10 +10,8 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
+  # Only the dedicated metrics ports (gateway-metrics and operator Services); never the public port.
   endpoints:
-    - port: http
-      path: /metrics
-      interval: 15s
     - port: metrics
       path: /metrics
       interval: 15s

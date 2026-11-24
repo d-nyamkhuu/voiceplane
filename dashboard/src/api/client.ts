@@ -166,6 +166,8 @@ export interface StartSessionResponse {
   moqNamespace?: string | null;
   moqParticipantId?: string | null;
   moqPeerId?: string | null;
+  // Bearer token for the per-session proxy (/v1/public/{agent}/sessions/{sid}/...)
+  sessionToken?: string | null;
 }
 
 export interface AuthConfig {
@@ -340,13 +342,24 @@ function withNs(path: string, ns?: string): string {
   return `${path}${sep}namespace=${encodeURIComponent(target)}`;
 }
 
-function authHeaders(isPublic = false): Record<string, string> {
-  const key = localStorage.getItem(isPublic ? "pipecat_public_key" : "pipecat_private_key") || "";
+// Browser auth is cookie-only (HttpOnly session cookie). Bearer keys are never read from
+// localStorage; the only Bearer credential the dashboard sends is the per-session token
+// returned by startSession, for the session proxy (see sendSmallWebRtcOffer).
+function authHeaders(_isPublic = false): Record<string, string> {
+  return { "Content-Type": "application/json" };
+}
+
+function sessionProxyInit(
+  method: string,
+  payload: unknown,
+  sessionToken?: string | null
+): RequestInit {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (key) {
-    headers.Authorization = `Bearer ${key}`;
+  if (sessionToken) {
+    headers.Authorization = `Bearer ${sessionToken}`;
   }
-  return headers;
+  // The session proxy does not accept the dashboard cookie; never send it there.
+  return { method, credentials: "omit", headers, body: JSON.stringify(payload) };
 }
 
 async function req<T>(url: string, init?: RequestInit, isPublic = false): Promise<T> {
@@ -377,7 +390,7 @@ export const api = {
   getAuthConfig: () => req<AuthConfig>("/auth/config"),
   getAuthMe: () => req<AuthMeResponse>("/auth/me"),
   login: (email: string, password: string) =>
-    req<{ accessToken: string; user: UserRecord }>("/auth/login", {
+    req<{ user: UserRecord }>("/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password })
     }),
@@ -662,17 +675,15 @@ export const api = {
     ),
   sendSmallWebRtcOffer: (
     offerUrl: string,
-    payload: { sdp: string; type: string; pc_id?: string }
+    payload: { sdp: string; type: string; pc_id?: string },
+    sessionToken?: string | null
   ) => {
     const path = offerUrl.startsWith("http")
       ? new URL(offerUrl).pathname + new URL(offerUrl).search
       : offerUrl;
     return req<{ sdp: string; type: RTCSdpType; pc_id?: string }>(
       path,
-      {
-        method: "POST",
-        body: JSON.stringify(payload)
-      },
+      sessionProxyInit("POST", payload, sessionToken),
       true
     );
   },
@@ -681,17 +692,15 @@ export const api = {
     payload: {
       pc_id: string;
       candidates: Array<{ candidate: string; sdp_mid: string; sdp_mline_index: number }>;
-    }
+    },
+    sessionToken?: string | null
   ) => {
     const path = offerUrl.startsWith("http")
       ? new URL(offerUrl).pathname + new URL(offerUrl).search
       : offerUrl;
     return req<{ status: string }>(
       path,
-      {
-        method: "PATCH",
-        body: JSON.stringify(payload)
-      },
+      sessionProxyInit("PATCH", payload, sessionToken),
       true
     );
   },

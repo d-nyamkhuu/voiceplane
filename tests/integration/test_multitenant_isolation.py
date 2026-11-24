@@ -138,6 +138,10 @@ async def test_multitenant_isolation_regression_suite(tmp_path: Path) -> None:
         namespace="*",
     )
 
+    # M12: tenant operations only target registered projects
+    await store.create_project(name="team-a", namespace="team-a")
+    await store.create_project(name="team-b", namespace="team-b")
+
     settings = GatewaySettings(
         auth_mode="enforced",
         jwt_secret="mt-jwt-secret-32-chars-minimum-ok",

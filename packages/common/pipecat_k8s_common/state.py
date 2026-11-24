@@ -34,6 +34,10 @@ def pod_ready_channel(namespace: str, agent: str) -> str:
     return f"{POD_READY_CHANNEL_PREFIX}:{namespace}:{agent}"
 
 
+def pod_owner_key(namespace: str, pod_name: str) -> str:
+    return f"pipecat:podowner:{namespace}:{pod_name}"
+
+
 def ws_token_used_key(jti: str) -> str:
     return f"pipecat:wstoken:{jti}"
 
@@ -75,15 +79,27 @@ end
 
 redis.call('SADD', KEYS[3], pod_name)
 redis.call('SET', KEYS[2], pod_meta, 'EX', tonumber(ARGV[2]))
+local owner_key = 'pipecat:podowner:' .. ARGV[4] .. ':' .. pod_name
+redis.call('SET', owner_key, ARGV[1], 'EX', tonumber(ARGV[2]))
 return {'OK', pod_name, pod_meta}
 """
 
-# Atomically releases an active pod and clears session ownership.
+# Atomically releases an active pod and clears session ownership, but only if the
+# releasing session still owns the pod (compare-and-delete). A stale or duplicate release
+# for a pod that has since been claimed by another session is a no-op returning 0.
 # KEYS[1] = active_session_key(session_id)
 # KEYS[2] = agent_active_set_key(ns, agent)
+# KEYS[3] = pod_owner_key(ns, pod_name)
 # ARGV[1] = pod_name
+# ARGV[2] = session_id
 RELEASE_POD_LUA = """
+local owner = redis.call('GET', KEYS[3])
+if owner and owner ~= ARGV[2] then
+  redis.call('DEL', KEYS[1])
+  return 0
+end
 redis.call('DEL', KEYS[1])
 redis.call('SREM', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[3])
 return 1
 """

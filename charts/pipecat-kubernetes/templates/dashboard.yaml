@@ -1,4 +1,19 @@
 {{- if .Values.dashboard.enabled }}
+{{- $connect := list -}}
+{{- if .Values.livekit.enabled -}}
+{{- $connect = append $connect .Values.livekit.clientUrl -}}
+{{- end -}}
+{{- if .Values.gateway.moqRelayUrl -}}
+{{- $connect = append $connect .Values.gateway.moqRelayUrl -}}
+{{- end -}}
+{{- range .Values.dashboard.cspConnectSrc -}}
+{{- $connect = append $connect . -}}
+{{- end }}
+{{- range $connect }}
+{{- if regexMatch "[;,'\"\\s]" (toString .) }}
+{{- fail (printf "dashboard CSP connect-src entry %q must be a single source expression (no spaces, quotes, commas or semicolons)" (toString .)) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,6 +33,8 @@ spec:
       labels:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: dashboard
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
@@ -30,11 +47,20 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dashboard
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" (printf "%s:%s" .Values.dashboard.image.repository .Values.dashboard.image.tag)) | quote }}
+          image: {{ include "pipecat-k8s.firstPartyImage" (dict "ctx" . "image" .Values.dashboard.image) | quote }}
           imagePullPolicy: {{ .Values.dashboard.image.pullPolicy }}
           env:
             - name: GATEWAY_UPSTREAM
               value: "http://{{ include "pipecat-k8s.fullname" . }}-gateway.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.gateway.service.port }}"
+            # Sent to the gateway as X-Pipecat-Proxy-Secret so it trusts nginx's X-Forwarded-For.
+            - name: PIPECAT_PROXY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.chartSecretName" . }}
+                  key: proxySharedSecret
+            # Extra Content-Security-Policy connect-src sources (same-origin http/ws are always allowed).
+            - name: PIPECAT_CSP_CONNECT_SRC
+              value: {{ $connect | join " " | quote }}
           ports:
             - name: http
               containerPort: 8080

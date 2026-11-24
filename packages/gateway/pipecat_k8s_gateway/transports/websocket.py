@@ -334,9 +334,12 @@ async def proxy_websocket_to_pod(
     client_ws: WebSocket,
     pod_ws_url: str,
     initial_frames: list[str] | None = None,
+    pod_headers: dict[str, str] | None = None,
 ) -> None:
     """Bidirectionally proxy text & binary WebSocket frames between client and agent pod."""
-    async with websockets.connect(pod_ws_url, max_size=16 * 1024 * 1024) as pod_ws:
+    async with websockets.connect(
+        pod_ws_url, max_size=16 * 1024 * 1024, additional_headers=pod_headers or None
+    ) as pod_ws:
         for frame in initial_frames or []:
             await pod_ws.send(frame)
 

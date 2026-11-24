@@ -15,6 +15,10 @@ LABEL_REVISION = "pipecat.ai/revision"
 LABEL_STATE = "pipecat.ai/state"
 LABEL_SESSION_ID = "pipecat.ai/session-id"
 LABEL_SECRET_TYPE = "pipecat.ai/secret-type"
+# Marks namespaces the platform provisioned for tenants. The gateway only operates in (and the
+# admission policy only lets it bind roles in) namespaces carrying this label (H2, M1).
+LABEL_TENANT_NAMESPACE = "pipecat.ai/tenant"
+AGENT_NETWORK_POLICY_NAME = "pipecat-agents-isolation"
 
 ANNOTATION_SESSION_STARTED_AT = "pipecat.ai/session-started-at"
 ANNOTATION_COOLDOWN_UNTIL = "pipecat.ai/cooldown-until"

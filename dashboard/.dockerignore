@@ -1,0 +1,8 @@
+# Used when building with dashboard/ as the context. kind-up.sh builds with the repo root as
+# context, where the root .dockerignore applies.
+node_modules
+dist
+.git
+.env
+*.log
+.vite

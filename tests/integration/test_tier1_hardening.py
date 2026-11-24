@@ -31,23 +31,32 @@ class _StubK8s(K8sControlPlane):
         return []
 
 
+def _verify(secret: str, body: bytes, hdrs: dict[str, str]) -> bool:
+    return verify_internal_request(
+        secret,
+        body,
+        hdrs["X-Pipecat-Timestamp"],
+        hdrs["X-Pipecat-Signature"],
+        method="POST",
+        path="/cb",
+        nonce_header=hdrs["X-Pipecat-Nonce"],
+        version_header=hdrs["X-Pipecat-Sig-Version"],
+    )
+
+
 def test_internal_hmac_signing_and_replay_window() -> None:
     body = b'{"podName":"p1","status":"completed"}'
-    headers = sign_internal_request("shared-secret", body, timestamp=1700000000)
+    headers = sign_internal_request(
+        "shared-secret", body, timestamp=1700000000, method="POST", path="/cb"
+    )
     # Expired timestamp (>60s skew) rejected
-    assert not verify_internal_request(
-        "shared-secret", body, headers["X-Pipecat-Timestamp"], headers["X-Pipecat-Signature"]
-    )
-    fresh = sign_internal_request("shared-secret", body)
-    assert verify_internal_request(
-        "shared-secret", body, fresh["X-Pipecat-Timestamp"], fresh["X-Pipecat-Signature"]
-    )
-    assert not verify_internal_request(
-        "wrong-secret", body, fresh["X-Pipecat-Timestamp"], fresh["X-Pipecat-Signature"]
-    )
+    assert not _verify("shared-secret", body, headers)
+    fresh = sign_internal_request("shared-secret", body, method="POST", path="/cb")
+    assert _verify("shared-secret", body, fresh)
+    assert not _verify("wrong-secret", body, fresh)
 
 
-def test_pod_builder_injects_internal_auth_secret() -> None:
+def test_pod_builder_injects_only_derived_pod_keys() -> None:
     manifest = build_agent_pod_manifest(
         agent_name="voice",
         namespace="pipecat-agents",
@@ -56,7 +65,10 @@ def test_pod_builder_injects_internal_auth_secret() -> None:
         internal_auth_secret="hmac-top-secret",
     )
     env_map = {e["name"]: e.get("value") for e in manifest["spec"]["containers"][0]["env"]}
-    assert env_map["PIPECAT_INTERNAL_AUTH_SECRET"] == "hmac-top-secret"
+    assert "hmac-top-secret" not in env_map.values()
+    assert env_map["PIPECAT_RUNNER_COMMAND_KEY"]
+    assert env_map["PIPECAT_RUNNER_CALLBACK_KEY"]
+    assert env_map["PIPECAT_RUNNER_COMMAND_KEY"] != env_map["PIPECAT_RUNNER_CALLBACK_KEY"]
 
 
 @pytest.mark.asyncio
@@ -86,7 +98,7 @@ async def test_audit_logs_rate_limiting_and_internal_hmac(tmp_path) -> None:
                 json={"email": "admin@tier1.local", "password": "password123"},
             )
             assert login.status_code == 200
-            admin_hdr = {"Authorization": f"Bearer {login.json()['accessToken']}"}
+            admin_hdr = {"Authorization": f"Bearer {login.cookies["__Host-pipecat_session"]}"}
 
             # 2. Failed logins trigger audit logs AND rate limiting (limit=3/min)
             assert (
@@ -136,16 +148,22 @@ async def test_audit_logs_rate_limiting_and_internal_hmac(tmp_path) -> None:
             )
             assert unsigned.status_code == 401
 
+            # Even a validly signed request for an unknown session gets the same 401
             signed_hdrs = {
                 "Content-Type": "application/json",
-                **sign_internal_request("tier1-internal-hmac-secret", payload_bytes),
+                **sign_internal_request(
+                    "tier1-internal-hmac-secret",
+                    payload_bytes,
+                    method="POST",
+                    path="/internal/sessions/nonexistent/complete",
+                ),
             }
             signed = await client.post(
                 "/internal/sessions/nonexistent/complete",
                 content=payload_bytes,
                 headers=signed_hdrs,
             )
-            assert signed.status_code == 200
+            assert signed.status_code == 401
 
     await redis.aclose()
     await store.close()

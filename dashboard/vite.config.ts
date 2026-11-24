@@ -9,7 +9,7 @@ export default defineConfig({
     proxy: {
       "/v1": "http://localhost:8000",
       "/ws": { target: "ws://localhost:8000", ws: true },
-      "/metrics": "http://localhost:8000",
+      "/auth": "http://localhost:8000",
       "/healthz": "http://localhost:8000"
     }
   }

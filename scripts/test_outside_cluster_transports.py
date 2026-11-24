@@ -24,6 +24,7 @@ import base64
 import contextlib
 import json
 import math
+import os
 import re
 import struct
 import subprocess
@@ -36,8 +37,11 @@ import websockets
 
 GATEWAY_URL = "http://localhost:8000"
 WS_GATEWAY_URL = "ws://localhost:8000"
-ADMIN_EMAIL = "admin@pipecat.local"
-ADMIN_PASS = "admin123"
+ADMIN_EMAIL = os.environ.get("PIPECAT_ADMIN_EMAIL", "admin@pipecat.local")
+# The chart generates the admin password; read it from the release Secret, e.g.
+#   kubectl -n pipecat-system get secret pipecat-secrets \
+#     -o jsonpath='{.data.adminPassword}' | base64 -d
+ADMIN_PASS = os.environ.get("PIPECAT_ADMIN_PASSWORD", "")
 AGENT_NAME = "example-livekit-agent"
 NAMESPACE = "pipecat-agents"
 
@@ -49,7 +53,8 @@ def _login(base_url: str) -> str:
         timeout=10.0,
     )
     r.raise_for_status()
-    return r.json()["accessToken"]
+    # The session JWT is only delivered as an HttpOnly cookie (not in the JSON body).
+    return r.cookies.get("__Host-pipecat_session") or r.cookies["pipecat_session"]
 
 
 def _headers(token: str) -> dict[str, str]:

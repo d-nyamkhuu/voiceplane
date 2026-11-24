@@ -19,7 +19,8 @@ export interface RoleCapabilities {
 }
 
 export function getRoleCapabilities(role?: UserRole | null): RoleCapabilities {
-  const effectiveRole: UserRole = role ?? "system_admin";
+  // Unknown/missing roles get the least privilege (UI only; the server enforces roles).
+  const effectiveRole: UserRole = role && role in ROLE_LEVEL ? role : "viewer";
   const level = ROLE_LEVEL[effectiveRole] ?? 1;
   const isSystemAdmin = effectiveRole === "system_admin";
   const canAdmin = level >= ROLE_LEVEL.admin;

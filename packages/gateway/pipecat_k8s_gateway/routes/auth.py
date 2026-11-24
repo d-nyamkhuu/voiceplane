@@ -21,7 +21,6 @@ from pipecat_k8s_common.models import (
 
 from pipecat_k8s_gateway.auth_service import (
     OAUTH_STATE_COOKIE_NAME,
-    SESSION_COOKIE_NAME,
     Principal,
     authenticate_private,
     build_oauth2_authorize_redirect,
@@ -31,6 +30,8 @@ from pipecat_k8s_gateway.auth_service import (
     map_oidc_groups,
     mint_user_jwt,
     resolve_and_validate_namespaces,
+    revoke_user_jwt,
+    session_cookie_name,
 )
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
@@ -45,7 +46,7 @@ def _get_ctx(request: Request) -> GatewayContext:
 
 def _set_session_cookie(response: Response, ctx: GatewayContext, token: str) -> None:
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=session_cookie_name(ctx),
         value=token,
         max_age=ctx.settings.jwt_ttl_seconds,
         httponly=True,
@@ -120,16 +121,26 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
         name=user.name,
         role=user.role,
         ttl=ctx.settings.jwt_ttl_seconds,
+        password_hash=user.password_hash,
     )
-    resp = JSONResponse({"accessToken": token, "user": user.to_response().model_dump(mode="json")})
+    # The JWT travels only in the HttpOnly cookie; it is not handed to JavaScript (L1).
+    resp = JSONResponse({"user": user.to_response().model_dump(mode="json")})
     _set_session_cookie(resp, ctx, token)
     return resp
 
 
 @router.post("/auth/logout")
-async def logout() -> JSONResponse:
+async def logout(
+    request: Request, authorization: str | None = Header(default=None)
+) -> JSONResponse:
+    """Revoke the presented session server-side, then clear the cookie."""
+    ctx = _get_ctx(request)
+    cookie_name = session_cookie_name(ctx)
+    await revoke_user_jwt(ctx, request.cookies.get(cookie_name))
+    if authorization and authorization.lower().startswith("bearer "):
+        await revoke_user_jwt(ctx, authorization.split(" ", 1)[1].strip())
     resp = JSONResponse({"loggedOut": True})
-    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    resp.delete_cookie(cookie_name, path="/", secure=ctx.settings.cookie_secure)
     return resp
 
 
@@ -239,6 +250,7 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
             default_namespace=ctx.settings.agents_namespace,
             sync_role=bool(group_role_map),
             sync_namespaces=bool(group_ns_map),
+            admin_emails=ctx.settings.parsed_oauth2_admin_emails(),
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -265,6 +277,7 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
         name=user.name,
         role=user.role,
         ttl=ctx.settings.jwt_ttl_seconds,
+        password_hash=None,
     )
     resp = RedirectResponse(url="/", status_code=302)
     resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/auth/oauth2/callback")

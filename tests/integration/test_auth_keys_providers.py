@@ -119,7 +119,7 @@ async def test_enforced_auth_rbac_api_keys_oauth2_and_providers(tmp_path) -> Non
                 json={"email": "admin@example.com", "password": "super-secret-password"},
             )
             assert login.status_code == 200
-            admin_jwt = login.json()["accessToken"]
+            admin_jwt = login.cookies["__Host-pipecat_session"]
             admin_hdr = {"Authorization": f"Bearer {admin_jwt}"}
 
             # 5. Admin creates a viewer user -> viewer can read, cannot mutate (403)
@@ -138,7 +138,8 @@ async def test_enforced_auth_rbac_api_keys_oauth2_and_providers(tmp_path) -> Non
                 "/auth/login",
                 json={"email": "viewer@example.com", "password": "viewer-password"},
             )
-            viewer_hdr = {"Authorization": f"Bearer {viewer_login.json()['accessToken']}"}
+            viewer_jwt = viewer_login.cookies["__Host-pipecat_session"]
+            viewer_hdr = {"Authorization": f"Bearer {viewer_jwt}"}
 
             assert (await client.get("/v1/agents", headers=viewer_hdr)).status_code == 200
             assert (await client.get("/v1/admin/users", headers=viewer_hdr)).status_code == 403

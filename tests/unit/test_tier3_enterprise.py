@@ -123,7 +123,7 @@ async def test_session_recording_start_and_stop_endpoints(tmp_path: Path) -> Non
                 json={"email": "admin@pipecat.local", "password": "Password123!"},
             )
             assert login.status_code == 200
-            hdr = {"Authorization": f"Bearer {login.json()['accessToken']}"}
+            hdr = {"Authorization": f"Bearer {login.cookies["__Host-pipecat_session"]}"}
 
             rec_start = await client.post(
                 "/v1/sessions/sess-rec-1/recording/start?audio_only=true",

@@ -22,7 +22,7 @@ from typing import Any
 import httpx
 from pipecat_k8s_common.crd import PipecatAgentSpec
 
-from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
 
 logger = logging.getLogger("pipecat_k8s_gateway.transports.smallwebrtc")
 
@@ -257,9 +257,12 @@ async def fetch_dynamic_ice_servers(
         except SSRFBlockedError as exc:
             raise ValueError(f"Blocked ICE credentials URL: {exc}") from exc
 
-    async with httpx.AsyncClient(
-        timeout=5.0, transport=transport, follow_redirects=False
-    ) as client:
+    client_cm = (
+        httpx.AsyncClient(timeout=5.0, transport=transport, follow_redirects=False)
+        if transport is not None
+        else safe_async_client(allow_internal_hosts, timeout=5.0)
+    )
+    async with client_cm as client:
         resp = await client.request(
             method, url, headers=headers, json=json_body, auth=auth
         )

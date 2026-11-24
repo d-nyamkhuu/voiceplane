@@ -29,7 +29,7 @@ from prometheus_client import Gauge, start_http_server
 from redis.asyncio import Redis
 
 from pipecat_k8s_operator.leader import LeaseLeaderElector
-from pipecat_k8s_operator.pod_builder import build_agent_pod_manifest
+from pipecat_k8s_operator.pod_builder import PodSpecRejected, build_agent_pod_manifest
 from pipecat_k8s_operator.reconciler import PodSnapshot, plan_reconciliation
 from pipecat_k8s_operator.redis_sync import OperatorRedisSync
 
@@ -54,14 +54,30 @@ _default_image_registry: str | None = os.getenv("PIPECAT_DEFAULT_IMAGE_REGISTRY"
 _default_image_pull_secrets: list[str] = [
     s.strip() for s in os.getenv("PIPECAT_DEFAULT_IMAGE_PULL_SECRETS", "").split(",") if s.strip()
 ]
-_allow_custom_service_accounts: bool = (
-    os.getenv("PIPECAT_ALLOW_CUSTOM_SERVICE_ACCOUNTS", "false").lower() == "true"
+
+
+def _csv_env(name: str) -> frozenset[str]:
+    return frozenset(v.strip() for v in os.getenv(name, "").split(",") if v.strip())
+
+
+# Platform-admin allowlists for tenant-controlled pod fields (M2, L13). Empty = none allowed.
+_allowed_service_accounts = _csv_env("PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS")
+_allowed_toleration_keys = _csv_env("PIPECAT_ALLOWED_TOLERATION_KEYS")
+_allowed_node_selector_keys = _csv_env("PIPECAT_ALLOWED_NODE_SELECTOR_KEYS")
+_force_image_pull_always: bool = (
+    os.getenv("PIPECAT_FORCE_IMAGE_PULL_ALWAYS", "true").lower() == "true"
 )
+# H7: never start tenant pods in a namespace without the isolation NetworkPolicy.
+_require_network_policy: bool = (
+    os.getenv("PIPECAT_REQUIRE_NETWORK_POLICY", "true").lower() == "true"
+)
+AGENT_NETWORK_POLICY_NAME = "pipecat-agents-isolation"
 _operator_namespace: str = os.getenv("POD_NAMESPACE", "pipecat-system")
+_networking_v1: client.NetworkingV1Api | None = None
 
 
 async def _init_clients() -> None:
-    global _core_v1, _custom_api, _redis, _redis_sync
+    global _core_v1, _custom_api, _redis, _redis_sync, _networking_v1
     try:
         config.load_incluster_config()
     except config.ConfigException:
@@ -69,6 +85,7 @@ async def _init_clients() -> None:
 
     _core_v1 = client.CoreV1Api()
     _custom_api = client.CustomObjectsApi()
+    _networking_v1 = client.NetworkingV1Api()
 
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
     _redis = Redis.from_url(redis_url, decode_responses=True)
@@ -101,7 +118,10 @@ async def reconcile_agent(
         namespace=namespace,
         label_selector=f"{LABEL_AGENT}={name},{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}",
     )
-    snapshots = [PodSnapshot.from_k8s_pod(p.to_dict()) for p in pod_list.items]
+    # L4: labels are not ownership. Only pods whose ownerReference points at THIS
+    # PipecatAgent (by uid) are managed; a look-alike labelled pod is ignored entirely.
+    owned = [p for p in pod_list.items if _is_owned_by(p, uid)]
+    snapshots = [PodSnapshot.from_k8s_pod(p.to_dict()) for p in owned]
     demand = await _redis_sync.get_demand(namespace, name)
     plan = plan_reconciliation(spec=spec, pods=snapshots, now=time.time(), demand=demand)
 
@@ -178,19 +198,49 @@ async def reconcile_agent(
                 raise
 
     # Spawn new pre-warmed pods to satisfy minAgents + demand
-    for _ in range(plan.pods_to_create):
-        manifest = build_agent_pod_manifest(
-            agent_name=name,
-            namespace=namespace,
-            revision=plan.current_revision,
-            spec=spec,
-            owner_uid=uid,
-            default_otlp_endpoint=_default_otlp_endpoint,
-            internal_auth_secret=_internal_auth_secret,
-            default_image_registry=_default_image_registry,
-            default_image_pull_secrets=_default_image_pull_secrets,
-            allow_custom_service_account=_allow_custom_service_accounts,
+    if plan.pods_to_create and not await _namespace_isolated(namespace):
+        logger.error(
+            "Refusing to create pods for %s/%s: NetworkPolicy '%s' is missing",
+            namespace,
+            name,
+            AGENT_NETWORK_POLICY_NAME,
         )
+        return {
+            "currentRevision": plan.current_revision,
+            "phase": "Blocked",
+            "counts": plan.counts.model_dump(),
+            "message": (
+                f"Namespace '{namespace}' has no '{AGENT_NETWORK_POLICY_NAME}' NetworkPolicy; "
+                "agent pods are not started without network isolation"
+            ),
+        }
+    for _ in range(plan.pods_to_create):
+        if not uid:
+            break
+        try:
+            manifest = build_agent_pod_manifest(
+                agent_name=name,
+                namespace=namespace,
+                revision=plan.current_revision,
+                spec=spec,
+                owner_uid=uid,
+                default_otlp_endpoint=_default_otlp_endpoint,
+                internal_auth_secret=_internal_auth_secret,
+                default_image_registry=_default_image_registry,
+                default_image_pull_secrets=_default_image_pull_secrets,
+                allowed_service_accounts=_allowed_service_accounts,
+                allowed_toleration_keys=_allowed_toleration_keys,
+                allowed_node_selector_keys=_allowed_node_selector_keys,
+                force_image_pull_always=_force_image_pull_always,
+            )
+        except PodSpecRejected as exc:
+            logger.error("Rejected PipecatAgent %s/%s: %s", namespace, name, exc)
+            return {
+                "currentRevision": plan.current_revision,
+                "phase": "Rejected",
+                "counts": plan.counts.model_dump(),
+                "message": str(exc),
+            }
         await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
         logger.info(
             "Created pre-warm pod %s/%s (rev=%s)",
@@ -210,6 +260,32 @@ async def reconcile_agent(
         "phase": plan.phase,
         "counts": plan.counts.model_dump(),
     }
+
+
+def _is_owned_by(pod: Any, uid: str | None) -> bool:
+    if not uid:
+        return False
+    refs = getattr(pod.metadata, "owner_references", None) or []
+    return any(
+        getattr(ref, "uid", None) == uid and getattr(ref, "kind", None) == "PipecatAgent"
+        for ref in refs
+    )
+
+
+async def _namespace_isolated(namespace: str) -> bool:
+    if not _require_network_policy:
+        return True
+    if _networking_v1 is None:
+        return False
+    try:
+        await _networking_v1.read_namespaced_network_policy(
+            name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
+        )
+        return True
+    except ApiException as exc:
+        if exc.status != 404:
+            logger.warning("Could not verify NetworkPolicy in %s: %s", namespace, exc)
+        return False
 
 
 async def _demand_listener_loop() -> None:
@@ -271,6 +347,11 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
     settings.posting.level = logging.WARNING
     settings.watching.connect_timeout = 30
     settings.watching.server_timeout = 60
+
+    if not _internal_auth_secret:
+        # M3/C1: without the master secret pods would get no command keys and every runner
+        # would refuse activation; fail loudly instead of running half-configured.
+        raise kopf.PermanentError("PIPECAT_INTERNAL_AUTH_SECRET is required")
 
     metrics_port = int(os.getenv("OPERATOR_METRICS_PORT", "9090"))
     start_http_server(metrics_port)

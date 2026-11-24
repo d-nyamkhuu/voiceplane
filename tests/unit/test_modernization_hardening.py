@@ -195,6 +195,9 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
             str(CHART_DIR),
             "--set",
             "gateway.replicas=2",
+            # H11: SQLite on a RWO volume forces one replica; HA needs an external DB
+            "--set",
+            "gateway.databaseUrl=postgresql+asyncpg://pipecat:pw@db:5432/pipecat",
             "--show-only",
             "templates/pdb.yaml",
         ],

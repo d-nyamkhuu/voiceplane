@@ -46,11 +46,6 @@ spec:
         - path:
             type: Exact
             value: /healthz
-        {{- if .Values.gateway.httpRoute.exposeMetrics }}
-        - path:
-            type: Exact
-            value: /metrics
-        {{- end }}
       {{- if or .Values.gateway.httpRoute.timeouts.request .Values.gateway.httpRoute.timeouts.backendRequest }}
       timeouts:
         {{- if .Values.gateway.httpRoute.timeouts.request }}
@@ -64,7 +59,9 @@ spec:
         - name: {{ include "pipecat-k8s.fullname" . }}-gateway
           port: {{ .Values.gateway.service.port }}
 
-    # Rule 3: React SPA Dashboard (Nginx) or Gateway fallback when dashboard is disabled
+    {{- if .Values.dashboard.enabled }}
+    # Rule 3: React SPA Dashboard (Nginx). Without the dashboard nothing else is routed, so the
+    # gateway's /internal and /metrics paths are never exposed.
     - matches:
         - path:
             type: PathPrefix
@@ -79,13 +76,9 @@ spec:
         {{- end }}
       {{- end }}
       backendRefs:
-        {{- if .Values.dashboard.enabled }}
         - name: {{ include "pipecat-k8s.fullname" . }}-dashboard
           port: {{ .Values.dashboard.service.port }}
-        {{- else }}
-        - name: {{ include "pipecat-k8s.fullname" . }}-gateway
-          port: {{ .Values.gateway.service.port }}
-        {{- end }}
+    {{- end }}
 {{- end }}
 {{- if and .Values.livekit.enabled .Values.livekit.httpRoute.enabled }}
 {{- if not .Values.livekit.httpRoute.parentRefs }}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
+from pipecat_k8s_common.auth import runner_callback_key, runner_command_key
 from pipecat_k8s_common.constants import (
     ANNOTATION_POD_PORT,
     LABEL_AGENT,
@@ -28,9 +29,49 @@ _RESERVED_ENV_VARS: frozenset[str] = frozenset(
         "PIPECAT_REUSE_POLICY",
         "PIPECAT_INTERNAL_AUTH_SECRET",
         "PIPECAT_REQUIRE_INTERNAL_AUTH",
+        "PIPECAT_RUNNER_COMMAND_KEY",
+        "PIPECAT_RUNNER_CALLBACK_KEY",
+        "PIPECAT_RUNNER_INSECURE_DEV",
     }
 )
-_BLOCKED_SA_SUBSTRINGS: tuple[str, ...] = ("controller", "operator", "gateway", "system:")
+
+
+class PodSpecRejected(ValueError):
+    """The tenant-supplied agent spec asks for something the platform does not allow."""
+
+
+def code_configmap_name(agent_name: str) -> str:
+    return f"pipecat-code-{agent_name}"[:63].rstrip("-")
+
+
+def validate_tenant_pod_spec(
+    agent_name: str,
+    spec: PipecatAgentSpec,
+    *,
+    allowed_service_accounts: frozenset[str] = frozenset(),
+    allowed_toleration_keys: frozenset[str] = frozenset(),
+    allowed_node_selector_keys: frozenset[str] = frozenset(),
+) -> None:
+    """Operator-side validation of tenant-controlled pod fields (M2, L13).
+
+    The CRD is tenant-writable through the gateway, so the operator re-checks everything that
+    affects placement or what the pod can read, using allowlists set by the platform admin.
+    """
+    if spec.serviceAccountName and spec.serviceAccountName not in allowed_service_accounts:
+        raise PodSpecRejected(
+            f"ServiceAccount '{spec.serviceAccountName}' is not in the platform allowlist"
+        )
+    for key in spec.nodeSelector:
+        if key not in allowed_node_selector_keys:
+            raise PodSpecRejected(f"nodeSelector key '{key}' is not allowed")
+    for tol in spec.tolerations:
+        key = str(tol.get("key") or "")
+        if not key or key not in allowed_toleration_keys:
+            raise PodSpecRejected(f"toleration '{key or '<any>'}' is not allowed")
+    if spec.codeConfigMap and spec.codeConfigMap != code_configmap_name(agent_name):
+        raise PodSpecRejected(
+            f"codeConfigMap must be the managed '{code_configmap_name(agent_name)}'"
+        )
 
 
 def rewrite_image_registry(image: str, registry: str | None) -> str:
@@ -56,9 +97,19 @@ def build_agent_pod_manifest(
     internal_auth_secret: str | None = None,
     default_image_registry: str | None = None,
     default_image_pull_secrets: list[str] | None = None,
-    allow_custom_service_account: bool = False,
+    allowed_service_accounts: frozenset[str] = frozenset(),
+    allowed_toleration_keys: frozenset[str] = frozenset(),
+    allowed_node_selector_keys: frozenset[str] = frozenset(),
+    force_image_pull_always: bool = True,
 ) -> dict[str, Any]:
     """Build a Pod manifest for a single pre-warmed Pipecat agent instance."""
+    validate_tenant_pod_spec(
+        agent_name,
+        spec,
+        allowed_service_accounts=allowed_service_accounts,
+        allowed_toleration_keys=allowed_toleration_keys,
+        allowed_node_selector_keys=allowed_node_selector_keys,
+    )
     suffix = secrets.token_hex(3)
     pod_name = f"{agent_name}-{revision[:6]}-{suffix}"
     resources = resolve_resources(spec.agentProfile, spec.resources)
@@ -89,8 +140,20 @@ def build_agent_pod_manifest(
     ]
 
     if internal_auth_secret:
-        env_list.append({"name": "PIPECAT_INTERNAL_AUTH_SECRET", "value": internal_auth_secret})
-        env_list.append({"name": "PIPECAT_REQUIRE_INTERNAL_AUTH", "value": "true"})
+        # C1: the pod gets keys derived for its own name only, never the master secret.
+        # A tenant reading these can only sign for (and be commanded as) this one pod.
+        env_list.append(
+            {
+                "name": "PIPECAT_RUNNER_COMMAND_KEY",
+                "value": runner_command_key(internal_auth_secret, namespace, pod_name),
+            }
+        )
+        env_list.append(
+            {
+                "name": "PIPECAT_RUNNER_CALLBACK_KEY",
+                "value": runner_callback_key(internal_auth_secret, namespace, pod_name),
+            }
+        )
 
     if spec.observability.enableOtel:
         otlp = spec.observability.otlpEndpoint or default_otlp_endpoint
@@ -112,7 +175,9 @@ def build_agent_pod_manifest(
     container: dict[str, Any] = {
         "name": "agent",
         "image": resolved_image,
-        "imagePullPolicy": spec.imagePullPolicy,
+        # M2: "Always" re-checks registry credentials, so a tenant cannot start another
+        # tenant's private image just because it is cached on the node.
+        "imagePullPolicy": "Always" if force_image_pull_always else spec.imagePullPolicy,
         "ports": [{"name": "runner", "containerPort": spec.runnerPort, "protocol": "TCP"}],
         "env": env_list,
         "resources": resources,
@@ -131,6 +196,8 @@ def build_agent_pod_manifest(
         "securityContext": {
             "allowPrivilegeEscalation": False,
             "capabilities": {"drop": ["ALL"]},
+            "runAsNonRoot": True,
+            "seccompProfile": {"type": "RuntimeDefault"},
         },
     }
 
@@ -183,12 +250,8 @@ def build_agent_pod_manifest(
         pod_spec["nodeSelector"] = dict(spec.nodeSelector)
     if spec.tolerations:
         pod_spec["tolerations"] = list(spec.tolerations)
-    if spec.serviceAccountName and allow_custom_service_account:
-        sa_lower = spec.serviceAccountName.strip().lower()
-        if any(bad in sa_lower for bad in _BLOCKED_SA_SUBSTRINGS):
-            raise ValueError(
-                f"ServiceAccount '{spec.serviceAccountName}' is forbidden for agent workloads"
-            )
+    if spec.serviceAccountName:
+        # Already checked against the allowlist by validate_tenant_pod_spec().
         pod_spec["serviceAccountName"] = spec.serviceAccountName
 
     metadata: dict[str, Any] = {

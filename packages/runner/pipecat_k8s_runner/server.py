@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import importlib
 import inspect
 import logging
@@ -67,7 +68,10 @@ class AgentRunner:
         self.bot_fn = bot_fn
         self.prewarm_fn = prewarm_fn
         self.pod_name = pod_name or os.getenv("POD_NAME", "local-runner")
-        self.internal_auth_secret = os.getenv("PIPECAT_INTERNAL_AUTH_SECRET", "")
+        # C1: only keys derived for THIS pod, one per direction. The cluster master secret
+        # never reaches tenant code.
+        self.command_key = os.getenv("PIPECAT_RUNNER_COMMAND_KEY", "")
+        self.callback_key = os.getenv("PIPECAT_RUNNER_CALLBACK_KEY", "")
         self.reuse_policy = (
             ReusePolicy(reuse_policy)
             if isinstance(reuse_policy, str)
@@ -463,12 +467,10 @@ class AgentRunner:
         headers = {"Content-Type": "application/json"}
         if req.callbackToken:
             headers["X-Pipecat-Callback-Token"] = req.callbackToken
-        if self.internal_auth_secret:
+        if self.callback_key:
             cb_path = urlparse(req.gatewayCallbackUrl).path
             headers.update(
-                sign_internal_request(
-                    self.internal_auth_secret, raw_body, method="POST", path=cb_path
-                )
+                sign_internal_request(self.callback_key, raw_body, method="POST", path=cb_path)
             )
         try:
             async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
@@ -539,6 +541,46 @@ def _parse_trickle_ice_sdpfrag(body: str) -> list[dict[str, Any]]:
     return candidates
 
 
+# Paths reachable without the per-session token: health probes, and the HMAC-signed control
+# endpoints (/activate, /stop) which carry their own authentication.
+_PUBLIC_RUNNER_PATHS = frozenset(
+    {"/healthz/live", "/healthz/ready", "/status", "/activate", "/stop"}
+)
+
+
+class SessionTokenMiddleware:
+    """Require the gateway-issued per-session token on every media/RPC route (M3).
+
+    Covers /ws/{session}, /api/offer, /api/whip (POST/PATCH/DELETE) and any custom bot routes:
+    nothing that can drive or hijack the active session is reachable by other pods on the
+    network without the token the gateway sent in the activate payload.
+    """
+
+    def __init__(self, app: Any, runner: AgentRunner) -> None:
+        self.app = app
+        self.runner = runner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket") or scope.get("path") in _PUBLIC_RUNNER_PATHS:
+            await self.app(scope, receive, send)
+            return
+        presented = ""
+        for name, value in scope.get("headers") or []:
+            if name == b"x-pipecat-session-token":
+                presented = value.decode("latin-1")
+                break
+        req = self.runner._active_request
+        expected = req.sessionAccessToken if req is not None else None
+        if expected and presented and hmac.compare_digest(presented, expected):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008, "reason": "Unauthorized"})
+            return
+        response = JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        await response(scope, receive, send)
+
+
 def create_runner_app(
     runner: AgentRunner,
     register_routes_fn: Callable[[FastAPI], None] | None = None,
@@ -551,7 +593,15 @@ def create_runner_app(
         yield
         await runner.begin_drain()
 
-    app = FastAPI(title="pipecat-k8s-runner", lifespan=lifespan)
+    # No interactive docs: they are HTML+script served through the session proxy (C3).
+    app = FastAPI(
+        title="pipecat-k8s-runner",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.add_middleware(SessionTokenMiddleware, runner=runner)
 
     @app.get("/healthz/live")
     async def liveness() -> dict[str, str]:
@@ -565,28 +615,29 @@ def create_runner_app(
 
     @app.get("/status")
     async def status() -> dict[str, Any]:
+        # No session identifiers here (M3): this endpoint is unauthenticated.
         return {
             "podName": runner.pod_name,
             "state": runner.state,
             "prewarmed": runner.prewarmed,
             "draining": runner.draining,
-            "sessionId": runner._active_request.sessionId if runner._active_request else None,
             "uptimeSeconds": round(time.time() - runner.started_at, 2),
         }
 
     seen_nonces: dict[str, float] = {}
 
     async def _verify_internal(request: Request) -> None:
-        if not runner.internal_auth_secret:
-            if os.getenv("PIPECAT_REQUIRE_INTERNAL_AUTH", "false").lower() == "true":
-                raise HTTPException(
-                    status_code=500, detail="Internal authentication secret is not configured"
-                )
-            return
+        if not runner.command_key:
+            if os.getenv("PIPECAT_RUNNER_INSECURE_DEV", "false").lower() == "true":
+                return
+            # Fail closed (M3): no key means no gateway can be authenticated.
+            raise HTTPException(
+                status_code=503, detail="Runner command key is not configured"
+            )
         body = await request.body()
         nonce_hdr = request.headers.get("X-Pipecat-Nonce")
         ok = verify_internal_request(
-            secret=runner.internal_auth_secret,
+            secret=runner.command_key,
             body=body,
             timestamp_header=request.headers.get("X-Pipecat-Timestamp"),
             signature_header=request.headers.get("X-Pipecat-Signature"),
@@ -608,8 +659,13 @@ def create_runner_app(
             seen_nonces[nonce_hdr] = now + 90.0
 
     @app.post("/activate")
-    async def activate(req: ActivatePodRequest, request: Request) -> dict[str, Any]:
+    async def activate(request: Request) -> dict[str, Any]:
+        # Authenticate before parsing: unsigned callers learn nothing about the payload.
         await _verify_internal(request)
+        try:
+            req = ActivatePodRequest.model_validate_json(await request.body())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid activation payload") from exc
         return await runner.activate(req)
 
     @app.post("/stop")
