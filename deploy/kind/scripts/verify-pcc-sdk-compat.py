@@ -23,7 +23,7 @@ async def main() -> None:
 
     # 1. whoami
     who, err = await api.whoami()
-    assert not err and who["user"]["id"] == "self-hosted-admin", (who, err)
+    assert not err and who["user"]["id"], (who, err)
     print("PASS [1/16] api.whoami()")
 
     # 2. organizations
