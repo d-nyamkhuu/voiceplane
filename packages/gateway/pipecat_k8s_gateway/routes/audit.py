@@ -79,7 +79,7 @@ async def list_audit_logs(
     authorization: str | None = Header(default=None),
 ) -> list[AuditLogResponse]:
     ctx: GatewayContext = request.app.state.ctx
-    await authenticate_private(ctx, request, authorization, min_role="admin")
+    await authenticate_private(ctx, request, authorization, min_role="system_admin")
     return await ctx.sessions.list_audit_logs(
         action=action, actor_email=actor, resource_type=resource_type, limit=limit
     )
@@ -93,7 +93,7 @@ async def export_audit_logs(
     authorization: str | None = Header(default=None),
 ) -> Response:
     ctx: GatewayContext = request.app.state.ctx
-    await authenticate_private(ctx, request, authorization, min_role="admin")
+    await authenticate_private(ctx, request, authorization, min_role="system_admin")
     rows = await ctx.sessions.list_audit_logs(limit=limit)
     if format == "json":
         payload = json.dumps([r.model_dump(mode="json") for r in rows], indent=2)

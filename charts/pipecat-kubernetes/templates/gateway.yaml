@@ -18,27 +18,55 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: gateway
     spec:
-      serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-controller
+      serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-gateway
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: gateway
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" (printf "%s:%s" .Values.gateway.image.repository .Values.gateway.image.tag)) | quote }}
           imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
           env:
+            {{- if and (not .Values.redis.externalUrl) .Values.redis.password }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: redisPassword
+            {{- end }}
             - name: PIPECAT_REDIS_URL
               value: {{ include "pipecat-k8s.redisUrl" . | quote }}
             - name: PIPECAT_AGENTS_NAMESPACE
               value: {{ .Values.global.agentsNamespace | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: PIPECAT_DATABASE_URL
-              value: {{ .Values.gateway.databaseUrl | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: databaseUrl
             - name: PIPECAT_GATEWAY_PUBLIC_URL
               value: {{ .Values.gateway.publicUrl | quote }}
+            - name: PIPECAT_CORS_ORIGINS
+              value: {{ .Values.gateway.corsOrigins | quote }}
+            - name: PIPECAT_TRUSTED_PROXIES
+              value: {{ .Values.gateway.trustedProxies | quote }}
+            - name: PIPECAT_ALLOWED_INTERNAL_HOSTS
+              value: {{ .Values.gateway.allowedInternalHosts | quote }}
             - name: PIPECAT_GATEWAY_INTERNAL_URL
               value: "http://{{ include "pipecat-k8s.fullname" . }}-gateway.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.gateway.service.port }}"
             - name: PIPECAT_PUBLIC_API_KEYS
-              value: {{ .Values.gateway.publicApiKeys | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: publicApiKeys
+                  optional: true
             - name: PIPECAT_PRIVATE_API_KEYS
-              value: {{ .Values.gateway.privateApiKeys | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: privateApiKeys
+                  optional: true
             - name: PIPECAT_SESSION_TOKEN_SECRET
               valueFrom:
                 secretKeyRef:
@@ -49,6 +77,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "pipecat-k8s.secretName" . }}
                   key: internalAuthSecret
+            - name: PIPECAT_TELEPHONY_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: telephonyAuthSecret
                   optional: true
             - name: PIPECAT_RATE_LIMIT_LOGIN_RPM
               value: {{ .Values.gateway.rateLimitLoginRpm | quote }}

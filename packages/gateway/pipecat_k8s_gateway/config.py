@@ -14,17 +14,23 @@ class GatewaySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PIPECAT_", extra="ignore")
 
     # Auth & RBAC
-    # auth_mode: "optional" (dev/kind friendly: allows anonymous local dev admin when no credentials
-    # are supplied, while still enforcing valid JWTs/API keys) or "enforced" (requires OAuth2/local
-    # login or valid API key for all management endpoints).
-    auth_mode: str = "optional"
+    # auth_mode: "enforced" (production default: requires OAuth2/local login or valid API key
+    # for all management and public endpoints) or "optional" (local dev only).
+    auth_mode: str = "enforced"
+    production_mode: bool = False
     public_api_keys: str = ""
     private_api_keys: str = ""
     session_token_secret: str = "dev-insecure-session-secret-change-in-prod"
-    internal_auth_secret: str = ""  # Optional HMAC-SHA256 secret for Gateway <-> Runner calls
+    internal_auth_secret: str = ""  # Required HMAC-SHA256 secret for Gateway <-> Runner calls
+    telephony_auth_secret: str = ""  # Optional shared secret for /ws/{provider} telephony ingress
+    twilio_auth_token: str = ""  # Optional Twilio Auth Token for X-Twilio-Signature validation
     jwt_secret: str = "dev-insecure-jwt-secret-change-in-prod"
     jwt_ttl_seconds: int = 86400
     cookie_secure: bool = False
+
+    # Network & SSRF Security
+    trusted_proxies: str = ""  # Comma-separated IPs/CIDRs trusted to supply X-Forwarded-For
+    allowed_internal_hosts: str = ""  # Optional allowlist for on-prem internal LLM/STT/TTS/webhooks
 
     # Redis sliding-window rate limits (0 disables)
     rate_limit_login_rpm: int = 20
@@ -78,13 +84,25 @@ class GatewaySettings(BaseSettings):
 
     # Static React dashboard directory
     dashboard_dist_dir: str = "/app/dashboard/dist"
-    cors_origins: str = "*"
+    cors_origins: str = ""  # Defaults to gateway_public_url (never wildcard with credentials)
 
     def parsed_public_keys(self) -> list[str]:
         return [k.strip() for k in self.public_api_keys.split(",") if k.strip()]
 
     def parsed_private_keys(self) -> list[str]:
         return [k.strip() for k in self.private_api_keys.split(",") if k.strip()]
+
+    def parsed_trusted_proxies(self) -> list[str]:
+        return [p.strip() for p in self.trusted_proxies.split(",") if p.strip()]
+
+    def parsed_allowed_internal_hosts(self) -> list[str]:
+        return [h.strip() for h in self.allowed_internal_hosts.split(",") if h.strip()]
+
+    def parsed_cors_origins(self) -> list[str]:
+        explicit = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        if explicit:
+            return explicit
+        return [self.gateway_public_url.rstrip("/")]
 
     def parsed_ice_servers(self) -> list[dict[str, Any]]:
         try:

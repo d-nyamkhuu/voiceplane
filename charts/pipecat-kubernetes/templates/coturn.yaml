@@ -1,4 +1,30 @@
 {{- if .Values.coturn.enabled }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-coturn-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coturn
+type: Opaque
+stringData:
+  turnserver.conf: |
+    lt-cred-mech
+    realm={{ .Values.coturn.realm }}
+    user={{ .Values.coturn.username }}:{{ .Values.coturn.password }}
+    no-loopback-peers
+    no-multicast-peers
+    denied-peer-ip=10.0.0.0-10.255.255.255
+    denied-peer-ip=172.16.0.0-172.31.255.255
+    denied-peer-ip=192.168.0.0-192.168.255.255
+    denied-peer-ip=169.254.0.0-169.254.255.255
+    denied-peer-ip=127.0.0.0-127.255.255.255
+    denied-peer-ip=0.0.0.0-0.255.255.255
+    denied-peer-ip=::1
+    denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+    denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,15 +45,15 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: coturn
     spec:
+      automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: coturn
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.coturn.image) | quote }}
           args:
             - "-n"
-            - "--lt-cred-mech"
-            - "--realm={{ .Values.coturn.realm }}"
-            - "--user={{ .Values.coturn.username }}:{{ .Values.coturn.password }}"
+            - "-c"
+            - "/etc/coturn/turnserver.conf"
           ports:
             - name: turn-udp
               containerPort: 3478
@@ -35,6 +61,15 @@ spec:
             - name: turn-tcp
               containerPort: 3478
               protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coturn
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ include "pipecat-k8s.fullname" . }}-coturn-config
+            defaultMode: 0400
 ---
 apiVersion: v1
 kind: Service

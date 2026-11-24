@@ -48,6 +48,8 @@ async def read_telephony_handshake(
     provider: str,
     query_agent: str | None = None,
     timeout_seconds: float = 10.0,
+    max_frames: int = 10,
+    max_frame_bytes: int = 65536,
 ) -> tuple[str | None, dict[str, Any], list[str]]:
     """Buffer initial telephony JSON events until `start` arrives (or agent is resolved)."""
     buffered: list[str] = []
@@ -56,8 +58,12 @@ async def read_telephony_handshake(
 
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     while asyncio.get_running_loop().time() < deadline:
+        if len(buffered) >= max_frames:
+            raise ValueError("Exceeded maximum telephony handshake frame count")
         remaining = max(0.1, deadline - asyncio.get_running_loop().time())
         raw = await asyncio.wait_for(client_ws.receive_text(), timeout=remaining)
+        if len(raw.encode("utf-8")) > max_frame_bytes:
+            raise ValueError("Telephony handshake frame exceeded maximum allowed size")
         buffered.append(raw)
         try:
             data = json.loads(raw)

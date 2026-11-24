@@ -142,10 +142,23 @@ class SessionStore:
             row = await db.get(SessionRow, session_id)
             return row.to_response() if row else None
 
+    async def update_session_metadata(
+        self, session_id: str, extra_metadata: dict[str, Any]
+    ) -> None:
+        async with self.session_factory() as db:
+            row = await db.get(SessionRow, session_id)
+            if row is None:
+                return
+            existing = json.loads(row.metadata_json or "{}")
+            existing.update(extra_metadata)
+            row.metadata_json = json.dumps(existing)
+            await db.commit()
+
     async def list_sessions(
         self,
         agent_name: str | None = None,
         status: str | None = None,
+        namespace: str | None = None,
         limit: int = 100,
     ) -> list[SessionRecordResponse]:
         stmt = select(SessionRow).order_by(SessionRow.started_at.desc()).limit(limit)
@@ -153,19 +166,24 @@ class SessionStore:
             stmt = stmt.where(SessionRow.agent_name == agent_name)
         if status:
             stmt = stmt.where(SessionRow.status == status)
+        if namespace and namespace != "*":
+            stmt = stmt.where(SessionRow.namespace == namespace)
         async with self.session_factory() as db:
             result = await db.execute(stmt)
             return [r.to_response() for r in result.scalars().all()]
 
-    async def count_sessions(self) -> tuple[int, int]:
+    async def count_sessions(self, namespace: str | None = None) -> tuple[int, int]:
         """Return (active_sessions, total_sessions)."""
         async with self.session_factory() as db:
-            total = (await db.execute(select(func.count(SessionRow.session_id)))).scalar_one()
-            active = (
-                await db.execute(
-                    select(func.count(SessionRow.session_id)).where(SessionRow.status == "active")
-                )
-            ).scalar_one()
+            total_stmt = select(func.count(SessionRow.session_id))
+            active_stmt = select(func.count(SessionRow.session_id)).where(
+                SessionRow.status == "active"
+            )
+            if namespace and namespace != "*":
+                total_stmt = total_stmt.where(SessionRow.namespace == namespace)
+                active_stmt = active_stmt.where(SessionRow.namespace == namespace)
+            total = (await db.execute(total_stmt)).scalar_one()
+            active = (await db.execute(active_stmt)).scalar_one()
             return int(active), int(total)
 
     # ---------- Users & RBAC ----------
@@ -183,7 +201,7 @@ class SessionStore:
                 id=str(uuid.uuid4()),
                 email=email.strip().lower(),
                 name=name,
-                role="admin",
+                role="system_admin",
                 auth_provider="local",
                 password_hash=hash_password(password),
                 is_active=True,
@@ -246,15 +264,40 @@ class SessionStore:
         default_role: str = "operator",
         synced_role: str | None = None,
         allowed_namespaces: list[str] | None = None,
+        default_namespace: str = "pipecat-agents",
+        sync_role: bool = False,
+        sync_namespaces: bool = False,
     ) -> UserResponse:
         norm_email = email.strip().lower()
         async with self.session_factory() as db:
-            res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
+            # 1. Match returning OAuth2 user by immutable subject first
+            res = await db.execute(
+                select(UserRow).where(
+                    (UserRow.auth_provider == "oauth2") & (UserRow.oauth_subject == subject)
+                )
+            )
             row = res.scalar_one_or_none()
+            if row is None:
+                # 2. Check by email; refuse silent takeover of an existing local account
+                em_res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
+                existing_by_email = em_res.scalar_one_or_none()
+                if existing_by_email is not None:
+                    if existing_by_email.auth_provider == "local":
+                        raise ValueError(
+                            "A local account already exists with this email; "
+                            "OAuth2 auto-linking is disabled for security"
+                        )
+                    row = existing_by_email
+
             now = datetime.now(UTC)
             if row is None:
                 user_count = (await db.execute(select(func.count(UserRow.id)))).scalar_one()
-                role = synced_role or ("admin" if user_count == 0 else default_role)
+                role = synced_role or ("system_admin" if user_count == 0 else default_role)
+                resolved_ns = (
+                    ["*"]
+                    if role == "system_admin"
+                    else (allowed_namespaces if allowed_namespaces else [default_namespace])
+                )
                 row = UserRow(
                     id=str(uuid.uuid4()),
                     email=norm_email,
@@ -262,19 +305,29 @@ class SessionStore:
                     role=role,
                     auth_provider="oauth2",
                     oauth_subject=subject,
-                    allowed_namespaces_json=json.dumps(allowed_namespaces or ["*"]),
+                    allowed_namespaces_json=json.dumps(resolved_ns),
                     is_active=True,
                     created_at=now,
                     last_login_at=now,
                 )
                 db.add(row)
             else:
+                row.email = norm_email
                 row.oauth_subject = subject
                 if name.strip():
                     row.name = name.strip()
-                if synced_role:
+                if sync_role:
+                    row.role = synced_role or default_role
+                elif synced_role:
                     row.role = synced_role
-                if allowed_namespaces:
+                if sync_namespaces:
+                    resolved_ns = (
+                        ["*"]
+                        if row.role == "system_admin"
+                        else (allowed_namespaces if allowed_namespaces else [default_namespace])
+                    )
+                    row.allowed_namespaces_json = json.dumps(resolved_ns)
+                elif allowed_namespaces:
                     row.allowed_namespaces_json = json.dumps(allowed_namespaces)
                 row.last_login_at = now
             await db.commit()
@@ -395,6 +448,11 @@ class SessionStore:
         async with self.session_factory() as db:
             return int((await db.execute(stmt)).scalar_one()) > 0
 
+    async def get_api_key(self, key_id: str) -> ApiKeyResponse | None:
+        async with self.session_factory() as db:
+            row = await db.get(ApiKeyRow, key_id)
+            return row.to_response() if row else None
+
     async def revoke_api_key(self, key_id: str) -> ApiKeyResponse | None:
         async with self.session_factory() as db:
             row = await db.get(ApiKeyRow, key_id)
@@ -479,6 +537,15 @@ class SessionStore:
         async with self.session_factory() as db:
             res = await db.execute(select(ProjectRow).order_by(ProjectRow.created_at.asc()))
             return [r.to_response() for r in res.scalars().all()]
+
+    async def get_project_by_org(self, org: str) -> ProjectResponse | None:
+        """Resolve an organization slug/name OR Kubernetes namespace to a Project record."""
+        async with self.session_factory() as db:
+            res = await db.execute(
+                select(ProjectRow).where((ProjectRow.name == org) | (ProjectRow.namespace == org))
+            )
+            row = res.scalar_one_or_none()
+            return row.to_response() if row else None
 
     async def delete_project(self, project_id: str) -> bool:
         async with self.session_factory() as db:
@@ -587,11 +654,15 @@ class SessionStore:
     # ---------- Session Latency & Usage Analytics ----------
 
     async def compute_session_analytics(
-        self, namespace: str | None = None
+        self,
+        namespace: str | None = None,
+        namespaces: list[str] | None = None,
     ) -> SessionAnalyticsResponse:
         stmt = select(SessionRow)
-        if namespace:
+        if namespace and namespace != "*":
             stmt = stmt.where(SessionRow.namespace == namespace)
+        elif namespaces is not None:
+            stmt = stmt.where(SessionRow.namespace.in_(namespaces))
         async with self.session_factory() as db:
             rows = list((await db.execute(stmt)).scalars().all())
 

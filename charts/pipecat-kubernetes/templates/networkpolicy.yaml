@@ -1,4 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
+# 1. Agent Pod Isolation: allow Ingress only from Gateway; restrict Egress to DNS,
+#    Gateway/LiveKit control plane, and public internet (blocking RFC1918, Redis, and IMDS).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -12,6 +14,7 @@ spec:
       app.kubernetes.io/managed-by: pipecat-k8s-operator
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     - from:
         - namespaceSelector:
@@ -20,4 +23,57 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/component: gateway
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: ["gateway", "livekit"]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+{{- if .Values.redis.enabled }}
+---
+# 2. Redis Ingress Isolation: only control-plane pods in the release namespace may reach Redis.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-redis-isolation
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: ["gateway", "operator", "livekit", "livekit-sip", "livekit-egress"]
+      ports:
+        - protocol: TCP
+          port: {{ .Values.redis.port }}
+{{- end }}
 {{- end }}

@@ -25,13 +25,25 @@ agent_app = typer.Typer(help="Inspect, scale, start, and view logs for deployed 
 secrets_app = typer.Typer(help="Manage cluster-local Kubernetes Secret sets and pull secrets.")
 sessions_app = typer.Typer(help="Inspect and control active/historical agent sessions.")
 keys_app = typer.Typer(help="Create, list, and revoke public/private API keys.")
+projects_app = typer.Typer(help="Manage multi-tenant projects (Kubernetes namespaces).")
+webhooks_app = typer.Typer(help="Manage HMAC-signed outbound event webhooks.")
+audit_app = typer.Typer(help="Inspect and export immutable SOC 2 / HIPAA audit logs.")
 
 app.add_typer(agent_app, name="agent")
 app.add_typer(secrets_app, name="secrets")
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(keys_app, name="keys")
+app.add_typer(projects_app, name="orgs")
+app.add_typer(projects_app, name="projects")
+app.add_typer(webhooks_app, name="webhooks")
+app.add_typer(audit_app, name="audit")
 
 console = Console()
+
+
+def _ns_params(namespace: str | None) -> dict[str, str]:
+    ns = namespace or os.getenv("PIPECAT_NAMESPACE")
+    return {"namespace": ns} if ns else {}
 
 
 def _gateway_url(override: str | None = None) -> str:
@@ -88,6 +100,7 @@ def deploy(
     max_agents: int | None = typer.Option(None, "--max-agents"),
     profile: str | None = typer.Option(None, "--profile"),
     secret_set: str | None = typer.Option(None, "--secrets"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Print PipecatAgent CRD YAML only"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
@@ -122,27 +135,36 @@ def deploy(
         console.print(yaml.safe_dump(to_crd_manifest(name, spec), sort_keys=False))
         return
 
+    body: dict[str, object] = {"name": name, "spec": spec.model_dump(mode="json")}
+    target_ns = namespace or os.getenv("PIPECAT_NAMESPACE")
+    if target_ns:
+        body["namespace"] = target_ns
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/agents",
         headers=_private_headers(),
-        json={"name": name, "spec": spec.model_dump(mode="json")},
+        json=body,
         timeout=15.0,
     )
     resp.raise_for_status()
     data = resp.json()
     console.print(
         f"[green]Deployed agent '{data['name']}'[/green] "
-        f"(revision={data['revision']}, min={data['spec']['scaling']['minAgents']}, "
+        f"(ns={data['namespace']}, revision={data['revision']}, "
+        f"min={data['spec']['scaling']['minAgents']}, "
         f"max={data['spec']['scaling']['maxAgents']})"
     )
 
 
 @agent_app.command("list")
-def agent_list(gateway_url: str | None = typer.Option(None, "--gateway-url")) -> None:
+def agent_list(
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
+    gateway_url: str | None = typer.Option(None, "--gateway-url"),
+) -> None:
     """List deployed PipecatAgent resources and warm/active pool counts."""
     resp = httpx.get(
         f"{_gateway_url(gateway_url)}/v1/agents",
         headers=_private_headers(),
+        params=_ns_params(namespace),
         timeout=10.0,
     )
     resp.raise_for_status()
@@ -170,12 +192,14 @@ def agent_scale(
     name: str,
     min_agents: int = typer.Option(..., "--min-agents"),
     max_agents: int = typer.Option(..., "--max-agents"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Update minAgents (warm buffer) and maxAgents ceiling live."""
     resp = httpx.patch(
         f"{_gateway_url(gateway_url)}/v1/agents/{name}/scale",
         headers=_private_headers(),
+        params=_ns_params(namespace),
         json={"minAgents": min_agents, "maxAgents": max_agents},
         timeout=10.0,
     )
@@ -190,6 +214,7 @@ def agent_start(
     name: str,
     transport: TransportType = typer.Option(TransportType.LIVEKIT, "--transport"),
     body_json: str = typer.Option("{}", "--body"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Start an on-demand session via POST /v1/public/{agent}/start."""
@@ -202,6 +227,7 @@ def agent_start(
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/public/{name}/start",
         headers=_public_headers(),
+        params=_ns_params(namespace),
         json=payload,
         timeout=65.0,
     )
@@ -214,15 +240,17 @@ def agent_logs(
     pod_name: str,
     tail: int = typer.Option(200, "--tail"),
     follow: bool = typer.Option(False, "-f", "--follow"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Stream logs from a specific agent pod."""
     url = f"{_gateway_url(gateway_url)}/v1/pods/{pod_name}/logs"
+    params = {"tail": tail, "follow": str(follow).lower(), **_ns_params(namespace)}
     with httpx.stream(
         "GET",
         url,
         headers=_private_headers(),
-        params={"tail": tail, "follow": str(follow).lower()},
+        params=params,
         timeout=None,
     ) as resp:
         resp.raise_for_status()
@@ -233,12 +261,14 @@ def agent_logs(
 @agent_app.command("delete")
 def agent_delete(
     name: str,
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Delete a PipecatAgent deployment."""
     resp = httpx.delete(
         f"{_gateway_url(gateway_url)}/v1/agents/{name}",
         headers=_private_headers(),
+        params=_ns_params(namespace),
         timeout=10.0,
     )
     resp.raise_for_status()
@@ -249,19 +279,23 @@ def agent_delete(
 
 
 @secrets_app.command("list")
-def secrets_list(gateway_url: str | None = typer.Option(None, "--gateway-url")) -> None:
+def secrets_list(
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
+    gateway_url: str | None = typer.Option(None, "--gateway-url"),
+) -> None:
     """List cluster-local Secret sets and image pull secrets."""
     resp = httpx.get(
         f"{_gateway_url(gateway_url)}/v1/secrets",
         headers=_private_headers(),
+        params=_ns_params(namespace),
         timeout=10.0,
     )
     resp.raise_for_status()
     table = Table(title="Cluster-Local Secrets")
-    for col in ("Name", "Type", "Keys"):
+    for col in ("Name", "Namespace", "Type", "Keys"):
         table.add_column(col)
     for s in resp.json():
-        table.add_row(s["name"], s["type"], ", ".join(s["keys"]))
+        table.add_row(s["name"], s.get("namespace", "-"), s["type"], ", ".join(s["keys"]))
     console.print(table)
 
 
@@ -270,6 +304,7 @@ def secrets_set(
     name: str,
     pairs: list[str] = typer.Argument(None, help="KEY=VALUE pairs"),
     env_file: Path | None = typer.Option(None, "--file", help="Load KEY=VALUE from .env file"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Create or update a cluster-local Kubernetes Secret set."""
@@ -289,6 +324,7 @@ def secrets_set(
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/secrets",
         headers=_private_headers(),
+        params=_ns_params(namespace),
         json={"name": name, "data": data},
         timeout=10.0,
     )
@@ -302,12 +338,14 @@ def secrets_image_pull(
     server: str = typer.Option(..., "--server"),
     username: str = typer.Option(..., "--username"),
     password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Create or update a Kubernetes dockerconfigjson image pull secret."""
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/secrets/image-pull",
         headers=_private_headers(),
+        params=_ns_params(namespace),
         json={"name": name, "server": server, "username": username, "password": password},
         timeout=10.0,
     )
@@ -322,10 +360,14 @@ def secrets_image_pull(
 def sessions_list(
     agent: str | None = typer.Option(None, "--agent"),
     status: str | None = typer.Option(None, "--status"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """List active and historical agent sessions."""
-    params = {k: v for k, v in {"agent": agent, "status": status}.items() if v}
+    params = {
+        **{k: v for k, v in {"agent": agent, "status": status}.items() if v},
+        **_ns_params(namespace),
+    }
     resp = httpx.get(
         f"{_gateway_url(gateway_url)}/v1/sessions",
         headers=_private_headers(),
@@ -395,10 +437,12 @@ def keys_create(
     name: str,
     key_type: str = typer.Option("public", "--type", help="public or private"),
     role: str = typer.Option("operator", "--role", help="viewer, operator, or admin"),
+    namespaces: str = typer.Option("*", "--namespaces", help="Comma-separated namespaces or *"),
     expires_in_days: int | None = typer.Option(None, "--expires-days"),
     gateway_url: str | None = typer.Option(None, "--gateway-url"),
 ) -> None:
     """Create a new API key (printed once)."""
+    allowed = [ns.strip() for ns in namespaces.split(",") if ns.strip()] or ["*"]
     resp = httpx.post(
         f"{_gateway_url(gateway_url)}/v1/api-keys",
         headers=_private_headers(),
@@ -406,6 +450,7 @@ def keys_create(
             "name": name,
             "keyType": key_type,
             "role": role,
+            "allowedNamespaces": allowed,
             "expiresInDays": expires_in_days,
         },
         timeout=10.0,
@@ -429,3 +474,164 @@ def keys_revoke(
     )
     resp.raise_for_status()
     console.print(f"[yellow]Revoked API key {key_id}[/yellow]")
+
+
+# ---------- Multi-Tenant Projects ----------
+
+
+@projects_app.command("list")
+def projects_list(gateway_url: str | None = typer.Option(None, "--gateway-url")) -> None:
+    """List multi-tenant projects and Kubernetes namespaces."""
+    resp = httpx.get(
+        f"{_gateway_url(gateway_url)}/v1/projects", headers=_private_headers(), timeout=10.0
+    )
+    resp.raise_for_status()
+    table = Table(title="Multi-Tenant Projects")
+    for col in ("ID", "Name", "Namespace", "Description"):
+        table.add_column(col)
+    for p in resp.json():
+        table.add_row(p["id"][:12], p["name"], p["namespace"], p.get("description", ""))
+    console.print(table)
+
+
+@projects_app.command("create")
+def projects_create(
+    name: str,
+    namespace: str = typer.Option(..., "-n", "--namespace"),
+    description: str = typer.Option("", "--description"),
+    gateway_url: str | None = typer.Option(None, "--gateway-url"),
+) -> None:
+    """Create a multi-tenant project, K8s Namespace, and ingress NetworkPolicy."""
+    resp = httpx.post(
+        f"{_gateway_url(gateway_url)}/v1/projects",
+        headers=_private_headers(),
+        json={"name": name, "namespace": namespace, "description": description},
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    console.print(f"[green]Created project '{name}' (namespace={namespace})[/green]")
+
+
+@projects_app.command("delete")
+def projects_delete(
+    project_id: str, gateway_url: str | None = typer.Option(None, "--gateway-url")
+) -> None:
+    """Delete a project registration."""
+    resp = httpx.delete(
+        f"{_gateway_url(gateway_url)}/v1/projects/{project_id}",
+        headers=_private_headers(),
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    console.print(f"[yellow]Deleted project {project_id}[/yellow]")
+
+
+# ---------- Signed Webhooks ----------
+
+
+@webhooks_app.command("list")
+def webhooks_list(
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
+    gateway_url: str | None = typer.Option(None, "--gateway-url"),
+) -> None:
+    """List configured event webhooks."""
+    resp = httpx.get(
+        f"{_gateway_url(gateway_url)}/v1/webhooks",
+        headers=_private_headers(),
+        params=_ns_params(namespace),
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    table = Table(title="Event Webhooks")
+    for col in ("ID", "Name", "Namespace", "URL", "Events"):
+        table.add_column(col)
+    for w in resp.json():
+        table.add_row(w["id"][:12], w["name"], w["namespace"], w["url"], ", ".join(w["events"]))
+    console.print(table)
+
+
+@webhooks_app.command("create")
+def webhooks_create(
+    name: str,
+    url: str = typer.Option(..., "--url"),
+    namespace: str = typer.Option("*", "-n", "--namespace"),
+    gateway_url: str | None = typer.Option(None, "--gateway-url"),
+) -> None:
+    """Register a signed event webhook (signing secret printed once)."""
+    resp = httpx.post(
+        f"{_gateway_url(gateway_url)}/v1/webhooks",
+        headers=_private_headers(),
+        json={"name": name, "url": url, "namespace": namespace},
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    console.print(f"[green]Created webhook '{data['name']}'[/green]")
+    console.print(f"[bold yellow]Signing secret (shown once):[/bold yellow] {data['secret']}")
+
+
+@webhooks_app.command("test")
+def webhooks_test(
+    webhook_id: str, gateway_url: str | None = typer.Option(None, "--gateway-url")
+) -> None:
+    """Send a test event delivery to a webhook."""
+    resp = httpx.post(
+        f"{_gateway_url(gateway_url)}/v1/webhooks/{webhook_id}/test",
+        headers=_private_headers(),
+        timeout=15.0,
+    )
+    resp.raise_for_status()
+    console.print_json(data=resp.json())
+
+
+# ---------- Audit Logs & Analytics ----------
+
+
+@audit_app.command("list")
+def audit_list(
+    action: str | None = typer.Option(None, "--action"),
+    actor: str | None = typer.Option(None, "--actor"),
+    limit: int = typer.Option(50, "--limit"),
+    gateway_url: str | None = typer.Option(None, "--gateway-url"),
+) -> None:
+    """List immutable control-plane audit log entries."""
+    params: dict[str, object] = {"limit": limit}
+    if action:
+        params["action"] = action
+    if actor:
+        params["actor"] = actor
+    resp = httpx.get(
+        f"{_gateway_url(gateway_url)}/v1/audit-logs",
+        headers=_private_headers(),
+        params=params,
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    table = Table(title="Audit Logs")
+    for col in ("Timestamp", "Actor", "Action", "Resource", "Outcome"):
+        table.add_column(col)
+    for row in resp.json():
+        table.add_row(
+            row["timestamp"],
+            row["actorEmail"],
+            row["action"],
+            f"{row['resourceType']}:{row.get('resourceId') or ''}",
+            row["outcome"],
+        )
+    console.print(table)
+
+
+@app.command("analytics")
+def session_analytics(
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
+    gateway_url: str | None = typer.Option(None, "--gateway-url"),
+) -> None:
+    """Print session latency (TTFB/TTFA) and token usage rollups."""
+    resp = httpx.get(
+        f"{_gateway_url(gateway_url)}/v1/sessions/analytics",
+        headers=_private_headers(),
+        params=_ns_params(namespace),
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    console.print_json(data=resp.json())

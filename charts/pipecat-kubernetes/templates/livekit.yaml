@@ -1,12 +1,13 @@
 {{- if .Values.livekit.enabled }}
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-livekit-config
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
-data:
+type: Opaque
+stringData:
   livekit.yaml: |
     port: {{ .Values.livekit.service.wsPort }}
     rtc:
@@ -19,6 +20,9 @@ data:
     {{- if or .Values.livekitSip.enabled .Values.livekitEgress.enabled }}
     redis:
       address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+      {{- if .Values.redis.password }}
+      password: {{ .Values.redis.password | quote }}
+      {{- end }}
     {{- end }}
     logging:
       level: info
@@ -43,6 +47,7 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: livekit
     spec:
+      automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: livekit
@@ -58,6 +63,7 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/livekit
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /
@@ -66,8 +72,9 @@ spec:
             periodSeconds: 5
       volumes:
         - name: config
-          configMap:
-            name: {{ include "pipecat-k8s.fullname" . }}-livekit-config
+          secret:
+            secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-config
+            defaultMode: 0400
 ---
 apiVersion: v1
 kind: Service

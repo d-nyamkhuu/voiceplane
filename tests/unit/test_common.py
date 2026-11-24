@@ -54,7 +54,7 @@ def test_compute_profiles_and_custom_gpu_override() -> None:
 def test_bearer_and_hmac_session_tokens() -> None:
     assert verify_bearer_token("Bearer secret-1", ["secret-1", "secret-2"])
     assert not verify_bearer_token("Bearer wrong", ["secret-1"])
-    assert verify_bearer_token(None, [])  # dev open mode
+    assert not verify_bearer_token(None, [])  # fail-closed when no keys configured
 
     token = mint_session_token("my-hmac-key", "sess-123", "voice-agent", ttl_seconds=60)
     payload = verify_session_token("my-hmac-key", token)

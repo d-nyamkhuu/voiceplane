@@ -18,7 +18,7 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: operator
     spec:
-      serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-controller
+      serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-operator
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: operator
@@ -33,6 +33,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if and (not .Values.redis.externalUrl) .Values.redis.password }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pipecat-k8s.secretName" . }}
+                  key: redisPassword
+            {{- end }}
             - name: REDIS_URL
               value: {{ include "pipecat-k8s.redisUrl" . | quote }}
             - name: OPERATOR_METRICS_PORT

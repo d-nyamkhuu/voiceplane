@@ -17,6 +17,21 @@ from pipecat_k8s_common.constants import (
 from pipecat_k8s_common.crd import PipecatAgentSpec
 from pipecat_k8s_common.profiles import resolve_resources
 
+_RESERVED_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "POD_NAME",
+        "POD_NAMESPACE",
+        "POD_IP",
+        "PIPECAT_AGENT_NAME",
+        "PIPECAT_REVISION",
+        "RUNNER_PORT",
+        "PIPECAT_REUSE_POLICY",
+        "PIPECAT_INTERNAL_AUTH_SECRET",
+        "PIPECAT_REQUIRE_INTERNAL_AUTH",
+    }
+)
+_BLOCKED_SA_SUBSTRINGS: tuple[str, ...] = ("controller", "operator", "gateway", "system:")
+
 
 def rewrite_image_registry(image: str, registry: str | None) -> str:
     """Rewrite a container image reference to point to an air-gapped internal registry."""
@@ -41,6 +56,7 @@ def build_agent_pod_manifest(
     internal_auth_secret: str | None = None,
     default_image_registry: str | None = None,
     default_image_pull_secrets: list[str] | None = None,
+    allow_custom_service_account: bool = False,
 ) -> dict[str, Any]:
     """Build a Pod manifest for a single pre-warmed Pipecat agent instance."""
     suffix = secrets.token_hex(3)
@@ -74,6 +90,7 @@ def build_agent_pod_manifest(
 
     if internal_auth_secret:
         env_list.append({"name": "PIPECAT_INTERNAL_AUTH_SECRET", "value": internal_auth_secret})
+        env_list.append({"name": "PIPECAT_REQUIRE_INTERNAL_AUTH", "value": "true"})
 
     if spec.observability.enableOtel:
         otlp = spec.observability.otlpEndpoint or default_otlp_endpoint
@@ -83,6 +100,8 @@ def build_agent_pod_manifest(
             env_list.append({"name": "PIPECAT_ENABLE_TRACING", "value": "true"})
 
     for env_var in spec.env:
+        if env_var.name in _RESERVED_ENV_VARS:
+            continue
         env_list.append({"name": env_var.name, "value": env_var.value})
 
     env_from: list[dict[str, Any]] = [
@@ -124,7 +143,11 @@ def build_agent_pod_manifest(
 
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
+        "automountServiceAccountToken": False,
         "terminationGracePeriodSeconds": spec.session.drainGracePeriodSeconds,
+        "securityContext": {
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
         "containers": [container],
     }
 
@@ -137,7 +160,12 @@ def build_agent_pod_manifest(
         pod_spec["nodeSelector"] = dict(spec.nodeSelector)
     if spec.tolerations:
         pod_spec["tolerations"] = list(spec.tolerations)
-    if spec.serviceAccountName:
+    if spec.serviceAccountName and allow_custom_service_account:
+        sa_lower = spec.serviceAccountName.strip().lower()
+        if any(bad in sa_lower for bad in _BLOCKED_SA_SUBSTRINGS):
+            raise ValueError(
+                f"ServiceAccount '{spec.serviceAccountName}' is forbidden for agent workloads"
+            )
         pod_spec["serviceAccountName"] = spec.serviceAccountName
 
     metadata: dict[str, Any] = {

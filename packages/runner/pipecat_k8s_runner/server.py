@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -285,10 +286,17 @@ class AgentRunner:
         )
         raw_body = payload.model_dump_json().encode("utf-8")
         headers = {"Content-Type": "application/json"}
+        if req.callbackToken:
+            headers["X-Pipecat-Callback-Token"] = req.callbackToken
         if self.internal_auth_secret:
-            headers.update(sign_internal_request(self.internal_auth_secret, raw_body))
+            cb_path = urlparse(req.gatewayCallbackUrl).path
+            headers.update(
+                sign_internal_request(
+                    self.internal_auth_secret, raw_body, method="POST", path=cb_path
+                )
+            )
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
                 await client.post(req.gatewayCallbackUrl, content=raw_body, headers=headers)
         except Exception:
             logger.warning(
@@ -334,18 +342,38 @@ def create_runner_app(
             "uptimeSeconds": round(time.time() - runner.started_at, 2),
         }
 
+    seen_nonces: dict[str, float] = {}
+
     async def _verify_internal(request: Request) -> None:
         if not runner.internal_auth_secret:
+            if os.getenv("PIPECAT_REQUIRE_INTERNAL_AUTH", "false").lower() == "true":
+                raise HTTPException(
+                    status_code=500, detail="Internal authentication secret is not configured"
+                )
             return
         body = await request.body()
+        nonce_hdr = request.headers.get("X-Pipecat-Nonce")
         ok = verify_internal_request(
             secret=runner.internal_auth_secret,
             body=body,
             timestamp_header=request.headers.get("X-Pipecat-Timestamp"),
             signature_header=request.headers.get("X-Pipecat-Signature"),
+            method=request.method,
+            path=request.url.path,
+            nonce_header=nonce_hdr,
+            version_header=request.headers.get("X-Pipecat-Sig-Version"),
         )
         if not ok:
             raise HTTPException(status_code=401, detail="Invalid internal HMAC signature")
+        if nonce_hdr:
+            now = time.time()
+            # Evict expired nonces
+            for old_nonce, exp in list(seen_nonces.items()):
+                if exp < now:
+                    del seen_nonces[old_nonce]
+            if nonce_hdr in seen_nonces:
+                raise HTTPException(status_code=401, detail="Replayed internal request nonce")
+            seen_nonces[nonce_hdr] = now + 90.0
 
     @app.post("/activate")
     async def activate(req: ActivatePodRequest, request: Request) -> dict[str, Any]:

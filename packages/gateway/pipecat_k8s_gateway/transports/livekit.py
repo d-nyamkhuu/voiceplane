@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import time
@@ -71,6 +72,23 @@ def mint_livekit_egress_token(
         "exp": now + ttl_seconds,
         "jti": secrets.token_hex(8),
         "video": {"roomRecord": True},
+    }
+    return jwt.encode(claims, api_secret, algorithm="HS256")
+
+
+def mint_livekit_sip_token(
+    api_key: str,
+    api_secret: str,
+    ttl_seconds: int = 300,
+) -> str:
+    """Mint a LiveKit HS256 JWT with ``sip.admin`` grant for LiveKit SIPService RPCs."""
+    now = int(time.time())
+    claims = {
+        "iss": api_key,
+        "nbf": now,
+        "exp": now + ttl_seconds,
+        "jti": secrets.token_hex(8),
+        "sip": {"admin": True, "call": True},
     }
     return jwt.encode(claims, api_secret, algorithm="HS256")
 
@@ -198,3 +216,72 @@ class LiveKitProvisioner:
             )
             resp.raise_for_status()
             return dict(resp.json())
+
+    # ---------- LiveKit SIP Trunking & Dispatch Rules ----------
+
+    async def _sip_rpc(self, method: str, payload: dict[str, object]) -> dict[str, object]:
+        http_base = _ws_to_http(self.internal_url)
+        token = mint_livekit_sip_token(self.api_key, self.api_secret)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{http_base}/twirp/livekit.SIP/{method}",
+                headers={"Authorization": f"Bearer {token}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    async def list_sip_inbound_trunks(self) -> list[dict[str, object]]:
+        res = await self._sip_rpc("ListSIPInboundTrunk", {})
+        items = res.get("items")
+        return list(items) if isinstance(items, list) else []
+
+    async def create_sip_inbound_trunk(
+        self,
+        name: str,
+        numbers: list[str],
+        allowed_addresses: list[str] | None = None,
+        auth_username: str | None = None,
+        auth_password: str | None = None,
+    ) -> dict[str, object]:
+        trunk: dict[str, object] = {"name": name, "numbers": numbers}
+        if allowed_addresses:
+            trunk["allowed_addresses"] = allowed_addresses
+        if auth_username:
+            trunk["auth_username"] = auth_username
+        if auth_password:
+            trunk["auth_password"] = auth_password
+        return await self._sip_rpc("CreateSIPInboundTrunk", {"trunk": trunk})
+
+    async def delete_sip_trunk(self, sip_trunk_id: str) -> dict[str, object]:
+        return await self._sip_rpc("DeleteSIPTrunk", {"sip_trunk_id": sip_trunk_id})
+
+    async def list_sip_dispatch_rules(self) -> list[dict[str, object]]:
+        res = await self._sip_rpc("ListSIPDispatchRule", {})
+        items = res.get("items")
+        return list(items) if isinstance(items, list) else []
+
+    async def create_sip_dispatch_rule(
+        self,
+        name: str,
+        room_prefix: str = "sip-",
+        trunk_ids: list[str] | None = None,
+        agent_name: str | None = None,
+        pin: str | None = None,
+    ) -> dict[str, object]:
+        individual: dict[str, object] = {"room_prefix": room_prefix}
+        if pin:
+            individual["pin"] = pin
+        payload: dict[str, object] = {
+            "name": name,
+            "rule": {"dispatch_rule_individual": individual},
+            "trunk_ids": trunk_ids or [],
+        }
+        if agent_name:
+            payload["metadata"] = json.dumps({"agentName": agent_name}, separators=(",", ":"))
+        return await self._sip_rpc("CreateSIPDispatchRule", payload)
+
+    async def delete_sip_dispatch_rule(self, sip_dispatch_rule_id: str) -> dict[str, object]:
+        return await self._sip_rpc(
+            "DeleteSIPDispatchRule", {"sip_dispatch_rule_id": sip_dispatch_rule_id}
+        )

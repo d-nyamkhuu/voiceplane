@@ -26,6 +26,22 @@ export function AuditLogs() {
     load();
   }, [load]);
 
+  async function handleExport(format: "csv" | "json") {
+    try {
+      const blob = await api.exportAuditLogs(format);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `pipecat-audit-logs.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -37,18 +53,18 @@ export function AuditLogs() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <a
-            href="/v1/audit-logs/export?format=csv"
+          <button
+            onClick={() => handleExport("csv")}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
           >
             <Download className="h-3.5 w-3.5" /> Export CSV
-          </a>
-          <a
-            href="/v1/audit-logs/export?format=json"
+          </button>
+          <button
+            onClick={() => handleExport("json")}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
           >
             <FileText className="h-3.5 w-3.5" /> Export JSON
-          </a>
+          </button>
         </div>
       </div>
 

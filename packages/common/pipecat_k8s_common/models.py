@@ -70,6 +70,7 @@ class ActivatePodRequest(BaseModel):
     maxDurationSeconds: int = 3600
     idleTimeoutSeconds: int = 300
     gatewayCallbackUrl: str | None = None
+    callbackToken: str | None = None
 
 
 class SessionCompletionRequest(BaseModel):
@@ -172,7 +173,7 @@ class UserResponse(BaseModel):
     id: str
     email: str
     name: str
-    role: str  # admin | operator | viewer
+    role: str  # system_admin | admin | operator | viewer
     authProvider: str  # local | oauth2
     allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     isActive: bool
@@ -184,13 +185,13 @@ class UserCreateRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=255)
     name: str = Field(..., min_length=1, max_length=128)
     password: str = Field(..., min_length=6, max_length=128)
-    role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
-    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
+    role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
+    allowedNamespaces: list[str] | None = None
 
 
 class UserUpdateRequest(BaseModel):
     name: str | None = None
-    role: str | None = Field(default=None, pattern=r"^(admin|operator|viewer)$")
+    role: str | None = Field(default=None, pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] | None = None
     isActive: bool | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)
@@ -213,8 +214,8 @@ class AuthConfigResponse(BaseModel):
 class ApiKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     keyType: str = Field(default="public", pattern=r"^(public|private)$")
-    role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
-    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
+    role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
+    allowedNamespaces: list[str] | None = None
     expiresInDays: int | None = Field(default=None, ge=1, le=3650)
 
 
@@ -251,6 +252,8 @@ class ProviderConfigField(BaseModel):
     envVar: str
     label: str
     default: str = ""
+    placeholder: str = ""
+    kind: str = "text"  # url | model | text
     options: list[str] = Field(default_factory=list)
 
 
@@ -260,9 +263,13 @@ class ProviderPresetResponse(BaseModel):
     category: str  # llm | stt | tts | transport
     description: str
     docsUrl: str
+    defaultBaseUrl: str | None = None
+    baseUrlEnvVar: str | None = None
+    supportsModelDiscovery: bool = False
     secretFields: list[ProviderSecretField]
     configFields: list[ProviderConfigField] = Field(default_factory=list)
     configured: bool = False
+    namespace: str | None = None
 
 
 class ProviderConfigureRequest(BaseModel):
@@ -274,6 +281,47 @@ class ProviderConfigureRequest(BaseModel):
     secrets: dict[str, str] = Field(default_factory=dict)
     attachToAgent: str | None = None
     agentEnv: dict[str, str] = Field(default_factory=dict)
+
+
+class ProviderDiscoverModelsRequest(BaseModel):
+    apiKey: str | None = None
+    baseUrl: str | None = None
+    secretSetName: str | None = None
+
+
+class ProviderDiscoveredModel(BaseModel):
+    id: str
+    label: str | None = None
+
+
+class ProviderDiscoverModelsResponse(BaseModel):
+    providerId: str
+    endpoint: str
+    ok: bool = True
+    latencyMs: int = 0
+    models: list[ProviderDiscoveredModel] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ChangePasswordRequest(BaseModel):
+    currentPassword: str = Field(..., min_length=1)
+    newPassword: str = Field(..., min_length=6, max_length=128)
+
+
+class SipTrunkCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    numbers: list[str] = Field(default_factory=list)
+    allowedAddresses: list[str] = Field(default_factory=list)
+    authUsername: str | None = None
+    authPassword: str | None = None
+
+
+class SipDispatchRuleCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    roomPrefix: str = Field(default="sip-")
+    trunkIds: list[str] = Field(default_factory=list)
+    agentName: str | None = None
+    pin: str | None = None
 
 
 class AuditLogResponse(BaseModel):

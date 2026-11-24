@@ -20,13 +20,21 @@ class _MultiNsK8s(K8sControlPlane):
         super().__init__(default_namespace="pipecat-agents")
         self.connected = True
         self.namespaces: set[str] = {"pipecat-agents"}
+        self.network_policies: set[str] = set()
         self.agents: dict[tuple[str, str], AgentResponse] = {}
 
     async def ensure_namespace(self, name: str) -> None:
         self.namespaces.add(name)
 
+    async def ensure_project_network_policy(
+        self, namespace: str, gateway_namespace: str = "pipecat-system"
+    ) -> None:
+        self.network_policies.add(namespace)
+
     async def list_agents(self, namespace: str | None = None) -> list[AgentResponse]:
         ns = namespace or self.default_namespace
+        if ns == "*":
+            return list(self.agents.values())
         return [a for (a_ns, _), a in self.agents.items() if a_ns == ns]
 
     async def upsert_agent(
@@ -52,16 +60,29 @@ class _MultiNsK8s(K8sControlPlane):
 
 
 def test_oidc_group_to_role_and_namespace_sync() -> None:
-    role_map = {"voice-admins": "admin", "sales-ops": "operator", "support-ro": "viewer"}
-    ns_map = {"sales-ops": ["team-sales"], "support-ro": ["team-support"]}
+    role_map = {
+        "platform-sysadmins": "system_admin",
+        "sales-admins": "admin",
+        "sales-ops": "operator",
+        "support-ro": "viewer",
+    }
+    ns_map = {
+        "sales-admins": ["team-sales"],
+        "sales-ops": ["team-sales"],
+        "support-ro": ["team-support"],
+    }
 
     role, nss = map_oidc_groups(["sales-ops", "support-ro"], role_map, ns_map)
     assert role == "operator"
     assert nss == ["team-sales", "team-support"]
 
-    admin_role, admin_nss = map_oidc_groups(["voice-admins", "sales-ops"], role_map, ns_map)
-    assert admin_role == "admin"
-    assert admin_nss == ["*"]
+    org_admin_role, org_admin_nss = map_oidc_groups(["sales-admins"], role_map, ns_map)
+    assert org_admin_role == "admin"
+    assert org_admin_nss == ["team-sales"]
+
+    sys_role, sys_nss = map_oidc_groups(["platform-sysadmins", "sales-ops"], role_map, ns_map)
+    assert sys_role == "system_admin"
+    assert sys_nss == ["*"]
 
 
 def test_webhook_hmac_signature_format() -> None:
@@ -105,6 +126,7 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
             )
             assert p1.status_code == 200
             assert "team-sales" in k8s.namespaces
+            assert "team-sales" in k8s.network_policies
 
             # 2. Create a team-sales scoped operator -> allowed in team-sales, 403 in team-hr!
             u = await client.post(
@@ -125,6 +147,10 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
             )
             sales_hdr = {"Authorization": f"Bearer {s_login.json()['accessToken']}"}
 
+            me = (await client.get("/auth/me", headers=sales_hdr)).json()
+            assert me["user"]["allowedNamespaces"] == ["team-sales"]
+            assert me["defaultNamespace"] == "pipecat-agents"
+
             ok_dep = await client.post(
                 "/v1/agents",
                 headers=sales_hdr,
@@ -135,6 +161,12 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
                 },
             )
             assert ok_dep.status_code == 200
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=sales_hdr)
+            ).status_code == 200
+            assert (
+                await client.get("/v1/providers?namespace=team-sales", headers=sales_hdr)
+            ).status_code == 200
 
             denied_dep = await client.post(
                 "/v1/agents",
@@ -146,6 +178,26 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
                 },
             )
             assert denied_dep.status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=team-hr", headers=sales_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/providers?namespace=team-hr", headers=sales_hdr)
+            ).status_code == 403
+            assert (
+                await client.patch(
+                    "/v1/agents/hr-bot/scale?namespace=team-hr",
+                    headers=sales_hdr,
+                    json={"minAgents": 1, "maxAgents": 2},
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/v1/public/hr-bot/start?namespace=team-hr",
+                    headers=sales_hdr,
+                    json={"transport": "livekit"},
+                )
+            ).status_code == 403
 
             # 3. Webhook CRUD
             wh = await client.post(
@@ -186,6 +238,41 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(tmp_path) -> None:
             assert an["avgTtfaMs"] == 260.0
             assert an["totalLlmTokens"] == 1200
             assert an["totalTtsChars"] == 450
+
+            # 5. system_admin cluster-wide view (*) + Pipecat Cloud /v1/organizations/{org}/*
+            orgs_sys = (await client.get("/v1/organizations", headers=admin_hdr)).json()
+            org_names = {o["name"] for o in orgs_sys["organizations"]}
+            assert {"default", "sales"}.issubset(org_names)
+
+            all_agents = await client.get("/v1/agents?namespace=*", headers=admin_hdr)
+            assert all_agents.status_code == 200
+            assert len(all_agents.json()) == 1
+
+            # Scoped Org Admin cannot use cluster-wide (*) or read audit logs or other orgs
+            await client.post(
+                "/v1/admin/users",
+                headers=admin_hdr,
+                json={
+                    "email": "orgadmin@tier2.local",
+                    "name": "Sales Org Admin",
+                    "password": "orgadmin-password",
+                    "role": "admin",
+                    "allowedNamespaces": ["team-sales"],
+                },
+            )
+            oa_login = await client.post(
+                "/auth/login",
+                json={"email": "orgadmin@tier2.local", "password": "orgadmin-password"},
+            )
+            oa_hdr = {"Authorization": f"Bearer {oa_login.json()['accessToken']}"}
+
+            assert (await client.get("/v1/agents?namespace=*", headers=oa_hdr)).status_code == 403
+            assert (await client.get("/v1/audit-logs", headers=oa_hdr)).status_code == 403
+            pcc_sales = await client.get("/v1/organizations/sales/services", headers=oa_hdr)
+            assert pcc_sales.status_code == 200
+            assert len(pcc_sales.json()["services"]) == 1
+            pcc_default = await client.get("/v1/organizations/default/services", headers=oa_hdr)
+            assert pcc_default.status_code == 403
 
     await redis.aclose()
     await store.close()

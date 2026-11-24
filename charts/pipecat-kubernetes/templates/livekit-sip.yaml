@@ -1,19 +1,23 @@
 {{- if .Values.livekitSip.enabled }}
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-livekit-sip-config
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
     app.kubernetes.io/component: livekit-sip
-data:
+type: Opaque
+stringData:
   config.yaml: |
     api_key: {{ .Values.livekit.apiKey | quote }}
     api_secret: {{ .Values.livekit.apiSecret | quote }}
     ws_url: "ws://{{ include "pipecat-k8s.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
     redis:
       address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+      {{- if .Values.redis.password }}
+      password: {{ .Values.redis.password | quote }}
+      {{- end }}
     sip_port: {{ .Values.livekitSip.sipPort }}
     rtp_port: {{ .Values.livekitSip.rtpPortRangeStart }}-{{ .Values.livekitSip.rtpPortRangeEnd }}
     use_external_ip: {{ .Values.livekitSip.useExternalIp }}
@@ -40,6 +44,7 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: livekit-sip
     spec:
+      automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: livekit-sip
@@ -55,12 +60,14 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/livekit-sip
+              readOnly: true
           resources:
             {{- toYaml .Values.livekitSip.resources | nindent 12 }}
       volumes:
         - name: config
-          configMap:
-            name: {{ include "pipecat-k8s.fullname" . }}-livekit-sip-config
+          secret:
+            secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-sip-config
+            defaultMode: 0400
 ---
 apiVersion: v1
 kind: Service

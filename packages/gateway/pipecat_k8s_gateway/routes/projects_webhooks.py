@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -15,9 +16,14 @@ from pipecat_k8s_common.models import (
     WebhookResponse,
 )
 
-from pipecat_k8s_gateway.auth_service import authenticate_private, enforce_namespace_access
+from pipecat_k8s_gateway.auth_service import (
+    authenticate_private,
+    enforce_namespace_access,
+    enforce_workload_namespace,
+)
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.routes.audit import record_audit
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 from pipecat_k8s_gateway.webhooks import deliver_single_webhook
 
 router = APIRouter(prefix="/v1", tags=["governance"])
@@ -37,20 +43,25 @@ async def list_projects(
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     projects = await ctx.sessions.list_projects()
-    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
         return projects
     return [p for p in projects if p.namespace in principal.allowed_namespaces]
 
 
 @router.post("/projects", response_model=ProjectResponse)
+@router.post("/organizations", response_model=ProjectResponse)
 async def create_project(
     req: ProjectCreateRequest,
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> ProjectResponse:
     ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    enforce_workload_namespace(req.namespace)
     await ctx.k8s.ensure_namespace(req.namespace)
+    await ctx.k8s.ensure_project_network_policy(
+        req.namespace, gateway_namespace=os.getenv("POD_NAMESPACE", "pipecat-system")
+    )
     created = await ctx.sessions.create_project(
         name=req.name, namespace=req.namespace, description=req.description
     )
@@ -58,8 +69,8 @@ async def create_project(
         ctx,
         request,
         principal,
-        action="project.create",
-        resource_type="project",
+        action="organization.create",
+        resource_type="organization",
         resource_id=created.namespace,
         details={"name": created.name},
     )
@@ -67,22 +78,23 @@ async def create_project(
 
 
 @router.delete("/projects/{project_id}")
+@router.delete("/organizations/{project_id}")
 async def delete_project(
     project_id: str,
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
     deleted = await ctx.sessions.delete_project(project_id)
     if not deleted:
-        raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail="Organization not found")
     await record_audit(
         ctx,
         request,
         principal,
-        action="project.delete",
-        resource_type="project",
+        action="organization.delete",
+        resource_type="organization",
         resource_id=project_id,
     )
     return {"deleted": True}
@@ -93,11 +105,20 @@ async def delete_project(
 
 @router.get("/webhooks", response_model=list[WebhookResponse])
 async def list_webhooks(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[WebhookResponse]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="viewer")
-    return await ctx.sessions.list_webhooks()
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    if namespace:
+        enforce_namespace_access(principal, namespace)
+    hooks = await ctx.sessions.list_webhooks()
+    if namespace and namespace != "*":
+        hooks = [h for h in hooks if h.namespace == namespace]
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
+        return hooks
+    return [h for h in hooks if h.namespace in principal.allowed_namespaces]
 
 
 @router.post("/webhooks", response_model=WebhookCreatedResponse)
@@ -108,8 +129,15 @@ async def create_webhook(
 ) -> WebhookCreatedResponse:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
-    if req.namespace != "*":
-        enforce_namespace_access(principal, req.namespace)
+    enforce_namespace_access(principal, req.namespace)
+    try:
+        await validate_outbound_url(
+            req.url,
+            allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
+            resolve_dns=False,
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid webhook URL: {exc}") from exc
     created = await ctx.sessions.create_webhook(
         name=req.name,
         url=req.url,
@@ -124,7 +152,7 @@ async def create_webhook(
         action="webhook.create",
         resource_type="webhook",
         resource_id=created.id,
-        details={"name": created.name, "events": created.events},
+        details={"name": created.name, "events": created.events, "namespace": created.namespace},
     )
     return created
 
@@ -137,6 +165,10 @@ async def delete_webhook(
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    hook = await ctx.sessions.get_webhook(webhook_id)
+    if hook is None:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    enforce_namespace_access(principal, hook.namespace)
     deleted = await ctx.sessions.delete_webhook(webhook_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Webhook not found")
@@ -158,10 +190,11 @@ async def test_webhook(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="operator")
+    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     hook = await ctx.sessions.get_webhook(webhook_id)
     if hook is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
+    enforce_namespace_access(principal, hook.namespace)
     ok, code, err = await deliver_single_webhook(
         ctx=ctx,
         webhook_id=hook.id,
@@ -181,7 +214,11 @@ async def list_webhook_deliveries(
     authorization: str | None = Header(default=None),
 ) -> list[WebhookDeliveryResponse]:
     ctx = _get_ctx(request)
-    await authenticate_private(ctx, request, authorization, min_role="viewer")
+    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    hook = await ctx.sessions.get_webhook(webhook_id)
+    if hook is None:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    enforce_namespace_access(principal, hook.namespace)
     return await ctx.sessions.list_webhook_deliveries(webhook_id, limit=limit)
 
 
@@ -198,4 +235,7 @@ async def session_analytics(
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     if namespace:
         enforce_namespace_access(principal, namespace)
-    return await ctx.sessions.compute_session_analytics(namespace=namespace)
+        return await ctx.sessions.compute_session_analytics(namespace=namespace)
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
+        return await ctx.sessions.compute_session_analytics(namespace=None)
+    return await ctx.sessions.compute_session_analytics(namespaces=principal.allowed_namespaces)
