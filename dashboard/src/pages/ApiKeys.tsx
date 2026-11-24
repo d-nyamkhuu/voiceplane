@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Ban, Check, Copy, Key, Plus } from "lucide-react";
-import { api, type ApiKeyCreated, type ApiKeyRecord } from "../api/client";
+import { api, type ApiKeyCreated, type ApiKeyRecord, type UserRole } from "../api/client";
 
 export function ApiKeys() {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [name, setName] = useState("");
   const [keyType, setKeyType] = useState<"public" | "private">("public");
-  const [role, setRole] = useState<"operator" | "admin" | "viewer">("operator");
+  const [role, setRole] = useState<UserRole>("operator");
   const [namespacesInput, setNamespacesInput] = useState("*");
   const [expiresInDays, setExpiresInDays] = useState("");
   const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
@@ -136,7 +136,8 @@ export function ApiKeys() {
           >
             <option value="operator">Role: operator</option>
             <option value="viewer">Role: viewer</option>
-            <option value="admin">Role: admin</option>
+            <option value="admin">Role: admin (org)</option>
+            <option value="system_admin">Role: system_admin</option>
           </select>
           <input
             placeholder="Namespaces (* or ns1,ns2)"

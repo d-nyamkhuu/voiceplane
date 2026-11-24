@@ -18,7 +18,11 @@ from pipecat_k8s_common.crd import PipecatAgentSpec, ScalingSpec, SessionSpec
 from pipecat_k8s_common.models import AgentResponse
 from pipecat_k8s_common.profiles import AGENT_PROFILES
 
-from pipecat_k8s_gateway.auth_service import authenticate_private
+from pipecat_k8s_gateway.auth_service import (
+    Principal,
+    authenticate_private,
+    enforce_namespace_access,
+)
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
 
@@ -36,8 +40,19 @@ def _get_ctx(request: Request) -> GatewayContext:
 
 async def _require_private_auth(
     ctx: GatewayContext, request: Request, authorization: str | None, min_role: str = "operator"
-):
+) -> Principal:
     return await authenticate_private(ctx, request, authorization, min_role=min_role)
+
+
+async def _resolve_org_namespace(ctx: GatewayContext, principal: Principal, org: str) -> str:
+    """Resolve a Pipecat Cloud organization slug to its Kubernetes namespace and enforce RBAC."""
+    if org in ("default", ctx.settings.agents_namespace):
+        target_ns = ctx.settings.agents_namespace
+    else:
+        proj = await ctx.sessions.get_project_by_org(org)
+        target_ns = proj.namespace if proj is not None else org
+    enforce_namespace_access(principal, target_ns)
+    return target_ns
 
 
 def _agent_to_pcc_service(agent: AgentResponse, org: str) -> dict[str, Any]:
@@ -129,8 +144,12 @@ async def pcc_list_api_keys(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
     keys = await ctx.sessions.list_api_keys()
+    filtered = [
+        k for k in keys if "*" in k.allowedNamespaces or target_ns in k.allowedNamespaces
+    ]
     return {
         "apiKeys": [
             {
@@ -138,11 +157,12 @@ async def pcc_list_api_keys(
                 "name": k.name,
                 "type": k.keyType,
                 "prefix": k.keyPrefix,
+                "allowedNamespaces": k.allowedNamespaces,
                 "createdAt": k.createdAt.isoformat(),
                 "lastUsedAt": k.lastUsedAt.isoformat() if k.lastUsedAt else None,
                 "revokedAt": k.revokedAt.isoformat() if k.revokedAt else None,
             }
-            for k in keys
+            for k in filtered
         ]
     }
 
@@ -161,11 +181,14 @@ async def pcc_create_api_key(
     principal = await _require_private_auth(
         ctx, request, authorization, min_role="admin" if key_type == "private" else "operator"
     )
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    allowed_ns = ["*"] if (org == "default" and principal.is_system_admin) else [target_ns]
     created = await ctx.sessions.create_api_key(
         name=str(payload.get("name") or "api-key"),
         key_type=key_type,
         role="operator" if key_type == "public" else "admin",
         created_by=principal.email,
+        allowed_namespaces=allowed_ns,
     )
     return {
         "id": created.id,
@@ -174,6 +197,7 @@ async def pcc_create_api_key(
         "key": created.key,
         "apiKey": created.key,
         "prefix": created.keyPrefix,
+        "allowedNamespaces": created.allowedNamespaces,
         "createdAt": created.createdAt.isoformat(),
     }
 
@@ -183,7 +207,8 @@ async def pcc_revoke_api_key(
     org: str, key_id: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="operator")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    await _resolve_org_namespace(ctx, principal, org)
     revoked = await ctx.sessions.revoke_api_key(key_id)
     if revoked is None:
         raise HTTPException(status_code=404, detail="API key not found")
@@ -199,17 +224,35 @@ async def pcc_organizations(
     request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    return {
-        "organizations": [
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    default_ns = ctx.settings.agents_namespace
+    is_all = principal.is_system_admin or "*" in principal.allowed_namespaces
+
+    orgs: list[dict[str, Any]] = []
+    if is_all or default_ns in principal.allowed_namespaces:
+        orgs.append(
             {
                 "id": "default",
                 "name": "default",
-                "verboseName": "Self-Hosted Kubernetes",
-                "namespace": ctx.settings.agents_namespace,
+                "verboseName": f"Default ({default_ns})",
+                "namespace": default_ns,
             }
-        ]
-    }
+        )
+
+    for proj in await ctx.sessions.list_projects():
+        if proj.namespace == default_ns:
+            continue
+        if is_all or proj.namespace in principal.allowed_namespaces:
+            orgs.append(
+                {
+                    "id": proj.name,
+                    "projectId": proj.id,
+                    "name": proj.name,
+                    "verboseName": proj.description or f"{proj.name} ({proj.namespace})",
+                    "namespace": proj.namespace,
+                }
+            )
+    return {"organizations": orgs}
 
 
 @router.get("/organizations/{org}/regions")
@@ -217,7 +260,8 @@ async def pcc_regions(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
     return {
         "regions": [
             {
@@ -226,7 +270,7 @@ async def pcc_regions(
                 "display_name": "Self-Hosted Kubernetes",
                 "displayName": "Self-Hosted Kubernetes",
                 "selfHosted": True,
-                "workloadsNamespace": ctx.settings.agents_namespace,
+                "workloadsNamespace": target_ns,
             }
         ]
     }
@@ -262,8 +306,9 @@ async def pcc_list_services(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    agents = await ctx.k8s.list_agents()
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    agents = await ctx.k8s.list_agents(namespace=target_ns)
     return {"services": [_agent_to_pcc_service(a, org) for a in agents]}
 
 
@@ -272,8 +317,9 @@ async def pcc_get_service(
     org: str, service: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    agent = await ctx.k8s.get_agent(service)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    agent = await ctx.k8s.get_agent(service, namespace=target_ns)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{service}' not found")
     return {"body": _agent_to_pcc_service(agent, org)}
@@ -288,9 +334,10 @@ async def pcc_deploy_service(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
     name, spec = _pcc_deploy_payload_to_spec(payload)
-    agent = await ctx.k8s.upsert_agent(name=name, spec=spec)
+    agent = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
     svc = _agent_to_pcc_service(agent, org)
     return {"service": svc, "body": svc, "deploymentId": agent.revision}
 
@@ -300,8 +347,9 @@ async def pcc_delete_service(
     org: str, service: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    deleted = await ctx.k8s.delete_agent(service)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    deleted = await ctx.k8s.delete_agent(service, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Agent '{service}' not found")
     return {"deleted": True, "serviceName": service}
@@ -317,14 +365,17 @@ async def pcc_service_logs(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    pods = await ctx.k8s.list_pods(agent_name=service)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    pods = await ctx.k8s.list_pods(agent_name=service, namespace=target_ns)
     if sessionId:
         pods = [p for p in pods if p.sessionId == sessionId]
     logs: list[dict[str, Any]] = []
     for pod in pods[:5]:
         try:
-            async for line in ctx.k8s.stream_pod_logs(pod.name, tail_lines=limit, follow=False):
+            async for line in ctx.k8s.stream_pod_logs(
+                pod.name, namespace=target_ns, tail_lines=limit, follow=False
+            ):
                 logs.append({"pod": pod.name, "log": line})
                 if len(logs) >= limit:
                     break
@@ -345,8 +396,11 @@ async def pcc_list_service_sessions(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    sessions = await ctx.sessions.list_sessions(agent_name=service, status=endState)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    sessions = await ctx.sessions.list_sessions(
+        agent_name=service, status=endState, namespace=target_ns
+    )
     return {"sessions": [s.model_dump(mode="json") for s in sessions]}
 
 
@@ -359,9 +413,10 @@ async def pcc_get_service_session(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
     session = await ctx.sessions.get_session(session_id)
-    if session is None or session.agentName != service:
+    if session is None or session.agentName != service or session.namespace != target_ns:
         raise HTTPException(status_code=404, detail="Session not found")
     return session.model_dump(mode="json")
 
@@ -375,9 +430,10 @@ async def pcc_terminate_service_session(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
     session = await ctx.sessions.get_session(session_id)
-    if session is None or session.agentName != service:
+    if session is None or session.agentName != service or session.namespace != target_ns:
         raise HTTPException(status_code=404, detail="Session not found")
 
     claimed = await ctx.pool.get_session_pod(session_id)
@@ -421,8 +477,9 @@ async def pcc_list_secrets(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    secrets = await ctx.k8s.list_secrets()
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    secrets = await ctx.k8s.list_secrets(namespace=target_ns)
     sets = [
         {
             "name": s.name,
@@ -448,8 +505,9 @@ async def pcc_get_secret_set(
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    s = await ctx.k8s.get_secret(secret_set)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    s = await ctx.k8s.get_secret(secret_set, namespace=target_ns)
     if s is None:
         return JSONResponse(
             {"error": f"Secret set '{secret_set}' not found", "code": "PCC-404"},
@@ -476,7 +534,8 @@ async def pcc_upsert_secret_set(
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
 
     # Image pull secret format: {"host": ..., "username": ..., "password": ...}
     if payload.get("isImagePullSecret") or ("host" in payload and "username" in payload):
@@ -487,6 +546,7 @@ async def pcc_upsert_secret_set(
             ),
             username=str(payload["username"]),
             password=str(payload["password"]),
+            namespace=target_ns,
         )
         return JSONResponse(
             {"name": summary.name, "status": "ready", "keys": summary.keys},
@@ -505,7 +565,7 @@ async def pcc_upsert_secret_set(
             if k not in {"region", "isImagePullSecret"} and isinstance(v, str):
                 kv[k] = v
 
-    summary = await ctx.k8s.upsert_secret_set(name=secret_set, data=kv)
+    summary = await ctx.k8s.upsert_secret_set(name=secret_set, data=kv, namespace=target_ns)
     return JSONResponse(
         {
             "name": summary.name,
@@ -524,18 +584,16 @@ async def pcc_reference_secret(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
     name = str(payload.get("name", ""))
     if not name:
         raise HTTPException(status_code=400, detail="Missing 'name'")
-    existing = await ctx.k8s.get_secret(name)
+    existing = await ctx.k8s.get_secret(name, namespace=target_ns)
     if existing is None:
         raise HTTPException(
             status_code=404,
-            detail=(
-                f"Kubernetes Secret '{name}' not found in namespace "
-                f"'{ctx.settings.agents_namespace}'"
-            ),
+            detail=f"Kubernetes Secret '{name}' not found in namespace '{target_ns}'",
         )
     return {"name": existing.name, "region": "local-k8s", "status": "ready"}
 
@@ -549,8 +607,9 @@ async def pcc_delete_secret_field(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    removed = await ctx.k8s.delete_secret_key(secret_set, secret_name)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    removed = await ctx.k8s.delete_secret_key(secret_set, secret_name, namespace=target_ns)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Secret key '{secret_name}' not found")
     return {"secretKey": secret_name, "deleted": True}
@@ -564,8 +623,9 @@ async def pcc_delete_secret_set(
     authorization: str | None = Header(default=None),
 ) -> Response:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
-    deleted = await ctx.k8s.delete_secret(secret_set)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    target_ns = await _resolve_org_namespace(ctx, principal, org)
+    deleted = await ctx.k8s.delete_secret(secret_set, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Secret set '{secret_set}' not found")
     return Response(status_code=204)

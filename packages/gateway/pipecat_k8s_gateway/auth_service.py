@@ -19,7 +19,7 @@ from pipecat_k8s_common.auth import verify_bearer_token
 from pipecat_k8s_gateway.context import GatewayContext
 
 SESSION_COOKIE_NAME = "pipecat_session"
-ROLE_LEVEL = {"viewer": 1, "operator": 2, "admin": 3}
+ROLE_LEVEL = {"viewer": 1, "operator": 2, "admin": 3, "system_admin": 4}
 
 
 @dataclass
@@ -29,19 +29,30 @@ class Principal:
     subject: str
     email: str
     name: str
-    role: str  # viewer | operator | admin
+    role: str  # viewer | operator | admin | system_admin
     auth_type: str  # user_jwt | api_key | env_key | dev_open
     allowed_namespaces: list[str] = field(default_factory=lambda: ["*"])
 
+    @property
+    def is_system_admin(self) -> bool:
+        return self.role == "system_admin"
+
 
 def enforce_namespace_access(principal: Principal, namespace: str) -> None:
-    """Enforce multi-tenant namespace scoping for non-wildcard users & API keys."""
-    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+    """Enforce multi-tenant organization/namespace scoping (``*`` requires ``system_admin``)."""
+    if namespace == "*":
+        if principal.is_system_admin:
+            return
+        raise HTTPException(
+            status_code=403,
+            detail="Cluster-wide view ('*') requires the 'system_admin' role",
+        )
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
         return
     if namespace not in principal.allowed_namespaces:
         raise HTTPException(
             status_code=403,
-            detail=f"Access denied for namespace '{namespace}'",
+            detail=f"Access denied for organization/namespace '{namespace}'",
         )
 
 
@@ -61,7 +72,7 @@ def map_oidc_groups(
             best_level = ROLE_LEVEL[mapped_role]
         for ns in group_ns_map.get(g, []):
             namespaces.add(ns)
-    if best_role == "admin":
+    if best_role == "system_admin" or (best_role == "admin" and not namespaces):
         return best_role, ["*"]
     return best_role, sorted(namespaces) if namespaces else None
 
@@ -199,7 +210,9 @@ async def authenticate_private(
     if token:
         env_private = ctx.settings.parsed_private_keys()
         if env_private and verify_bearer_token(f"Bearer {token}", env_private):
-            principal = Principal("env-admin", "env@local", "Env Private Key", "admin", "env_key")
+            principal = Principal(
+                "env-admin", "env@local", "Env Private Key", "system_admin", "env_key"
+            )
         else:
             db_key = await ctx.sessions.verify_api_key(token, allowed_types=("private",))
             if db_key is not None:
@@ -231,7 +244,7 @@ async def authenticate_private(
                     and not await ctx.sessions.has_active_keys("private")
                 ):
                     principal = Principal(
-                        "dev-admin", "admin@pipecat.local", "Dev Admin", "admin", "dev_open"
+                        "dev-admin", "admin@pipecat.local", "Dev Admin", "system_admin", "dev_open"
                     )
                 else:
                     raise HTTPException(
@@ -257,7 +270,9 @@ async def authenticate_private(
         env_private = ctx.settings.parsed_private_keys()
         if ctx.settings.auth_mode == "enforced" or env_private:
             raise HTTPException(status_code=401, detail="Authentication required")
-        principal = Principal("dev-admin", "admin@pipecat.local", "Dev Admin", "admin", "dev_open")
+        principal = Principal(
+            "dev-admin", "admin@pipecat.local", "Dev Admin", "system_admin", "dev_open"
+        )
 
     if ROLE_LEVEL.get(principal.role, 0) < ROLE_LEVEL.get(min_role, 1):
         raise HTTPException(

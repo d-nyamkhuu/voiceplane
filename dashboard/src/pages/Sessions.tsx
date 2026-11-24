@@ -101,7 +101,10 @@ export function Sessions({ sessions, onRefresh }: Props) {
                           {s.sessionId.slice(0, 12)}
                         </button>
                       </td>
-                      <td className="px-4 py-3 font-medium text-white">{s.agentName}</td>
+                      <td className="px-4 py-3 font-medium text-white">
+                        <div>{s.agentName}</div>
+                        <div className="font-mono text-[10px] text-indigo-300">{s.namespace}</div>
+                      </td>
                       <td className="px-4 py-3 uppercase text-indigo-300">{s.transport}</td>
                       <td className="px-4 py-3">
                         <StatusBadge status={s.status} />

@@ -1,17 +1,27 @@
 import React, { useState } from "react";
 import { Pencil, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
-import { api, type AgentResponse, type PodSummary } from "../api/client";
+import {
+  api,
+  getActiveNamespace,
+  type AgentResponse,
+  type PodSummary
+} from "../api/client";
 import { StatusBadge } from "../components/Badges";
 
 interface Props {
   agents: AgentResponse[];
   pods: PodSummary[];
+  organizations: Array<{ label: string; namespace: string }>;
   onRefresh: () => void;
 }
 
-export function Agents({ agents, pods, onRefresh }: Props) {
+export function Agents({ agents, pods, organizations, onRefresh }: Props) {
+  const activeNs = getActiveNamespace();
+  const defaultTargetNs =
+    activeNs === "*" ? organizations[0]?.namespace || "pipecat-agents" : activeNs;
   const [showCreate, setShowCreate] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [targetNs, setTargetNs] = useState(defaultTargetNs);
   const [name, setName] = useState("example-livekit-agent");
   const [image, setImage] = useState("pipecat-k8s/example-livekit-agent:dev");
   const [minAgents, setMinAgents] = useState(1);
@@ -33,6 +43,7 @@ export function Agents({ agents, pods, onRefresh }: Props) {
 
   function openNewForm() {
     setEditing(false);
+    setTargetNs(defaultTargetNs);
     setName("example-livekit-agent");
     setImage("pipecat-k8s/example-livekit-agent:dev");
     setMinAgents(1);
@@ -50,6 +61,7 @@ export function Agents({ agents, pods, onRefresh }: Props) {
 
   function openEditForm(agent: AgentResponse) {
     setEditing(true);
+    setTargetNs(agent.namespace);
     setName(agent.name);
     setImage(agent.spec.image);
     setMinAgents(agent.spec.scaling.minAgents);
@@ -79,27 +91,31 @@ export function Agents({ agents, pods, onRefresh }: Props) {
           if (k) parsedEnv.push({ name: k, value: v });
         }
       }
-      await api.upsertAgent(name.trim(), {
-        image: image.trim(),
-        agentProfile: profile,
-        scaling: {
-          minAgents,
-          maxAgents,
-          cooldownSeconds,
-          reusePolicy,
-          coldStartTimeoutSeconds: 60
+      await api.upsertAgent(
+        name.trim(),
+        {
+          image: image.trim(),
+          agentProfile: profile,
+          scaling: {
+            minAgents,
+            maxAgents,
+            cooldownSeconds,
+            reusePolicy,
+            coldStartTimeoutSeconds: 60
+          },
+          transports: { default: transport },
+          secretRefs: secretRefs
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+          imagePullSecrets: imagePullSecrets
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+          env: parsedEnv
         },
-        transports: { default: transport },
-        secretRefs: secretRefs
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        imagePullSecrets: imagePullSecrets
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        env: parsedEnv
-      });
+        targetNs
+      );
       setShowCreate(false);
       onRefresh();
     } catch (err) {
@@ -110,22 +126,25 @@ export function Agents({ agents, pods, onRefresh }: Props) {
   }
 
   async function handleScale(agent: AgentResponse, deltaMin: number) {
-    const nextMin = Math.max(0, Math.min(agent.spec.scaling.maxAgents, agent.spec.scaling.minAgents + deltaMin));
-    await api.scaleAgent(agent.name, nextMin, agent.spec.scaling.maxAgents);
+    const nextMin = Math.max(
+      0,
+      Math.min(agent.spec.scaling.maxAgents, agent.spec.scaling.minAgents + deltaMin)
+    );
+    await api.scaleAgent(agent.name, nextMin, agent.spec.scaling.maxAgents, agent.namespace);
     onRefresh();
   }
 
-  async function handleDelete(agentName: string) {
-    if (!confirm(`Delete agent '${agentName}'?`)) return;
-    await api.deleteAgent(agentName);
+  async function handleDelete(agent: AgentResponse) {
+    if (!confirm(`Delete agent '${agent.name}' in namespace '${agent.namespace}'?`)) return;
+    await api.deleteAgent(agent.name, agent.namespace);
     onRefresh();
   }
 
-  async function openLogs(podName: string) {
+  async function openLogs(podName: string, podNamespace?: string) {
     setLogPod(podName);
     setLogText("Loading pod logs...");
     try {
-      const txt = await api.getPodLogs(podName, 300);
+      const txt = await api.getPodLogs(podName, 300, podNamespace);
       setLogText(txt || "(no log output yet)");
     } catch (err) {
       setLogText(`Error fetching logs: ${err}`);
@@ -165,6 +184,22 @@ export function Agents({ agents, pods, onRefresh }: Props) {
             </div>
           )}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {activeNs === "*" && !editing && (
+              <label className="block text-xs sm:col-span-2">
+                <span className="text-slate-400">Target Organization / Namespace</span>
+                <select
+                  value={targetNs}
+                  onChange={(e) => setTargetNs(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                >
+                  {organizations.map((org) => (
+                    <option key={org.namespace} value={org.namespace}>
+                      {org.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label className="block text-xs">
               <span className="text-slate-400">Agent Name</span>
               <input
@@ -301,16 +336,23 @@ export function Agents({ agents, pods, onRefresh }: Props) {
 
       <div className="space-y-4">
         {agents.map((agent) => {
-          const agentPods = pods.filter((p) => p.agentName === agent.name);
+          const agentPods = pods.filter(
+            (p) => p.agentName === agent.name && p.namespace === agent.namespace
+          );
           return (
             <div
-              key={agent.name}
+              key={`${agent.namespace}/${agent.name}`}
               className="rounded-xl border border-slate-800 bg-slate-900/70 p-5"
             >
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <h3 className="text-base font-semibold text-white">{agent.name}</h3>
+                    {activeNs === "*" && (
+                      <span className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-300">
+                        ns:{agent.namespace}
+                      </span>
+                    )}
                     <StatusBadge status={agent.phase} />
                     <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
                       rev:{agent.revision}
@@ -352,7 +394,7 @@ export function Agents({ agents, pods, onRefresh }: Props) {
                     <Pencil className="h-4 w-4" />
                   </button>
                   <button
-                    onClick={() => handleDelete(agent.name)}
+                    onClick={() => handleDelete(agent)}
                     className="rounded-lg border border-rose-500/30 p-2 text-rose-400 hover:bg-rose-500/10"
                     title="Delete agent"
                   >
@@ -389,7 +431,7 @@ export function Agents({ agents, pods, onRefresh }: Props) {
                     {agentPods.map((p) => (
                       <button
                         key={p.name}
-                        onClick={() => openLogs(p.name)}
+                        onClick={() => openLogs(p.name, p.namespace)}
                         className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs hover:border-slate-700"
                       >
                         <Terminal className="h-3.5 w-3.5 text-slate-400" />

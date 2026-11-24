@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ShieldCheck, Trash2, UserPlus } from "lucide-react";
-import { api, type UserRecord } from "../api/client";
+import { api, type UserRecord, type UserRole } from "../api/client";
 
 export function Users() {
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
-  const [role, setRole] = useState<"admin" | "operator" | "viewer">("operator");
+  const [role, setRole] = useState<UserRole>("operator");
   const [namespacesInput, setNamespacesInput] = useState("*");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -143,7 +143,8 @@ export function Users() {
           >
             <option value="viewer">Viewer (Read-Only)</option>
             <option value="operator">Operator (Deploy &amp; Secrets)</option>
-            <option value="admin">Admin (Full Control)</option>
+            <option value="admin">Org Admin (Scoped Admin)</option>
+            <option value="system_admin">System Admin (Cluster-wide)</option>
           </select>
           <input
             placeholder="Allowed namespaces (* or ns1,ns2)"
@@ -196,7 +197,8 @@ export function Users() {
                   >
                     <option value="viewer">viewer</option>
                     <option value="operator">operator</option>
-                    <option value="admin">admin</option>
+                    <option value="admin">admin (org)</option>
+                    <option value="system_admin">system_admin</option>
                   </select>
                 </td>
                 <td className="px-4 py-3">

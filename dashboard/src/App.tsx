@@ -65,14 +65,16 @@ export default function App() {
         setProjects(list);
         const defaultNs = me?.defaultNamespace || "pipecat-agents";
         const allowed = me?.user.allowedNamespaces || ["*"];
-        const isAll = !me || me.user.role === "admin" || allowed.includes("*");
+        const isSysAdmin = !me || me.user.role === "system_admin";
+        const isAll = isSysAdmin || allowed.includes("*");
         const validNamespaces = new Set<string>([
+          ...(isSysAdmin ? ["*"] : []),
           ...(isAll || allowed.includes(defaultNs) ? [defaultNs] : []),
           ...list.map((p) => p.namespace)
         ]);
         const current = getActiveNamespace();
         if (!validNamespaces.has(current) && validNamespaces.size > 0) {
-          const first = Array.from(validNamespaces)[0];
+          const first = isSysAdmin ? defaultNs : Array.from(validNamespaces)[0];
           setActiveNamespace(first);
           setActiveNs(first);
         }
@@ -191,35 +193,35 @@ export default function App() {
     );
   }
 
-  const isAdmin = !authMe || authMe.user.role === "admin";
+  const isSystemAdmin = !authMe || authMe.user.role === "system_admin";
+  const isAdmin = isSystemAdmin || authMe?.user.role === "admin";
   const navItems = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "agents", label: "Agents & Pools", icon: Cpu },
     { id: "sessions", label: "Sessions", icon: Activity },
     { id: "secrets", label: "AI Providers & Secrets", icon: KeyRound },
     { id: "apikeys", label: "API Keys", icon: Key },
-    { id: "governance", label: "Webhooks & Projects", icon: Bell },
-    ...(isAdmin
-      ? [
-          { id: "users", label: "Users & RBAC", icon: UsersIcon },
-          { id: "audit", label: "Audit Logs", icon: FileCheck2 }
-        ]
-      : []),
+    { id: "governance", label: "Webhooks, SIP & Orgs", icon: Bell },
+    ...(isAdmin ? [{ id: "users", label: "Users & RBAC", icon: UsersIcon }] : []),
+    ...(isSystemAdmin ? [{ id: "audit", label: "Audit Logs", icon: FileCheck2 }] : []),
     { id: "playground", label: "Voice Playground", icon: PhoneCall }
   ];
 
   const defaultNs = authMe?.defaultNamespace || "pipecat-agents";
   const allowedNs = authMe?.user.allowedNamespaces || ["*"];
-  const canUseDefaultNs =
-    !authMe || authMe.user.role === "admin" || allowedNs.includes("*") || allowedNs.includes(defaultNs);
-  const projectOptions: Array<{ label: string; namespace: string }> = [
+  const canUseDefaultNs = isSystemAdmin || allowedNs.includes("*") || allowedNs.includes(defaultNs);
+  const concreteOrgs: Array<{ label: string; namespace: string }> = [
     ...(canUseDefaultNs ? [{ label: `default (${defaultNs})`, namespace: defaultNs }] : []),
     ...projects
       .filter((p) => p.namespace !== defaultNs)
       .map((p) => ({ label: `${p.name} (${p.namespace})`, namespace: p.namespace }))
   ];
-  if (!projectOptions.some((o) => o.namespace === activeNs)) {
-    projectOptions.unshift({ label: activeNs, namespace: activeNs });
+  const orgOptions: Array<{ label: string; namespace: string }> = [
+    ...(isSystemAdmin ? [{ label: "All Organizations (Cluster-wide)", namespace: "*" }] : []),
+    ...concreteOrgs
+  ];
+  if (!orgOptions.some((o) => o.namespace === activeNs)) {
+    orgOptions.unshift({ label: activeNs, namespace: activeNs });
   }
 
   return (
@@ -237,14 +239,14 @@ export default function App() {
 
         <div className="mt-5 px-1">
           <label className="mb-1 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            <FolderKanban className="h-3 w-3 text-indigo-400" /> Project / Namespace
+            <FolderKanban className="h-3 w-3 text-indigo-400" /> Organization / Namespace
           </label>
           <select
             value={activeNs}
             onChange={(e) => handleNamespaceChange(e.target.value)}
             className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
           >
-            {projectOptions.map((opt) => (
+            {orgOptions.map((opt) => (
               <option key={opt.namespace} value={opt.namespace}>
                 {opt.label}
               </option>
@@ -282,7 +284,7 @@ export default function App() {
               </div>
               <div className="mt-1.5 flex items-center justify-between">
                 <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-indigo-300">
-                  {authMe.user.role}
+                  {authMe.user.role === "system_admin" ? "SYS ADMIN" : authMe.user.role}
                 </span>
                 {authMe.authenticated ? (
                   <div className="flex items-center gap-2">
@@ -333,8 +335,14 @@ export default function App() {
                 Control Plane:{" "}
                 <span className="font-mono text-emerald-400">Connected (Self-Hosted K8s)</span>
               </span>
-              <span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[11px] text-indigo-300">
-                ns: {activeNs}
+              <span
+                className={`rounded px-2 py-0.5 font-mono text-[11px] ${
+                  activeNs === "*"
+                    ? "bg-amber-500/15 text-amber-300"
+                    : "bg-indigo-500/15 text-indigo-300"
+                }`}
+              >
+                {activeNs === "*" ? "ALL ORGS (CLUSTER-WIDE)" : `org/ns: ${activeNs}`}
               </span>
             </div>
             <button
@@ -355,10 +363,22 @@ export default function App() {
             {tab === "overview" && (
               <Overview overview={overview} agents={agents} pods={pods} onNavigate={setTab} />
             )}
-            {tab === "agents" && <Agents agents={agents} pods={pods} onRefresh={refresh} />}
+            {tab === "agents" && (
+              <Agents
+                agents={agents}
+                pods={pods}
+                organizations={concreteOrgs}
+                onRefresh={refresh}
+              />
+            )}
             {tab === "sessions" && <Sessions sessions={sessions} onRefresh={refresh} />}
             {tab === "secrets" && (
-              <Secrets secrets={secrets} agents={agents} onRefresh={refresh} />
+              <Secrets
+                secrets={secrets}
+                agents={agents}
+                organizations={concreteOrgs}
+                onRefresh={refresh}
+              />
             )}
             {tab === "apikeys" && <ApiKeys />}
             {tab === "governance" && <Governance />}

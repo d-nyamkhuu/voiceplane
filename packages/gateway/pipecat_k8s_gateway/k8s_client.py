@@ -89,9 +89,14 @@ class K8sControlPlane:
     async def list_agents(self, namespace: str | None = None) -> list[AgentResponse]:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
-        res = await custom.list_namespaced_custom_object(
-            group=CRD_GROUP, version=CRD_VERSION, namespace=ns, plural=CRD_PLURAL
-        )
+        if ns == "*":
+            res = await custom.list_cluster_custom_object(
+                group=CRD_GROUP, version=CRD_VERSION, plural=CRD_PLURAL
+            )
+        else:
+            res = await custom.list_namespaced_custom_object(
+                group=CRD_GROUP, version=CRD_VERSION, namespace=ns, plural=CRD_PLURAL
+            )
         return [self._crd_to_agent_response(item) for item in res.get("items", [])]
 
     async def get_agent(self, name: str, namespace: str | None = None) -> AgentResponse | None:
@@ -200,7 +205,10 @@ class K8sControlPlane:
         selector = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
         if agent_name:
             selector = f"{LABEL_AGENT}={agent_name},{selector}"
-        pod_list = await core.list_namespaced_pod(namespace=ns, label_selector=selector)
+        if ns == "*":
+            pod_list = await core.list_pod_for_all_namespaces(label_selector=selector)
+        else:
+            pod_list = await core.list_namespaced_pod(namespace=ns, label_selector=selector)
         summaries: list[PodSummary] = []
         for pod in pod_list.items:
             d = pod.to_dict()
@@ -304,9 +312,11 @@ class K8sControlPlane:
     async def list_secrets(self, namespace: str | None = None) -> list[SecretSetSummary]:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        res = await core.list_namespaced_secret(
-            namespace=ns, label_selector=f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
-        )
+        selector = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+        if ns == "*":
+            res = await core.list_secret_for_all_namespaces(label_selector=selector)
+        else:
+            res = await core.list_namespaced_secret(namespace=ns, label_selector=selector)
         items: list[SecretSetSummary] = []
         for s in res.items:
             created = s.metadata.creation_timestamp

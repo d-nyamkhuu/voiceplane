@@ -122,6 +122,11 @@ async def upsert_agent(
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = req.namespace or ctx.settings.agents_namespace
+    if target_ns == "*":
+        raise HTTPException(
+            status_code=400,
+            detail="Select a specific organization/namespace to deploy an agent",
+        )
     enforce_namespace_access(principal, target_ns)
     res = await ctx.k8s.upsert_agent(name=req.name, spec=req.spec, namespace=target_ns)
     await record_audit(
@@ -275,7 +280,7 @@ async def list_sessions(
     sessions = await ctx.sessions.list_sessions(
         agent_name=agent, status=status, namespace=namespace, limit=limit
     )
-    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
         return sessions
     return [s for s in sessions if s.namespace in principal.allowed_namespaces]
 
@@ -448,6 +453,11 @@ async def upsert_secret(
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
+    if target_ns == "*":
+        raise HTTPException(
+            status_code=400,
+            detail="Select a specific organization/namespace to write secrets",
+        )
     enforce_namespace_access(principal, target_ns)
     res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
     await record_audit(

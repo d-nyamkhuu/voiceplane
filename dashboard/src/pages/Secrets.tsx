@@ -12,11 +12,15 @@ import {
 interface Props {
   secrets: SecretSetSummary[];
   agents: AgentResponse[];
+  organizations: Array<{ label: string; namespace: string }>;
   onRefresh: () => void;
 }
 
-export function Secrets({ secrets, agents, onRefresh }: Props) {
+export function Secrets({ secrets, agents, organizations, onRefresh }: Props) {
   const activeNamespace = getActiveNamespace();
+  const defaultTargetNs =
+    activeNamespace === "*" ? organizations[0]?.namespace || "pipecat-agents" : activeNamespace;
+  const [targetNs, setTargetNs] = useState(defaultTargetNs);
   const [mode, setMode] = useState<"providers" | "raw">("providers");
   const [category, setCategory] = useState<string>("all");
   const [providers, setProviders] = useState<ProviderPreset[]>([]);
@@ -100,14 +104,17 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await api.configureProvider({
-        secretSetName: secretSetName.trim() || "ai-provider-secrets",
-        secrets: secretValues,
-        attachToAgent: attachAgent || null,
-        agentEnv: configValues
-      });
+      const res = await api.configureProvider(
+        {
+          secretSetName: secretSetName.trim() || "ai-provider-secrets",
+          secrets: secretValues,
+          attachToAgent: attachAgent || null,
+          agentEnv: configValues
+        },
+        targetNs
+      );
       setNotice(
-        `Saved ${activeProvider.name} credentials to K8s Secret '${secretSetName}'` +
+        `Saved ${activeProvider.name} credentials to K8s Secret '${secretSetName}' in '${targetNs}'` +
           (res.attachedAgent ? ` and attached to '${res.attachedAgent}' (rev:${res.newRevision}).` : ".")
       );
       setActiveProvider(null);
@@ -129,7 +136,7 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
     }
     setBusy(true);
     try {
-      await api.upsertSecret(rawName.trim(), data);
+      await api.upsertSecret(rawName.trim(), data, targetNs);
       setRawName("");
       onRefresh();
     } finally {
@@ -137,9 +144,9 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
     }
   }
 
-  async function handleDelete(name: string) {
-    if (!confirm(`Delete Kubernetes Secret '${name}'?`)) return;
-    await api.deleteSecret(name);
+  async function handleDelete(s: SecretSetSummary) {
+    if (!confirm(`Delete Kubernetes Secret '${s.name}' in namespace '${s.namespace}'?`)) return;
+    await api.deleteSecret(s.name, s.namespace);
     onRefresh();
   }
 
@@ -288,6 +295,23 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
                   />
                 </label>
+
+                {activeNamespace === "*" && (
+                  <label className="block text-xs">
+                    <span className="text-slate-400">Target Organization / Namespace</span>
+                    <select
+                      value={targetNs}
+                      onChange={(e) => setTargetNs(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                    >
+                      {organizations.map((org) => (
+                        <option key={org.namespace} value={org.namespace}>
+                          {org.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
 
                 {activeProvider.secretFields.map((f) => (
                   <label key={f.envVar} className="block text-xs">
@@ -443,6 +467,19 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
             className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-5"
           >
             <div className="text-sm font-semibold text-white">Create / Update Raw Secret Set</div>
+            {activeNamespace === "*" && (
+              <select
+                value={targetNs}
+                onChange={(e) => setTargetNs(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+              >
+                {organizations.map((org) => (
+                  <option key={org.namespace} value={org.namespace}>
+                    Target org: {org.label}
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               value={rawName}
               onChange={(e) => setRawName(e.target.value)}
@@ -468,13 +505,18 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {secrets.map((s) => (
               <div
-                key={s.name}
+                key={`${s.namespace}/${s.name}`}
                 className="flex items-start justify-between rounded-xl border border-slate-800 bg-slate-900/70 p-4"
               >
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <KeyRound className="h-4 w-4 text-amber-400" />
                     <span className="font-mono text-sm font-semibold text-white">{s.name}</span>
+                    {activeNamespace === "*" && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                        ns:{s.namespace}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 text-[11px] text-slate-500">{s.type}</div>
                   <div className="mt-2 flex flex-wrap gap-1.5">
@@ -489,7 +531,7 @@ export function Secrets({ secrets, agents, onRefresh }: Props) {
                   </div>
                 </div>
                 <button
-                  onClick={() => handleDelete(s.name)}
+                  onClick={() => handleDelete(s)}
                   className="rounded p-1.5 text-rose-400 hover:bg-rose-500/10"
                 >
                   <Trash2 className="h-4 w-4" />

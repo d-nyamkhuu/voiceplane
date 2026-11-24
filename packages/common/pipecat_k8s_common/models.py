@@ -172,7 +172,7 @@ class UserResponse(BaseModel):
     id: str
     email: str
     name: str
-    role: str  # admin | operator | viewer
+    role: str  # system_admin | admin | operator | viewer
     authProvider: str  # local | oauth2
     allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     isActive: bool
@@ -184,13 +184,13 @@ class UserCreateRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=255)
     name: str = Field(..., min_length=1, max_length=128)
     password: str = Field(..., min_length=6, max_length=128)
-    role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
+    role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
 
 
 class UserUpdateRequest(BaseModel):
     name: str | None = None
-    role: str | None = Field(default=None, pattern=r"^(admin|operator|viewer)$")
+    role: str | None = Field(default=None, pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] | None = None
     isActive: bool | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)
@@ -213,7 +213,7 @@ class AuthConfigResponse(BaseModel):
 class ApiKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     keyType: str = Field(default="public", pattern=r"^(public|private)$")
-    role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
+    role: str = Field(default="operator", pattern=r"^(system_admin|admin|operator|viewer)$")
     allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     expiresInDays: int | None = Field(default=None, ge=1, le=3650)
 

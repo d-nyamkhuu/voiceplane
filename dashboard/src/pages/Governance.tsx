@@ -350,11 +350,17 @@ export function Governance() {
 
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
-            <FolderKanban className="h-4 w-4 text-indigo-400" /> Multi-Tenant Projects (Namespaces)
+            <FolderKanban className="h-4 w-4 text-indigo-400" /> Organizations (Pipecat Cloud Orgs /
+            K8s Namespaces)
           </div>
+          <p className="text-[11px] text-slate-400">
+            Each Organization maps 1:1 to an isolated Kubernetes Namespace + NetworkPolicy and is
+            exposed natively via <code>/v1/organizations/&#123;org&#125;/*</code> for the{" "}
+            <code>pipecatcloud</code> SDK.
+          </p>
           <form onSubmit={handleCreateProject} className="flex flex-wrap gap-2">
             <input
-              placeholder="project-name"
+              placeholder="org-slug (e.g. team-sales)"
               value={projName}
               onChange={(e) => setProjName(e.target.value)}
               required

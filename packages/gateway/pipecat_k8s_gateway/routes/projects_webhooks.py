@@ -38,19 +38,20 @@ async def list_projects(
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     projects = await ctx.sessions.list_projects()
-    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
         return projects
     return [p for p in projects if p.namespace in principal.allowed_namespaces]
 
 
 @router.post("/projects", response_model=ProjectResponse)
+@router.post("/organizations", response_model=ProjectResponse)
 async def create_project(
     req: ProjectCreateRequest,
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> ProjectResponse:
     ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
     await ctx.k8s.ensure_namespace(req.namespace)
     await ctx.k8s.ensure_project_network_policy(
         req.namespace, gateway_namespace=os.getenv("POD_NAMESPACE", "pipecat-system")
@@ -62,8 +63,8 @@ async def create_project(
         ctx,
         request,
         principal,
-        action="project.create",
-        resource_type="project",
+        action="organization.create",
+        resource_type="organization",
         resource_id=created.namespace,
         details={"name": created.name},
     )
@@ -71,22 +72,23 @@ async def create_project(
 
 
 @router.delete("/projects/{project_id}")
+@router.delete("/organizations/{project_id}")
 async def delete_project(
     project_id: str,
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, bool]:
     ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="admin")
+    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
     deleted = await ctx.sessions.delete_project(project_id)
     if not deleted:
-        raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail="Organization not found")
     await record_audit(
         ctx,
         request,
         principal,
-        action="project.delete",
-        resource_type="project",
+        action="organization.delete",
+        resource_type="organization",
         resource_id=project_id,
     )
     return {"deleted": True}
@@ -108,7 +110,7 @@ async def list_webhooks(
     hooks = await ctx.sessions.list_webhooks()
     if namespace and namespace != "*":
         hooks = [h for h in hooks if h.namespace in (namespace, "*")]
-    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
         return hooks
     return [h for h in hooks if h.namespace in principal.allowed_namespaces or h.namespace == "*"]
 

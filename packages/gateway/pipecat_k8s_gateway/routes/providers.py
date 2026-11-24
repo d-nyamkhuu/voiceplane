@@ -742,6 +742,11 @@ async def configure_provider(
     ctx: GatewayContext = request.app.state.ctx
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     target_ns = namespace or ctx.settings.agents_namespace
+    if target_ns == "*":
+        raise HTTPException(
+            status_code=400,
+            detail="Select a specific organization/namespace to save provider credentials",
+        )
     enforce_namespace_access(principal, target_ns)
 
     cleaned_secrets = {k.strip(): v.strip() for k, v in req.secrets.items() if k.strip() and v}

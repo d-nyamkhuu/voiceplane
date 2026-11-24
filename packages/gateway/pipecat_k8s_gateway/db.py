@@ -154,7 +154,7 @@ class SessionStore:
             stmt = stmt.where(SessionRow.agent_name == agent_name)
         if status:
             stmt = stmt.where(SessionRow.status == status)
-        if namespace:
+        if namespace and namespace != "*":
             stmt = stmt.where(SessionRow.namespace == namespace)
         async with self.session_factory() as db:
             result = await db.execute(stmt)
@@ -167,7 +167,7 @@ class SessionStore:
             active_stmt = select(func.count(SessionRow.session_id)).where(
                 SessionRow.status == "active"
             )
-            if namespace:
+            if namespace and namespace != "*":
                 total_stmt = total_stmt.where(SessionRow.namespace == namespace)
                 active_stmt = active_stmt.where(SessionRow.namespace == namespace)
             total = (await db.execute(total_stmt)).scalar_one()
@@ -189,7 +189,7 @@ class SessionStore:
                 id=str(uuid.uuid4()),
                 email=email.strip().lower(),
                 name=name,
-                role="admin",
+                role="system_admin",
                 auth_provider="local",
                 password_hash=hash_password(password),
                 is_active=True,
@@ -260,7 +260,7 @@ class SessionStore:
             now = datetime.now(UTC)
             if row is None:
                 user_count = (await db.execute(select(func.count(UserRow.id)))).scalar_one()
-                role = synced_role or ("admin" if user_count == 0 else default_role)
+                role = synced_role or ("system_admin" if user_count == 0 else default_role)
                 row = UserRow(
                     id=str(uuid.uuid4()),
                     email=norm_email,
@@ -486,6 +486,15 @@ class SessionStore:
             res = await db.execute(select(ProjectRow).order_by(ProjectRow.created_at.asc()))
             return [r.to_response() for r in res.scalars().all()]
 
+    async def get_project_by_org(self, org: str) -> ProjectResponse | None:
+        """Resolve an organization slug/name OR Kubernetes namespace to a Project record."""
+        async with self.session_factory() as db:
+            res = await db.execute(
+                select(ProjectRow).where((ProjectRow.name == org) | (ProjectRow.namespace == org))
+            )
+            row = res.scalar_one_or_none()
+            return row.to_response() if row else None
+
     async def delete_project(self, project_id: str) -> bool:
         async with self.session_factory() as db:
             row = await db.get(ProjectRow, project_id)
@@ -596,7 +605,7 @@ class SessionStore:
         self, namespace: str | None = None
     ) -> SessionAnalyticsResponse:
         stmt = select(SessionRow)
-        if namespace:
+        if namespace and namespace != "*":
             stmt = stmt.where(SessionRow.namespace == namespace)
         async with self.session_factory() as db:
             rows = list((await db.execute(stmt)).scalars().all())
