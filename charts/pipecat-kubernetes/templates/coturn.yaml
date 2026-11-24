@@ -19,9 +19,10 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: coturn
     spec:
+      {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: coturn
-          image: {{ .Values.coturn.image }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.coturn.image) | quote }}
           args:
             - "-n"
             - "--lt-cred-mech"

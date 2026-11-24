@@ -49,6 +49,10 @@ _leader_elector: LeaseLeaderElector | None = None
 _default_otlp_endpoint: str | None = os.getenv("DEFAULT_OTLP_ENDPOINT")
 _internal_auth_secret: str | None = os.getenv("PIPECAT_INTERNAL_AUTH_SECRET")
 _leader_election_enabled: bool = os.getenv("ENABLE_LEADER_ELECTION", "false").lower() == "true"
+_default_image_registry: str | None = os.getenv("PIPECAT_DEFAULT_IMAGE_REGISTRY") or None
+_default_image_pull_secrets: list[str] = [
+    s.strip() for s in os.getenv("PIPECAT_DEFAULT_IMAGE_PULL_SECRETS", "").split(",") if s.strip()
+]
 
 
 async def _init_clients() -> None:
@@ -168,6 +172,8 @@ async def reconcile_agent(
             owner_uid=uid,
             default_otlp_endpoint=_default_otlp_endpoint,
             internal_auth_secret=_internal_auth_secret,
+            default_image_registry=_default_image_registry,
+            default_image_pull_secrets=_default_image_pull_secrets,
         )
         await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
         logger.info(

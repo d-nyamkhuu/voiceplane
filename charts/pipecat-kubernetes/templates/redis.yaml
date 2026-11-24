@@ -19,9 +19,10 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: redis
     spec:
+      {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: redis
-          image: {{ .Values.redis.image }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.redis.image) | quote }}
           ports:
             - containerPort: {{ .Values.redis.port }}
               name: redis

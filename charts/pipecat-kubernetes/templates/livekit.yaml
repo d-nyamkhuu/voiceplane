@@ -16,6 +16,10 @@ data:
       use_external_ip: false
     keys:
       {{ .Values.livekit.apiKey }}: {{ .Values.livekit.apiSecret }}
+    {{- if or .Values.livekitSip.enabled .Values.livekitEgress.enabled }}
+    redis:
+      address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+    {{- end }}
     logging:
       level: info
 ---
@@ -39,9 +43,10 @@ spec:
         {{- include "pipecat-k8s.labels" . | nindent 8 }}
         app.kubernetes.io/component: livekit
     spec:
+      {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
       containers:
         - name: livekit
-          image: {{ .Values.livekit.image }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekit.image) | quote }}
           args: ["--config", "/etc/livekit/livekit.yaml"]
           ports:
             - name: ws

@@ -1,6 +1,10 @@
 global:
   agentsNamespace: pipecat-agents
   createAgentsNamespace: true
+  # Air-gapped VPC mirroring: prefix all control-plane & agent images with your internal registry
+  # e.g. "registry.internal.corp/pipecat-mirror"
+  imageRegistry: ""
+  imagePullSecrets: []
 
 operator:
   replicas: 1
@@ -107,6 +111,44 @@ coturn:
   username: "pipecat"
   password: "changeme"
   realm: "pipecat.local"
+
+# Enterprise Tier 3: LiveKit SIP Trunking (PSTN / Twilio / Telnyx / Asterisk SIP Bridge)
+livekitSip:
+  enabled: false
+  replicas: 1
+  image: livekit/sip:v1.1.0
+  sipPort: 5060
+  rtpPortRangeStart: 10000
+  rtpPortRangeEnd: 10100
+  useExternalIp: true
+  service:
+    type: LoadBalancer
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+# Enterprise Tier 3: LiveKit Egress (Opt-in S3 / GCS Call Recording; disabled by default for HIPAA)
+livekitEgress:
+  enabled: false
+  replicas: 1
+  image: livekit/egress:v1.9.0
+  storage:
+    type: s3 # "s3" or "gcs"
+    bucket: ""
+    region: "us-east-1"
+    endpoint: ""
+    existingSecret: "" # Optional K8s Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or GOOGLE_APPLICATION_CREDENTIALS
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 1Gi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
 
 observability:
   defaultOtlpEndpoint: ""

@@ -295,6 +295,87 @@ async def stop_session(
     return {"stopped": True}
 
 
+@router.post("/sessions/{session_id}/recording/start")
+async def start_session_recording(
+    session_id: str,
+    request: Request,
+    audio_only: bool = Query(default=True),
+    filepath: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Opt-in LiveKit Egress recording trigger for an active LiveKit session."""
+    ctx = _get_ctx(request)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    if ctx.livekit is None:
+        raise HTTPException(status_code=400, detail="LiveKit is not enabled on this cluster")
+    session = await ctx.sessions.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    room_name = (session.metadata or {}).get("roomName")
+    if not room_name or not isinstance(room_name, str):
+        raise HTTPException(
+            status_code=400, detail="Session has no LiveKit room associated with it"
+        )
+    try:
+        egress_info = await ctx.livekit.start_room_recording(
+            room_name=room_name,
+            filepath=filepath,
+            audio_only=audio_only,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"LiveKit Egress unavailable or rejected recording request: {exc}",
+        ) from exc
+
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="session.recording_start",
+        resource_type="session",
+        resource_id=session_id,
+        details={
+            "roomName": room_name,
+            "audioOnly": audio_only,
+            "egressId": egress_info.get("egress_id"),
+        },
+    )
+    return egress_info
+
+
+@router.post("/sessions/{session_id}/recording/{egress_id}/stop")
+async def stop_session_recording(
+    session_id: str,
+    egress_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Stop an in-progress LiveKit Egress recording for a session."""
+    ctx = _get_ctx(request)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
+    if ctx.livekit is None:
+        raise HTTPException(status_code=400, detail="LiveKit is not enabled on this cluster")
+    try:
+        egress_info = await ctx.livekit.stop_room_recording(egress_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"LiveKit Egress failed to stop recording: {exc}",
+        ) from exc
+
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="session.recording_stop",
+        resource_type="session",
+        resource_id=session_id,
+        details={"egressId": egress_id},
+    )
+    return egress_info
+
+
 # ---------- Cluster-Local Secrets ----------
 
 

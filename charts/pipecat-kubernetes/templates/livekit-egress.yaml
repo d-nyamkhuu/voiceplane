@@ -1,0 +1,73 @@
+{{- if .Values.livekitEgress.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: livekit-egress
+data:
+  config.yaml: |
+    api_key: {{ .Values.livekit.apiKey | quote }}
+    api_secret: {{ .Values.livekit.apiSecret | quote }}
+    ws_url: "ws://{{ include "pipecat-k8s.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+    redis:
+      address: {{ include "pipecat-k8s.redisHostPort" . | quote }}
+    {{- if and (eq .Values.livekitEgress.storage.type "s3") .Values.livekitEgress.storage.bucket }}
+    s3:
+      bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
+      region: {{ .Values.livekitEgress.storage.region | quote }}
+      {{- if .Values.livekitEgress.storage.endpoint }}
+      endpoint: {{ .Values.livekitEgress.storage.endpoint | quote }}
+      force_path_style: true
+      {{- end }}
+    {{- else if and (eq .Values.livekitEgress.storage.type "gcs") .Values.livekitEgress.storage.bucket }}
+    gcp:
+      bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
+    {{- end }}
+    logging:
+      level: info
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-livekit-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: livekit-egress
+spec:
+  replicas: {{ .Values.livekitEgress.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: livekit-egress
+  template:
+    metadata:
+      labels:
+        {{- include "pipecat-k8s.labels" . | nindent 8 }}
+        app.kubernetes.io/component: livekit-egress
+    spec:
+      {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      containers:
+        - name: livekit-egress
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitEgress.image) | quote }}
+          env:
+            - name: EGRESS_CONFIG_FILE
+              value: "/etc/livekit-egress/config.yaml"
+          {{- if .Values.livekitEgress.storage.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.livekitEgress.storage.existingSecret }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/livekit-egress
+          resources:
+            {{- toYaml .Values.livekitEgress.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
+{{- end }}

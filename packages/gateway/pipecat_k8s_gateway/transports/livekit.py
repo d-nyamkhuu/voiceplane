@@ -58,6 +58,23 @@ def mint_livekit_token(
     return jwt.encode(claims, api_secret, algorithm="HS256")
 
 
+def mint_livekit_egress_token(
+    api_key: str,
+    api_secret: str,
+    ttl_seconds: int = 300,
+) -> str:
+    """Mint a LiveKit HS256 JWT with ``roomRecord`` grant for EgressService RPCs."""
+    now = int(time.time())
+    claims = {
+        "iss": api_key,
+        "nbf": now,
+        "exp": now + ttl_seconds,
+        "jti": secrets.token_hex(8),
+        "video": {"roomRecord": True},
+    }
+    return jwt.encode(claims, api_secret, algorithm="HS256")
+
+
 def _ws_to_http(url: str) -> str:
     if url.startswith("wss://"):
         return "https://" + url[len("wss://") :]
@@ -142,3 +159,42 @@ class LiveKitProvisioner:
                 )
         except Exception as exc:
             logger.debug("LiveKit CreateRoom best-effort skipped (%s): %s", room_name, exc)
+
+    async def start_room_recording(
+        self,
+        room_name: str,
+        filepath: str | None = None,
+        audio_only: bool = True,
+    ) -> dict[str, object]:
+        """Trigger LiveKit Egress StartRoomCompositeEgress via Twirp RPC."""
+        http_base = _ws_to_http(self.internal_url)
+        token = mint_livekit_egress_token(self.api_key, self.api_secret)
+        payload: dict[str, object] = {
+            "room_name": room_name,
+            "audio_only": audio_only,
+            "file": {
+                "file_type": "OGG" if audio_only else "MP4",
+                "filepath": filepath or f"recordings/{room_name}.{'ogg' if audio_only else 'mp4'}",
+            },
+        }
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{http_base}/twirp/livekit.Egress/StartRoomCompositeEgress",
+                headers={"Authorization": f"Bearer {token}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    async def stop_room_recording(self, egress_id: str) -> dict[str, object]:
+        """Stop an active LiveKit Egress recording via Twirp RPC."""
+        http_base = _ws_to_http(self.internal_url)
+        token = mint_livekit_egress_token(self.api_key, self.api_secret)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{http_base}/twirp/livekit.Egress/StopEgress",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"egress_id": egress_id},
+            )
+            resp.raise_for_status()
+            return dict(resp.json())

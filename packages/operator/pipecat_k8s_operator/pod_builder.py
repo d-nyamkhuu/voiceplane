@@ -18,6 +18,19 @@ from pipecat_k8s_common.crd import PipecatAgentSpec
 from pipecat_k8s_common.profiles import resolve_resources
 
 
+def rewrite_image_registry(image: str, registry: str | None) -> str:
+    """Rewrite a container image reference to point to an air-gapped internal registry."""
+    reg = (registry or "").strip().rstrip("/")
+    if not reg:
+        return image
+    parts = image.split("/")
+    first = parts[0]
+    if len(parts) > 1 and ("." in first or ":" in first or first == "localhost"):
+        rest = "/".join(parts[1:])
+        return f"{reg}/{rest}"
+    return f"{reg}/{image}"
+
+
 def build_agent_pod_manifest(
     agent_name: str,
     namespace: str,
@@ -26,11 +39,14 @@ def build_agent_pod_manifest(
     owner_uid: str | None = None,
     default_otlp_endpoint: str | None = None,
     internal_auth_secret: str | None = None,
+    default_image_registry: str | None = None,
+    default_image_pull_secrets: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a Pod manifest for a single pre-warmed Pipecat agent instance."""
     suffix = secrets.token_hex(3)
     pod_name = f"{agent_name}-{revision[:6]}-{suffix}"
     resources = resolve_resources(spec.agentProfile, spec.resources)
+    resolved_image = rewrite_image_registry(spec.image, default_image_registry)
 
     env_list: list[dict[str, Any]] = [
         {
@@ -76,7 +92,7 @@ def build_agent_pod_manifest(
 
     container: dict[str, Any] = {
         "name": "agent",
-        "image": spec.image,
+        "image": resolved_image,
         "imagePullPolicy": spec.imagePullPolicy,
         "ports": [{"name": "runner", "containerPort": spec.runnerPort, "protocol": "TCP"}],
         "env": env_list,
@@ -112,8 +128,11 @@ def build_agent_pod_manifest(
         "containers": [container],
     }
 
-    if spec.imagePullSecrets:
-        pod_spec["imagePullSecrets"] = [{"name": s} for s in spec.imagePullSecrets]
+    pull_secrets = list(
+        dict.fromkeys([*(default_image_pull_secrets or []), *spec.imagePullSecrets])
+    )
+    if pull_secrets:
+        pod_spec["imagePullSecrets"] = [{"name": s} for s in pull_secrets]
     if spec.nodeSelector:
         pod_spec["nodeSelector"] = dict(spec.nodeSelector)
     if spec.tolerations:
