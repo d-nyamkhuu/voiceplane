@@ -46,6 +46,13 @@ spec:
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: livekit-sip
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitSip.image) | quote }}
@@ -61,13 +68,17 @@ spec:
             - name: config
               mountPath: /etc/livekit-sip
               readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             {{- toYaml .Values.livekitSip.resources | nindent 12 }}
       volumes:
         - name: config
           secret:
             secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-sip-config
-            defaultMode: 0400
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service
@@ -87,8 +98,14 @@ spec:
       port: {{ .Values.livekitSip.sipPort }}
       targetPort: {{ .Values.livekitSip.sipPort }}
       protocol: UDP
+      {{- if eq .Values.livekitSip.service.type "NodePort" }}
+      nodePort: {{ .Values.livekitSip.service.sipNodePort | default 30560 }}
+      {{- end }}
     - name: sip-tcp
       port: {{ .Values.livekitSip.sipPort }}
       targetPort: {{ .Values.livekitSip.sipPort }}
       protocol: TCP
+      {{- if eq .Values.livekitSip.service.type "NodePort" }}
+      nodePort: {{ .Values.livekitSip.service.sipNodePort | default 30560 }}
+      {{- end }}
 {{- end }}

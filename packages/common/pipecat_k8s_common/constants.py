@@ -61,3 +61,16 @@ class TransportType(StrEnum):
     DAILY = "daily"
     WEBSOCKET = "websocket"
     SMALLWEBRTC = "smallwebrtc"
+    SIP = "sip"
+    MOQ = "moq"
+
+
+TELEPHONY_PROVIDERS: tuple[str, ...] = (
+    "twilio",
+    "telnyx",
+    "plivo",
+    "exotel",
+    "vonage",
+    "jambonz",
+    "genesys",
+)

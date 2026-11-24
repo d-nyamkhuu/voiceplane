@@ -15,11 +15,13 @@ fi
 echo "==> [2/4] Building Docker images (tag=${IMAGE_TAG})..."
 docker build -t "pipecat-k8s/operator:${IMAGE_TAG}" -f "${ROOT_DIR}/packages/operator/Dockerfile" "${ROOT_DIR}"
 docker build -t "pipecat-k8s/gateway:${IMAGE_TAG}" -f "${ROOT_DIR}/packages/gateway/Dockerfile" "${ROOT_DIR}"
+docker build -t "pipecat-k8s/dashboard:${IMAGE_TAG}" -f "${ROOT_DIR}/dashboard/Dockerfile" "${ROOT_DIR}"
 docker build -t "pipecat-k8s/example-livekit-agent:${IMAGE_TAG}" -f "${ROOT_DIR}/examples/livekit-agent/Dockerfile" "${ROOT_DIR}"
 
 echo "==> [3/4] Loading images into kind cluster '${CLUSTER_NAME}'..."
 kind load docker-image "pipecat-k8s/operator:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 kind load docker-image "pipecat-k8s/gateway:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
+kind load docker-image "pipecat-k8s/dashboard:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 kind load docker-image "pipecat-k8s/example-livekit-agent:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 
 echo "==> [4/4] Installing pipecat-kubernetes Helm chart..."
@@ -28,6 +30,7 @@ helm upgrade --install pipecat "${ROOT_DIR}/charts/pipecat-kubernetes" \
   --create-namespace \
   --set "operator.image.tag=${IMAGE_TAG}" \
   --set "gateway.image.tag=${IMAGE_TAG}" \
+  --set "dashboard.image.tag=${IMAGE_TAG}" \
   --wait --timeout 180s
 
 echo ""

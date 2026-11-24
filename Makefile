@@ -38,6 +38,7 @@ docker-build:
 	docker build -t pipecat-k8s/runner-base:$(IMAGE_TAG) -f packages/runner/Dockerfile.base .
 	docker build -t pipecat-k8s/operator:$(IMAGE_TAG) -f packages/operator/Dockerfile .
 	docker build -t pipecat-k8s/gateway:$(IMAGE_TAG) -f packages/gateway/Dockerfile .
+	docker build -t pipecat-k8s/dashboard:$(IMAGE_TAG) -f dashboard/Dockerfile .
 	docker build -t pipecat-k8s/example-livekit-agent:$(IMAGE_TAG) -f examples/livekit-agent/Dockerfile .
 
 kind-up:

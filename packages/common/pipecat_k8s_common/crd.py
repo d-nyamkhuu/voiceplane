@@ -6,9 +6,15 @@ import hashlib
 import json
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from pipecat_k8s_common.constants import CRD_API_VERSION, CRD_KIND, ReusePolicy, TransportType
+from pipecat_k8s_common.constants import (
+    CRD_API_VERSION,
+    CRD_KIND,
+    TELEPHONY_PROVIDERS,
+    ReusePolicy,
+    TransportType,
+)
 
 
 class EnvVarSpec(BaseModel):
@@ -67,24 +73,46 @@ class SessionSpec(BaseModel):
 class LiveKitTransportSpec(BaseModel):
     enabled: bool = True
     url: str | None = None
+    internalUrl: str | None = None
     secretRef: str | None = None
 
 
 class DailyTransportSpec(BaseModel):
     enabled: bool = False
+    apiUrl: str | None = None
     secretRef: str | None = None
 
 
 class WebSocketTransportSpec(BaseModel):
     enabled: bool = True
     telephonyProviders: list[str] = Field(
-        default_factory=lambda: ["twilio", "telnyx", "plivo", "exotel"]
+        default_factory=lambda: list(TELEPHONY_PROVIDERS)
     )
 
 
 class SmallWebRTCTransportSpec(BaseModel):
     enabled: bool = True
     iceServers: list[dict[str, Any]] = Field(default_factory=list)
+    internalIceServers: list[dict[str, Any]] = Field(default_factory=list)
+    secretRef: str | None = None
+    iceCredentialsUrl: str | None = None
+    # auto | static | metered | cloudflare | xirsys | twilio | custom_url
+    iceProvider: str | None = None
+
+
+class SipTransportSpec(BaseModel):
+    enabled: bool = True
+    domain: str | None = None
+    user: str | None = None
+    transport: str = "udp"  # udp | tcp | tls
+    secretRef: str | None = None
+
+
+class MoqTransportSpec(BaseModel):
+    enabled: bool = True
+    relayUrl: str | None = None
+    internalRelayUrl: str | None = None
+    verifySsl: bool = True
 
 
 class TransportsSpec(BaseModel):
@@ -93,6 +121,15 @@ class TransportsSpec(BaseModel):
     daily: DailyTransportSpec = Field(default_factory=DailyTransportSpec)
     websocket: WebSocketTransportSpec = Field(default_factory=WebSocketTransportSpec)
     smallwebrtc: SmallWebRTCTransportSpec = Field(default_factory=SmallWebRTCTransportSpec)
+    sip: SipTransportSpec = Field(default_factory=SipTransportSpec)
+    moq: MoqTransportSpec = Field(default_factory=MoqTransportSpec)
+
+    @field_validator("default", mode="before")
+    @classmethod
+    def _normalize_default_transport(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip().lower() in ("webrtc", "whip"):
+            return TransportType.SMALLWEBRTC
+        return value
 
 
 class ObservabilitySpec(BaseModel):
@@ -123,6 +160,14 @@ class PipecatAgentSpec(BaseModel):
     nodeSelector: dict[str, str] = Field(default_factory=dict)
     tolerations: list[dict[str, Any]] = Field(default_factory=list)
     serviceAccountName: str | None = None
+    codeConfigMap: str | None = Field(
+        default=None,
+        description="Optional managed ConfigMap containing bot.py mounted read-only at /app/bot.py",
+    )
+    codeSha256: str | None = Field(
+        default=None,
+        description="SHA-256 digest of mounted bot.py for zero-downtime rolling updates",
+    )
     observability: ObservabilitySpec = Field(default_factory=ObservabilitySpec)
 
 
@@ -174,5 +219,9 @@ def compute_revision(spec: PipecatAgentSpec) -> str:
         "observability": spec.observability.model_dump(),
         "session_idle": spec.session.idleTimeoutSeconds,
     }
+    if spec.codeConfigMap:
+        template_fingerprint["codeConfigMap"] = spec.codeConfigMap
+    if spec.codeSha256:
+        template_fingerprint["codeSha256"] = spec.codeSha256
     raw = json.dumps(template_fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:10]

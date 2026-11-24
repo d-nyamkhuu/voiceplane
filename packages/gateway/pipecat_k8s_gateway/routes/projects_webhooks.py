@@ -18,6 +18,7 @@ from pipecat_k8s_common.models import (
 
 from pipecat_k8s_gateway.auth_service import (
     authenticate_private,
+    enforce_concrete_namespace,
     enforce_namespace_access,
     enforce_workload_namespace,
 )
@@ -57,6 +58,7 @@ async def create_project(
 ) -> ProjectResponse:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    enforce_concrete_namespace(req.namespace, "create an organization")
     enforce_workload_namespace(req.namespace)
     await ctx.k8s.ensure_namespace(req.namespace)
     await ctx.k8s.ensure_project_network_policy(
@@ -129,6 +131,8 @@ async def create_webhook(
 ) -> WebhookCreatedResponse:
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
+    if req.namespace != "*":
+        enforce_workload_namespace(req.namespace)
     enforce_namespace_access(principal, req.namespace)
     try:
         await validate_outbound_url(

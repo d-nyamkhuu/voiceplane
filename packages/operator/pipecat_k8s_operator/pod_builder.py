@@ -141,15 +141,38 @@ def build_agent_pod_manifest(
     if spec.args:
         container["args"] = spec.args
 
+    volumes: list[dict[str, Any]] = []
+    if spec.codeConfigMap:
+        container.setdefault("volumeMounts", []).append(
+            {
+                "name": "bot-code",
+                "mountPath": "/app/bot.py",
+                "subPath": "bot.py",
+                "readOnly": True,
+            }
+        )
+        volumes.append(
+            {
+                "name": "bot-code",
+                "configMap": {
+                    "name": spec.codeConfigMap,
+                    "defaultMode": 0o444,
+                },
+            }
+        )
+
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
         "terminationGracePeriodSeconds": spec.session.drainGracePeriodSeconds,
         "securityContext": {
+            "runAsNonRoot": True,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
         "containers": [container],
     }
+    if volumes:
+        pod_spec["volumes"] = volumes
 
     pull_secrets = list(
         dict.fromkeys([*(default_image_pull_secrets or []), *spec.imagePullSecrets])

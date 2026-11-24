@@ -107,7 +107,9 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
         raise HTTPException(status_code=403, detail="User account is disabled")
 
     await ctx.sessions.touch_user_login(user.id)
-    principal = Principal(user.id, user.email, user.name, user.role, "local")
+    principal = Principal(
+        user.id, user.email, user.name, user.role, "local", user.parsed_namespaces()
+    )
     await record_audit(
         ctx, request, principal, action="auth.login", resource_type="user", resource_id=user.id
     )

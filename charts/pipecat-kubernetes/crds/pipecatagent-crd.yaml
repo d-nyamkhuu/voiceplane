@@ -53,18 +53,29 @@ spec:
               properties:
                 image:
                   type: string
+                  minLength: 1
                 imagePullPolicy:
                   type: string
+                  enum: ["Always", "IfNotPresent", "Never"]
                 imagePullSecrets:
                   type: array
                   items:
                     type: string
                 agentProfile:
                   type: string
+                codeConfigMap:
+                  type: string
+                codeSha256:
+                  type: string
                 runnerPort:
                   type: integer
+                  minimum: 1
+                  maximum: 65535
                 scaling:
                   type: object
+                  x-kubernetes-validations:
+                    - rule: "!has(self.minAgents) || !has(self.maxAgents) || self.maxAgents >= self.minAgents"
+                      message: "scaling.maxAgents must be greater than or equal to scaling.minAgents"
                   properties:
                     minAgents:
                       type: integer
@@ -86,10 +97,13 @@ spec:
                   properties:
                     maxDurationSeconds:
                       type: integer
+                      minimum: 1
                     idleTimeoutSeconds:
                       type: integer
+                      minimum: 1
                     drainGracePeriodSeconds:
                       type: integer
+                      minimum: 1
                 secretRefs:
                   type: array
                   items:

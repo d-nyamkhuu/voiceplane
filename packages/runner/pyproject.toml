@@ -9,7 +9,7 @@ description = "Lightweight pre-warming container runner shim for Pipecat bots on
 requires-python = ">=3.11"
 dependencies = [
   "pipecat-k8s-common>=0.1.0",
-  "pipecat-ai[livekit,silero,websocket,tracing]>=1.0.0",
+  "pipecat-ai[livekit,silero,websocket,webrtc,daily,sip,moq,tracing,openai,google,anthropic,groq,deepgram,cartesia,elevenlabs,assemblyai]>=1.17.0",
   "fastapi>=0.115.0",
   "uvicorn[standard]>=0.32.0",
   "httpx>=0.27.0",

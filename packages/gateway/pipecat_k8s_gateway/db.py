@@ -21,7 +21,7 @@ from pipecat_k8s_common.models import (
     WebhookDeliveryResponse,
     WebhookResponse,
 )
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, select
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -73,12 +73,26 @@ class SessionStore:
     """Async repository for session lifecycle metadata."""
 
     def __init__(self, database_url: str) -> None:
+        self.database_url = database_url
         self.engine: AsyncEngine = create_async_engine(database_url, future=True)
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def init_db(self) -> None:
-        async with self.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        """Initialize or migrate schema (Alembic for persistent DBs, create_all for :memory:)."""
+        if ":memory:" in self.database_url:
+            async with self.engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            return
+
+        from pipecat_k8s_gateway.migrations_runner import run_alembic_migrations
+
+        await run_alembic_migrations(self.engine)
+
+    async def ping(self) -> bool:
+        """Verify database connectivity for Kubernetes readiness probes."""
+        async with self.engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return True
 
     async def close(self) -> None:
         await self.engine.dispose()
@@ -159,6 +173,7 @@ class SessionStore:
         agent_name: str | None = None,
         status: str | None = None,
         namespace: str | None = None,
+        namespaces: list[str] | None = None,
         limit: int = 100,
     ) -> list[SessionRecordResponse]:
         stmt = select(SessionRow).order_by(SessionRow.started_at.desc()).limit(limit)
@@ -168,6 +183,8 @@ class SessionStore:
             stmt = stmt.where(SessionRow.status == status)
         if namespace and namespace != "*":
             stmt = stmt.where(SessionRow.namespace == namespace)
+        elif namespaces is not None:
+            stmt = stmt.where(SessionRow.namespace.in_(namespaces))
         async with self.session_factory() as db:
             result = await db.execute(stmt)
             return [r.to_response() for r in result.scalars().all()]
@@ -601,7 +618,9 @@ class SessionStore:
             matched: list[WebhookRow] = []
             for row in res.scalars().all():
                 events = json.loads(row.events_json or "[]")
-                ns_ok = row.namespace == "*" or namespace == "*" or row.namespace == namespace
+                ns_ok = row.namespace == "*" or (
+                    namespace != "*" and row.namespace == namespace
+                )
                 if ns_ok and ("*" in events or event_type in events):
                     matched.append(row)
             return matched

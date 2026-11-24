@@ -37,7 +37,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: ["gateway", "livekit"]
+                values: ["gateway", "livekit", "coturn", "livekit-sip", "moq-relay"]
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -47,6 +47,11 @@ spec:
               - 192.168.0.0/16
               - 169.254.0.0/16
               - 127.0.0.0/8
+    {{- range .Values.networkPolicy.allowedEgressCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+    {{- end }}
 {{- if .Values.redis.enabled }}
 ---
 # 2. Redis Ingress Isolation: only control-plane pods in the release namespace may reach Redis.

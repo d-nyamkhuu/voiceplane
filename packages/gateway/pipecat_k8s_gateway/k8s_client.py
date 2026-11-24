@@ -178,6 +178,141 @@ class K8sControlPlane:
                 return None
             raise
 
+    @staticmethod
+    def code_configmap_name(agent_name: str) -> str:
+        return f"pipecat-code-{agent_name}"[:63].rstrip("-")
+
+    async def get_agent_uid(self, name: str, namespace: str | None = None) -> str | None:
+        _, custom = self._require_connected()
+        ns = namespace or self.default_namespace
+        try:
+            obj = await custom.get_namespaced_custom_object(
+                group=CRD_GROUP,
+                version=CRD_VERSION,
+                namespace=ns,
+                plural=CRD_PLURAL,
+                name=name,
+            )
+            return str((obj.get("metadata") or {}).get("uid") or "") or None
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    async def upsert_agent_code_configmap(
+        self,
+        agent_name: str,
+        code: str,
+        namespace: str | None = None,
+        owner_uid: str | None = None,
+    ) -> str:
+        core, _ = self._require_connected()
+        ns = namespace or self.default_namespace
+        cm_name = self.code_configmap_name(agent_name)
+        owner_refs = (
+            [
+                client.V1OwnerReference(
+                    api_version=CRD_API_VERSION,
+                    kind=CRD_KIND,
+                    name=agent_name,
+                    uid=owner_uid,
+                    controller=True,
+                    block_owner_deletion=True,
+                )
+            ]
+            if owner_uid
+            else None
+        )
+        body = client.V1ConfigMap(
+            metadata=client.V1ObjectMeta(
+                name=cm_name,
+                namespace=ns,
+                labels={
+                    LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                    LABEL_AGENT: agent_name,
+                    "pipecat.ai/component": "agent-code",
+                },
+                owner_references=owner_refs,
+            ),
+            data={"bot.py": code},
+        )
+        try:
+            existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
+            labels = (existing.metadata.labels or {}) if existing.metadata else {}
+            if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
+                raise PermissionError(
+                    f"Refusing to overwrite unmanaged ConfigMap '{cm_name}' in '{ns}'"
+                )
+            if not owner_refs and existing.metadata and existing.metadata.owner_references:
+                body.metadata.owner_references = existing.metadata.owner_references
+            await core.replace_namespaced_config_map(name=cm_name, namespace=ns, body=body)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            await core.create_namespaced_config_map(namespace=ns, body=body)
+        return cm_name
+
+    async def attach_code_configmap_owner(
+        self, agent_name: str, owner_uid: str, namespace: str | None = None
+    ) -> None:
+        core, _ = self._require_connected()
+        ns = namespace or self.default_namespace
+        cm_name = self.code_configmap_name(agent_name)
+        patch = {
+            "metadata": {
+                "ownerReferences": [
+                    {
+                        "apiVersion": CRD_API_VERSION,
+                        "kind": CRD_KIND,
+                        "name": agent_name,
+                        "uid": owner_uid,
+                        "controller": True,
+                        "blockOwnerDeletion": True,
+                    }
+                ]
+            }
+        }
+        try:
+            await core.patch_namespaced_config_map(name=cm_name, namespace=ns, body=patch)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    async def get_agent_code(
+        self, agent_name: str, namespace: str | None = None
+    ) -> tuple[str, str] | None:
+        core, _ = self._require_connected()
+        ns = namespace or self.default_namespace
+        cm_name = self.code_configmap_name(agent_name)
+        try:
+            cm = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
+            code = (cm.data or {}).get("bot.py")
+            if code is None:
+                return None
+            return cm_name, code
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    async def delete_agent_code_configmap(
+        self, agent_name: str, namespace: str | None = None
+    ) -> bool:
+        core, _ = self._require_connected()
+        ns = namespace or self.default_namespace
+        cm_name = self.code_configmap_name(agent_name)
+        try:
+            existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
+            labels = (existing.metadata.labels or {}) if existing.metadata else {}
+            if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
+                return False
+            await core.delete_namespaced_config_map(name=cm_name, namespace=ns)
+            return True
+        except ApiException as exc:
+            if exc.status == 404:
+                return False
+            raise
+
     async def delete_agent(self, name: str, namespace: str | None = None) -> bool:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
@@ -189,6 +324,8 @@ class K8sControlPlane:
                 plural=CRD_PLURAL,
                 name=name,
             )
+            # Explicitly clean up managed bot.py ConfigMap in addition to K8s ownerReferences GC
+            await self.delete_agent_code_configmap(name, namespace=ns)
             return True
         except ApiException as exc:
             if exc.status == 404:
@@ -314,26 +451,40 @@ class K8sControlPlane:
         labels = (secret.metadata.labels or {}) if secret and secret.metadata else {}
         return labels.get(LABEL_MANAGED_BY) == MANAGED_BY_VALUE
 
-    async def list_secrets(self, namespace: str | None = None) -> list[SecretSetSummary]:
+    async def list_secrets(
+        self, namespace: str | None = None, *, include_external: bool = False
+    ) -> list[SecretSetSummary]:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        selector = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+        selector = None if include_external else f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
         if ns == "*":
             res = await core.list_secret_for_all_namespaces(label_selector=selector)
         else:
             res = await core.list_namespaced_secret(namespace=ns, label_selector=selector)
+        from pipecat_k8s_gateway.auth_service import is_reserved_system_namespace
+
+        attachable_types = {"Opaque", "kubernetes.io/dockerconfigjson"}
         items: list[SecretSetSummary] = []
         for s in res.items:
+            secret_ns = s.metadata.namespace or ""
+            if is_reserved_system_namespace(secret_ns):
+                continue
+            secret_type = s.type or "Opaque"
+            managed = self._is_managed_secret(s)
+            if include_external and not managed and secret_type not in attachable_types:
+                continue
             created = s.metadata.creation_timestamp
             items.append(
                 SecretSetSummary(
                     name=s.metadata.name,
-                    namespace=s.metadata.namespace,
-                    type=s.type or "Opaque",
+                    namespace=secret_ns,
+                    type=secret_type,
                     keys=sorted((s.data or {}).keys()),
                     createdAt=created.isoformat() if created else None,
+                    managed=managed,
                 )
             )
+        items.sort(key=lambda item: (not item.managed, item.namespace, item.name))
         return items
 
     async def upsert_secret_set(
@@ -492,6 +643,35 @@ class K8sControlPlane:
                 return base64.b64decode(raw).decode("utf-8")
         return None
 
+    async def get_secret_data(
+        self,
+        name: str,
+        namespace: str | None = None,
+        *,
+        allow_external: bool = False,
+    ) -> dict[str, str] | None:
+        """Read all decoded key-value pairs of an Opaque secret server-side."""
+        if not self.connected or self._core is None:
+            return None
+        ns = namespace or self.default_namespace
+        try:
+            sec = await self._core.read_namespaced_secret(name=name, namespace=ns)
+        except ApiException:
+            return None
+        if sec.type and sec.type != "Opaque":
+            return None
+        if not allow_external and not self._is_managed_secret(sec):
+            return None
+        decoded: dict[str, str] = {}
+        for k, raw in (sec.data or {}).items():
+            if raw is None:
+                continue
+            try:
+                decoded[k] = base64.b64decode(raw).decode("utf-8")
+            except Exception:
+                continue
+        return decoded
+
     async def get_secret(
         self, name: str, namespace: str | None = None
     ) -> SecretSetSummary | None:
@@ -582,7 +762,13 @@ class K8sControlPlane:
                                         client.V1LabelSelectorRequirement(
                                             key="app.kubernetes.io/component",
                                             operator="In",
-                                            values=["gateway", "livekit"],
+                                            values=[
+                                                "gateway",
+                                                "livekit",
+                                                "coturn",
+                                                "livekit-sip",
+                                                "moq-relay",
+                                            ],
                                         )
                                     ]
                                 ),

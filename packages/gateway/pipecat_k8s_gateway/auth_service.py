@@ -56,6 +56,45 @@ def enforce_workload_namespace(namespace: str) -> None:
         )
 
 
+def enforce_concrete_namespace(namespace: str, action: str = "perform this action") -> None:
+    """Reject cluster-wide '*' wildcard for organization-scoped operations."""
+    if namespace == "*":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Select a specific organization/namespace to {action}",
+        )
+
+
+def resolve_target_namespace(
+    principal: Principal,
+    requested_namespace: str | None,
+    default_namespace: str,
+    *,
+    action: str = "perform this action",
+) -> str:
+    """Resolve target namespace for a caller, honoring single-org scoped API keys & users.
+
+    - Explicit ``requested_namespace`` is always used (checked by ``enforce_namespace_access``).
+    - If omitted and the caller is scoped to a single concrete org (e.g. a Pipecat Cloud-style
+      org-scoped ``pk_...`` key), automatically targets that org instead of failing with 403 on
+      the cluster's default namespace.
+    - If omitted and the caller spans multiple specific orgs without ``default_namespace``,
+      requires an explicit namespace rather than guessing.
+    """
+    if requested_namespace:
+        return requested_namespace
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
+        return default_namespace
+    if default_namespace in principal.allowed_namespaces:
+        return default_namespace
+    if len(principal.allowed_namespaces) == 1:
+        return principal.allowed_namespaces[0]
+    raise HTTPException(
+        status_code=400,
+        detail=f"Specify an organization/namespace to {action}",
+    )
+
+
 def enforce_namespace_access(principal: Principal, namespace: str) -> None:
     """Enforce multi-tenant organization/namespace scoping (``*`` requires ``system_admin``)."""
     if namespace == "*":

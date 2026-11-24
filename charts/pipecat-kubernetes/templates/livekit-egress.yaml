@@ -55,6 +55,10 @@ spec:
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: livekit-egress
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitEgress.image) | quote }}
@@ -70,11 +74,21 @@ spec:
             - name: config
               mountPath: /etc/livekit-egress
               readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             {{- toYaml .Values.livekitEgress.resources | nindent 12 }}
       volumes:
         - name: config
           secret:
             secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-egress-config
-            defaultMode: 0400
+            defaultMode: 0440
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.livekitEgress.shmSize | default "512Mi" }}
 {{- end }}

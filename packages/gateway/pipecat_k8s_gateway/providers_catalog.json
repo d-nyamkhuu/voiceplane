@@ -1,0 +1,3666 @@
+[
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "category": "llm",
+    "pipecatModule": "openai",
+    "description": "GPT-4o, GPT-4.1, and GPT-5 family LLMs (also compatible with OpenAI-compatible gateways).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/openai",
+    "defaultBaseUrl": "https://api.openai.com/v1",
+    "baseUrlEnvVar": "OPENAI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "OPENAI_API_KEY",
+        "label": "OpenAI API Key",
+        "placeholder": "sk-proj-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "OPENAI_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.openai.com/v1",
+        "placeholder": "https://api.openai.com/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "OPENAI_MODEL",
+        "label": "Model",
+        "default": "gpt-4o-mini",
+        "placeholder": "gpt-4o-mini",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "gemini",
+    "name": "Google Gemini",
+    "category": "llm",
+    "pipecatModule": "google",
+    "description": "Gemini 2.5 Flash & Pro multimodal LLMs via Google AI Studio or Vertex AI.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/gemini",
+    "defaultBaseUrl": "https://generativelanguage.googleapis.com",
+    "baseUrlEnvVar": "GEMINI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "gemini",
+    "secretFields": [
+      {
+        "envVar": "GEMINI_API_KEY",
+        "label": "Google AI Studio API Key",
+        "placeholder": "AIza...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GEMINI_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://generativelanguage.googleapis.com",
+        "placeholder": "https://generativelanguage.googleapis.com",
+        "kind": "url"
+      },
+      {
+        "envVar": "GEMINI_MODEL",
+        "label": "Model",
+        "default": "gemini-2.5-flash",
+        "placeholder": "gemini-2.5-flash",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic Claude",
+    "category": "llm",
+    "pipecatModule": "anthropic",
+    "description": "Claude Sonnet & Haiku streaming conversational LLMs with prompt caching.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/anthropic",
+    "defaultBaseUrl": "https://api.anthropic.com",
+    "baseUrlEnvVar": "ANTHROPIC_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "anthropic",
+    "secretFields": [
+      {
+        "envVar": "ANTHROPIC_API_KEY",
+        "label": "Anthropic API Key",
+        "placeholder": "sk-ant-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ANTHROPIC_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.anthropic.com",
+        "placeholder": "https://api.anthropic.com",
+        "kind": "url"
+      },
+      {
+        "envVar": "ANTHROPIC_MODEL",
+        "label": "Model",
+        "default": "claude-sonnet-4-5",
+        "placeholder": "claude-sonnet-4-5",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "groq",
+    "name": "Groq",
+    "category": "llm",
+    "pipecatModule": "groq",
+    "description": "Ultra-low-latency LPU inference for Llama, Qwen, and GPT-OSS voice agents.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/groq",
+    "defaultBaseUrl": "https://api.groq.com/openai/v1",
+    "baseUrlEnvVar": "GROQ_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "GROQ_API_KEY",
+        "label": "Groq API Key",
+        "placeholder": "gsk_...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GROQ_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.groq.com/openai/v1",
+        "placeholder": "https://api.groq.com/openai/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "GROQ_MODEL",
+        "label": "Model",
+        "default": "llama-3.3-70b-versatile",
+        "placeholder": "llama-3.3-70b-versatile",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "azure-openai",
+    "name": "Azure OpenAI",
+    "category": "llm",
+    "pipecatModule": "azure",
+    "description": "Enterprise Azure OpenAI Service deployments with regional compliance and private endpoints.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/azure",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": "AZURE_OPENAI_ENDPOINT",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AZURE_OPENAI_API_KEY",
+        "label": "Azure OpenAI API Key",
+        "placeholder": "azure-key...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AZURE_OPENAI_ENDPOINT",
+        "label": "Resource Endpoint",
+        "default": "",
+        "placeholder": "https://my-resource.openai.azure.com/",
+        "kind": "url"
+      },
+      {
+        "envVar": "AZURE_OPENAI_DEPLOYMENT",
+        "label": "Deployment Name",
+        "default": "gpt-4o-mini",
+        "placeholder": "gpt-4o-mini",
+        "kind": "model"
+      },
+      {
+        "envVar": "AZURE_OPENAI_API_VERSION",
+        "label": "API Version",
+        "default": "2024-10-21",
+        "placeholder": "2024-10-21",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "aws-bedrock",
+    "name": "AWS Bedrock",
+    "category": "llm",
+    "pipecatModule": "aws",
+    "description": "Amazon Bedrock Converse API for Claude, Nova, and Llama inside your AWS VPC.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/aws",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AWS_ACCESS_KEY_ID",
+        "label": "AWS Access Key ID",
+        "placeholder": "AKIA...",
+        "required": true
+      },
+      {
+        "envVar": "AWS_SECRET_ACCESS_KEY",
+        "label": "AWS Secret Access Key",
+        "placeholder": "secret...",
+        "required": true
+      },
+      {
+        "envVar": "AWS_SESSION_TOKEN",
+        "label": "AWS Session Token (optional)",
+        "placeholder": "",
+        "required": false
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AWS_REGION",
+        "label": "AWS Region",
+        "default": "us-east-1",
+        "placeholder": "us-east-1",
+        "kind": "text"
+      },
+      {
+        "envVar": "AWS_BEDROCK_MODEL",
+        "label": "Bedrock Model ID",
+        "default": "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "placeholder": "us.amazon.nova-lite-v1:0",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "xai",
+    "name": "xAI (Grok)",
+    "category": "llm",
+    "pipecatModule": "xai",
+    "description": "xAI Grok models via OpenAI-compatible streaming API.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/grok",
+    "defaultBaseUrl": "https://api.x.ai/v1",
+    "baseUrlEnvVar": "XAI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "XAI_API_KEY",
+        "label": "xAI API Key",
+        "placeholder": "xai-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "XAI_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.x.ai/v1",
+        "placeholder": "https://api.x.ai/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "XAI_MODEL",
+        "label": "Model",
+        "default": "grok-3-mini",
+        "placeholder": "grok-3-mini",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "mistral",
+    "name": "Mistral AI",
+    "category": "llm",
+    "pipecatModule": "mistral",
+    "description": "Mistral Small, Medium, and Large models for low-latency European & global voice agents.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/mistral",
+    "defaultBaseUrl": "https://api.mistral.ai/v1",
+    "baseUrlEnvVar": "MISTRAL_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "MISTRAL_API_KEY",
+        "label": "Mistral API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "MISTRAL_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.mistral.ai/v1",
+        "placeholder": "https://api.mistral.ai/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "MISTRAL_MODEL",
+        "label": "Model",
+        "default": "mistral-small-latest",
+        "placeholder": "mistral-small-latest",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "deepseek",
+    "name": "DeepSeek",
+    "category": "llm",
+    "pipecatModule": "deepseek",
+    "description": "DeepSeek V3 and Reasoner models over OpenAI-compatible streaming API.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/deepseek",
+    "defaultBaseUrl": "https://api.deepseek.com/v1",
+    "baseUrlEnvVar": "DEEPSEEK_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "DEEPSEEK_API_KEY",
+        "label": "DeepSeek API Key",
+        "placeholder": "sk-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "DEEPSEEK_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.deepseek.com/v1",
+        "placeholder": "https://api.deepseek.com/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "DEEPSEEK_MODEL",
+        "label": "Model",
+        "default": "deepseek-chat",
+        "placeholder": "deepseek-chat",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "category": "llm",
+    "pipecatModule": "openrouter",
+    "description": "Unified gateway routing 200+ LLMs (OpenAI, Anthropic, Google, Meta, DeepSeek) with fallback.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/openrouter",
+    "defaultBaseUrl": "https://openrouter.ai/api/v1",
+    "baseUrlEnvVar": "OPENROUTER_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "OPENROUTER_API_KEY",
+        "label": "OpenRouter API Key",
+        "placeholder": "sk-or-v1-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "OPENROUTER_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://openrouter.ai/api/v1",
+        "placeholder": "https://openrouter.ai/api/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "OPENROUTER_MODEL",
+        "label": "Model",
+        "default": "openai/gpt-4o-mini",
+        "placeholder": "openai/gpt-4o-mini",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "together",
+    "name": "Together AI",
+    "category": "llm",
+    "pipecatModule": "together",
+    "description": "High-throughput open-weights inference for Llama, Qwen, and Mixtral.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/together",
+    "defaultBaseUrl": "https://api.together.xyz/v1",
+    "baseUrlEnvVar": "TOGETHER_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "TOGETHER_API_KEY",
+        "label": "Together API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "TOGETHER_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.together.xyz/v1",
+        "placeholder": "https://api.together.xyz/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "TOGETHER_MODEL",
+        "label": "Model",
+        "default": "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
+        "placeholder": "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "fireworks",
+    "name": "Fireworks AI",
+    "category": "llm",
+    "pipecatModule": "fireworks",
+    "description": "Low-latency FireAttention serverless & dedicated open-model inference.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/fireworks",
+    "defaultBaseUrl": "https://api.fireworks.ai/inference/v1",
+    "baseUrlEnvVar": "FIREWORKS_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "FIREWORKS_API_KEY",
+        "label": "Fireworks API Key",
+        "placeholder": "fw_...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "FIREWORKS_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.fireworks.ai/inference/v1",
+        "placeholder": "https://api.fireworks.ai/inference/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "FIREWORKS_MODEL",
+        "label": "Model",
+        "default": "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        "placeholder": "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "cerebras",
+    "name": "Cerebras",
+    "category": "llm",
+    "pipecatModule": "cerebras",
+    "description": "Wafer-scale ultra-fast token generation ideal for sub-300ms voice TTFB.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/cerebras",
+    "defaultBaseUrl": "https://api.cerebras.ai/v1",
+    "baseUrlEnvVar": "CEREBRAS_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "CEREBRAS_API_KEY",
+        "label": "Cerebras API Key",
+        "placeholder": "csk-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "CEREBRAS_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.cerebras.ai/v1",
+        "placeholder": "https://api.cerebras.ai/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "CEREBRAS_MODEL",
+        "label": "Model",
+        "default": "llama-3.3-70b",
+        "placeholder": "llama-3.3-70b",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "sambanova",
+    "name": "SambaNova",
+    "category": "llm",
+    "pipecatModule": "sambanova",
+    "description": "High-speed RDU inference for Llama and Qwen conversational pipelines.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/sambanova",
+    "defaultBaseUrl": "https://api.sambanova.ai/v1",
+    "baseUrlEnvVar": "SAMBANOVA_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "SAMBANOVA_API_KEY",
+        "label": "SambaNova API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SAMBANOVA_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://api.sambanova.ai/v1",
+        "placeholder": "https://api.sambanova.ai/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "SAMBANOVA_MODEL",
+        "label": "Model",
+        "default": "Meta-Llama-3.3-70B-Instruct",
+        "placeholder": "Meta-Llama-3.3-70B-Instruct",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "perplexity",
+    "name": "Perplexity",
+    "category": "llm",
+    "pipecatModule": "perplexity",
+    "description": "Sonar models with built-in real-time web search grounding.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/perplexity",
+    "defaultBaseUrl": "https://api.perplexity.ai",
+    "baseUrlEnvVar": "PERPLEXITY_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "PERPLEXITY_API_KEY",
+        "label": "Perplexity API Key",
+        "placeholder": "pplx-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "PERPLEXITY_MODEL",
+        "label": "Model",
+        "default": "sonar",
+        "placeholder": "sonar",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "nvidia",
+    "name": "NVIDIA NIM",
+    "category": "llm",
+    "pipecatModule": "nvidia",
+    "description": "NVIDIA NIM cloud or self-hosted GPU microservices for LLM, Riva STT, and TTS.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/nim",
+    "defaultBaseUrl": "https://integrate.api.nvidia.com/v1",
+    "baseUrlEnvVar": "NVIDIA_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "NVIDIA_API_KEY",
+        "label": "NVIDIA API Key",
+        "placeholder": "nvapi-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "NVIDIA_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://integrate.api.nvidia.com/v1",
+        "placeholder": "https://integrate.api.nvidia.com/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "NVIDIA_MODEL",
+        "label": "Model",
+        "default": "meta/llama-3.3-70b-instruct",
+        "placeholder": "meta/llama-3.3-70b-instruct",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "qwen",
+    "name": "Qwen (DashScope)",
+    "category": "llm",
+    "pipecatModule": "qwen",
+    "description": "Alibaba Cloud Qwen models via DashScope OpenAI-compatible API.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/qwen",
+    "defaultBaseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    "baseUrlEnvVar": "QWEN_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "QWEN_API_KEY",
+        "label": "DashScope API Key",
+        "placeholder": "sk-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "QWEN_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "placeholder": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "QWEN_MODEL",
+        "label": "Model",
+        "default": "qwen-plus",
+        "placeholder": "qwen-plus",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "baseten",
+    "name": "Baseten",
+    "category": "llm",
+    "pipecatModule": "baseten",
+    "description": "Dedicated Truss model deployments on Baseten GPU infrastructure.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/baseten",
+    "defaultBaseUrl": "https://inference.baseten.co/v1",
+    "baseUrlEnvVar": "BASETEN_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "BASETEN_API_KEY",
+        "label": "Baseten API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "BASETEN_BASE_URL",
+        "label": "API Base URL",
+        "default": "https://inference.baseten.co/v1",
+        "placeholder": "https://inference.baseten.co/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "BASETEN_MODEL",
+        "label": "Model",
+        "default": "meta-llama/Llama-3.3-70B-Instruct",
+        "placeholder": "meta-llama/Llama-3.3-70B-Instruct",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "ollama",
+    "name": "Ollama (Local / On-Prem)",
+    "category": "llm",
+    "pipecatModule": "ollama",
+    "description": "Self-hosted Ollama server inside your cluster or VPC with zero external data egress.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/ollama",
+    "defaultBaseUrl": "http://ollama.default.svc.cluster.local:11434/v1",
+    "baseUrlEnvVar": "OLLAMA_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "ollama",
+    "secretFields": [],
+    "configFields": [
+      {
+        "envVar": "OLLAMA_BASE_URL",
+        "label": "Ollama Base URL",
+        "default": "http://ollama.default.svc.cluster.local:11434/v1",
+        "placeholder": "http://ollama.default.svc.cluster.local:11434/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "OLLAMA_MODEL",
+        "label": "Model",
+        "default": "llama3.2",
+        "placeholder": "llama3.2",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "custom-llm",
+    "name": "On-Prem / Custom LLM",
+    "category": "llm",
+    "pipecatModule": "openai",
+    "description": "Connect to self-hosted vLLM, TGI, LiteLLM Proxy, SGLang, or air-gapped OpenAI-compatible APIs.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/openai",
+    "defaultBaseUrl": "http://vllm.default.svc.cluster.local:8000/v1",
+    "baseUrlEnvVar": "OPENAI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "ollama",
+    "secretFields": [
+      {
+        "envVar": "OPENAI_API_KEY",
+        "label": "API Key / Bearer Token (optional)",
+        "placeholder": "token or 'none'",
+        "required": false
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "OPENAI_BASE_URL",
+        "label": "Endpoint Base URL",
+        "default": "http://vllm.default.svc.cluster.local:8000/v1",
+        "placeholder": "http://vllm.default.svc.cluster.local:8000/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "OPENAI_MODEL",
+        "label": "Model ID",
+        "default": "llama3.2",
+        "placeholder": "meta-llama/Llama-3.1-8B-Instruct",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "openai-realtime",
+    "name": "OpenAI Realtime (S2S)",
+    "category": "realtime",
+    "pipecatModule": "openai",
+    "description": "Native speech-to-speech WebSocket/WebRTC Realtime API with built-in VAD and voice output.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/s2s/openai",
+    "defaultBaseUrl": "https://api.openai.com/v1",
+    "baseUrlEnvVar": "OPENAI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "OPENAI_API_KEY",
+        "label": "OpenAI API Key",
+        "placeholder": "sk-proj-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "OPENAI_REALTIME_MODEL",
+        "label": "Realtime Model",
+        "default": "gpt-realtime",
+        "placeholder": "gpt-realtime",
+        "kind": "model"
+      },
+      {
+        "envVar": "OPENAI_REALTIME_VOICE",
+        "label": "Voice",
+        "default": "alloy",
+        "placeholder": "alloy / ash / ballad / coral / sage / verse",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "gemini-live",
+    "name": "Google Gemini Live (S2S)",
+    "category": "realtime",
+    "pipecatModule": "google",
+    "description": "Bidirectional native-audio & video Gemini Multimodal Live API.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/s2s/gemini-live",
+    "defaultBaseUrl": "https://generativelanguage.googleapis.com",
+    "baseUrlEnvVar": "GEMINI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "gemini",
+    "secretFields": [
+      {
+        "envVar": "GEMINI_API_KEY",
+        "label": "Google AI Studio API Key",
+        "placeholder": "AIza...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GEMINI_LIVE_MODEL",
+        "label": "Live Model",
+        "default": "gemini-2.5-flash-native-audio-preview-09-2025",
+        "placeholder": "gemini-2.5-flash-native-audio-preview-09-2025",
+        "kind": "model"
+      },
+      {
+        "envVar": "GEMINI_LIVE_VOICE",
+        "label": "Voice",
+        "default": "Puck",
+        "placeholder": "Puck / Charon / Kore / Fenrir / Aoede",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "aws-nova-sonic",
+    "name": "AWS Nova Sonic (S2S)",
+    "category": "realtime",
+    "pipecatModule": "aws",
+    "description": "Amazon Bedrock Nova Sonic bidirectional speech-to-speech foundation model.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/s2s/aws",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AWS_ACCESS_KEY_ID",
+        "label": "AWS Access Key ID",
+        "placeholder": "AKIA...",
+        "required": true
+      },
+      {
+        "envVar": "AWS_SECRET_ACCESS_KEY",
+        "label": "AWS Secret Access Key",
+        "placeholder": "secret...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AWS_REGION",
+        "label": "AWS Region",
+        "default": "us-east-1",
+        "placeholder": "us-east-1",
+        "kind": "text"
+      },
+      {
+        "envVar": "AWS_NOVA_SONIC_VOICE",
+        "label": "Voice ID",
+        "default": "tiffany",
+        "placeholder": "tiffany / matthew / amy",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "ultravox",
+    "name": "Ultravox Realtime",
+    "category": "realtime",
+    "pipecatModule": "ultravox",
+    "description": "Fixie Ultravox speech-native multimodal LLM for real-time voice.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/ultravox",
+    "defaultBaseUrl": "https://api.ultravox.ai",
+    "baseUrlEnvVar": "ULTRAVOX_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ULTRAVOX_API_KEY",
+        "label": "Ultravox API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ULTRAVOX_MODEL",
+        "label": "Model",
+        "default": "fixie-ai/ultravox",
+        "placeholder": "fixie-ai/ultravox",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "deepgram",
+    "name": "Deepgram STT",
+    "category": "stt",
+    "pipecatModule": "deepgram",
+    "description": "Nova-3 & Flux ultra-low-latency streaming Speech-to-Text with smart endpointing.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/deepgram",
+    "defaultBaseUrl": "https://api.deepgram.com",
+    "baseUrlEnvVar": "DEEPGRAM_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "deepgram",
+    "secretFields": [
+      {
+        "envVar": "DEEPGRAM_API_KEY",
+        "label": "Deepgram API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "DEEPGRAM_URL",
+        "label": "Deepgram URL",
+        "default": "https://api.deepgram.com",
+        "placeholder": "https://api.deepgram.com",
+        "kind": "url"
+      },
+      {
+        "envVar": "DEEPGRAM_MODEL",
+        "label": "STT Model",
+        "default": "nova-3",
+        "placeholder": "nova-3 / nova-2 / flux-general-en",
+        "kind": "model"
+      },
+      {
+        "envVar": "DEEPGRAM_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en / multi / es / fr",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "assemblyai",
+    "name": "AssemblyAI",
+    "category": "stt",
+    "pipecatModule": "assemblyai",
+    "description": "Universal-Streaming real-time transcription with intelligent turn detection.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/assemblyai",
+    "defaultBaseUrl": "https://api.assemblyai.com",
+    "baseUrlEnvVar": "ASSEMBLYAI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ASSEMBLYAI_API_KEY",
+        "label": "AssemblyAI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ASSEMBLYAI_BASE_URL",
+        "label": "Base URL",
+        "default": "https://api.assemblyai.com",
+        "placeholder": "https://api.assemblyai.com",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "gladia",
+    "name": "Gladia",
+    "category": "stt",
+    "pipecatModule": "gladia",
+    "description": "Multilingual real-time STT with automatic code-switching and translation.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/gladia",
+    "defaultBaseUrl": "https://api.gladia.io",
+    "baseUrlEnvVar": "GLADIA_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GLADIA_API_KEY",
+        "label": "Gladia API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GLADIA_BASE_URL",
+        "label": "Base URL",
+        "default": "https://api.gladia.io",
+        "placeholder": "https://api.gladia.io",
+        "kind": "url"
+      },
+      {
+        "envVar": "GLADIA_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en / fr / auto",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "openai-stt",
+    "name": "OpenAI Whisper / GPT-4o Transcribe",
+    "category": "stt",
+    "pipecatModule": "openai",
+    "description": "OpenAI gpt-4o-transcribe and Whisper streaming & segmented STT.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/openai",
+    "defaultBaseUrl": "https://api.openai.com/v1",
+    "baseUrlEnvVar": "OPENAI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "OPENAI_API_KEY",
+        "label": "OpenAI API Key",
+        "placeholder": "sk-proj-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "OPENAI_STT_MODEL",
+        "label": "STT Model",
+        "default": "gpt-4o-mini-transcribe",
+        "placeholder": "gpt-4o-mini-transcribe / whisper-1",
+        "kind": "model"
+      },
+      {
+        "envVar": "OPENAI_STT_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "groq-stt",
+    "name": "Groq Whisper STT",
+    "category": "stt",
+    "pipecatModule": "groq",
+    "description": "Ultra-fast Whisper Large v3 Turbo transcription on Groq LPU.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/groq",
+    "defaultBaseUrl": "https://api.groq.com/openai/v1",
+    "baseUrlEnvVar": "GROQ_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "GROQ_API_KEY",
+        "label": "Groq API Key",
+        "placeholder": "gsk_...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GROQ_STT_MODEL",
+        "label": "STT Model",
+        "default": "whisper-large-v3-turbo",
+        "placeholder": "whisper-large-v3-turbo",
+        "kind": "model"
+      },
+      {
+        "envVar": "GROQ_STT_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "azure-stt",
+    "name": "Azure Speech STT",
+    "category": "stt",
+    "pipecatModule": "azure",
+    "description": "Microsoft Azure AI Speech real-time recognition across 100+ locales.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/azure",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AZURE_SPEECH_API_KEY",
+        "label": "Azure Speech Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AZURE_SPEECH_REGION",
+        "label": "Azure Region",
+        "default": "eastus",
+        "placeholder": "eastus / westeurope",
+        "kind": "text"
+      },
+      {
+        "envVar": "AZURE_STT_LANGUAGE",
+        "label": "Locale",
+        "default": "en-US",
+        "placeholder": "en-US",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "google-stt",
+    "name": "Google Cloud STT",
+    "category": "stt",
+    "pipecatModule": "google",
+    "description": "Google Cloud Chirp 2 & Speech-to-Text V2 streaming recognition.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/google",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GOOGLE_CREDENTIALS_JSON",
+        "label": "Service Account JSON (or path)",
+        "placeholder": "{\"type\":\"service_account\",...}",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GOOGLE_STT_LANGUAGE",
+        "label": "Language Code",
+        "default": "en-US",
+        "placeholder": "en-US",
+        "kind": "text"
+      },
+      {
+        "envVar": "GOOGLE_STT_MODEL",
+        "label": "Model",
+        "default": "latest_long",
+        "placeholder": "chirp_2 / latest_long",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "aws-transcribe",
+    "name": "AWS Transcribe",
+    "category": "stt",
+    "pipecatModule": "aws",
+    "description": "Amazon Transcribe Streaming real-time STT inside AWS.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/aws",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AWS_ACCESS_KEY_ID",
+        "label": "AWS Access Key ID",
+        "placeholder": "AKIA...",
+        "required": true
+      },
+      {
+        "envVar": "AWS_SECRET_ACCESS_KEY",
+        "label": "AWS Secret Access Key",
+        "placeholder": "secret...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AWS_REGION",
+        "label": "AWS Region",
+        "default": "us-east-1",
+        "placeholder": "us-east-1",
+        "kind": "text"
+      },
+      {
+        "envVar": "AWS_TRANSCRIBE_LANGUAGE",
+        "label": "Language",
+        "default": "en-US",
+        "placeholder": "en-US",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "speechmatics",
+    "name": "Speechmatics",
+    "category": "stt",
+    "pipecatModule": "speechmatics",
+    "description": "High-accuracy real-time STT with speaker diarization across 55+ languages.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/speechmatics",
+    "defaultBaseUrl": "wss://eu2.rt.speechmatics.com/v2",
+    "baseUrlEnvVar": "SPEECHMATICS_RT_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SPEECHMATICS_API_KEY",
+        "label": "Speechmatics API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SPEECHMATICS_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en",
+        "kind": "text"
+      },
+      {
+        "envVar": "SPEECHMATICS_OPERATING_POINT",
+        "label": "Operating Point",
+        "default": "enhanced",
+        "placeholder": "standard / enhanced",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "soniox",
+    "name": "Soniox STT",
+    "category": "stt",
+    "pipecatModule": "soniox",
+    "description": "Low-latency multilingual real-time speech recognition and endpointing.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/soniox",
+    "defaultBaseUrl": "wss://stt-rt.soniox.com/transcribe-websocket",
+    "baseUrlEnvVar": "SONIOX_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SONIOX_API_KEY",
+        "label": "Soniox API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SONIOX_MODEL",
+        "label": "Model",
+        "default": "stt-rt-preview",
+        "placeholder": "stt-rt-preview",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "cartesia-stt",
+    "name": "Cartesia Ink STT",
+    "category": "stt",
+    "pipecatModule": "cartesia",
+    "description": "Cartesia Ink streaming speech-to-text tuned for conversational telephony.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/cartesia",
+    "defaultBaseUrl": "https://api.cartesia.ai",
+    "baseUrlEnvVar": "CARTESIA_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "CARTESIA_API_KEY",
+        "label": "Cartesia API Key",
+        "placeholder": "sk_car_...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "CARTESIA_STT_MODEL",
+        "label": "STT Model",
+        "default": "ink-whisper",
+        "placeholder": "ink-whisper",
+        "kind": "model"
+      },
+      {
+        "envVar": "CARTESIA_STT_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "elevenlabs-stt",
+    "name": "ElevenLabs Scribe STT",
+    "category": "stt",
+    "pipecatModule": "elevenlabs",
+    "description": "ElevenLabs Scribe high-accuracy multilingual speech-to-text.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/elevenlabs",
+    "defaultBaseUrl": "https://api.elevenlabs.io",
+    "baseUrlEnvVar": "ELEVENLABS_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ELEVENLABS_API_KEY",
+        "label": "ElevenLabs API Key",
+        "placeholder": "sk_...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ELEVENLABS_STT_MODEL",
+        "label": "Model",
+        "default": "scribe_v1",
+        "placeholder": "scribe_v1",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "sarvam-stt",
+    "name": "Sarvam AI STT",
+    "category": "stt",
+    "pipecatModule": "sarvam",
+    "description": "Saarika real-time STT specialized for Indian languages and English code-mixing.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/sarvam",
+    "defaultBaseUrl": "https://api.sarvam.ai",
+    "baseUrlEnvVar": "SARVAM_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SARVAM_API_KEY",
+        "label": "Sarvam API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SARVAM_STT_MODEL",
+        "label": "Model",
+        "default": "saarika:v2",
+        "placeholder": "saarika:v2",
+        "kind": "model"
+      },
+      {
+        "envVar": "SARVAM_LANGUAGE",
+        "label": "Language",
+        "default": "en-IN",
+        "placeholder": "hi-IN / en-IN / ta-IN",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "fal-stt",
+    "name": "Fal Wizper STT",
+    "category": "stt",
+    "pipecatModule": "fal",
+    "description": "Ultra-fast Fal.ai Wizper Whisper inference.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/fal",
+    "defaultBaseUrl": "https://fal.run",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "FAL_KEY",
+        "label": "Fal API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "FAL_STT_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "custom-stt",
+    "name": "On-Prem / Custom STT",
+    "category": "stt",
+    "pipecatModule": "whisper",
+    "description": "Self-hosted Faster-Whisper, Moonshine, NVIDIA Riva, or Speaches inside your VPC.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/whisper",
+    "defaultBaseUrl": "http://whisper.default.svc.cluster.local:8000/v1",
+    "baseUrlEnvVar": "STT_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "STT_API_KEY",
+        "label": "API Key (optional)",
+        "placeholder": "optional",
+        "required": false
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "STT_BASE_URL",
+        "label": "STT Endpoint URL",
+        "default": "http://whisper.default.svc.cluster.local:8000/v1",
+        "placeholder": "http://whisper.default.svc.cluster.local:8000/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "STT_MODEL",
+        "label": "Model",
+        "default": "Systran/faster-whisper-small",
+        "placeholder": "whisper-large-v3-turbo",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "cartesia",
+    "name": "Cartesia Sonic TTS",
+    "category": "tts",
+    "pipecatModule": "cartesia",
+    "description": "Sub-100ms streaming neural TTS with voice cloning and emotion controls.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/cartesia",
+    "defaultBaseUrl": "https://api.cartesia.ai",
+    "baseUrlEnvVar": "CARTESIA_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "cartesia",
+    "secretFields": [
+      {
+        "envVar": "CARTESIA_API_KEY",
+        "label": "Cartesia API Key",
+        "placeholder": "sk_car_...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "CARTESIA_BASE_URL",
+        "label": "Base URL",
+        "default": "https://api.cartesia.ai",
+        "placeholder": "https://api.cartesia.ai",
+        "kind": "url"
+      },
+      {
+        "envVar": "CARTESIA_MODEL",
+        "label": "Model",
+        "default": "sonic-2",
+        "placeholder": "sonic-2 / sonic-3",
+        "kind": "text"
+      },
+      {
+        "envVar": "CARTESIA_VOICE_ID",
+        "label": "Voice ID",
+        "default": "71a7ad14-091c-4e8e-a314-022ece01c121",
+        "placeholder": "voice UUID",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "elevenlabs",
+    "name": "ElevenLabs TTS",
+    "category": "tts",
+    "pipecatModule": "elevenlabs",
+    "description": "Flash v2.5 & Multilingual v2 expressive streaming Text-to-Speech.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/elevenlabs",
+    "defaultBaseUrl": "https://api.elevenlabs.io",
+    "baseUrlEnvVar": "ELEVENLABS_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "elevenlabs",
+    "secretFields": [
+      {
+        "envVar": "ELEVENLABS_API_KEY",
+        "label": "ElevenLabs API Key",
+        "placeholder": "sk_...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ELEVENLABS_BASE_URL",
+        "label": "Base URL",
+        "default": "https://api.elevenlabs.io",
+        "placeholder": "https://api.elevenlabs.io",
+        "kind": "url"
+      },
+      {
+        "envVar": "ELEVENLABS_MODEL",
+        "label": "Model",
+        "default": "eleven_flash_v2_5",
+        "placeholder": "eleven_flash_v2_5",
+        "kind": "text"
+      },
+      {
+        "envVar": "ELEVENLABS_VOICE_ID",
+        "label": "Voice ID",
+        "default": "21m00Tcm4TlvDq8ikWAM",
+        "placeholder": "Rachel / custom voice ID",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "deepgram-tts",
+    "name": "Deepgram Aura TTS",
+    "category": "tts",
+    "pipecatModule": "deepgram",
+    "description": "Deepgram Aura-2 low-latency conversational Text-to-Speech over WebSocket.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/deepgram",
+    "defaultBaseUrl": "https://api.deepgram.com",
+    "baseUrlEnvVar": "DEEPGRAM_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "deepgram",
+    "secretFields": [
+      {
+        "envVar": "DEEPGRAM_API_KEY",
+        "label": "Deepgram API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "DEEPGRAM_VOICE",
+        "label": "Aura Voice Model",
+        "default": "aura-2-thalia-en",
+        "placeholder": "aura-2-thalia-en / aura-asteria-en",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "openai-tts",
+    "name": "OpenAI TTS",
+    "category": "tts",
+    "pipecatModule": "openai",
+    "description": "OpenAI gpt-4o-mini-tts & tts-1 streaming speech synthesis with tone instructions.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/openai",
+    "defaultBaseUrl": "https://api.openai.com/v1",
+    "baseUrlEnvVar": "OPENAI_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "OPENAI_API_KEY",
+        "label": "OpenAI API Key",
+        "placeholder": "sk-proj-...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "OPENAI_TTS_MODEL",
+        "label": "TTS Model",
+        "default": "gpt-4o-mini-tts",
+        "placeholder": "gpt-4o-mini-tts / tts-1",
+        "kind": "model"
+      },
+      {
+        "envVar": "OPENAI_TTS_VOICE",
+        "label": "Voice",
+        "default": "alloy",
+        "placeholder": "alloy / ash / coral / nova / sage",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "rime",
+    "name": "Rime AI TTS",
+    "category": "tts",
+    "pipecatModule": "rime",
+    "description": "Arcana & Mistv2 conversational TTS engineered for natural phone cadence.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/rime",
+    "defaultBaseUrl": "https://users.rime.ai/v1/rime-tts",
+    "baseUrlEnvVar": "RIME_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "RIME_API_KEY",
+        "label": "Rime API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "RIME_VOICE_ID",
+        "label": "Speaker",
+        "default": "celeste",
+        "placeholder": "celeste / luna / orion",
+        "kind": "text"
+      },
+      {
+        "envVar": "RIME_MODEL",
+        "label": "Model",
+        "default": "arcana",
+        "placeholder": "arcana / mistv2",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "azure-tts",
+    "name": "Azure Speech TTS",
+    "category": "tts",
+    "pipecatModule": "azure",
+    "description": "Microsoft Azure Neural Voices with SSML and 140+ languages.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/azure",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AZURE_SPEECH_API_KEY",
+        "label": "Azure Speech Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AZURE_SPEECH_REGION",
+        "label": "Azure Region",
+        "default": "eastus",
+        "placeholder": "eastus",
+        "kind": "text"
+      },
+      {
+        "envVar": "AZURE_TTS_VOICE",
+        "label": "Voice Name",
+        "default": "en-US-AvaMultilingualNeural",
+        "placeholder": "en-US-AvaMultilingualNeural",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "aws-polly",
+    "name": "AWS Polly TTS",
+    "category": "tts",
+    "pipecatModule": "aws",
+    "description": "Amazon Polly Generative & Neural voices inside your AWS account.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/aws",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AWS_ACCESS_KEY_ID",
+        "label": "AWS Access Key ID",
+        "placeholder": "AKIA...",
+        "required": true
+      },
+      {
+        "envVar": "AWS_SECRET_ACCESS_KEY",
+        "label": "AWS Secret Access Key",
+        "placeholder": "secret...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AWS_REGION",
+        "label": "AWS Region",
+        "default": "us-east-1",
+        "placeholder": "us-east-1",
+        "kind": "text"
+      },
+      {
+        "envVar": "AWS_POLLY_VOICE_ID",
+        "label": "Voice ID",
+        "default": "Joanna",
+        "placeholder": "Joanna / Matthew / Ruth",
+        "kind": "text"
+      },
+      {
+        "envVar": "AWS_POLLY_ENGINE",
+        "label": "Engine",
+        "default": "generative",
+        "placeholder": "generative / neural",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "google-tts",
+    "name": "Google Cloud TTS",
+    "category": "tts",
+    "pipecatModule": "google",
+    "description": "Google Cloud Chirp 3 HD & Journey streaming Text-to-Speech.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/google",
+    "defaultBaseUrl": "",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GOOGLE_CREDENTIALS_JSON",
+        "label": "Service Account JSON (or path)",
+        "placeholder": "{\"type\":\"service_account\",...}",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GOOGLE_TTS_VOICE_ID",
+        "label": "Voice ID",
+        "default": "en-US-Chirp3-HD-Charon",
+        "placeholder": "en-US-Chirp3-HD-Charon",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "fish-audio",
+    "name": "Fish Audio TTS",
+    "category": "tts",
+    "pipecatModule": "fish",
+    "description": "Expressive multilingual Fish Speech TTS with instant voice cloning.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/fish",
+    "defaultBaseUrl": "https://api.fish.audio",
+    "baseUrlEnvVar": "FISH_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "FISH_API_KEY",
+        "label": "Fish Audio API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "FISH_MODEL_ID",
+        "label": "Voice / Model ID",
+        "default": "",
+        "placeholder": "reference voice model ID",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "minimax-tts",
+    "name": "MiniMax TTS",
+    "category": "tts",
+    "pipecatModule": "minimax",
+    "description": "MiniMax Speech-02 HD streaming neural voices.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/minimax",
+    "defaultBaseUrl": "https://api.minimax.chat",
+    "baseUrlEnvVar": "MINIMAX_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "MINIMAX_API_KEY",
+        "label": "MiniMax API Key",
+        "placeholder": "...",
+        "required": true
+      },
+      {
+        "envVar": "MINIMAX_GROUP_ID",
+        "label": "MiniMax Group ID",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "MINIMAX_VOICE_ID",
+        "label": "Voice ID",
+        "default": "Calm_Woman",
+        "placeholder": "Calm_Woman",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "inworld-tts",
+    "name": "Inworld TTS",
+    "category": "tts",
+    "pipecatModule": "inworld",
+    "description": "Low-latency expressive character & assistant voices from Inworld AI.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/inworld",
+    "defaultBaseUrl": "https://api.inworld.ai",
+    "baseUrlEnvVar": "INWORLD_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "INWORLD_API_KEY",
+        "label": "Inworld API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "INWORLD_VOICE_ID",
+        "label": "Voice ID",
+        "default": "Ashley",
+        "placeholder": "Ashley / Dennis",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "neuphonic",
+    "name": "Neuphonic TTS",
+    "category": "tts",
+    "pipecatModule": "neuphonic",
+    "description": "Ultra-low-latency streaming neural speech synthesis.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/neuphonic",
+    "defaultBaseUrl": "https://api.neuphonic.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "NEUPHONIC_API_KEY",
+        "label": "Neuphonic API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "NEUPHONIC_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice UUID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "smallest-tts",
+    "name": "Smallest AI (Waves)",
+    "category": "tts",
+    "pipecatModule": "smallest",
+    "description": "Lightning-fast Waves streaming TTS optimized for real-time voice agents.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/smallest",
+    "defaultBaseUrl": "https://waves-api.smallest.ai",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SMALLEST_API_KEY",
+        "label": "Smallest AI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SMALLEST_VOICE_ID",
+        "label": "Voice ID",
+        "default": "emily",
+        "placeholder": "emily",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "sarvam-tts",
+    "name": "Sarvam AI TTS",
+    "category": "tts",
+    "pipecatModule": "sarvam",
+    "description": "Bulbul Indian-language & English neural TTS.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/sarvam",
+    "defaultBaseUrl": "https://api.sarvam.ai",
+    "baseUrlEnvVar": "SARVAM_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SARVAM_API_KEY",
+        "label": "Sarvam API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SARVAM_TTS_VOICE",
+        "label": "Speaker",
+        "default": "anushka",
+        "placeholder": "anushka / abhilash",
+        "kind": "text"
+      },
+      {
+        "envVar": "SARVAM_LANGUAGE",
+        "label": "Language",
+        "default": "en-IN",
+        "placeholder": "en-IN / hi-IN",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "speechify-tts",
+    "name": "Speechify TTS",
+    "category": "tts",
+    "pipecatModule": "speechify",
+    "description": "Speechify Simba streaming natural voices.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/speechify",
+    "defaultBaseUrl": "https://api.sws.speechify.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SPEECHIFY_API_KEY",
+        "label": "Speechify API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SPEECHIFY_VOICE_ID",
+        "label": "Voice ID",
+        "default": "scott",
+        "placeholder": "scott",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "resembleai",
+    "name": "Resemble AI TTS",
+    "category": "tts",
+    "pipecatModule": "resembleai",
+    "description": "Enterprise voice cloning & Chatterbox neural speech synthesis.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/resembleai",
+    "defaultBaseUrl": "https://f.cluster.resemble.ai",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "RESEMBLE_API_KEY",
+        "label": "Resemble AI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "RESEMBLE_VOICE_UUID",
+        "label": "Voice UUID",
+        "default": "",
+        "placeholder": "voice UUID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "custom-tts",
+    "name": "On-Prem / Self-Hosted TTS",
+    "category": "tts",
+    "pipecatModule": "kokoro",
+    "description": "Self-hosted Kokoro-FastAPI, Piper, Coqui XTTS, or OpenAI-compatible TTS in-cluster.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/piper",
+    "defaultBaseUrl": "http://kokoro-tts.default.svc.cluster.local:8880/v1",
+    "baseUrlEnvVar": "TTS_BASE_URL",
+    "supportsModelDiscovery": true,
+    "discoveryProtocol": "openai",
+    "secretFields": [
+      {
+        "envVar": "TTS_API_KEY",
+        "label": "API Key (optional)",
+        "placeholder": "optional",
+        "required": false
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "TTS_BASE_URL",
+        "label": "TTS Endpoint URL",
+        "default": "http://kokoro-tts.default.svc.cluster.local:8880/v1",
+        "placeholder": "http://kokoro-tts.default.svc.cluster.local:8880/v1",
+        "kind": "url"
+      },
+      {
+        "envVar": "TTS_VOICE_ID",
+        "label": "Voice ID",
+        "default": "af_heart",
+        "placeholder": "af_heart / alloy",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "heygen",
+    "name": "HeyGen Interactive Avatar",
+    "category": "avatar",
+    "pipecatModule": "heygen",
+    "description": "Real-time lip-synced video avatar streaming over WebRTC.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/video/heygen",
+    "defaultBaseUrl": "https://api.heygen.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "HEYGEN_API_KEY",
+        "label": "HeyGen API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "HEYGEN_AVATAR_ID",
+        "label": "Avatar ID",
+        "default": "",
+        "placeholder": "avatar ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "tavus",
+    "name": "Tavus Real-Time Video",
+    "category": "avatar",
+    "pipecatModule": "tavus",
+    "description": "Photorealistic conversational video replicas with sub-second lip-sync.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/video/tavus",
+    "defaultBaseUrl": "https://tavusapi.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "TAVUS_API_KEY",
+        "label": "Tavus API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "TAVUS_REPLICA_ID",
+        "label": "Replica ID",
+        "default": "",
+        "placeholder": "replica ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "simli",
+    "name": "Simli Video Avatar",
+    "category": "avatar",
+    "pipecatModule": "simli",
+    "description": "Low-latency talking-head avatar renderer driven by Pipecat TTS audio.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/video/simli",
+    "defaultBaseUrl": "https://api.simli.ai",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SIMLI_API_KEY",
+        "label": "Simli API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SIMLI_FACE_ID",
+        "label": "Face ID",
+        "default": "",
+        "placeholder": "face UUID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "mem0",
+    "name": "Mem0 Agent Memory",
+    "category": "avatar",
+    "pipecatModule": "mem0",
+    "description": "Persistent cross-session long-term memory layer for Pipecat voice agents.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/memory/mem0",
+    "defaultBaseUrl": "https://api.mem0.ai",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "MEM0_API_KEY",
+        "label": "Mem0 API Key",
+        "placeholder": "m0-...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "generic-webrtc",
+    "name": "Generic WebRTC (Custom STUN / TURN / ICE)",
+    "category": "transport",
+    "pipecatModule": "smallwebrtc",
+    "description": "Use any free public STUN server (Google, Cloudflare), self-hosted Coturn, ExpressTURN, OpenRelay, or a custom HTTPS ICE JSON endpoint with SmallWebRTC / WHIP.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/transport/small-webrtc",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "WEBRTC_ICE_CREDENTIALS_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "TURN_CREDENTIAL",
+        "label": "TURN Password / Credential (optional)",
+        "placeholder": "turn-password",
+        "required": false
+      },
+      {
+        "envVar": "WEBRTC_ICE_API_KEY",
+        "label": "ICE Endpoint Bearer Token (optional)",
+        "placeholder": "...",
+        "required": false
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "STUN_URLS",
+        "label": "STUN Server URLs (comma-separated)",
+        "default": "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478",
+        "placeholder": "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478",
+        "kind": "text"
+      },
+      {
+        "envVar": "TURN_URLS",
+        "label": "TURN Server URLs (optional, comma-separated)",
+        "default": "",
+        "placeholder": "turn:global.relay.metered.ca:80,turns:global.relay.metered.ca:443?transport=tcp",
+        "kind": "text"
+      },
+      {
+        "envVar": "TURN_USERNAME",
+        "label": "TURN Username (optional)",
+        "default": "",
+        "placeholder": "turn-user",
+        "kind": "text"
+      },
+      {
+        "envVar": "WEBRTC_ICE_CREDENTIALS_URL",
+        "label": "Dynamic ICE Credentials JSON URL (optional)",
+        "default": "",
+        "placeholder": "https://my-turn-provider.example.com/ice-servers",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "metered-turn",
+    "name": "Metered.ca Open Relay (Free TURN)",
+    "category": "transport",
+    "pipecatModule": "smallwebrtc",
+    "description": "Free-tier global WebRTC STUN/TURN relay with automatic dynamic ICE credential fetching for SmallWebRTC & WHIP.",
+    "docsUrl": "https://www.metered.ca/tools/openrelay/",
+    "defaultBaseUrl": "https://global.relay.metered.ca",
+    "baseUrlEnvVar": "METERED_CREDENTIALS_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "METERED_API_KEY",
+        "label": "Metered API Key",
+        "placeholder": "your-metered-api-key",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "METERED_APP_NAME",
+        "label": "Metered App Name (subdomain)",
+        "default": "",
+        "placeholder": "my-app (from my-app.metered.live)",
+        "kind": "text"
+      },
+      {
+        "envVar": "METERED_CREDENTIALS_URL",
+        "label": "Full Credentials URL Override (optional)",
+        "default": "",
+        "placeholder": "https://my-app.metered.live/api/v1/turn/credentials?apiKey=...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "cloudflare-turn",
+    "name": "Cloudflare Realtime TURN (Free Tier)",
+    "category": "transport",
+    "pipecatModule": "smallwebrtc",
+    "description": "Global anycast WebRTC STUN/TURN (1,000 GB/month free egress) with short-lived credentials via Cloudflare Calls TURN API.",
+    "docsUrl": "https://developers.cloudflare.com/realtime/turn/",
+    "defaultBaseUrl": "https://rtc.live.cloudflare.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "CLOUDFLARE_TURN_API_TOKEN",
+        "label": "Cloudflare TURN API Token",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "CLOUDFLARE_TURN_KEY_ID",
+        "label": "Cloudflare TURN Token ID",
+        "default": "",
+        "placeholder": "turn-key-id",
+        "kind": "text"
+      },
+      {
+        "envVar": "CLOUDFLARE_TURN_TTL",
+        "label": "Credential TTL (seconds)",
+        "default": "86400",
+        "placeholder": "86400",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "xirsys",
+    "name": "Xirsys WebRTC (STUN / TURN)",
+    "category": "transport",
+    "pipecatModule": "smallwebrtc",
+    "description": "Global STUN/TURN infrastructure with free developer tier and dynamic ICE token generation.",
+    "docsUrl": "https://docs.xirsys.com/",
+    "defaultBaseUrl": "https://global.xirsys.net",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "XIRSYS_SECRET",
+        "label": "Xirsys Secret Token",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "XIRSYS_IDENT",
+        "label": "Xirsys Username / Ident",
+        "default": "",
+        "placeholder": "your-ident",
+        "kind": "text"
+      },
+      {
+        "envVar": "XIRSYS_CHANNEL",
+        "label": "Xirsys Channel",
+        "default": "MyFirstApp",
+        "placeholder": "MyFirstApp",
+        "kind": "text"
+      },
+      {
+        "envVar": "XIRSYS_HOST",
+        "label": "Xirsys Host",
+        "default": "global.xirsys.net",
+        "placeholder": "global.xirsys.net",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "twilio-nts",
+    "name": "Twilio NTS (WebRTC STUN / TURN)",
+    "category": "transport",
+    "pipecatModule": "smallwebrtc",
+    "description": "Dynamic global WebRTC STUN/TURN credentials via Twilio Network Traversal Service for SmallWebRTC / WHIP.",
+    "docsUrl": "https://www.twilio.com/docs/stun-turn",
+    "defaultBaseUrl": "https://api.twilio.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "TWILIO_ACCOUNT_SID",
+        "label": "Twilio Account SID",
+        "placeholder": "AC...",
+        "required": true
+      },
+      {
+        "envVar": "TWILIO_AUTH_TOKEN",
+        "label": "Twilio Auth Token",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "TWILIO_NTS_ENABLED",
+        "label": "Enable Twilio NTS for SmallWebRTC",
+        "default": "true",
+        "placeholder": "true",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "livekit-cloud",
+    "name": "LiveKit Cloud / External LiveKit SFU",
+    "category": "transport",
+    "pipecatModule": "livekit",
+    "description": "Connect an agent to LiveKit Cloud (free tier) or any external self-hosted LiveKit WebRTC SFU instead of the in-cluster LiveKit server.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/transport/livekit",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "LIVEKIT_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "LIVEKIT_API_KEY",
+        "label": "LiveKit API Key",
+        "placeholder": "API...",
+        "required": true
+      },
+      {
+        "envVar": "LIVEKIT_API_SECRET",
+        "label": "LiveKit API Secret",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "LIVEKIT_URL",
+        "label": "LiveKit WebSocket URL",
+        "default": "",
+        "placeholder": "wss://my-project.livekit.cloud",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "daily",
+    "name": "Daily WebRTC",
+    "category": "transport",
+    "pipecatModule": "daily",
+    "description": "Managed Daily.co WebRTC rooms for hybrid cloud-edge voice sessions.",
+    "docsUrl": "https://docs.pipecat.ai/server/services/transport/daily",
+    "defaultBaseUrl": "https://api.daily.co/v1",
+    "baseUrlEnvVar": "DAILY_API_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "DAILY_API_KEY",
+        "label": "Daily API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "DAILY_API_URL",
+        "label": "Daily API Base URL (optional)",
+        "default": "https://api.daily.co/v1",
+        "placeholder": "https://api.daily.co/v1",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "twilio",
+    "name": "Twilio Telephony",
+    "category": "transport",
+    "pipecatModule": "twilio",
+    "description": "Inbound & outbound PSTN voice calls via Twilio Media Streams / SIP.",
+    "docsUrl": "https://docs.pipecat.ai/guides/telephony/twilio-websockets",
+    "defaultBaseUrl": "https://api.twilio.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "TWILIO_ACCOUNT_SID",
+        "label": "Account SID",
+        "placeholder": "AC...",
+        "required": true
+      },
+      {
+        "envVar": "TWILIO_AUTH_TOKEN",
+        "label": "Auth Token",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "telnyx",
+    "name": "Telnyx Telephony",
+    "category": "transport",
+    "pipecatModule": "telnyx",
+    "description": "Global SIP & Media Streams PSTN telephony with low-latency voice routing.",
+    "docsUrl": "https://docs.pipecat.ai/guides/telephony/telnyx-websockets",
+    "defaultBaseUrl": "https://api.telnyx.com/v2",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "TELNYX_API_KEY",
+        "label": "Telnyx API Key",
+        "placeholder": "KEY...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "plivo",
+    "name": "Plivo Telephony",
+    "category": "transport",
+    "pipecatModule": "plivo",
+    "description": "Cloud PSTN voice streaming & SIP trunks via Plivo Audio Streams.",
+    "docsUrl": "https://docs.pipecat.ai/guides/telephony/plivo-websockets",
+    "defaultBaseUrl": "https://api.plivo.com",
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "PLIVO_AUTH_ID",
+        "label": "Plivo Auth ID",
+        "placeholder": "MA...",
+        "required": true
+      },
+      {
+        "envVar": "PLIVO_AUTH_TOKEN",
+        "label": "Plivo Auth Token",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "krisp",
+    "name": "Krisp VIVA Noise Cancellation",
+    "category": "transport",
+    "pipecatModule": "krisp",
+    "description": "Real-time neural background noise and echo suppression filter for Pipecat.",
+    "docsUrl": "https://docs.pipecat.ai/server/utilities/audio/krisp-filter",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "KRISP_VIVA_MODEL_PATH",
+        "label": "Krisp Model File Path",
+        "placeholder": "/models/krisp-viva.kef",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "assemblyai-tts",
+    "name": "Assemblyai TTS",
+    "category": "tts",
+    "pipecatModule": "assemblyai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `assemblyai` TTS service (`pipecat.services.assemblyai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/assemblyai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "ASSEMBLYAI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ASSEMBLYAI_API_KEY",
+        "label": "Assemblyai API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ASSEMBLYAI_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "asyncai-tts",
+    "name": "AsyncAI TTS",
+    "category": "tts",
+    "pipecatModule": "asyncai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `asyncai` TTS service (`pipecat.services.asyncai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/asyncai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "ASYNCAI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ASYNCAI_API_KEY",
+        "label": "AsyncAI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ASYNCAI_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      },
+      {
+        "envVar": "ASYNCAI_TTS_MODEL",
+        "label": "Model",
+        "default": "",
+        "placeholder": "model name",
+        "kind": "model"
+      },
+      {
+        "envVar": "ASYNCAI_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "azure-realtime",
+    "name": "Azure Realtime",
+    "category": "realtime",
+    "pipecatModule": "azure",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `azure` Realtime service (`pipecat.services.azure`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/realtime/azure",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "AZURE_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "AZURE_API_KEY",
+        "label": "Azure API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "AZURE_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "bland-tts",
+    "name": "Bland TTS",
+    "category": "tts",
+    "pipecatModule": "bland",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `bland` TTS service (`pipecat.services.bland`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/bland",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "BLAND_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "BLAND_API_KEY",
+        "label": "Bland API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "BLAND_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "camb-tts",
+    "name": "Camb TTS",
+    "category": "tts",
+    "pipecatModule": "camb",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `camb` TTS service (`pipecat.services.camb`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/camb",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "CAMB_API_KEY",
+        "label": "Camb API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "CAMB_TTS_MODEL",
+        "label": "Model",
+        "default": "",
+        "placeholder": "model name",
+        "kind": "model"
+      },
+      {
+        "envVar": "CAMB_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "crusoe-llm",
+    "name": "Crusoe LLM",
+    "category": "llm",
+    "pipecatModule": "crusoe",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `crusoe` LLM service (`pipecat.services.crusoe`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/crusoe",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "CRUSOE_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "CRUSOE_API_KEY",
+        "label": "Crusoe API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "CRUSOE_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "funasr-stt",
+    "name": "FunASR STT",
+    "category": "stt",
+    "pipecatModule": "funasr",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `funasr` STT service (`pipecat.services.funasr`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/funasr",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [],
+    "configFields": []
+  },
+  {
+    "id": "gradium-stt",
+    "name": "Gradium STT",
+    "category": "stt",
+    "pipecatModule": "gradium",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `gradium` STT service (`pipecat.services.gradium`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/gradium",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GRADIUM_API_KEY",
+        "label": "Gradium API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "gradium-tts",
+    "name": "Gradium TTS",
+    "category": "tts",
+    "pipecatModule": "gradium",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `gradium` TTS service (`pipecat.services.gradium`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/gradium",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "GRADIUM_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GRADIUM_API_KEY",
+        "label": "Gradium API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GRADIUM_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      },
+      {
+        "envVar": "GRADIUM_TTS_MODEL",
+        "label": "Model",
+        "default": "",
+        "placeholder": "model name",
+        "kind": "model"
+      },
+      {
+        "envVar": "GRADIUM_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "grok-llm",
+    "name": "Grok LLM",
+    "category": "llm",
+    "pipecatModule": "grok",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `grok` LLM service (`pipecat.services.grok`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/grok",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GROK_API_KEY",
+        "label": "Grok API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "grok-realtime",
+    "name": "Grok Realtime",
+    "category": "realtime",
+    "pipecatModule": "grok",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `grok` Realtime service (`pipecat.services.grok`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/realtime/grok",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GROK_API_KEY",
+        "label": "Grok API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "groq-tts",
+    "name": "Groq TTS",
+    "category": "tts",
+    "pipecatModule": "groq",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `groq` TTS service (`pipecat.services.groq`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/groq",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "GROQ_API_KEY",
+        "label": "Groq API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "GROQ_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "heygen-tts",
+    "name": "Heygen TTS",
+    "category": "tts",
+    "pipecatModule": "heygen",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `heygen` TTS service (`pipecat.services.heygen`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/heygen",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "HEYGEN_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "HEYGEN_API_KEY",
+        "label": "Heygen API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "HEYGEN_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "inception-llm",
+    "name": "Inception LLM",
+    "category": "llm",
+    "pipecatModule": "inception",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `inception` LLM service (`pipecat.services.inception`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/inception",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "INCEPTION_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "INCEPTION_API_KEY",
+        "label": "Inception API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "INCEPTION_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "inworld-realtime",
+    "name": "Inworld Realtime",
+    "category": "realtime",
+    "pipecatModule": "inworld",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `inworld` Realtime service (`pipecat.services.inworld`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/realtime/inworld",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "INWORLD_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "INWORLD_API_KEY",
+        "label": "Inworld API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "INWORLD_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      },
+      {
+        "envVar": "INWORLD_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "meta-stt",
+    "name": "Meta STT",
+    "category": "stt",
+    "pipecatModule": "meta",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `meta` STT service (`pipecat.services.meta`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/meta",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "META_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "META_API_KEY",
+        "label": "Meta API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "META_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "mistral-stt",
+    "name": "Mistral STT",
+    "category": "stt",
+    "pipecatModule": "mistral",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `mistral` STT service (`pipecat.services.mistral`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/mistral",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "MISTRAL_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "MISTRAL_API_KEY",
+        "label": "Mistral API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "MISTRAL_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "mistral-tts",
+    "name": "Mistral TTS",
+    "category": "tts",
+    "pipecatModule": "mistral",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `mistral` TTS service (`pipecat.services.mistral`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/mistral",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "MISTRAL_API_KEY",
+        "label": "Mistral API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "moondream-avatar",
+    "name": "Moondream Avatar",
+    "category": "avatar",
+    "pipecatModule": "moondream",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `moondream` Avatar service (`pipecat.services.moondream`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/avatar/moondream",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [],
+    "configFields": [
+      {
+        "envVar": "MOONDREAM_AVATAR_MODEL",
+        "label": "Model",
+        "default": "",
+        "placeholder": "model name",
+        "kind": "model"
+      }
+    ]
+  },
+  {
+    "id": "moonshine-stt",
+    "name": "Moonshine STT",
+    "category": "stt",
+    "pipecatModule": "moonshine",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `moonshine` STT service (`pipecat.services.moonshine`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/moonshine",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [],
+    "configFields": []
+  },
+  {
+    "id": "nebius-llm",
+    "name": "Nebius LLM",
+    "category": "llm",
+    "pipecatModule": "nebius",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `nebius` LLM service (`pipecat.services.nebius`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/nebius",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "NEBIUS_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "NEBIUS_API_KEY",
+        "label": "Nebius API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "NEBIUS_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "novita-llm",
+    "name": "Novita LLM",
+    "category": "llm",
+    "pipecatModule": "novita",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `novita` LLM service (`pipecat.services.novita`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/novita",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "NOVITA_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "NOVITA_API_KEY",
+        "label": "Novita API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "NOVITA_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "nvidia-stt",
+    "name": "Nvidia STT",
+    "category": "stt",
+    "pipecatModule": "nvidia",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `nvidia` STT service (`pipecat.services.nvidia`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/nvidia",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "NVIDIA_API_KEY",
+        "label": "Nvidia API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "nvidia-tts",
+    "name": "Nvidia TTS",
+    "category": "tts",
+    "pipecatModule": "nvidia",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `nvidia` TTS service (`pipecat.services.nvidia`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/nvidia",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "NVIDIA_API_KEY",
+        "label": "Nvidia API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "NVIDIA_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "piper-tts",
+    "name": "Piper TTS",
+    "category": "tts",
+    "pipecatModule": "piper",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `piper` TTS service (`pipecat.services.piper`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/piper",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "PIPER_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [],
+    "configFields": [
+      {
+        "envVar": "PIPER_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      },
+      {
+        "envVar": "PIPER_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "pocket_tts-tts",
+    "name": "Pocket TTS",
+    "category": "tts",
+    "pipecatModule": "pocket_tts",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `pocket_tts` TTS service (`pipecat.services.pocket_tts`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/pocket_tts",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [],
+    "configFields": []
+  },
+  {
+    "id": "rime-stt",
+    "name": "Rime STT",
+    "category": "stt",
+    "pipecatModule": "rime",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `rime` STT service (`pipecat.services.rime`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/rime",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "RIME_API_KEY",
+        "label": "Rime API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "rime-realtime",
+    "name": "Rime Realtime",
+    "category": "realtime",
+    "pipecatModule": "rime",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `rime` Realtime service (`pipecat.services.rime`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/realtime/rime",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "RIME_API_KEY",
+        "label": "Rime API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "sarvam-llm",
+    "name": "Sarvam LLM",
+    "category": "llm",
+    "pipecatModule": "sarvam",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `sarvam` LLM service (`pipecat.services.sarvam`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/sarvam",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "SARVAM_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SARVAM_API_KEY",
+        "label": "Sarvam API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SARVAM_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "smallest-llm",
+    "name": "Smallest LLM",
+    "category": "llm",
+    "pipecatModule": "smallest",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `smallest` LLM service (`pipecat.services.smallest`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/smallest",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "SMALLEST_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SMALLEST_API_KEY",
+        "label": "Smallest API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SMALLEST_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "smallest-stt",
+    "name": "Smallest STT",
+    "category": "stt",
+    "pipecatModule": "smallest",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `smallest` STT service (`pipecat.services.smallest`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/smallest",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "SMALLEST_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SMALLEST_API_KEY",
+        "label": "Smallest API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SMALLEST_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "soniox-tts",
+    "name": "Soniox TTS",
+    "category": "tts",
+    "pipecatModule": "soniox",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `soniox` TTS service (`pipecat.services.soniox`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/soniox",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "SONIOX_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SONIOX_API_KEY",
+        "label": "Soniox API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SONIOX_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "speechmatics-tts",
+    "name": "Speechmatics TTS",
+    "category": "tts",
+    "pipecatModule": "speechmatics",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `speechmatics` TTS service (`pipecat.services.speechmatics`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/speechmatics",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "SPEECHMATICS_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "SPEECHMATICS_API_KEY",
+        "label": "Speechmatics API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "SPEECHMATICS_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      },
+      {
+        "envVar": "SPEECHMATICS_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "together-stt",
+    "name": "Together STT",
+    "category": "stt",
+    "pipecatModule": "together",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `together` STT service (`pipecat.services.together`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/together",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "TOGETHER_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "TOGETHER_API_KEY",
+        "label": "Together API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "TOGETHER_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "together-tts",
+    "name": "Together TTS",
+    "category": "tts",
+    "pipecatModule": "together",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `together` TTS service (`pipecat.services.together`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/together",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "TOGETHER_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "TOGETHER_API_KEY",
+        "label": "Together API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "TOGETHER_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "ultravox-llm",
+    "name": "Ultravox LLM",
+    "category": "llm",
+    "pipecatModule": "ultravox",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `ultravox` LLM service (`pipecat.services.ultravox`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/llm/ultravox",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [],
+    "configFields": []
+  },
+  {
+    "id": "xai-stt",
+    "name": "xAI STT",
+    "category": "stt",
+    "pipecatModule": "xai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `xai` STT service (`pipecat.services.xai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/xai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": null,
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "XAI_API_KEY",
+        "label": "xAI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": []
+  },
+  {
+    "id": "xai-tts",
+    "name": "xAI TTS",
+    "category": "tts",
+    "pipecatModule": "xai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `xai` TTS service (`pipecat.services.xai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/xai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "XAI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "XAI_API_KEY",
+        "label": "xAI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "XAI_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "xai-realtime",
+    "name": "xAI Realtime",
+    "category": "realtime",
+    "pipecatModule": "xai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `xai` Realtime service (`pipecat.services.xai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/realtime/xai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "XAI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "XAI_API_KEY",
+        "label": "xAI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "XAI_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "xtts-tts",
+    "name": "Coqui XTTS",
+    "category": "tts",
+    "pipecatModule": "xtts",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `xtts` TTS service (`pipecat.services.xtts`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/xtts",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "XTTS_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [],
+    "configFields": [
+      {
+        "envVar": "XTTS_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      },
+      {
+        "envVar": "XTTS_VOICE_ID",
+        "label": "Voice ID",
+        "default": "",
+        "placeholder": "voice ID",
+        "kind": "text"
+      },
+      {
+        "envVar": "XTTS_LANGUAGE",
+        "label": "Language",
+        "default": "en",
+        "placeholder": "en",
+        "kind": "text"
+      }
+    ]
+  },
+  {
+    "id": "zoom_ai-stt",
+    "name": "Zoom AI STT",
+    "category": "stt",
+    "pipecatModule": "zoom_ai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `zoom_ai` STT service (`pipecat.services.zoom_ai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/stt/zoom_ai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "ZOOM_AI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ZOOM_AI_API_KEY",
+        "label": "Zoom AI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ZOOM_AI_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "zoom_ai-tts",
+    "name": "Zoom AI TTS",
+    "category": "tts",
+    "pipecatModule": "zoom_ai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `zoom_ai` TTS service (`pipecat.services.zoom_ai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/tts/zoom_ai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "ZOOM_AI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ZOOM_AI_API_KEY",
+        "label": "Zoom AI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ZOOM_AI_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  },
+  {
+    "id": "zoom_ai-realtime",
+    "name": "Zoom AI Realtime",
+    "category": "realtime",
+    "pipecatModule": "zoom_ai",
+    "autoDiscovered": true,
+    "description": "Auto-discovered Pipecat `zoom_ai` Realtime service (`pipecat.services.zoom_ai`).",
+    "docsUrl": "https://docs.pipecat.ai/server/services/realtime/zoom_ai",
+    "defaultBaseUrl": null,
+    "baseUrlEnvVar": "ZOOM_AI_BASE_URL",
+    "supportsModelDiscovery": false,
+    "discoveryProtocol": "none",
+    "secretFields": [
+      {
+        "envVar": "ZOOM_AI_API_KEY",
+        "label": "Zoom AI API Key",
+        "placeholder": "...",
+        "required": true
+      }
+    ],
+    "configFields": [
+      {
+        "envVar": "ZOOM_AI_BASE_URL",
+        "label": "API Base URL",
+        "default": "",
+        "placeholder": "https://...",
+        "kind": "url"
+      }
+    ]
+  }
+]

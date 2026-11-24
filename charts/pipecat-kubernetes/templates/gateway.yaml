@@ -20,6 +20,13 @@ spec:
     spec:
       serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-gateway
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: gateway
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" (printf "%s:%s" .Values.gateway.image.repository .Values.gateway.image.tag)) | quote }}
@@ -161,16 +168,56 @@ spec:
                   name: {{ include "pipecat-k8s.secretName" . }}
                   key: dailyApiKey
                   optional: true
+            - name: PIPECAT_DAILY_API_URL
+              value: {{ .Values.gateway.dailyApiUrl | default "https://api.daily.co/v1" | quote }}
             - name: PIPECAT_ICE_SERVERS_JSON
               value: {{ .Values.gateway.iceServersJson | quote }}
+            {{- if .Values.gateway.internalIceServersJson }}
+            - name: PIPECAT_INTERNAL_ICE_SERVERS_JSON
+              value: {{ .Values.gateway.internalIceServersJson | quote }}
+            {{- end }}
+            {{- if .Values.gateway.iceCredentialsUrl }}
+            - name: PIPECAT_ICE_CREDENTIALS_URL
+              value: {{ .Values.gateway.iceCredentialsUrl | quote }}
+            {{- end }}
+            {{- if .Values.gateway.sipDefaultDomain }}
+            - name: PIPECAT_SIP_DEFAULT_DOMAIN
+              value: {{ .Values.gateway.sipDefaultDomain | quote }}
+            {{- end }}
+            - name: PIPECAT_SIP_DEFAULT_USER
+              value: {{ .Values.gateway.sipDefaultUser | default "pipecat" | quote }}
+            - name: PIPECAT_SIP_DEFAULT_TRANSPORT
+              value: {{ .Values.gateway.sipDefaultTransport | default "udp" | quote }}
+            {{- if .Values.gateway.moqRelayUrl }}
+            - name: PIPECAT_MOQ_RELAY_URL
+              value: {{ .Values.gateway.moqRelayUrl | quote }}
+            {{- end }}
+            {{- if .Values.gateway.moqInternalRelayUrl }}
+            - name: PIPECAT_MOQ_INTERNAL_RELAY_URL
+              value: {{ .Values.gateway.moqInternalRelayUrl | quote }}
+            {{- end }}
+            - name: PIPECAT_MOQ_VERIFY_SSL
+              value: {{ .Values.gateway.moqVerifySsl | default true | quote }}
+            - name: PIPECAT_DEFAULT_RUNNER_IMAGE
+              value: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.gateway.defaultRunnerImage) | quote }}
+            {{- if .Values.gateway.extraProviders }}
+            - name: PIPECAT_EXTRA_PROVIDERS_JSON
+              value: {{ .Values.gateway.extraProviders | toJson | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8000
-          readinessProbe:
+          startupProbe:
             httpGet:
               path: /healthz
               port: 8000
-            initialDelaySeconds: 3
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
             httpGet:
@@ -178,6 +225,10 @@ spec:
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
 ---
@@ -191,6 +242,9 @@ metadata:
     app.kubernetes.io/component: gateway
 spec:
   type: {{ .Values.gateway.service.type }}
+  {{- if and .Values.gateway.service.externalTrafficPolicy (or (eq .Values.gateway.service.type "NodePort") (eq .Values.gateway.service.type "LoadBalancer")) }}
+  externalTrafficPolicy: {{ .Values.gateway.service.externalTrafficPolicy }}
+  {{- end }}
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: gateway
@@ -210,6 +264,11 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+  {{- with .Values.gateway.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   {{- if .Values.gateway.ingress.className }}
   ingressClassName: {{ .Values.gateway.ingress.className }}
@@ -223,6 +282,52 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
+          {{- if $.Values.dashboard.enabled }}
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "pipecat-k8s.fullname" $ }}-gateway
+                port:
+                  number: {{ $.Values.gateway.service.port }}
+          - path: /auth
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "pipecat-k8s.fullname" $ }}-gateway
+                port:
+                  number: {{ $.Values.gateway.service.port }}
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "pipecat-k8s.fullname" $ }}-gateway
+                port:
+                  number: {{ $.Values.gateway.service.port }}
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "pipecat-k8s.fullname" $ }}-gateway
+                port:
+                  number: {{ $.Values.gateway.service.port }}
+          {{- if $.Values.gateway.ingress.exposeMetrics }}
+          - path: /metrics
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "pipecat-k8s.fullname" $ }}-gateway
+                port:
+                  number: {{ $.Values.gateway.service.port }}
+          {{- end }}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "pipecat-k8s.fullname" $ }}-dashboard
+                port:
+                  number: {{ $.Values.dashboard.service.port }}
+          {{- else }}
           {{- range .paths }}
           - path: {{ .path }}
             pathType: {{ .pathType }}
@@ -231,6 +336,7 @@ spec:
                 name: {{ include "pipecat-k8s.fullname" $ }}-gateway
                 port:
                   number: {{ $.Values.gateway.service.port }}
+          {{- end }}
           {{- end }}
     {{- end }}
 {{- end }}

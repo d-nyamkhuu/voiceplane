@@ -356,7 +356,23 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(tmp_path: Path) -> No
                 )
             ).status_code == 403
 
-            # C-4: Viewer blocked from /providers/{id}/models; operator cannot exfiltrate stored key
+            # C-4: Viewer blocked from /secrets, /providers, and /providers/{id}/models;
+            # operator cannot exfiltrate stored key or read control-plane secrets
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/providers?namespace=team-sales", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/organizations/team-sales/secrets", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=kube-system", headers=sys_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=op_hdr)
+            ).status_code == 200
             assert (
                 await client.post(
                     "/v1/providers/openai/models?namespace=team-sales",
@@ -678,7 +694,7 @@ async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
     )
     assert ok.startswith("http://vllm.")
 
-    # H-10: X-Forwarded-For ignored unless peer is in trusted_proxies
+    # H-10: X-Forwarded-For / Forwarded / X-Real-IP ignored unless peer is in trusted_proxies
     scope = {
         "type": "http",
         "method": "POST",
@@ -689,6 +705,46 @@ async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
     req = Request(scope)
     assert client_ip(req, trusted_proxies=[]) == "198.51.100.20"
     assert client_ip(req, trusted_proxies=["198.51.100.0/24"]) == "1.2.3.4"
+
+    # Multi-hop XFF picks rightmost untrusted external IP (ignores spoofed leftmost IP)
+    req_multi = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [(b"x-forwarded-for", b"9.9.9.9, 203.0.113.45, 10.244.0.10")],
+            "client": ("10.244.0.244", 44321),
+        }
+    )
+    assert client_ip(req_multi, trusted_proxies=["10.0.0.0/8"]) == "203.0.113.45"
+
+    # RFC 7239 Forwarded header (IPv6 with port + proto) when XFF absent
+    req_fwd = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [
+                (b"forwarded", b'for="[2001:db8:cafe::17]:4711";proto=https, for=10.1.0.2')
+            ],
+            "client": ("10.244.0.244", 44321),
+        }
+    )
+    assert client_ip(req_fwd, trusted_proxies=["10.0.0.0/8"]) == "2001:db8:cafe::17"
+    assert client_ip(req_fwd, trusted_proxies=[]) == "10.244.0.244"
+
+    # X-Real-IP fallback when neither XFF nor Forwarded is present
+    req_real = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [(b"x-real-ip", b"198.51.100.77")],
+            "client": ("10.244.0.244", 44321),
+        }
+    )
+    assert client_ip(req_real, trusted_proxies=["10.0.0.0/8"]) == "198.51.100.77"
+    assert client_ip(req_real, trusted_proxies=[]) == "10.244.0.244"
 
 
 @pytest.mark.asyncio

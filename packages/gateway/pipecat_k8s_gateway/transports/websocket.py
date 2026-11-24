@@ -1,11 +1,13 @@
-"""Session-aware WebSocket reverse proxy and telephony Media Streams handshake parser."""
+"""Session-aware WebSocket reverse proxy and multi-provider telephony Media Streams parser."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
+from html import escape
 from typing import Any
 
 import websockets
@@ -14,47 +16,291 @@ from fastapi import WebSocket, WebSocketDisconnect
 logger = logging.getLogger("pipecat_k8s_gateway.transports.ws")
 
 
+def _extract_agent_and_org_from_dict(custom: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Extract (agent_name, org_or_namespace) from custom params or `_pipecatCloudServiceHost`."""
+    if not isinstance(custom, dict):
+        return None, None
+    agent_name: str | None = None
+    org_name: str | None = None
+
+    raw_agent = custom.get("agent") or custom.get("agentName") or custom.get("agent_name")
+    if isinstance(raw_agent, str) and raw_agent.strip():
+        agent_name = raw_agent.strip()
+
+    raw_org = custom.get("namespace") or custom.get("org") or custom.get("organization")
+    if isinstance(raw_org, str) and raw_org.strip():
+        org_name = raw_org.strip()
+
+    service_host = custom.get("_pipecatCloudServiceHost") or custom.get("serviceHost")
+    if isinstance(service_host, str) and service_host.strip():
+        parts = service_host.strip().split(".", 1)
+        if not agent_name and parts[0].strip():
+            agent_name = parts[0].strip()
+        if not org_name and len(parts) == 2 and parts[1].strip():
+            org_name = parts[1].strip()
+
+    return agent_name, org_name
+
+
+def _decode_client_state(raw: Any) -> dict[str, Any]:
+    """Decode Telnyx base64-encoded JSON client_state if present."""
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        decoded = base64.b64decode(raw).decode("utf-8")
+        parsed = json.loads(decoded)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
 def extract_agent_from_telephony_frame(
     provider: str, payload: dict[str, Any]
 ) -> tuple[str | None, dict[str, Any]]:
-    """Parse initial telephony handshake frame to determine target Pipecat agent name.
+    """Parse initial telephony handshake frame for all 7 Pipecat telephony serializers.
 
-    Supports Pipecat Cloud's `_pipecatCloudServiceHost` parameter (`agent.org` -> `agent`)
-    as well as explicit `agent` / `agentName` custom parameters.
+    Supports Twilio, Telnyx, Plivo, Exotel, Vonage, Jambonz, and Genesys AudioHook,
+    including Pipecat Cloud's `_pipecatCloudServiceHost` (`agent.org` -> agent + org)
+    as well as explicit `agent` / `agentName` and `namespace` / `org` parameters.
     """
     event = payload.get("event")
+    msg_type = payload.get("type")
+
+    # 1. Jambonz listen verb (`type == "session:new"`)
+    if provider == "jambonz" or msg_type == "session:new":
+        if msg_type != "session:new":
+            return None, {}
+        customer_data = payload.get("customerData") or {}
+        custom = customer_data if isinstance(customer_data, dict) else {}
+        agent_name, org_name = _extract_agent_and_org_from_dict(custom)
+        if not agent_name or not org_name:
+            a2, o2 = _extract_agent_and_org_from_dict(payload)
+            agent_name = agent_name or a2
+            org_name = org_name or o2
+        call_data = {
+            "provider": "jambonz",
+            "namespace": org_name,
+            "call_id": payload.get("call_sid") or payload.get("callSid"),
+            "stream_id": payload.get("call_sid"),
+            "from_number": payload.get("from"),
+            "to_number": payload.get("to"),
+            "body": custom,
+            "customParameters": custom,
+        }
+        return agent_name, call_data
+
+    # 2. Genesys Cloud AudioHook (`type == "open"`)
+    if provider == "genesys" or msg_type == "open":
+        if msg_type != "open":
+            return None, {}
+        params = payload.get("parameters") or {}
+        custom = params.get("customParameters") or params if isinstance(params, dict) else {}
+        agent_name, org_name = _extract_agent_and_org_from_dict(
+            custom if isinstance(custom, dict) else {}
+        )
+        if not agent_name or not org_name:
+            a2, o2 = _extract_agent_and_org_from_dict(payload)
+            agent_name = agent_name or a2
+            org_name = org_name or o2
+        call_data = {
+            "provider": "genesys",
+            "namespace": org_name,
+            "call_id": params.get("conversationId") or payload.get("id"),
+            "stream_id": payload.get("id"),
+            "body": custom if isinstance(custom, dict) else {},
+            "customParameters": custom if isinstance(custom, dict) else {},
+        }
+        return agent_name, call_data
+
+    # 3. Vonage Audio Connector (`event == "websocket:connected"` or initial metadata JSON)
+    if provider == "vonage" and (event == "websocket:connected" or "content-type" in payload):
+        headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+        custom = {**payload, **headers}
+        agent_name, org_name = _extract_agent_and_org_from_dict(custom)
+        call_data = {
+            "provider": "vonage",
+            "namespace": org_name,
+            "call_id": payload.get("call_uuid") or payload.get("conversation_uuid"),
+            "stream_id": payload.get("websocket_uuid") or payload.get("stream_id"),
+            "body": custom,
+            "customParameters": custom,
+        }
+        return agent_name, call_data
+
+    # 4. Twilio / Telnyx / Plivo / Exotel (`event == "start"`)
     if event != "start":
         return None, {}
 
-    start_obj = payload.get("start") or {}
-    custom = start_obj.get("customParameters") or payload.get("customParameters") or {}
+    start_obj = payload.get("start") if isinstance(payload.get("start"), dict) else {}
+    custom: dict[str, Any] = {}
+    for candidate in (
+        payload.get("customParameters"),
+        payload.get("custom_parameters"),
+        start_obj.get("customParameters"),
+        start_obj.get("custom_parameters"),
+        start_obj.get("extra_headers"),
+        _decode_client_state(start_obj.get("client_state") or payload.get("client_state")),
+    ):
+        if isinstance(candidate, dict):
+            custom.update(candidate)
 
-    service_host = custom.get("_pipecatCloudServiceHost") or custom.get("serviceHost")
-    agent_name = custom.get("agent") or custom.get("agentName")
-    if not agent_name and isinstance(service_host, str) and service_host:
-        agent_name = service_host.split(".", 1)[0]
-
+    agent_name, org_name = _extract_agent_and_org_from_dict(custom)
+    stream_id = (
+        payload.get("streamSid")
+        or payload.get("stream_id")
+        or start_obj.get("streamSid")
+        or start_obj.get("stream_sid")
+        or start_obj.get("streamId")
+    )
+    call_id = (
+        start_obj.get("callSid")
+        or start_obj.get("call_sid")
+        or start_obj.get("call_control_id")
+        or start_obj.get("callId")
+    )
     call_data = {
         "provider": provider,
-        "streamSid": payload.get("streamSid") or start_obj.get("streamSid"),
-        "callSid": start_obj.get("callSid"),
+        "namespace": org_name,
+        "streamSid": stream_id,
+        "callSid": call_id,
+        "stream_id": stream_id,
+        "call_id": call_id,
+        "from_number": start_obj.get("from"),
+        "to_number": start_obj.get("to"),
+        "body": custom,
         "customParameters": custom,
     }
     return agent_name, call_data
+
+
+def build_telephony_webhook_response(
+    provider: str,
+    ws_url: str,
+    agent_name: str,
+    token: str | None = None,
+    namespace: str | None = None,
+) -> tuple[str, str]:
+    """Generate carrier-native inbound call webhook payload (`(body, media_type)`).
+
+    Uses Pipecat Cloud's `_pipecatCloudServiceHost` (`agent.org`) plus org-scoped
+    WebSocket query parameters so duplicate agent names across organizations route cleanly.
+    """
+    sep = "&" if "?" in ws_url else "?"
+    full_ws_url = f"{ws_url}{sep}agent={agent_name}"
+    if namespace:
+        full_ws_url = f"{full_ws_url}&namespace={namespace}"
+    if token:
+        full_ws_url = f"{full_ws_url}&token={token}"
+    service_host = f"{agent_name}.{namespace}" if namespace else agent_name
+    xml_url = escape(full_ws_url, quote=True)
+    xml_agent = escape(agent_name, quote=True)
+    xml_service_host = escape(service_host, quote=True)
+
+    if provider == "twilio":
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response><Connect>"
+            f'<Stream url="{xml_url}">'
+            f'<Parameter name="_pipecatCloudServiceHost" value="{xml_service_host}"/>'
+            f'<Parameter name="agent" value="{xml_agent}"/>'
+            "</Stream>"
+            "</Connect></Response>"
+        )
+        return body, "application/xml"
+
+    if provider == "telnyx":
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response><Connect>"
+            f'<Stream url="{xml_url}" bidirectionalMode="rtp">'
+            f'<Parameter name="_pipecatCloudServiceHost" value="{xml_service_host}"/>'
+            f'<Parameter name="agent" value="{xml_agent}"/>'
+            "</Stream>"
+            "</Connect></Response>"
+        )
+        return body, "application/xml"
+
+    if provider == "plivo":
+        extra_hdrs = f"_pipecatCloudServiceHost={xml_service_host},agent={xml_agent}"
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response>"
+            '<Stream bidirectional="true" audioTrack="inbound" '
+            f'contentType="audio/x-mulaw;rate=8000" extraHeaders="{extra_hdrs}">'
+            f"{xml_url}</Stream>"
+            "</Response>"
+        )
+        return body, "application/xml"
+
+    if provider == "jambonz":
+        meta: dict[str, Any] = {
+            "_pipecatCloudServiceHost": service_host,
+            "agent": agent_name,
+        }
+        if namespace:
+            meta["namespace"] = namespace
+        payload = [
+            {
+                "verb": "listen",
+                "url": full_ws_url,
+                "bidirectionalAudio": {
+                    "enabled": True,
+                    "streaming": True,
+                    "sampleRate": 8000,
+                },
+                "metadata": meta,
+            }
+        ]
+        return json.dumps(payload), "application/json"
+
+    if provider == "vonage":
+        hdrs: dict[str, Any] = {
+            "_pipecatCloudServiceHost": service_host,
+            "agent": agent_name,
+        }
+        if namespace:
+            hdrs["namespace"] = namespace
+        payload = [
+            {
+                "action": "connect",
+                "endpoint": [
+                    {
+                        "type": "websocket",
+                        "uri": full_ws_url,
+                        "content-type": "audio/l16;rate=16000",
+                        "headers": hdrs,
+                    }
+                ],
+            }
+        ]
+        return json.dumps(payload), "application/json"
+
+    # Exotel & Genesys AudioHook return structured JSON connection info
+    out: dict[str, Any] = {
+        "provider": provider,
+        "agent": agent_name,
+        "serviceHost": service_host,
+        "websocketUrl": full_ws_url,
+        "audioFormat": "mulaw/8000" if provider in ("exotel", "genesys") else "l16/16000",
+    }
+    if namespace:
+        out["namespace"] = namespace
+    return json.dumps(out), "application/json"
 
 
 async def read_telephony_handshake(
     client_ws: WebSocket,
     provider: str,
     query_agent: str | None = None,
+    query_namespace: str | None = None,
     timeout_seconds: float = 10.0,
     max_frames: int = 10,
     max_frame_bytes: int = 65536,
 ) -> tuple[str | None, dict[str, Any], list[str]]:
-    """Buffer initial telephony JSON events until `start` arrives (or agent is resolved)."""
+    """Buffer initial telephony JSON events until handshake arrives (or agent is resolved)."""
     buffered: list[str] = []
     if query_agent:
-        return query_agent, {"provider": provider}, buffered
+        return query_agent, {"provider": provider, "namespace": query_namespace}, buffered
 
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     while asyncio.get_running_loop().time() < deadline:
@@ -71,10 +317,17 @@ async def read_telephony_handshake(
             continue
         if isinstance(data, dict):
             agent_name, call_data = extract_agent_from_telephony_frame(provider, data)
-            if agent_name or data.get("event") == "start":
+            if query_namespace and not call_data.get("namespace"):
+                call_data["namespace"] = query_namespace
+            is_handshake = (
+                data.get("event") in ("start", "websocket:connected")
+                or data.get("type") in ("session:new", "open")
+                or (provider == "vonage" and "content-type" in data)
+            )
+            if agent_name or is_handshake:
                 return agent_name, call_data, buffered
 
-    return None, {"provider": provider}, buffered
+    return None, {"provider": provider, "namespace": query_namespace}, buffered
 
 
 async def proxy_websocket_to_pod(

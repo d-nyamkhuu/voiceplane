@@ -31,12 +31,16 @@ gateway:
     tag: dev
     pullPolicy: IfNotPresent
   service:
-    type: NodePort
+    type: ClusterIP
     port: 8000
-    nodePort: 30080
+    nodePort: 30081
+    # Preserves external client IP on NodePort / LoadBalancer (ignored on ClusterIP)
+    externalTrafficPolicy: Local
   publicUrl: "http://localhost:8000"
   corsOrigins: "" # Defaults to gateway.publicUrl (never wildcard with credentials)
-  trustedProxies: "" # Comma-separated CIDRs trusted for X-Forwarded-For (e.g. "10.0.0.0/8")
+  # Trusted reverse-proxy / K8s pod / LB CIDRs allowed to supply X-Forwarded-For / Forwarded / X-Real-IP.
+  # Narrow to your exact Ingress/Gateway/LB subnet in strict zero-trust clusters, or set "" to disable.
+  trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128"
   allowedInternalHosts: "" # Optional comma-separated allowlist for on-prem internal URLs
   existingSecret: "" # Optional External Secrets / Vault K8s Secret name
   publicApiKeys: ""
@@ -72,10 +76,52 @@ gateway:
       groupNamespaceMapJson: "{}"
   databaseUrl: "sqlite+aiosqlite:////tmp/pipecat_sessions.db"
   dailyApiKey: ""
+  dailyApiUrl: "https://api.daily.co/v1"
+  defaultRunnerImage: "pipecat-k8s/runner-base:dev"
+  # Runtime-extensible AI provider catalog entries merged with the built-in Pipecat catalog
+  # without code changes or image rebuilds.
+  extraProviders: []
   iceServersJson: '[{"urls":["stun:stun.l.google.com:19302"]}]'
+  # Optional pod-facing ICE/TURN servers for SmallWebRTC behind NAT/kind (defaults to iceServersJson)
+  internalIceServersJson: ""
+  # Optional dynamic HTTPS ICE/TURN credentials URL (e.g. Metered.ca Open Relay or custom TURN API)
+  iceCredentialsUrl: ""
+  # Optional SIP Direct (Pipecat SIPTransport / baresip) defaults
+  sipDefaultDomain: ""
+  sipDefaultUser: "pipecat"
+  sipDefaultTransport: "udp"
+  # Optional Media over QUIC (MOQ / WebTransport) relay URLs
+  moqRelayUrl: ""
+  moqInternalRelayUrl: ""
+  moqVerifySsl: true
+  httpRoute:
+    # Recommended Kubernetes Gateway API routing (gateway.networking.k8s.io/v1).
+    # Platform team owns GatewayClass + Gateway (TLS/listeners); this chart attaches HTTPRoute via parentRefs.
+    enabled: false
+    annotations: {}
+    parentRefs: []
+    # Example:
+    #   - name: main-gateway
+    #     namespace: gateway-system
+    #     sectionName: https
+    hostnames:
+      - pipecat.local
+    # Keep false in production; prefer in-cluster Prometheus scraping via ServiceMonitor.
+    exposeMetrics: false
+    timeouts:
+      # Optional Gateway API timeouts for REST/SPA rules (/v1, /auth, /healthz, /).
+      # Leave empty ("") to inherit Gateway defaults (recommended if streaming /v1/pods/*/logs).
+      request: ""
+      backendRequest: ""
+      # WebSocket (/ws) uses "0s" (disabled/infinite per Gateway API spec) so active sessions aren't dropped.
+      websocketRequest: "0s"
   ingress:
+    # Legacy networking.k8s.io/v1 Ingress fallback for clusters without Gateway API CRDs.
+    # Prefer gateway.httpRoute (Gateway API) for new deployments; community ingress-nginx is retired.
     enabled: false
     className: ""
+    annotations: {}
+    exposeMetrics: false
     hosts:
       - host: pipecat.local
         paths:
@@ -90,10 +136,32 @@ gateway:
       cpu: 500m
       memory: 512Mi
 
+dashboard:
+  enabled: true
+  replicas: 1
+  image:
+    repository: pipecat-k8s/dashboard
+    tag: dev
+    pullPolicy: IfNotPresent
+  service:
+    type: NodePort
+    port: 80
+    nodePort: 30080
+    # Preserves external client IP without kube-proxy SNAT on NodePort / LoadBalancer
+    externalTrafficPolicy: Local
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
 redis:
   enabled: true
   externalUrl: ""
-  image: redis:7-alpine
+  # Valkey (BSD-3 Linux Foundation fork) is a 100% wire-compatible drop-in replacement for Redis OSS.
+  image: valkey/valkey:9.2-alpine
   port: 6379
   password: "dev-insecure-redis-password-change-in-prod"
   resources:
@@ -106,7 +174,7 @@ redis:
 
 livekit:
   enabled: true
-  image: livekit/livekit-server:v1.8.2
+  image: livekit/livekit-server:v1.13.11
   apiKey: "devkey"
   apiSecret: "secret-dev-livekit-key-at-least-32-chars"
   clientUrl: "ws://localhost:7880"
@@ -118,25 +186,49 @@ livekit:
     rtcTcpNodePort: 30881
   rtcPortRangeStart: 50000
   rtcPortRangeEnd: 50020
+  # Enable loopback ICE candidate (127.0.0.1) so browsers on localhost can complete WebRTC media
+  # through kind's TCP 7881 mapping while in-cluster agent pods still use the Pod IP.
+  # Set to false (and useExternalIp: true) in production cloud Kubernetes clusters.
+  enableLoopbackCandidate: true
+  useExternalIp: false
+  nodeIp: ""
+  httpRoute:
+    # Optional Gateway API HTTPRoute for LiveKit WebSocket signaling (wsPort 7880).
+    # WebRTC media still requires direct UDP/TCP (hostNetwork/NodePort/LoadBalancer) or TURN.
+    enabled: false
+    annotations: {}
+    parentRefs: []
+    hostnames:
+      - livekit.pipecat.local
+    timeouts:
+      request: "0s"
 
 coturn:
   enabled: false
-  image: coturn/coturn:4.6.2
+  image: coturn/coturn:4.19.2
   username: "pipecat"
   password: "changeme"
   realm: "pipecat.local"
+  externalIp: ""
+  # Allow relaying between external peers and in-cluster agent pods (blocks IMDS & loopback)
+  allowClusterPeers: false
+  service:
+    type: ClusterIP # Use LoadBalancer or NodePort for external WebRTC clients
+    port: 3478
+    nodePort: 30478
 
 # Enterprise Tier 3: LiveKit SIP Trunking (PSTN / Twilio / Telnyx / Asterisk SIP Bridge)
 livekitSip:
   enabled: false
   replicas: 1
-  image: livekit/sip:v1.1.0
+  image: livekit/sip:v1.25.0
   sipPort: 5060
   rtpPortRangeStart: 10000
   rtpPortRangeEnd: 10100
   useExternalIp: true
   service:
     type: LoadBalancer
+    sipNodePort: 30560
   resources:
     requests:
       cpu: 250m
@@ -149,7 +241,9 @@ livekitSip:
 livekitEgress:
   enabled: false
   replicas: 1
-  image: livekit/egress:v1.9.0
+  image: livekit/egress:v1.15.0
+  # Headless Chrome requires >64Mi /dev/shm to avoid renderer crashes during composite recording
+  shmSize: "512Mi"
   storage:
     type: s3 # "s3" or "gcs"
     bucket: ""
@@ -175,6 +269,8 @@ observability:
 
 networkPolicy:
   enabled: true
+  # Optional list of private/VPC CIDRs agent pods may reach (e.g. on-prem SIP PBX, TURN, MOQ relay)
+  allowedEgressCidrs: []
 
 pdb:
   enabled: true

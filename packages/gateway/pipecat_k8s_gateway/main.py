@@ -126,25 +126,58 @@ def create_gateway_app(
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/readyz")
+    async def readyz(request: Request) -> JSONResponse:
+        ctx: GatewayContext | None = getattr(request.app.state, "ctx", None)
+        if ctx is None:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "checks": {"lifespan": "initializing"}},
+            )
+        checks: dict[str, str] = {}
+        healthy = True
+        try:
+            await ctx.redis.ping()
+            checks["redis"] = "ok"
+        except Exception as exc:
+            healthy = False
+            checks["redis"] = f"error: {type(exc).__name__}"
+        try:
+            await ctx.sessions.ping()
+            checks["database"] = "ok"
+        except Exception as exc:
+            healthy = False
+            checks["database"] = f"error: {type(exc).__name__}"
+        return JSONResponse(
+            status_code=200 if healthy else 503,
+            content={"status": "ready" if healthy else "not_ready", "checks": checks},
+        )
+
     @app.get("/metrics")
     async def metrics() -> PlainTextResponse:
         return PlainTextResponse(generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)
 
-    # Mount compiled React dashboard if present
-    dist_path = Path(cfg.dashboard_dist_dir)
-    if dist_path.is_dir() and (dist_path / "index.html").is_file():
-        dist_root = dist_path.resolve()
-        assets_dir = dist_root / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets")
+    # Optional static React dashboard fallback (for local dev/tests; production uses Nginx)
+    if cfg.dashboard_dist_dir:
+        dist_path = Path(cfg.dashboard_dist_dir)
+        if dist_path.is_dir() and (dist_path / "index.html").is_file():
+            dist_root = dist_path.resolve()
+            assets_dir = dist_root / "assets"
+            if assets_dir.is_dir():
+                app.mount(
+                    "/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets"
+                )
 
-        @app.get("/{full_path:path}", include_in_schema=False)
-        async def serve_spa(full_path: str) -> FileResponse:
-            if full_path and not full_path.startswith("/") and "\\" not in full_path:
-                candidate = (dist_root / full_path).resolve()
-                if candidate.is_relative_to(dist_root) and candidate.is_file():
-                    return FileResponse(str(candidate))
-            return FileResponse(str(dist_root / "index.html"))
+            @app.get("/{full_path:path}", include_in_schema=False)
+            async def serve_spa(full_path: str) -> FileResponse:
+                first_seg = full_path.lstrip("/").split("/", 1)[0].lower()
+                if first_seg in {"v1", "auth", "internal", "ws"}:
+                    raise HTTPException(status_code=404, detail="Not found")
+                if full_path and not full_path.startswith("/") and "\\" not in full_path:
+                    candidate = (dist_root / full_path).resolve()
+                    if candidate.is_relative_to(dist_root) and candidate.is_file():
+                        return FileResponse(str(candidate))
+                return FileResponse(str(dist_root / "index.html"))
 
     return app
 

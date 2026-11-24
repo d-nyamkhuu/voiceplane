@@ -178,6 +178,29 @@ class LiveKitProvisioner:
         except Exception as exc:
             logger.debug("LiveKit CreateRoom best-effort skipped (%s): %s", room_name, exc)
 
+    async def delete_room_best_effort(self, room_name: str) -> None:
+        """Best-effort Twirp DeleteRoom call to disconnect any lingering bot/client."""
+        http_base = _ws_to_http(self.internal_url)
+        admin_token = jwt.encode(
+            {
+                "iss": self.api_key,
+                "nbf": int(time.time()),
+                "exp": int(time.time()) + 60,
+                "video": {"roomCreate": True},
+            },
+            self.api_secret,
+            algorithm="HS256",
+        )
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                await client.post(
+                    f"{http_base}/twirp/livekit.RoomService/DeleteRoom",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    json={"room": room_name},
+                )
+        except Exception as exc:
+            logger.debug("LiveKit DeleteRoom best-effort skipped (%s): %s", room_name, exc)
+
     async def start_room_recording(
         self,
         room_name: str,

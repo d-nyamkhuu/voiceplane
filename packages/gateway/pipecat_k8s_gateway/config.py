@@ -77,13 +77,31 @@ class GatewaySettings(BaseSettings):
     daily_api_key: str = ""
     daily_api_url: str = "https://api.daily.co/v1"
 
-    # SmallWebRTC ICE / TURN servers (JSON array)
+    # SmallWebRTC / Generic WebRTC ICE / TURN servers (JSON array or dynamic credentials URL)
+    # Optional internal_ice_servers_json allows separate pod-facing TURN URLs in kind/NAT setups.
     ice_servers_json: str = Field(
         default='[{"urls": ["stun:stun.l.google.com:19302"]}]'
     )
+    internal_ice_servers_json: str = ""
+    ice_credentials_url: str = ""
 
-    # Static React dashboard directory
-    dashboard_dist_dir: str = "/app/dashboard/dist"
+    # SIP Direct (Pipecat SIPTransport / baresip) defaults
+    sip_default_domain: str = ""
+    sip_default_user: str = "pipecat"
+    sip_default_transport: str = "udp"
+
+    # MOQ (Media over QUIC / WebTransport) relay URLs
+    moq_relay_url: str = ""
+    moq_internal_relay_url: str = ""
+    moq_verify_ssl: bool = True
+
+    # Direct Python bot.py deployment base image & runtime extensible AI provider catalog
+    default_runner_image: str = "pipecat-k8s/runner-base:dev"
+    extra_providers_json: str = ""
+    extra_providers_file: str = ""
+
+    # Optional static React dashboard directory (disabled by default; Nginx serves SPA in K8s)
+    dashboard_dist_dir: str = ""
     cors_origins: str = ""  # Defaults to gateway_public_url (never wildcard with credentials)
 
     def parsed_public_keys(self) -> list[str]:
@@ -110,6 +128,16 @@ class GatewaySettings(BaseSettings):
             return data if isinstance(data, list) else []
         except Exception:
             return []
+
+    def parsed_internal_ice_servers(self) -> list[dict[str, Any]]:
+        if self.internal_ice_servers_json.strip():
+            try:
+                data = json.loads(self.internal_ice_servers_json)
+                if isinstance(data, list):
+                    return data
+            except Exception:
+                pass
+        return self.parsed_ice_servers()
 
     def parsed_oauth2_allowed_domains(self) -> list[str]:
         return [d.strip().lower() for d in self.oauth2_allowed_domains.split(",") if d.strip()]

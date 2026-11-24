@@ -13,11 +13,16 @@ stringData:
     lt-cred-mech
     realm={{ .Values.coturn.realm }}
     user={{ .Values.coturn.username }}:{{ .Values.coturn.password }}
+    {{- if .Values.coturn.externalIp }}
+    external-ip={{ .Values.coturn.externalIp }}
+    {{- end }}
     no-loopback-peers
     no-multicast-peers
+    {{- if not .Values.coturn.allowClusterPeers }}
     denied-peer-ip=10.0.0.0-10.255.255.255
     denied-peer-ip=172.16.0.0-172.31.255.255
     denied-peer-ip=192.168.0.0-192.168.255.255
+    {{- end }}
     denied-peer-ip=169.254.0.0-169.254.255.255
     denied-peer-ip=127.0.0.0-127.255.255.255
     denied-peer-ip=0.0.0.0-0.255.255.255
@@ -47,6 +52,13 @@ spec:
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: coturn
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.coturn.image) | quote }}
@@ -65,11 +77,15 @@ spec:
             - name: config
               mountPath: /etc/coturn
               readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       volumes:
         - name: config
           secret:
             secretName: {{ include "pipecat-k8s.fullname" . }}-coturn-config
-            defaultMode: 0400
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service
@@ -80,14 +96,23 @@ metadata:
     {{- include "pipecat-k8s.labels" . | nindent 4 }}
     app.kubernetes.io/component: coturn
 spec:
+  type: {{ .Values.coturn.service.type | default "ClusterIP" }}
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: coturn
   ports:
     - name: turn-udp
-      port: 3478
+      port: {{ .Values.coturn.service.port | default 3478 }}
+      targetPort: 3478
       protocol: UDP
+      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
+      nodePort: {{ .Values.coturn.service.nodePort | default 30478 }}
+      {{- end }}
     - name: turn-tcp
-      port: 3478
+      port: {{ .Values.coturn.service.port | default 3478 }}
+      targetPort: 3478
       protocol: TCP
+      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
+      nodePort: {{ .Values.coturn.service.nodePort | default 30478 }}
+      {{- end }}
 {{- end }}

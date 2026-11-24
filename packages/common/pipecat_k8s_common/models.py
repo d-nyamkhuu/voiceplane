@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from pipecat_k8s_common.constants import TransportType
 from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts
@@ -19,12 +19,31 @@ class StartSessionRequest(BaseModel):
     createLiveKitRoom: bool = False
     livekitRoomName: str | None = None
     livekitParticipantIdentity: str | None = None
+    # SIP direct (Pipecat SIPTransport / baresip) fields
+    sipUser: str | None = None
+    sipDomain: str | None = None
+    sipPassword: str | None = None
+    sipTransport: str | None = None  # udp | tcp | tls
+    sipDialoutUri: str | None = None
+    # MOQ (Media over QUIC / WebTransport) fields
+    moqRelayUrl: str | None = None
+    moqNamespace: str | None = None
+    moqVerifySsl: bool | None = None
+    # Generic WebRTC / SmallWebRTC per-session STUN/TURN override
+    iceServers: list[dict[str, Any]] | None = None
     transport: TransportType | None = None
     body: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("transport", mode="before")
+    @classmethod
+    def _normalize_transport_alias(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip().lower() in ("webrtc", "whip"):
+            return TransportType.SMALLWEBRTC
+        return value
+
 
 class StartSessionResponse(BaseModel):
-    """Pipecat Cloud-compatible /start response extended with LiveKit & SmallWebRTC fields."""
+    """Pipecat Cloud-compatible /start response extended with all Pipecat transports."""
 
     sessionId: str
     agentName: str
@@ -41,9 +60,19 @@ class StartSessionResponse(BaseModel):
     # WebSocket fields
     wsUrl: str | None = None
     wsToken: str | None = None
-    # SmallWebRTC fields
+    # SmallWebRTC / Generic WebRTC fields
     offerUrl: str | None = None
+    whipUrl: str | None = None
     iceServers: list[dict[str, Any]] | None = None
+    # SIP fields
+    sipUri: str | None = None
+    sipDomain: str | None = None
+    sipTransport: str | None = None
+    # MOQ (Media over QUIC) fields
+    moqRelayUrl: str | None = None
+    moqNamespace: str | None = None
+    moqParticipantId: str | None = None
+    moqPeerId: str | None = None
 
 
 class ActivatePodRequest(BaseModel):
@@ -66,6 +95,19 @@ class ActivatePodRequest(BaseModel):
     callData: dict[str, Any] | None = None
     # SmallWebRTC
     iceServers: list[dict[str, Any]] | None = None
+    # SIP direct
+    sipUser: str | None = None
+    sipDomain: str | None = None
+    sipPassword: str | None = None
+    sipTransport: str | None = None
+    sipDialoutUri: str | None = None
+    # MOQ (Media over QUIC)
+    moqRelayUrl: str | None = None
+    moqNamespace: str | None = None
+    moqParticipantId: str | None = None
+    moqPeerId: str | None = None
+    moqVerifySsl: bool = True
+    moqServe: bool = False
     # Watchdog / callbacks
     maxDurationSeconds: int = 3600
     idleTimeoutSeconds: int = 300
@@ -86,6 +128,22 @@ class AgentUpsertRequest(BaseModel):
     name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
     namespace: str | None = None
     spec: PipecatAgentSpec
+    botCode: str | None = Field(
+        default=None,
+        description="Optional Python bot.py source code mounted via managed ConfigMap (<= 256 KiB)",
+    )
+    clearBotCode: bool = Field(
+        default=False,
+        description="Set true when switching an agent from inline bot.py back to a custom image",
+    )
+
+
+class AgentCodeResponse(BaseModel):
+    agentName: str
+    namespace: str
+    configMap: str
+    code: str
+    sha256: str
 
 
 class AgentScaleRequest(BaseModel):
@@ -151,6 +209,7 @@ class SecretSetSummary(BaseModel):
     type: str
     keys: list[str]
     createdAt: str | None = None
+    managed: bool = True
 
 
 class ClusterOverviewResponse(BaseModel):
@@ -164,6 +223,7 @@ class ClusterOverviewResponse(BaseModel):
     totalSessions: int
     livekitEnabled: bool
     livekitUrl: str | None = None
+    defaultRunnerImage: str = "pipecat-k8s/runner-base:dev"
 
 
 # ---------- Auth, Users (RBAC), API Keys & AI Providers ----------

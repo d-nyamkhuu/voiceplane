@@ -151,9 +151,22 @@ async def pcc_list_api_keys(
     principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
     target_ns = await _resolve_org_namespace(ctx, principal, org)
     keys = await ctx.sessions.list_api_keys()
-    filtered = [
-        k for k in keys if "*" in k.allowedNamespaces or target_ns in k.allowedNamespaces
-    ]
+    if principal.is_system_admin:
+        filtered = [
+            k for k in keys if "*" in k.allowedNamespaces or target_ns in k.allowedNamespaces
+        ]
+    else:
+        filtered = [
+            k
+            for k in keys
+            if k.role != "system_admin"
+            and "*" not in k.allowedNamespaces
+            and target_ns in k.allowedNamespaces
+            and (
+                "*" in principal.allowed_namespaces
+                or all(ns in principal.allowed_namespaces for ns in k.allowedNamespaces)
+            )
+        ]
     return {
         "apiKeys": [
             {
@@ -294,7 +307,8 @@ async def pcc_agent_profiles(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    await _resolve_org_namespace(ctx, principal, org)
     profiles = [
         {
             "apiName": name,
@@ -365,6 +379,8 @@ async def pcc_delete_service(
     deleted = await ctx.k8s.delete_agent(service, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Agent '{service}' not found")
+    if hasattr(ctx.k8s, "delete_agent_code_configmap"):
+        await ctx.k8s.delete_agent_code_configmap(service, namespace=target_ns)
     return {"deleted": True, "serviceName": service}
 
 
@@ -477,6 +493,12 @@ async def pcc_terminate_service_session(
             cooldown_seconds=cooldown_seconds,
         )
 
+    room_name = (session.metadata or {}).get("roomName")
+    if isinstance(room_name, str) and room_name:
+        await ctx.redis.delete(f"pipecat:lkroom:{room_name}")
+        if ctx.livekit is not None and ctx.settings.livekit_enabled:
+            await ctx.livekit.delete_room_best_effort(room_name)
+
     if session.status == "active":
         await ctx.sessions.complete_session(
             session_id, status="cancelled", exit_reason="Terminated via Pipecat Cloud Compat API"
@@ -495,7 +517,7 @@ async def pcc_list_secrets(
     org: str, request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = await _resolve_org_namespace(ctx, principal, org)
     secrets = await ctx.k8s.list_secrets(namespace=target_ns)
     sets = [
@@ -523,7 +545,7 @@ async def pcc_get_secret_set(
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = await _resolve_org_namespace(ctx, principal, org)
     s = await ctx.k8s.get_secret(secret_set, namespace=target_ns)
     if s is None:

@@ -20,6 +20,13 @@ spec:
     spec:
       serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-operator
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: operator
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" (printf "%s:%s" .Values.operator.image.repository .Values.operator.image.tag)) | quote }}
@@ -69,12 +76,28 @@ spec:
               containerPort: {{ .Values.operator.metricsPort }}
             - name: health
               containerPort: 8081
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8081
             initialDelaySeconds: 5
             periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             {{- toYaml .Values.operator.resources | nindent 12 }}
 ---

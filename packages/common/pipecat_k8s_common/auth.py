@@ -41,14 +41,17 @@ def mint_session_token(
     session_id: str,
     agent_name: str,
     ttl_seconds: int = 120,
+    namespace: str | None = None,
 ) -> str:
     """Mint a short-lived HMAC-SHA256 signed token for WebSocket/session authentication."""
-    payload = {
+    payload: dict[str, Any] = {
         "sid": session_id,
         "ag": agent_name,
         "exp": int(time.time()) + ttl_seconds,
         "jti": secrets.token_hex(8),
     }
+    if namespace:
+        payload["ns"] = namespace
     payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
     return f"{payload_b64}.{_b64url_encode(sig)}"

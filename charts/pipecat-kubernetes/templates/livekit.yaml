@@ -10,11 +10,17 @@ type: Opaque
 stringData:
   livekit.yaml: |
     port: {{ .Values.livekit.service.wsPort }}
+    bind_addresses:
+      - "0.0.0.0"
     rtc:
       tcp_port: {{ .Values.livekit.service.rtcTcpPort }}
       port_range_start: {{ .Values.livekit.rtcPortRangeStart }}
       port_range_end: {{ .Values.livekit.rtcPortRangeEnd }}
-      use_external_ip: false
+      use_external_ip: {{ .Values.livekit.useExternalIp | default false }}
+      enable_loopback_candidate: {{ .Values.livekit.enableLoopbackCandidate | default false }}
+      {{- if .Values.livekit.nodeIp }}
+      node_ip: {{ .Values.livekit.nodeIp | quote }}
+      {{- end }}
     keys:
       {{ .Values.livekit.apiKey }}: {{ .Values.livekit.apiSecret }}
     {{- if or .Values.livekitSip.enabled .Values.livekitEgress.enabled }}
@@ -49,6 +55,13 @@ spec:
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: livekit
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekit.image) | quote }}
@@ -70,11 +83,21 @@ spec:
               port: {{ .Values.livekit.service.wsPort }}
             initialDelaySeconds: 2
             periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: {{ .Values.livekit.service.wsPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       volumes:
         - name: config
           secret:
             secretName: {{ include "pipecat-k8s.fullname" . }}-livekit-config
-            defaultMode: 0400
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service

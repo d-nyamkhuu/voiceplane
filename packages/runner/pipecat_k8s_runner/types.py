@@ -16,7 +16,13 @@ from pipecat.runner.types import (
     LiveKitRunnerArguments as PipecatLiveKitRunnerArguments,
 )
 from pipecat.runner.types import (
+    MOQRunnerArguments as PipecatMOQRunnerArguments,
+)
+from pipecat.runner.types import (
     RunnerArguments as PipecatRunnerArguments,
+)
+from pipecat.runner.types import (
+    SIPRunnerArguments as PipecatSIPRunnerArguments,
 )
 from pipecat.runner.types import (
     SmallWebRTCRunnerArguments as PipecatSmallWebRTCRunnerArguments,
@@ -94,6 +100,26 @@ class SmallWebRTCRunnerArguments(PipecatSmallWebRTCRunnerArguments, _K8sSessionM
             self.answer_future.set_result({"sdp": sdp, "type": sdp_type})
 
 
+@dataclass
+class SIPRunnerArguments(PipecatSIPRunnerArguments, _K8sSessionMixin):
+    """SIP runner arguments inheriting from `pipecat.runner.types.SIPRunnerArguments`."""
+
+    dialout_uri: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self._apply_k8s_defaults()
+
+
+@dataclass
+class MOQRunnerArguments(PipecatMOQRunnerArguments, _K8sSessionMixin):
+    """MOQ runner arguments inheriting from `pipecat.runner.types.MOQRunnerArguments`."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self._apply_k8s_defaults()
+
+
 __all__ = [
     "CallData",
     "RunnerArguments",
@@ -101,4 +127,6 @@ __all__ = [
     "DailyRunnerArguments",
     "WebSocketRunnerArguments",
     "SmallWebRTCRunnerArguments",
+    "SIPRunnerArguments",
+    "MOQRunnerArguments",
 ]
