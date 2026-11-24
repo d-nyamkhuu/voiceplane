@@ -125,12 +125,27 @@ async def test_all_organizations_wildcard_denied_for_org_scoped_endpoints(tmp_pa
 
 def test_helm_chart_renders_nginx_dashboard_and_split_ingress() -> None:
     """Helm chart renders dedicated Nginx dashboard service and routes API vs SPA in Ingress."""
+    # helm template has no cluster access: productionGuard needs a declared client-side render
+    # (global.clientSideRender) with its inputs; see tests/unit/test_chart_guards.py.
+    import secrets
+
+    client_side = [
+        "--set", "global.clientSideRender=true",
+        "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
+        "--set", "gateway.existingSecret=pipecat-app",
+        "--set", f"gateway.proxySharedSecret={secrets.token_hex(24)}",
+        "--set", f"livekit.apiKey=API{secrets.token_hex(8)}",
+        "--set", f"livekit.apiSecret={secrets.token_hex(24)}",
+        "--set", f"redis.password={secrets.token_hex(24)}",
+        "--set", f"coturn.sharedSecret={secrets.token_hex(24)}",
+    ]  # fmt: skip
     res = subprocess.run(
         [
             "helm",
             "template",
             "web",
             "charts/pipecat-kubernetes",
+            *client_side,
             "--set",
             "gateway.ingress.enabled=true",
         ],

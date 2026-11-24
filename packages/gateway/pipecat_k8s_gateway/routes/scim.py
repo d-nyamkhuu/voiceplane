@@ -123,6 +123,29 @@ def _user_to_scim(user: UserResponse, base_url: str) -> dict[str, Any]:
     return resource
 
 
+class _ScimInvalidValue(ValueError):
+    """A SCIM attribute value that cannot be interpreted safely (returned as 400 invalidValue)."""
+
+
+def _parse_scim_bool(value: Any, attribute: str) -> bool:
+    """Strict SCIM boolean parsing.
+
+    Entra ID (non-gallery apps without ``aadOptscim062020``) sends ``"False"``/``"True"`` as
+    strings. Python truthiness would turn ``"False"`` into ``True`` and silently re-activate a
+    user the identity provider is offboarding, so only real booleans and the case-insensitive
+    strings ``true``/``false`` are accepted; anything else is rejected.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    raise _ScimInvalidValue(f"SCIM attribute '{attribute}' must be a boolean")
+
+
 def _extract_scim_email(body: dict[str, Any]) -> str | None:
     raw = body.get("userName")
     if isinstance(raw, str) and "@" in raw:
@@ -359,7 +382,10 @@ async def scim_create_user(
     default_ns = ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
     namespaces = _extract_scim_namespaces(body, default_ns)
     external_id = str(body["externalId"]).strip() if body.get("externalId") else None
-    is_active = bool(body.get("active", True))
+    try:
+        is_active = _parse_scim_bool(body.get("active", True), "active")
+    except _ScimInvalidValue as exc:
+        return _scim_error(400, str(exc), scim_type="invalidValue")
 
     created = await ctx.sessions.create_scim_user(
         email=email,
@@ -416,7 +442,10 @@ async def scim_replace_user(
         else None
     )
     external_id = str(body["externalId"]).strip() if body.get("externalId") else target.external_id
-    is_active = bool(body.get("active", target.is_active))
+    try:
+        is_active = _parse_scim_bool(body.get("active", target.is_active), "active")
+    except _ScimInvalidValue as exc:
+        return _scim_error(400, str(exc), scim_type="invalidValue")
 
     try:
         updated = await ctx.sessions.update_scim_user(
@@ -487,7 +516,10 @@ async def scim_patch_user(
 
         if not path and isinstance(val, dict):
             if "active" in val:
-                new_active = bool(val["active"])
+                try:
+                    new_active = _parse_scim_bool(val["active"], "active")
+                except _ScimInvalidValue as exc:
+                    return _scim_error(400, str(exc), scim_type="invalidValue")
             if "displayName" in val and isinstance(val["displayName"], str):
                 new_name = val["displayName"].strip()
             if "userName" in val and isinstance(val["userName"], str) and "@" in val["userName"]:
@@ -502,7 +534,13 @@ async def scim_patch_user(
                 )
                 new_ns = _extract_scim_namespaces(val, default_ns)
         elif path == "active":
-            new_active = False if action == "remove" else bool(val)
+            if action == "remove":
+                new_active = False
+            else:
+                try:
+                    new_active = _parse_scim_bool(val, "active")
+                except _ScimInvalidValue as exc:
+                    return _scim_error(400, str(exc), scim_type="invalidValue")
         elif path in ("displayname", "name.formatted"):
             if isinstance(val, str) and val.strip():
                 new_name = val.strip()

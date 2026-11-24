@@ -59,6 +59,10 @@ from pipecat_k8s_gateway.session_lifecycle import (
     runner_command_headers,
 )
 from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
+from pipecat_k8s_gateway.timeline_privacy import (
+    META_CAPTURE_TOOL_PAYLOADS,
+    META_CAPTURE_TRANSCRIPTS,
+)
 from pipecat_k8s_gateway.transports.daily import DailyProvisioner
 from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
 from pipecat_k8s_gateway.transports.smallwebrtc import (
@@ -98,6 +102,15 @@ _STRIPPED_PROXY_HEADERS = frozenset(
         "x-forwarded-proto",
     }
 )
+
+
+LIVEKIT_ROOM_NS_SEPARATOR = "_"
+
+
+def livekit_room_for(namespace: str, room: str) -> str:
+    """Tenant-scoped LiveKit room name. Kubernetes namespace names cannot contain ``_``, so the
+    first separator unambiguously ends the namespace part."""
+    return f"{namespace}{LIVEKIT_ROOM_NS_SEPARATOR}{room}"
 
 
 def _livekit_room_lock_key(room_name: str) -> str:
@@ -540,6 +553,8 @@ async def _start_agent_session(
         gatewayCallbackUrl=callback_url,
         callbackToken=callback_token,
         sessionAccessToken=runner_token,
+        captureTranscripts=spec.observability.captureTranscripts,
+        captureToolPayloads=spec.observability.captureToolPayloads,
     )
     response = StartSessionResponse(
         sessionId=session_id,
@@ -564,11 +579,12 @@ async def _start_agent_session(
                             "(allowed: [a-zA-Z0-9_-], max 64 chars)"
                         ),
                     )
-                scoped_room = (
-                    raw_room if raw_room.startswith(f"{ns}-") else f"{ns}-{raw_room}"
-                )
+                # C4: always prefix, never trust a caller-supplied prefix, and separate with
+                # "_", which cannot occur in a namespace name, so "acme" + "prod-x" can never
+                # name the same room as "acme-prod" + "x".
+                scoped_room = livekit_room_for(ns, raw_room)
             else:
-                scoped_room = f"{ns}-{agent_name}-{session_id[:12]}"
+                scoped_room = livekit_room_for(ns, f"{agent_name}-{session_id[:12]}")
 
             room_ttl = spec.session.maxDurationSeconds + 300
             acquired = await ctx.redis.set(
@@ -859,6 +875,8 @@ async def _start_agent_session(
             "releaseTrack": release_track,
             "roomName": response.roomName,
             "telephonyProvider": telephony_provider,
+            META_CAPTURE_TRANSCRIPTS: spec.observability.captureTranscripts,
+            META_CAPTURE_TOOL_PAYLOADS: spec.observability.captureToolPayloads,
         },
     )
     SESSIONS_STARTED.labels(

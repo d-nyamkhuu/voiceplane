@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Request
 from pipecat_k8s_common.auth import verify_callback_token, verify_internal_request
@@ -19,8 +20,19 @@ from pipecat_k8s_gateway.session_lifecycle import (
     finish_session,
     runner_callback_verification_key,
 )
+from pipecat_k8s_gateway.timeline_privacy import (
+    META_CAPTURE_TOOL_PAYLOADS,
+    META_CAPTURE_TRANSCRIPTS,
+    redact_ingested_events,
+)
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.internal")
+
+_FINAL_FLUSH_GRACE = timedelta(seconds=60)
+
+
+def _aware(ts: datetime) -> datetime:
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
 
 router = APIRouter(prefix="/internal")
 
@@ -77,7 +89,19 @@ async def ingest_session_events(session_id: str, request: Request) -> dict[str, 
         raise HTTPException(status_code=422, detail="Invalid session events payload") from exc
     if payload.podName != session.podName:
         raise HTTPException(status_code=401, detail="Internal authentication required")
-    accepted = await ctx.sessions.append_session_events(session_id, payload.events)
+    # C1: a finished session takes no more events, apart from the runner's final flush racing
+    # the completion callback.
+    if session.status != "active" and (
+        session.endedAt is None
+        or datetime.now(UTC) - _aware(session.endedAt) > _FINAL_FLUSH_GRACE
+    ):
+        raise HTTPException(status_code=409, detail="Session has already finished")
+    events = redact_ingested_events(
+        payload.events,
+        transcripts=bool(session.metadata.get(META_CAPTURE_TRANSCRIPTS, False)),
+        tool_payloads=bool(session.metadata.get(META_CAPTURE_TOOL_PAYLOADS, False)),
+    )
+    accepted = await ctx.sessions.append_session_events(session_id, events)
     return {"accepted": accepted}
 
 

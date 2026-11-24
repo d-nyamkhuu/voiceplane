@@ -87,6 +87,9 @@ class ActivatePodRequest(BaseModel):
     agentName: str
     transport: TransportType
     body: dict[str, Any] = Field(default_factory=dict)
+    # Call Session Viewer capture opt-ins from spec.observability (C1)
+    captureTranscripts: bool = False
+    captureToolPayloads: bool = False
     # LiveKit
     livekitUrl: str | None = None
     livekitToken: str | None = None
@@ -409,7 +412,7 @@ class ClusterOverviewResponse(BaseModel):
     totalSessions: int
     livekitEnabled: bool
     livekitUrl: str | None = None
-    defaultRunnerImage: str = "pipecat-k8s/runner-base:dev"
+    defaultRunnerImage: str = "ghcr.io/d-nyamkhuu/pipecat-k8s/runner-base:0.1.0"
 
 
 # ---------- Auth, Users (RBAC), API Keys & AI Providers ----------
@@ -509,6 +512,9 @@ class ApiKeyResponse(BaseModel):
     role: str
     allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     createdBy: str | None = None
+    # User account whose access the key derives from (A2). ``None`` only for keys minted by a
+    # static env credential; such keys are owned by whoever controls that credential.
+    ownerUserId: str | None = None
     createdAt: datetime
     lastUsedAt: datetime | None = None
     expiresAt: datetime | None = None

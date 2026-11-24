@@ -20,6 +20,7 @@ import {
   api,
   formatApiError,
   getActiveNamespace,
+  type AgentObservabilitySpec,
   type AgentResponse,
   type PodSummary,
   type SecretSetSummary,
@@ -142,6 +143,8 @@ export function Agents({
   const [maxAgents, setMaxAgents] = useState(5);
   const [reusePolicy, setReusePolicy] = useState<"Never" | "Cooldown">("Never");
   const [cooldownSeconds, setCooldownSeconds] = useState(300);
+  // Kept from the loaded spec so a dashboard save never drops API-set observability fields.
+  const [observability, setObservability] = useState<AgentObservabilitySpec>({});
   const [profile, setProfile] = useState("agent-1x");
   const [transport, setTransport] = useState<TransportName>("livekit");
   const [openTransportAccordion, setOpenTransportAccordion] = useState<string>("livekit");
@@ -222,6 +225,7 @@ export function Agents({
     setMaxAgents(5);
     setReusePolicy("Never");
     setCooldownSeconds(300);
+    setObservability({});
     setProfile("agent-1x");
     setTransport("livekit");
     setOpenTransportAccordion("livekit");
@@ -277,6 +281,7 @@ export function Agents({
     setMaxAgents(agent.spec.scaling.maxAgents);
     setReusePolicy(agent.spec.scaling.reusePolicy);
     setCooldownSeconds(agent.spec.scaling.cooldownSeconds);
+    setObservability(agent.spec.observability ?? {});
     setProfile(agent.spec.agentProfile);
     const tr = agent.spec.transports;
     setTransport(tr.default);
@@ -458,7 +463,8 @@ export function Agents({
           },
           secretRefs: selectedSecrets,
           imagePullSecrets: selectedPullSecrets,
-          env: parsedEnv
+          env: parsedEnv,
+          observability
         },
         targetNs,
         deployMode === "code"
@@ -1233,6 +1239,33 @@ export function Agents({
                   />
                 </label>
               )}
+
+              <div className="space-y-2 text-xs">
+                <div className="font-semibold text-slate-800">Call Session Viewer content</div>
+                <p className="text-slate-500">
+                  Off by default. Transcripts and tool payloads can contain personal or payment
+                  data; they are kept for the configured retention period and shown only to
+                  operators and above.
+                </p>
+                {(
+                  [
+                    ["captureTranscripts", "Store user and assistant transcripts"],
+                    ["captureToolPayloads", "Store tool-call arguments and results"]
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="flex items-center gap-2 text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(observability[key])}
+                      onChange={(e) => {
+                        setObservability((prev) => ({ ...prev, [key]: e.target.checked }));
+                        setDirty(true);
+                      }}
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
             </div>
           )}
 

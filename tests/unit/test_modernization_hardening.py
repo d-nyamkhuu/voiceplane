@@ -90,7 +90,7 @@ async def test_alembic_fresh_and_legacy_db_adoption(tmp_path: Path) -> None:
             "alembic_version",
         } <= tables
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0003_session_timeline_events"
+        assert rev == "0004_api_key_owner"
     await store.close()
 
     # 2. Pre-Alembic DB created via Base.metadata.create_all is stamped cleanly without errors
@@ -104,7 +104,7 @@ async def test_alembic_fresh_and_legacy_db_adoption(tmp_path: Path) -> None:
     await legacy_store.init_db()
     async with legacy_store.engine.connect() as conn:
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0003_session_timeline_events"
+        assert rev == "0004_api_key_owner"
     await legacy_store.close()
 
 
@@ -132,6 +132,20 @@ def test_crd_includes_cel_scaling_validation() -> None:
     assert spec_props["runnerPort"]["maximum"] == 65535
 
 
+# helm template has no cluster access: productionGuard requires an explicit client-side render
+# with every otherwise-generated secret supplied (E3; see tests/unit/test_chart_guards.py).
+_CLIENT_SIDE_RENDER = [
+    "--set", "global.clientSideRender=true",
+    "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
+    "--set", "gateway.existingSecret=pipecat-app",
+    "--set", f"gateway.proxySharedSecret={'a' * 48}",
+    "--set", f"livekit.apiKey=API{'b' * 16}",
+    "--set", f"livekit.apiSecret={'c' * 48}",
+    "--set", f"redis.password={'d' * 48}",
+    "--set", f"coturn.sharedSecret={'e' * 48}",
+]
+
+
 @pytest.mark.skipif(shutil.which("helm") is None, reason="helm binary not available")
 def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
     res = subprocess.run(
@@ -146,6 +160,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
             "livekitSip.enabled=true",
             "--set",
             "livekitEgress.enabled=true",
+            *_CLIENT_SIDE_RENDER,
         ],
         capture_output=True,
         text=True,
@@ -202,6 +217,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
             # H11: SQLite on a RWO volume forces one replica; HA needs an external DB
             "--set",
             "gateway.databaseUrl=postgresql+asyncpg://pipecat:pw@db:5432/pipecat",
+            *_CLIENT_SIDE_RENDER,
             "--show-only",
             "templates/pdb.yaml",
         ],

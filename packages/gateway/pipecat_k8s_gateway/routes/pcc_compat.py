@@ -14,12 +14,14 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pipecat_k8s_common.crd import PipecatAgentSpec, ScalingSpec, SessionSpec
+from pipecat_k8s_common.crd import PipecatAgentSpec, ScalingSpec, SessionSpec, compute_revision
 from pipecat_k8s_common.models import AgentResponse
 from pipecat_k8s_common.profiles import AGENT_PROFILES
 
+from pipecat_k8s_gateway.agent_spec_guard import enforce_agent_spec_write
 from pipecat_k8s_gateway.auth_service import (
     Principal,
+    api_key_owner_for,
     authenticate_private,
     can_manage_scoped_resource,
     enforce_namespace_access,
@@ -253,13 +255,17 @@ async def pcc_create_api_key(
     # H8: an organization key is always bound to that organization's namespace. Cluster-wide
     # keys are only issued through the native API with an explicit allowedNamespaces=["*"].
     allowed_ns = [target_ns]
-    created = await ctx.sessions.create_api_key(
-        name=str(payload.get("name") or "api-key"),
-        key_type=key_type,
-        role="operator" if key_type == "public" else "admin",
-        created_by=principal.email,
-        allowed_namespaces=allowed_ns,
-    )
+    try:
+        created = await ctx.sessions.create_api_key(
+            name=str(payload.get("name") or "api-key"),
+            key_type=key_type,
+            role="operator" if key_type == "public" else "admin",
+            created_by=principal.email,
+            allowed_namespaces=allowed_ns,
+            owner_user_id=await api_key_owner_for(ctx, principal),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {
         "id": created.id,
         "name": created.name,
@@ -417,7 +423,18 @@ async def pcc_deploy_service(
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = await _resolve_org_namespace(ctx, principal, org)
     name, spec = _pcc_deploy_payload_to_spec(payload)
+    # B1: the same deploy checks as POST /v1/agents (quota, Secret types, isolation).
+    await enforce_agent_spec_write(ctx, principal, name, target_ns, spec)
     agent = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
+    await ctx.sessions.record_agent_revision(
+        namespace=target_ns,
+        agent_name=name,
+        revision=compute_revision(spec),
+        spec_dict=spec.model_dump(mode="json", exclude_none=True),
+        bot_code=None,
+        created_by=principal.email,
+        note="Deployed via Pipecat Cloud compatible API",
+    )
     svc = _agent_to_pcc_service(agent, org)
     return {"service": svc, "body": svc, "deploymentId": agent.revision}
 

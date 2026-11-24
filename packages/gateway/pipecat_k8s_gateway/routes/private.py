@@ -37,6 +37,15 @@ from pipecat_k8s_common.models import (
     SipTrunkCreateRequest,
 )
 
+from pipecat_k8s_gateway.agent_spec_guard import (
+    canary_code_configmap as _canary_code_cm,
+)
+from pipecat_k8s_gateway.agent_spec_guard import (
+    enforce_agent_spec_write,
+)
+from pipecat_k8s_gateway.agent_spec_guard import (
+    managed_code_configmap as _managed_code_cm,
+)
 from pipecat_k8s_gateway.auth_service import (
     Principal,
     authenticate_private,
@@ -49,6 +58,10 @@ from pipecat_k8s_gateway.auth_service import (
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.routes.audit import record_audit
 from pipecat_k8s_gateway.session_lifecycle import finish_session
+from pipecat_k8s_gateway.timeline_privacy import (
+    can_read_call_content,
+    redact_timeline_for_viewer,
+)
 from pipecat_k8s_gateway.webhooks import emit_event
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.private")
@@ -203,82 +216,18 @@ async def upsert_agent(
     enforce_workload_namespace(target_ns)
     enforce_namespace_access(principal, target_ns)
     await enforce_registered_namespace(ctx, target_ns)
-    if req.spec.serviceAccountName and not principal.is_system_admin:
-        raise HTTPException(
-            status_code=403,
-            detail="Specifying a custom serviceAccountName requires 'system_admin' role",
-        )
-
-    # Org quota check: maxAgents applies when creating a new agent
-    quota = await ctx.sessions.get_org_quota(target_ns)
-    if quota is not None and quota.max_agents is not None:
-        existing_agent = await ctx.k8s.get_agent(req.name, namespace=target_ns)
-        if existing_agent is None:
-            current_agents = await ctx.k8s.list_agents(namespace=target_ns)
-            if len(current_agents) >= quota.max_agents:
-                await emit_event(
-                    ctx,
-                    "quota.exceeded",
-                    {
-                        "namespace": target_ns,
-                        "quota": "maxAgents",
-                        "limit": quota.max_agents,
-                        "used": len(current_agents),
-                    },
-                    namespace=target_ns,
-                )
-                raise HTTPException(
-                    status_code=429,
-                    detail=(
-                        f"Organization '{target_ns}' reached its agent quota "
-                        f"({len(current_agents)}/{quota.max_agents})"
-                    ),
-                )
-
     spec = req.spec.model_copy(deep=True)
     uploaded_code = False
 
-    # M2: the code ConfigMap is always the managed one for this agent, never caller-chosen.
-    managed_cm = f"pipecat-code-{req.name}"[:63].rstrip("-")
-    canary_cm = f"{f'pipecat-code-{req.name}'[:56].rstrip('-')}-canary"
-    if req.botCode is None and not req.clearBotCode and spec.codeConfigMap not in (
-        None,
-        managed_cm,
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=f"codeConfigMap may only reference the managed ConfigMap '{managed_cm}'",
-        )
-    if spec.canary and spec.canary.codeConfigMap not in (None, canary_cm):
-        raise HTTPException(
-            status_code=400,
-            detail=f"canary.codeConfigMap may only reference '{canary_cm}'",
-        )
-    # M1: secretRefs may only name Opaque Secrets (never service-account tokens etc.).
-    get_secret_type = getattr(ctx.k8s, "get_secret_type", None)
-    if callable(get_secret_type) and getattr(ctx.k8s, "connected", False):
-        for ref in [*spec.secretRefs, *spec.imagePullSecrets]:
-            sec_type = await get_secret_type(ref, target_ns)
-            allowed = (
-                {"kubernetes.io/dockerconfigjson"}
-                if ref in spec.imagePullSecrets and ref not in spec.secretRefs
-                else {"Opaque"}
-            )
-            if sec_type is not None and sec_type not in allowed:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Secret '{ref}' has type '{sec_type}', which agents may not mount",
-                )
-    # H7: never deploy into a namespace whose isolation is not in place.
-    ensure_isolation = getattr(ctx.k8s, "ensure_tenant_isolation", None)
-    if callable(ensure_isolation):
-        try:
-            await ensure_isolation(target_ns, ctx.settings)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Tenant isolation for '{target_ns}' could not be verified",
-            ) from exc
+    # B1: the shared deploy checks (service account, managed ConfigMaps, maxAgents, Secret
+    # types on both tracks, tenant isolation) run on the spec as it will be written, before any
+    # side effect. Uploaded code always lands in the managed ConfigMap.
+    prospective = spec.model_copy(deep=True)
+    if req.botCode is not None:
+        prospective.codeConfigMap = _managed_code_cm(req.name)
+    elif req.clearBotCode:
+        prospective.codeConfigMap = None
+    await enforce_agent_spec_write(ctx, principal, req.name, target_ns, prospective)
 
     if req.botCode is not None:
         sha256 = _validate_bot_code(req.botCode)
@@ -362,15 +311,6 @@ async def upsert_agent(
         namespace=target_ns,
     )
     return res
-
-
-def _managed_code_cm(agent_name: str) -> str:
-    return f"pipecat-code-{agent_name}"[:63].rstrip("-")
-
-
-def _canary_code_cm(agent_name: str) -> str:
-    base = f"pipecat-code-{agent_name}"[:56].rstrip("-")
-    return f"{base}-canary"
 
 
 async def _upsert_code_cm(
@@ -514,11 +454,11 @@ async def rollback_agent(
 
     restored_spec = PipecatAgentSpec.model_validate(rev_row.parsed_spec())
     restored_spec.canary = None
-    if restored_spec.serviceAccountName and not principal.is_system_admin:
-        raise HTTPException(
-            status_code=403,
-            detail="Rolling back to a spec with custom serviceAccountName requires 'system_admin'",
-        )
+    # B1: a stored revision is re-validated against today's rules before it is replayed.
+    restored_spec.codeConfigMap = (
+        _managed_code_cm(name) if rev_row.bot_code is not None else None
+    )
+    await enforce_agent_spec_write(ctx, principal, name, target_ns, restored_spec)
 
     if rev_row.bot_code is not None:
         sha256 = _validate_bot_code(rev_row.bot_code)
@@ -649,6 +589,7 @@ async def update_agent_canary(
     # weight == 0 aborts/clears active canary
     if req.weight == 0:
         spec.canary = None
+        await enforce_agent_spec_write(ctx, principal, name, target_ns, spec)
         await _delete_code_cm(ctx, name, target_ns, canary=True)
         res = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
         await record_audit(
@@ -672,28 +613,16 @@ async def update_agent_canary(
                 detail="Specifying a custom serviceAccountName requires 'system_admin' role",
             )
         if req.botCode is not None:
-            sha256 = _validate_bot_code(req.botCode)
+            candidate.codeSha256 = _validate_bot_code(req.botCode)
             if not candidate.image or not candidate.image.strip():
                 candidate.image = ctx.settings.default_runner_image
-            cm_name = await _upsert_code_cm(ctx, name, req.botCode, target_ns, canary=True)
-            candidate.codeConfigMap = cm_name
-            candidate.codeSha256 = sha256
+            candidate.codeConfigMap = _canary_code_cm(name)
         canary_rev = compute_revision(candidate)
         if canary_rev == stable_rev:
             raise HTTPException(
                 status_code=400,
                 detail="Canary spec is identical to the current stable revision",
             )
-        # Save candidate in revision history so it can be rolled back or inspected later
-        await ctx.sessions.record_agent_revision(
-            namespace=target_ns,
-            agent_name=name,
-            revision=canary_rev,
-            spec_dict=candidate.model_dump(mode="json", exclude_none=True),
-            bot_code=req.botCode,
-            created_by=principal.email,
-            note=req.note or f"Canary candidate ({req.weight}%)",
-        )
         canary_spec = CanarySpec(
             revision=canary_rev,
             weight=req.weight,
@@ -711,6 +640,21 @@ async def update_agent_canary(
             codeSha256=candidate.codeSha256,
             note=req.note,
         )
+        await enforce_agent_spec_write(
+            ctx, principal, name, target_ns, spec.model_copy(update={"canary": canary_spec})
+        )
+        if req.botCode is not None:
+            await _upsert_code_cm(ctx, name, req.botCode, target_ns, canary=True)
+        # Save candidate in revision history so it can be rolled back or inspected later
+        await ctx.sessions.record_agent_revision(
+            namespace=target_ns,
+            agent_name=name,
+            revision=canary_rev,
+            spec_dict=candidate.model_dump(mode="json", exclude_none=True),
+            bot_code=req.botCode,
+            created_by=principal.email,
+            note=req.note or f"Canary candidate ({req.weight}%)",
+        )
     elif req.revision:
         rev_row = await ctx.sessions.get_agent_revision(target_ns, name, req.revision)
         if rev_row is None:
@@ -724,13 +668,16 @@ async def update_agent_canary(
                 detail="Cannot target the current stable revision as canary",
             )
         rev_spec = PipecatAgentSpec.model_validate(rev_row.parsed_spec())
+        if rev_spec.serviceAccountName and not principal.is_system_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="Specifying a custom serviceAccountName requires 'system_admin' role",
+            )
         canary_cm: str | None = None
         canary_sha: str | None = rev_spec.codeSha256
         if rev_row.bot_code is not None:
             canary_sha = _validate_bot_code(rev_row.bot_code)
-            canary_cm = await _upsert_code_cm(ctx, name, rev_row.bot_code, target_ns, canary=True)
-        else:
-            await _delete_code_cm(ctx, name, target_ns, canary=True)
+            canary_cm = _canary_code_cm(name)
         canary_spec = CanarySpec(
             revision=rev_row.revision,
             weight=req.weight,
@@ -748,6 +695,14 @@ async def update_agent_canary(
             codeSha256=canary_sha,
             note=req.note or rev_row.note,
         )
+        # B1: the stored revision is re-validated before it is replayed as the canary.
+        await enforce_agent_spec_write(
+            ctx, principal, name, target_ns, spec.model_copy(update={"canary": canary_spec})
+        )
+        if rev_row.bot_code is not None:
+            await _upsert_code_cm(ctx, name, rev_row.bot_code, target_ns, canary=True)
+        else:
+            await _delete_code_cm(ctx, name, target_ns, canary=True)
     elif spec.canary is not None:
         canary_spec = spec.canary.model_copy(
             update={"weight": req.weight, "note": req.note or spec.canary.note}
@@ -759,6 +714,7 @@ async def update_agent_canary(
         )
 
     spec.canary = canary_spec
+    await enforce_agent_spec_write(ctx, principal, name, target_ns, spec)
     res = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
     await record_audit(
         ctx,
@@ -829,6 +785,8 @@ async def promote_agent_canary(
         except TypeError:
             pass
 
+    promoted_spec.codeConfigMap = _managed_code_cm(name) if promoted_code is not None else None
+    await enforce_agent_spec_write(ctx, principal, name, target_ns, promoted_spec)
     if promoted_code is not None:
         sha256 = _validate_bot_code(promoted_code)
         cm_name = await _upsert_code_cm(ctx, name, promoted_code, target_ns, canary=False)
@@ -1107,6 +1065,9 @@ async def get_session_timeline(
     if timeline is None:
         raise HTTPException(status_code=404, detail="Session not found")
     enforce_namespace_access(principal, timeline.session.namespace)
+    # C1: transcript text and tool payloads are call content; viewers see the timeline shape.
+    if not can_read_call_content(principal.role):
+        return redact_timeline_for_viewer(timeline)
     return timeline
 
 

@@ -4,6 +4,8 @@ description: Open-source self-hosted Kubernetes platform for Pipecat voice and m
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+# ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1) is required.
+kubeVersion: ">=1.30.0-0"
 keywords:
   - pipecat
   - voice-ai

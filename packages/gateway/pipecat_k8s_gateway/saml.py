@@ -1,22 +1,25 @@
-"""Hardened SAML 2.0 Service Provider (SP) implementation with XMLDSig verification.
+"""Hardened SAML 2.0 Service Provider (SP) implementation.
 
 Security properties enforced on every SAMLResponse:
-- Rejects DTD / ENTITY declarations and oversized XML before parsing (blocks XXE & Billion Laughs).
-- Verifies XMLDSig signature cryptographically against the pinned IdP X.509 certificate
-  (RSA-SHA256/384/512 and ECDSA-SHA256/384/512).
-- Defends against XML Signature Wrapping (XSW) by extracting attributes ONLY from the exact
-  XML element (Response or Assertion) whose ID matches the verified ds:Reference URI.
-- Enforces Issuer, Destination, AudienceRestriction, Recipient, NotBefore/NotOnOrAfter (with
-  bounded clock skew), single-use InResponseTo (via Redis getdel), and Assertion ID replay
-  protection (via Redis NX key).
+- Parsed with ``defusedxml`` first: any DTD, entity declaration or external reference is rejected
+  before the document reaches a signature library (blocks XXE and entity expansion, including
+  in UTF-16 documents).
+- The XML signature is verified by ``signxml`` (a maintained XMLDSig implementation that honours
+  the declared canonicalization and transforms) against the pinned IdP certificate. Only
+  RSA/ECDSA with SHA-256 or stronger and exactly one Reference are accepted.
+- Every value that drives sign-in is read from the element signxml returns as signed (the
+  canonical signed bytes, re-parsed, so comments cannot truncate a NameID) and never from the
+  original parse, which defeats XML Signature Wrapping.
+- The response must answer an AuthnRequest issued to *this browser* (A3): ``InResponseTo`` must
+  equal the request ID held in an HttpOnly cookie set by ``/auth/saml/login`` and must still be
+  outstanding in Redis. IdP-initiated sign-on is refused unless explicitly enabled.
+- Issuer, Destination, Recipient, AudienceRestriction and NotBefore/NotOnOrAfter (with bounded
+  clock skew) are enforced, and each Assertion ID is accepted once.
 """
 
 from __future__ import annotations
 
 import base64
-import copy
-import hashlib
-import re
 import secrets
 import xml.etree.ElementTree as ET
 import zlib
@@ -26,10 +29,12 @@ from typing import Any
 from urllib.parse import urlencode
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
+from cryptography.hazmat.primitives import serialization
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 from fastapi import HTTPException
+from signxml import DigestAlgorithm, SignatureConfiguration, SignatureMethod, XMLVerifier
+from signxml.exceptions import SignXMLException
 
 from pipecat_k8s_gateway.config import GatewaySettings
 from pipecat_k8s_gateway.context import GatewayContext
@@ -40,27 +45,26 @@ NS_MD = "urn:oasis:names:tc:SAML:2.0:metadata"
 NS_DS = "http://www.w3.org/2000/09/xmldsig#"
 
 MAX_SAML_XML_BYTES = 256 * 1024
-_FORBIDDEN_XML_RE = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+# HttpOnly cookie binding an outstanding AuthnRequest ID to the browser that started it (A3).
+SAML_REQUEST_COOKIE_NAME = "pipecat_saml_req"
+SAML_REQUEST_TTL_SECONDS = 600
 
-_DIGEST_ALGS: dict[str, Any] = {
-    "http://www.w3.org/2001/04/xmlenc#sha256": hashlib.sha256,
-    "http://www.w3.org/2001/04/xmldsig-more#sha384": hashlib.sha384,
-    "http://www.w3.org/2001/04/xmlenc#sha512": hashlib.sha512,
-    "http://www.w3.org/2000/09/xmldsig#sha1": hashlib.sha1,
-}
+# SHA-1 is not accepted for signatures or digests (A4).
+_ALLOWED_SIGNATURE_METHODS = frozenset(
+    {
+        SignatureMethod.RSA_SHA256,
+        SignatureMethod.RSA_SHA384,
+        SignatureMethod.RSA_SHA512,
+        SignatureMethod.ECDSA_SHA256,
+        SignatureMethod.ECDSA_SHA384,
+        SignatureMethod.ECDSA_SHA512,
+    }
+)
+_ALLOWED_DIGESTS = frozenset(
+    {DigestAlgorithm.SHA256, DigestAlgorithm.SHA384, DigestAlgorithm.SHA512}
+)
+_BEARER_METHOD = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
 
-_RSA_SIG_HASHES: dict[str, hashes.HashAlgorithm] = {
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256": hashes.SHA256(),
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384": hashes.SHA384(),
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512": hashes.SHA512(),
-    "http://www.w3.org/2000/09/xmldsig#rsa-sha1": hashes.SHA1(),
-}
-
-_ECDSA_SIG_HASHES: dict[str, hashes.HashAlgorithm] = {
-    "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256": hashes.SHA256(),
-    "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384": hashes.SHA384(),
-    "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512": hashes.SHA512(),
-}
 
 _EMAIL_ATTR_CANDIDATES = (
     "email",
@@ -129,177 +133,39 @@ def load_idp_certificate(raw_cert: str) -> x509.Certificate:
 
 
 def safe_parse_xml(xml_bytes: bytes) -> ET.Element:
-    """Parse XML strictly rejecting DTDs, ENTITY declarations, and oversized payloads."""
+    """Parse untrusted XML, rejecting DTDs, entities, external references and oversized input."""
     if len(xml_bytes) > MAX_SAML_XML_BYTES:
         raise HTTPException(status_code=400, detail="SAML XML payload exceeds maximum allowed size")
-    if _FORBIDDEN_XML_RE.search(xml_bytes):
+    try:
+        return DefusedET.fromstring(
+            xml_bytes, forbid_dtd=True, forbid_entities=True, forbid_external=True
+        )
+    except DefusedXmlException as exc:
         raise HTTPException(
             status_code=400, detail="SAML XML contains forbidden DTD or ENTITY declarations"
-        )
-    try:
-        return ET.fromstring(xml_bytes)
+        ) from exc
     except ET.ParseError as exc:
         raise HTTPException(status_code=400, detail=f"Malformed SAML XML: {exc}") from exc
 
 
-def _canonicalize_element(elem: ET.Element) -> bytes:
-    """Produce deterministic C14N bytes for an XML element via stdlib ET.canonicalize."""
-    raw = ET.tostring(elem, encoding="unicode")
-    canon = ET.canonicalize(raw, with_comments=False)
-    return canon.encode("utf-8")
-
-
-def _strip_signature_children(elem: ET.Element) -> ET.Element:
-    """Return a deep copy of ``elem`` with direct ds:Signature children removed."""
-    cloned = copy.deepcopy(elem)
-    for child in list(cloned):
-        if child.tag == f"{{{NS_DS}}}Signature":
-            cloned.remove(child)
-    return cloned
-
-
-def _verify_signature_over_element(
-    target_elem: ET.Element, sig_elem: ET.Element, cert: x509.Certificate
-) -> None:
-    """Cryptographically verify an enveloped ds:Signature over ``target_elem``."""
-    signed_info = sig_elem.find(f"{{{NS_DS}}}SignedInfo")
-    sig_val_el = sig_elem.find(f"{{{NS_DS}}}SignatureValue")
-    if signed_info is None or sig_val_el is None or not (sig_val_el.text or "").strip():
-        raise HTTPException(status_code=401, detail="SAML signature is missing SignedInfo or value")
-
-    sig_method_el = signed_info.find(f"{{{NS_DS}}}SignatureMethod")
-    sig_alg = (sig_method_el.get("Algorithm") or "").strip() if sig_method_el is not None else ""
-
-    refs = signed_info.findall(f"{{{NS_DS}}}Reference")
-    if len(refs) != 1:
-        raise HTTPException(
-            status_code=401, detail="SAML SignedInfo must contain exactly one Reference"
-        )
-    ref = refs[0]
-    ref_uri = (ref.get("URI") or "").strip()
-    target_id = (target_elem.get("ID") or "").strip()
-    if ref_uri:
-        if not ref_uri.startswith("#") or ref_uri[1:] != target_id:
-            raise HTTPException(
-                status_code=401,
-                detail="SAML signature Reference URI does not match signed element ID",
-            )
-    elif not target_id:
-        raise HTTPException(status_code=401, detail="Signed SAML element is missing an ID")
-
-    digest_method_el = ref.find(f"{{{NS_DS}}}DigestMethod")
-    digest_val_el = ref.find(f"{{{NS_DS}}}DigestValue")
-    digest_alg = (
-        (digest_method_el.get("Algorithm") or "").strip() if digest_method_el is not None else ""
+def _verify_signed_element(xml_bytes: bytes, location: str, cert_pem: str) -> Any:
+    """Verify one enveloped signature at ``location`` and return the signed element (lxml)."""
+    config = SignatureConfiguration(
+        location=location,
+        expect_references=1,
+        signature_methods=_ALLOWED_SIGNATURE_METHODS,
+        digest_algorithms=_ALLOWED_DIGESTS,
     )
-    hash_fn = _DIGEST_ALGS.get(digest_alg)
-    if hash_fn is None or digest_val_el is None or not (digest_val_el.text or "").strip():
-        raise HTTPException(status_code=401, detail="Unsupported or missing SAML DigestMethod")
-
-    # 1. Verify digest of the referenced element (with ds:Signature stripped)
-    stripped = _strip_signature_children(target_elem)
-    canon_target = _canonicalize_element(stripped)
-    computed_digest = hash_fn(canon_target).digest()
     try:
-        expected_digest = base64.b64decode("".join((digest_val_el.text or "").split()))
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail="Invalid base64 in SAML DigestValue") from exc
-
-    if not secrets.compare_digest(computed_digest, expected_digest):
-        raise HTTPException(status_code=401, detail="SAML XML digest verification failed")
-
-    # 2. Verify cryptographic signature over canonicalized ds:SignedInfo
-    canon_signed_info = _canonicalize_element(signed_info)
-    try:
-        sig_bytes = base64.b64decode("".join((sig_val_el.text or "").split()))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=401, detail="Invalid base64 in SAML SignatureValue"
-        ) from exc
-
-    pub_key = cert.public_key()
-    try:
-        if isinstance(pub_key, rsa.RSAPublicKey):
-            h_alg = _RSA_SIG_HASHES.get(sig_alg)
-            if h_alg is None:
-                raise HTTPException(status_code=401, detail=f"Unsupported RSA algorithm: {sig_alg}")
-            pub_key.verify(sig_bytes, canon_signed_info, padding.PKCS1v15(), h_alg)
-        elif isinstance(pub_key, ec.EllipticCurvePublicKey):
-            h_alg = _ECDSA_SIG_HASHES.get(sig_alg)
-            if h_alg is None:
-                raise HTTPException(
-                    status_code=401, detail=f"Unsupported ECDSA algorithm: {sig_alg}"
-                )
-            # XMLDSig encodes ECDSA signatures as raw (r || s) big-endian integers
-            half = len(sig_bytes) // 2
-            if len(sig_bytes) % 2 != 0 or half == 0:
-                raise InvalidSignature()
-            r = int.from_bytes(sig_bytes[:half], "big")
-            s = int.from_bytes(sig_bytes[half:], "big")
-            der_sig = utils.encode_dss_signature(r, s)
-            pub_key.verify(der_sig, canon_signed_info, ec.ECDSA(h_alg))
-        else:
-            raise HTTPException(status_code=401, detail="Unsupported IdP certificate key type")
-    except InvalidSignature as exc:
+        result = XMLVerifier().verify(xml_bytes, x509_cert=cert_pem, expect_config=config)
+    except SignXMLException as exc:
         raise HTTPException(status_code=401, detail="Invalid SAML XML signature") from exc
-
-
-def sign_saml_element(elem: ET.Element, private_key: rsa.RSAPrivateKey) -> ET.Element:
-    """Attach an enveloped RSA-SHA256 XMLDSig ds:Signature to ``elem`` (must have an ID)."""
-    target_id = elem.get("ID")
-    if not target_id:
-        raise ValueError("Element must have an ID attribute before signing")
-
-    stripped = _strip_signature_children(elem)
-    digest_b64 = base64.b64encode(hashlib.sha256(_canonicalize_element(stripped)).digest()).decode(
-        "ascii"
-    )
-
-    sig = ET.Element(f"{{{NS_DS}}}Signature")
-    signed_info = ET.SubElement(sig, f"{{{NS_DS}}}SignedInfo")
-    ET.SubElement(
-        signed_info,
-        f"{{{NS_DS}}}CanonicalizationMethod",
-        {"Algorithm": "http://www.w3.org/2001/10/xml-exc-c14n#"},
-    )
-    ET.SubElement(
-        signed_info,
-        f"{{{NS_DS}}}SignatureMethod",
-        {"Algorithm": "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"},
-    )
-    ref = ET.SubElement(signed_info, f"{{{NS_DS}}}Reference", {"URI": f"#{target_id}"})
-    transforms = ET.SubElement(ref, f"{{{NS_DS}}}Transforms")
-    ET.SubElement(
-        transforms,
-        f"{{{NS_DS}}}Transform",
-        {"Algorithm": "http://www.w3.org/2000/09/xmldsig#enveloped-signature"},
-    )
-    ET.SubElement(
-        transforms,
-        f"{{{NS_DS}}}Transform",
-        {"Algorithm": "http://www.w3.org/2001/10/xml-exc-c14n#"},
-    )
-    ET.SubElement(
-        ref,
-        f"{{{NS_DS}}}DigestMethod",
-        {"Algorithm": "http://www.w3.org/2001/04/xmlenc#sha256"},
-    )
-    digest_val = ET.SubElement(ref, f"{{{NS_DS}}}DigestValue")
-    digest_val.text = digest_b64
-
-    canon_si = _canonicalize_element(signed_info)
-    sig_bytes = private_key.sign(canon_si, padding.PKCS1v15(), hashes.SHA256())
-    sig_val = ET.SubElement(sig, f"{{{NS_DS}}}SignatureValue")
-    sig_val.text = base64.b64encode(sig_bytes).decode("ascii")
-
-    # Insert right after Issuer if present (per SAML schema ordering), else at index 0
-    insert_idx = 0
-    for idx, child in enumerate(list(elem)):
-        if child.tag == f"{{{NS_SAML}}}Issuer":
-            insert_idx = idx + 1
-            break
-    elem.insert(insert_idx, sig)
-    return elem
+    except Exception as exc:  # malformed input that signxml cannot process
+        raise HTTPException(status_code=401, detail="Invalid SAML XML signature") from exc
+    signed = result.signed_xml
+    if signed is None:
+        raise HTTPException(status_code=401, detail="Invalid SAML XML signature")
+    return signed
 
 
 def build_sp_metadata_xml(settings: GatewaySettings) -> str:
@@ -375,7 +241,7 @@ async def build_authn_request_redirect(
     deflated = compressor.compress(xml_bytes) + compressor.flush()
     encoded = base64.b64encode(deflated).decode("ascii")
 
-    await ctx.redis.set(_saml_req_key(req_id), "1", ex=600)
+    await ctx.redis.set(_saml_req_key(req_id), "1", ex=SAML_REQUEST_TTL_SECONDS)
 
     params: dict[str, str] = {"SAMLRequest": encoded}
     if relay_state:
@@ -397,7 +263,7 @@ def saml_identity_admitted(ctx: GatewayContext, email: str, groups: list[str]) -
     return bool(group_map) and any(g in group_map for g in groups)
 
 
-def _extract_attributes(assertion: ET.Element) -> dict[str, list[str]]:
+def _extract_attributes(assertion: Any) -> dict[str, list[str]]:
     attrs: dict[str, list[str]] = {}
     for stmt in assertion.findall(f"{{{NS_SAML}}}AttributeStatement"):
         for attr in stmt.findall(f"{{{NS_SAML}}}Attribute"):
@@ -418,15 +284,19 @@ def _extract_attributes(assertion: ET.Element) -> dict[str, list[str]]:
 
 
 async def validate_saml_response(
-    ctx: GatewayContext, saml_response_b64: str
+    ctx: GatewayContext, saml_response_b64: str, bound_request_id: str | None = None
 ) -> SamlAssertionResult:
-    """Validate a base64-encoded SAMLResponse from the ACS HTTP-POST binding."""
+    """Validate a base64-encoded SAMLResponse from the ACS HTTP-POST binding.
+
+    ``bound_request_id`` is the AuthnRequest ID from this browser's SAML request cookie.
+    """
     cfg = ctx.settings
     try:
         xml_bytes = base64.b64decode(saml_response_b64, validate=False)
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid base64 SAMLResponse") from exc
 
+    # defusedxml gate first: nothing with a DTD or entity reaches the signature library.
     root = safe_parse_xml(xml_bytes)
     if root.tag != f"{{{NS_SAMLP}}}Response":
         raise HTTPException(status_code=400, detail="Expected samlp:Response root element")
@@ -440,77 +310,116 @@ async def validate_saml_response(
             detail=f"SAML authentication failed (status: {status_val or 'unknown'})",
         )
 
-    # 2. Check Destination (if present) matches our ACS URL
-    acs_url = cfg.resolved_saml_acs_url()
-    dest = (root.get("Destination") or "").strip()
-    if dest and dest != acs_url:
-        raise HTTPException(status_code=401, detail="SAML Response Destination mismatch")
+    if len(root.findall(f"{{{NS_SAML}}}Assertion")) != 1:
+        raise HTTPException(
+            status_code=401, detail="SAML Response must contain exactly one Assertion"
+        )
 
-    # 3. Verify XMLDSig signature against pinned IdP certificate (anti-XSW)
+    # 2. Verify the XML signature against the pinned IdP certificate. Everything below reads
+    #    the assertion from the element signxml returns as signed (anti-XSW).
     try:
-        cert = load_idp_certificate(cfg.saml_idp_x509_cert)
+        cert_pem = (
+            load_idp_certificate(cfg.saml_idp_x509_cert)
+            .public_bytes(serialization.Encoding.PEM)
+            .decode("ascii")
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Invalid SAML IdP X.509 certificate configuration: {exc}"
         ) from exc
 
-    resp_sig = root.find(f"{{{NS_DS}}}Signature")
-    assertions = root.findall(f"{{{NS_SAML}}}Assertion")
-    if len(assertions) != 1:
-        raise HTTPException(
-            status_code=401, detail="SAML Response must contain exactly one Assertion"
-        )
-    assertion = assertions[0]
-    assertion_sig = assertion.find(f"{{{NS_DS}}}Signature")
-
-    if resp_sig is not None:
-        _verify_signature_over_element(root, resp_sig, cert)
-    elif assertion_sig is not None:
-        _verify_signature_over_element(assertion, assertion_sig, cert)
+    assertion_tag = f"{{{NS_SAML}}}Assertion"
+    if root.find(f"{{{NS_DS}}}Signature") is not None:
+        signed_response = _verify_signed_element(xml_bytes, "./", cert_pem)
+        if signed_response.tag != f"{{{NS_SAMLP}}}Response":
+            raise HTTPException(status_code=401, detail="SAML signature does not cover Response")
+        signed_assertions = signed_response.findall(assertion_tag)
+        if len(signed_assertions) != 1:
+            raise HTTPException(
+                status_code=401, detail="SAML Response must contain exactly one Assertion"
+            )
+        assertion = signed_assertions[0]
+        # The Response is signed, so its own attributes are trustworthy too.
+        response_attrs = signed_response
+    elif root.find(f"{assertion_tag}/{{{NS_DS}}}Signature") is not None:
+        assertion = _verify_signed_element(xml_bytes, f"./{assertion_tag}/", cert_pem)
+        if assertion.tag != assertion_tag:
+            raise HTTPException(status_code=401, detail="SAML signature does not cover Assertion")
+        response_attrs = root
     else:
         raise HTTPException(
             status_code=401, detail="SAML Response/Assertion is not cryptographically signed"
         )
 
-    # 4. Verify Issuer matches configured IdP EntityID
+    # 3. Verify Issuer matches configured IdP EntityID
     issuer_el = assertion.find(f"{{{NS_SAML}}}Issuer")
-    if issuer_el is None:
-        issuer_el = root.find(f"{{{NS_SAML}}}Issuer")
     issuer = (issuer_el.text or "").strip() if issuer_el is not None else ""
     if not issuer or issuer != cfg.saml_idp_entity_id.strip():
         raise HTTPException(status_code=401, detail="SAML Issuer does not match configured IdP")
 
-    # 5. Verify InResponseTo (if present) against single-use Redis key
-    in_response_to = (root.get("InResponseTo") or "").strip()
+    acs_url = cfg.resolved_saml_acs_url()
+    now = datetime.now(UTC)
+    skew = timedelta(seconds=max(0, cfg.saml_clock_skew_seconds))
+
+    # 4. Bearer SubjectConfirmationData is mandatory (Web Browser SSO profile): its Recipient
+    #    must be our ACS URL and it must carry an expiry.
+    scd = None
+    for sc in assertion.findall(f"{{{NS_SAML}}}Subject/{{{NS_SAML}}}SubjectConfirmation"):
+        if (sc.get("Method") or _BEARER_METHOD) == _BEARER_METHOD:
+            scd = sc.find(f"{{{NS_SAML}}}SubjectConfirmationData")
+            if scd is not None:
+                break
+    if scd is None:
+        raise HTTPException(
+            status_code=401, detail="SAML Assertion has no bearer SubjectConfirmationData"
+        )
+    recipient = (scd.get("Recipient") or "").strip()
+    if recipient != acs_url:
+        raise HTTPException(status_code=401, detail="SAML Recipient does not match ACS URL")
+    scd_not_on_or_after = (scd.get("NotOnOrAfter") or "").strip()
+    if not scd_not_on_or_after:
+        raise HTTPException(status_code=401, detail="SAML SubjectConfirmation has no expiry")
+    if now >= _parse_iso_utc(scd_not_on_or_after) + skew:
+        raise HTTPException(status_code=401, detail="SAML SubjectConfirmation has expired")
+
+    # 5. Destination, when sent, must be our ACS URL.
+    dest = (response_attrs.get("Destination") or "").strip()
+    if dest and dest != acs_url:
+        raise HTTPException(status_code=401, detail="SAML Response Destination mismatch")
+
+    # 6. Bind the response to an AuthnRequest this browser started (A3).
+    resp_irt = (response_attrs.get("InResponseTo") or "").strip()
+    scd_irt = (scd.get("InResponseTo") or "").strip()
+    if resp_irt and scd_irt and resp_irt != scd_irt:
+        raise HTTPException(status_code=401, detail="SAML InResponseTo mismatch")
+    # Only a signed value may mark the response as solicited: the Response's own attribute
+    # counts only when the Response itself is signed.
+    response_signed = response_attrs is not root
+    in_response_to = scd_irt or (resp_irt if response_signed else "")
     if in_response_to:
+        if not bound_request_id or not secrets.compare_digest(
+            in_response_to.encode(), bound_request_id.encode()
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="SAML response does not answer a sign-in started in this browser",
+            )
         consumed = await ctx.redis.getdel(_saml_req_key(in_response_to))
         if not consumed:
             raise HTTPException(
                 status_code=401, detail="SAML InResponseTo is unknown, expired, or already used"
             )
+    elif not cfg.saml_allow_idp_initiated:
+        raise HTTPException(
+            status_code=401,
+            detail="Unsolicited (IdP-initiated) SAML responses are not accepted; "
+            "start sign-in from this site",
+        )
 
-    # 6. Verify Assertion ID replay protection
+    # 7. Assertion ID (replay protection below)
     assertion_id = (assertion.get("ID") or "").strip()
     if not assertion_id:
         raise HTTPException(status_code=401, detail="SAML Assertion is missing an ID")
-
-    now = datetime.now(UTC)
-    skew = timedelta(seconds=max(0, cfg.saml_clock_skew_seconds))
-
-    # 7. Verify SubjectConfirmationData (Recipient, NotOnOrAfter, InResponseTo)
-    scd = assertion.find(
-        f"{{{NS_SAML}}}Subject/{{{NS_SAML}}}SubjectConfirmation/{{{NS_SAML}}}SubjectConfirmationData"
-    )
-    if scd is not None:
-        recipient = (scd.get("Recipient") or "").strip()
-        if recipient and recipient != acs_url:
-            raise HTTPException(status_code=401, detail="SAML Recipient does not match ACS URL")
-        scd_not_on_or_after = (scd.get("NotOnOrAfter") or "").strip()
-        if scd_not_on_or_after and now >= _parse_iso_utc(scd_not_on_or_after) + skew:
-            raise HTTPException(status_code=401, detail="SAML SubjectConfirmation has expired")
-        scd_irt = (scd.get("InResponseTo") or "").strip()
-        if scd_irt and in_response_to and scd_irt != in_response_to:
-            raise HTTPException(status_code=401, detail="SAML InResponseTo mismatch")
 
     # 8. Verify Conditions (NotBefore, NotOnOrAfter, AudienceRestriction)
     conditions = assertion.find(f"{{{NS_SAML}}}Conditions")
@@ -520,11 +429,12 @@ async def validate_saml_response(
     not_on_or_after = (conditions.get("NotOnOrAfter") or "").strip()
     if not_before and now + skew < _parse_iso_utc(not_before):
         raise HTTPException(status_code=401, detail="SAML Assertion is not yet valid")
-    expiry_dt: datetime | None = None
+    expiry_dt = _parse_iso_utc(scd_not_on_or_after)
     if not_on_or_after:
-        expiry_dt = _parse_iso_utc(not_on_or_after)
-        if now >= expiry_dt + skew:
+        cond_expiry = _parse_iso_utc(not_on_or_after)
+        if now >= cond_expiry + skew:
             raise HTTPException(status_code=401, detail="SAML Assertion has expired")
+        expiry_dt = max(expiry_dt, cond_expiry)
 
     expected_audience = cfg.resolved_saml_sp_entity_id()
     audiences = [
@@ -537,10 +447,8 @@ async def validate_saml_response(
             status_code=401, detail="SAML AudienceRestriction does not match SP EntityID"
         )
 
-    # Mark Assertion ID used for replay protection
-    replay_ttl = 600
-    if expiry_dt is not None:
-        replay_ttl = max(60, int((expiry_dt - now).total_seconds()) + cfg.saml_clock_skew_seconds)
+    # Mark Assertion ID used for replay protection (until it can no longer be presented)
+    replay_ttl = max(60, int((expiry_dt - now).total_seconds()) + cfg.saml_clock_skew_seconds)
     stored = await ctx.redis.set(_saml_replay_key(assertion_id), "1", nx=True, ex=replay_ttl)
     if not stored:
         raise HTTPException(status_code=401, detail="SAML Assertion replay detected")

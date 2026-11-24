@@ -76,8 +76,13 @@ class SessionTimelineCollector:
         callback_key: str = "",
         flush_interval_seconds: float = 2.0,
         max_batch_size: int = 40,
+        capture_transcripts: bool = False,
+        capture_tool_payloads: bool = False,
     ) -> None:
         self.session_id = session_id
+        # What the agent opted into (spec.observability); the gateway redacts anything else.
+        self.capture_transcripts = capture_transcripts
+        self.capture_tool_payloads = capture_tool_payloads
         self.pod_name = pod_name
         self.events_url = events_url
         self.callback_token = callback_token
@@ -217,13 +222,20 @@ class SessionTimelineObserver(BaseObserver):
         self,
         collector: SessionTimelineCollector,
         *,
-        capture_transcripts: bool = True,
-        capture_tool_payloads: bool = True,
+        capture_transcripts: bool | None = None,
+        capture_tool_payloads: bool | None = None,
     ) -> None:
         super().__init__()
         self.collector = collector
-        self.capture_transcripts = capture_transcripts
-        self.capture_tool_payloads = capture_tool_payloads
+        # Defaults follow the agent's opt-in carried by the collector (off unless enabled).
+        self.capture_transcripts = (
+            collector.capture_transcripts if capture_transcripts is None else capture_transcripts
+        )
+        self.capture_tool_payloads = (
+            collector.capture_tool_payloads
+            if capture_tool_payloads is None
+            else capture_tool_payloads
+        )
 
         self._seen_frame_ids: set[int] = set()
         self._turn_index = 0

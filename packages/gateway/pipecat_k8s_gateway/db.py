@@ -1,4 +1,9 @@
-"""Async SQLAlchemy session ledger (metadata only, zero raw audio/PII)."""
+"""Async SQLAlchemy store: session ledger, users, keys, audit log and call timelines.
+
+No raw audio is stored. Call timelines (``session_events``) can hold transcript text and tool
+payloads when an agent opts in (``spec.observability.captureTranscripts`` /
+``captureToolPayloads``); they are purged after ``session_event_retention_days``.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pipecat_k8s_common.auth import generate_api_key, hash_api_key, hash_password
+from pipecat_k8s_common.constants import ROLE_LEVEL
 from pipecat_k8s_common.models import (
     AgentRevisionResponse,
     ApiKeyCreatedResponse,
@@ -31,7 +37,19 @@ from pipecat_k8s_common.models import (
     WebhookDeliveryResponse,
     WebhookResponse,
 )
-from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, func, select, text, update
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    delete,
+    func,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -77,6 +95,38 @@ class SessionRow(Base):
             durationMs=self.duration_ms,
             metadata=meta,
         )
+
+
+def _key_within_owner_scope(key: ApiKeyRow, owner: UserRow) -> bool:
+    """A key may never carry more than its owner currently holds (A2)."""
+    if not owner.is_active:
+        return False
+    if ROLE_LEVEL.get(key.role, 99) > ROLE_LEVEL.get(owner.role, 0):
+        return False
+    if owner.role == "system_admin":
+        return True
+    owner_ns = set(owner.parsed_namespaces())
+    if "*" in owner_ns:
+        return True
+    key_ns = set(key.parsed_namespaces())
+    return bool(key_ns) and "*" not in key_ns and key_ns <= owner_ns
+
+
+async def _revoke_owner_keys(db: Any, owner_id: str, owner: UserRow | None) -> int:
+    """Revoke the user's API keys that exceed their current access (all of them if the user is
+    deleted or inactive). Called on every path that changes a user's role, scope or status."""
+    res = await db.execute(
+        select(ApiKeyRow).where(
+            (ApiKeyRow.owner_user_id == owner_id) & ApiKeyRow.revoked_at.is_(None)
+        )
+    )
+    now = datetime.now(UTC)
+    revoked = 0
+    for key in res.scalars().all():
+        if owner is None or not _key_within_owner_scope(key, owner):
+            key.revoked_at = now
+            revoked += 1
+    return revoked
 
 
 class SessionStore:
@@ -452,6 +502,7 @@ class SessionStore:
                 elif allowed_namespaces:
                     row.allowed_namespaces_json = json.dumps(allowed_namespaces)
                 row.last_login_at = now
+                await _revoke_owner_keys(db, row.id, row)
             await db.commit()
             await db.refresh(row)
             return row.to_response()
@@ -486,6 +537,7 @@ class SessionStore:
                 row.is_active = is_active
             if password is not None:
                 row.password_hash = hash_password(password)
+            await _revoke_owner_keys(db, row.id, row)
             await db.commit()
             await db.refresh(row)
             return row.to_response()
@@ -495,6 +547,7 @@ class SessionStore:
             row = await db.get(UserRow, user_id)
             if row is None:
                 return False
+            await _revoke_owner_keys(db, row.id, None)
             await db.delete(row)
             await db.commit()
             return True
@@ -509,6 +562,7 @@ class SessionStore:
         created_by: str | None = None,
         expires_in_days: int | None = None,
         allowed_namespaces: list[str] | None = None,
+        owner_user_id: str | None = None,
     ) -> ApiKeyCreatedResponse:
         plaintext, prefix, key_hash = generate_api_key(key_type)
         now = datetime.now(UTC)
@@ -522,10 +576,15 @@ class SessionStore:
             role=role,
             allowed_namespaces_json=json.dumps(allowed_namespaces or ["*"]),
             created_by=created_by,
+            owner_user_id=owner_user_id,
             created_at=now,
             expires_at=expires_at,
         )
         async with self.session_factory() as db:
+            if owner_user_id is not None:
+                owner = await db.get(UserRow, owner_user_id)
+                if owner is None or not _key_within_owner_scope(row, owner):
+                    raise ValueError("An API key cannot exceed its owner's current access")
             db.add(row)
             await db.commit()
             await db.refresh(row)
@@ -557,6 +616,14 @@ class SessionStore:
                 if exp.tzinfo is None:
                     exp = exp.replace(tzinfo=UTC)
                 if exp < now:
+                    return None
+            if row.owner_user_id is not None:
+                # A2: a key never outlives, or out-ranks, the user it was issued to. This also
+                # covers role/scope changes made by paths that bypass update_user (OAuth/SAML).
+                owner = await db.get(UserRow, row.owner_user_id)
+                if owner is None or not _key_within_owner_scope(row, owner):
+                    row.revoked_at = now
+                    await db.commit()
                     return None
             row.last_used_at = now
             await db.commit()
@@ -1173,6 +1240,7 @@ class SessionStore:
                 elif allowed_namespaces:
                     row.allowed_namespaces_json = json.dumps(allowed_namespaces)
                 row.last_login_at = now
+                await _revoke_owner_keys(db, row.id, row)
             await db.commit()
             await db.refresh(row)
             return row.to_response()
@@ -1249,6 +1317,7 @@ class SessionStore:
                 row.external_id = external_id
             if allowed_namespaces is not None:
                 row.allowed_namespaces_json = json.dumps(allowed_namespaces)
+            await _revoke_owner_keys(db, row.id, row)
             await db.commit()
             await db.refresh(row)
             return row.to_response()
@@ -1370,6 +1439,16 @@ class SessionStore:
                 )
             await db.commit()
             return len(to_insert)
+
+    async def purge_session_events(self, older_than: datetime) -> int:
+        """Delete timeline events of sessions that started before ``older_than`` (C1)."""
+        old_sessions = select(SessionRow.session_id).where(SessionRow.started_at < older_than)
+        async with self.session_factory() as db:
+            res = await db.execute(
+                delete(SessionEventRow).where(SessionEventRow.session_id.in_(old_sessions))
+            )
+            await db.commit()
+            return int(res.rowcount or 0)
 
     async def get_session_timeline(self, session_id: str) -> SessionTimelineResponse | None:
         """Return full chronological call events plus computed per-turn & tool summaries."""
@@ -1594,6 +1673,7 @@ class ApiKeyRow(Base):
     role: Mapped[str] = mapped_column(String(32), default="operator")
     allowed_namespaces_json: Mapped[str] = mapped_column(Text, default='["*"]')
     created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
@@ -1617,6 +1697,7 @@ class ApiKeyRow(Base):
             role=self.role,
             allowedNamespaces=self.parsed_namespaces(),
             createdBy=self.created_by,
+            ownerUserId=self.owner_user_id,
             createdAt=self.created_at,
             lastUsedAt=self.last_used_at,
             expiresAt=self.expires_at,

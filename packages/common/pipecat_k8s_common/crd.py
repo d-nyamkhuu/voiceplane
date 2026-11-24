@@ -149,6 +149,10 @@ class ObservabilitySpec(BaseModel):
     enableOtel: bool = True
     otlpEndpoint: str | None = None
     enableMetrics: bool = True
+    # Call Session Viewer content capture is opt-in (C1): without these, user/bot transcript text
+    # and tool-call arguments/results are redacted before the gateway stores them.
+    captureTranscripts: bool = False
+    captureToolPayloads: bool = False
 
 
 class CanarySpec(BaseModel):

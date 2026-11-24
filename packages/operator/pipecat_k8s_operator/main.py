@@ -72,6 +72,48 @@ _require_network_policy: bool = (
     os.getenv("PIPECAT_REQUIRE_NETWORK_POLICY", "true").lower() == "true"
 )
 AGENT_NETWORK_POLICY_NAME = "pipecat-agents-isolation"
+# E4: the isolation policy the platform applies (same JSON the gateway gets). When set, the
+# operator checks the live policy still enforces it, not only that a policy of that name exists.
+try:
+    _expected_policy_spec: dict[str, Any] | None = (
+        json.loads(os.environ["PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"])
+        if os.getenv("PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON")
+        else None
+    )
+except ValueError:
+    _expected_policy_spec = None
+# Rule lists whose absence means "nothing allowed": the live policy may not add any.
+_POLICY_ALLOW_LISTS = frozenset({"ingress", "egress", "from", "to"})
+
+
+def policy_spec_enforces(expected: Any, actual: Any, key: str | None = None) -> bool:
+    """True if the live NetworkPolicy spec ``actual`` is at least as strict as ``expected``.
+
+    Every expected field must be present with the same value (the API server may add defaults
+    such as ``protocol: TCP``, which are tolerated as extra keys). Allow-lists must match
+    element for element, and the live policy may not add an allow-list the platform omitted,
+    so a rewritten or widened policy is detected.
+    """
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return False
+        for k, v in expected.items():
+            if v is None or v == [] or v == {}:
+                # The API server drops empty lists/maps; an empty expected allow-list still
+                # forbids a non-empty live one.
+                if k in _POLICY_ALLOW_LISTS and actual.get(k):
+                    return False
+                continue
+            if k not in actual or not policy_spec_enforces(v, actual[k], k):
+                return False
+        return all(
+            not actual.get(k) for k in _POLICY_ALLOW_LISTS if k in actual and k not in expected
+        )
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(expected) != len(actual):
+            return False
+        return all(policy_spec_enforces(e, a, key) for e, a in zip(expected, actual, strict=True))
+    return expected == actual
 _operator_namespace: str = os.getenv("POD_NAMESPACE", "pipecat-system")
 _networking_v1: client.NetworkingV1Api | None = None
 
@@ -295,9 +337,19 @@ async def _namespace_isolated(namespace: str) -> bool:
     if _networking_v1 is None:
         return False
     try:
-        await _networking_v1.read_namespaced_network_policy(
+        policy = await _networking_v1.read_namespaced_network_policy(
             name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
         )
+        if _expected_policy_spec is None:
+            return True
+        actual = _networking_v1.api_client.sanitize_for_serialization(policy.spec)
+        if not policy_spec_enforces(_expected_policy_spec, actual):
+            logger.warning(
+                "NetworkPolicy %s in %s no longer matches the platform isolation policy",
+                AGENT_NETWORK_POLICY_NAME,
+                namespace,
+            )
+            return False
         return True
     except ApiException as exc:
         if exc.status != 404:

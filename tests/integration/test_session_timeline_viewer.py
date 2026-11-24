@@ -69,7 +69,13 @@ def _push(frame: Any, source_name: str = "OpenAILLMService", *, first_push: bool
 
 @pytest.mark.asyncio
 async def test_session_timeline_observer_captures_turns_tools_metrics_and_redaction() -> None:
-    collector = SessionTimelineCollector(session_id="sess-obs-1", pod_name="bot-pod-1")
+    # The agent opted into content capture (spec.observability.captureTranscripts/ToolPayloads).
+    collector = SessionTimelineCollector(
+        session_id="sess-obs-1",
+        pod_name="bot-pod-1",
+        capture_transcripts=True,
+        capture_tool_payloads=True,
+    )
     observer = SessionTimelineObserver(collector)
 
     # Turn 1: User speaks -> Transcript -> Tool call -> LLM response -> Bot speaks -> Barge-in
@@ -155,9 +161,8 @@ async def test_session_timeline_observer_captures_turns_tools_metrics_and_redact
 
     # Privacy redaction mode hides transcripts and tool payloads
     redacted_collector = SessionTimelineCollector(session_id="sess-obs-2", pod_name="bot-pod-2")
-    redacted_obs = SessionTimelineObserver(
-        redacted_collector, capture_transcripts=False, capture_tool_payloads=False
-    )
+    # Without an opt-in on the collector the observer redacts by default (C1).
+    redacted_obs = SessionTimelineObserver(redacted_collector)
     await redacted_obs.on_push_frame(
         _push(TranscriptionFrame(text="My SSN is 123-45-6789", user_id="u1", timestamp="0"))
     )
@@ -207,7 +212,12 @@ async def test_gateway_timeline_ingest_auth_and_rbac(tmp_path) -> None:
             pod_name="support-bot-pod-1",
             revision="abc1234567",
             transport="livekit",
-            metadata={"claimType": "warm", "releaseTrack": "stable"},
+            metadata={
+                "claimType": "warm",
+                "releaseTrack": "stable",
+                "captureTranscripts": True,
+                "captureToolPayloads": True,
+            },
         )
 
         # Build valid signed runner events batch

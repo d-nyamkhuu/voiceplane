@@ -2,6 +2,12 @@
 
 from typing import Any
 
+# E6: resource names a tenant spec may request. GPUs stay allowed here and are governed by the
+# tenant ResourceQuota (requests.nvidia.com/gpu, 0 by default).
+ALLOWED_RESOURCE_NAMES: frozenset[str] = frozenset(
+    {"cpu", "memory", "ephemeral-storage", "nvidia.com/gpu"}
+)
+
 AGENT_PROFILES: dict[str, dict[str, dict[str, str]]] = {
     "agent-1x": {
         "requests": {"cpu": "500m", "memory": "1Gi"},
@@ -36,8 +42,14 @@ def resolve_resources(
     if custom_resources:
         for section in ("requests", "limits"):
             if section in custom_resources and isinstance(custom_resources[section], dict):
+                # E6: only allowlisted resource names; anything else (other extended resources,
+                # hugepages, ...) is dropped instead of passed through to the pod.
                 resolved[section].update(
-                    {str(k): str(v) for k, v in custom_resources[section].items() if v is not None}
+                    {
+                        str(k): str(v)
+                        for k, v in custom_resources[section].items()
+                        if v is not None and str(k) in ALLOWED_RESOURCE_NAMES
+                    }
                 )
         # Allow flat shorthand: {"cpu": "2", "memory": "4Gi", "gpu": "1"}
         if "cpu" in custom_resources and isinstance(custom_resources["cpu"], str):

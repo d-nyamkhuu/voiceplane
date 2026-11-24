@@ -334,7 +334,7 @@ spec:
             - name: PIPECAT_MOQ_VERIFY_SSL
               value: {{ .Values.gateway.moqVerifySsl | default true | quote }}
             - name: PIPECAT_DEFAULT_RUNNER_IMAGE
-              value: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.gateway.defaultRunnerImage) | quote }}
+              value: {{ include "pipecat-k8s.runnerImage" . | quote }}
             {{- if .Values.gateway.extraProviders }}
             - name: PIPECAT_EXTRA_PROVIDERS_JSON
               value: {{ .Values.gateway.extraProviders | toJson | quote }}

@@ -62,7 +62,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: livekit
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekit.image "digest" .Values.livekit.imageDigest) | quote }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekit.image "digest" .Values.livekit.imageDigest) | quote }}
           args: ["--config", "/etc/livekit/livekit.yaml"]
           env:
             {{- include "pipecat-k8s.livekitKeyEnv" . | nindent 12 }}

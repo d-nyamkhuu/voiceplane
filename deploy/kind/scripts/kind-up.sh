@@ -32,6 +32,7 @@ helm upgrade --install pipecat "${ROOT_DIR}/charts/pipecat-kubernetes" \
   --set "operator.image.tag=${IMAGE_TAG}" \
   --set "gateway.image.tag=${IMAGE_TAG}" \
   --set "dashboard.image.tag=${IMAGE_TAG}" \
+  --set "gateway.runnerImage.tag=${IMAGE_TAG}" \
   --wait --timeout 180s
 
 echo ""

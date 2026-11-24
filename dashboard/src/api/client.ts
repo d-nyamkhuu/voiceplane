@@ -81,7 +81,18 @@ export interface AgentSpec {
   env?: Array<{ name: string; value: string }>;
   codeConfigMap?: string | null;
   codeSha256?: string | null;
+  observability?: AgentObservabilitySpec;
   canary?: CanarySpec | null;
+}
+
+export interface AgentObservabilitySpec {
+  enableOtel?: boolean;
+  otlpEndpoint?: string | null;
+  enableMetrics?: boolean;
+  /** Store user/bot transcript text in the Call Session Viewer (off by default). */
+  captureTranscripts?: boolean;
+  /** Store tool-call arguments and results in the Call Session Viewer (off by default). */
+  captureToolPayloads?: boolean;
 }
 
 export interface RevisionMetricsSummary {

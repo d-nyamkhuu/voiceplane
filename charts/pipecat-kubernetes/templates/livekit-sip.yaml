@@ -32,7 +32,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: livekit-sip
-          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.imageRegistry "image" .Values.livekitSip.image "digest" .Values.livekitSip.imageDigest) | quote }}
+          image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekitSip.image "digest" .Values.livekitSip.imageDigest) | quote }}
           env:
             {{- include "pipecat-k8s.livekitKeyEnv" . | nindent 12 }}
             {{- include "pipecat-k8s.redisPasswordEnv" . | nindent 12 }}

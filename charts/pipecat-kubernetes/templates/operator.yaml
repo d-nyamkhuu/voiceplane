@@ -47,9 +47,9 @@ spec:
               value: {{ .Values.operator.metricsPort | quote }}
             - name: ENABLE_LEADER_ELECTION
               value: {{ .Values.operator.leaderElection | quote }}
-            {{- if .Values.global.imageRegistry }}
+            {{- if .Values.global.mirrorRegistry }}
             - name: PIPECAT_DEFAULT_IMAGE_REGISTRY
-              value: {{ .Values.global.imageRegistry | quote }}
+              value: {{ .Values.global.mirrorRegistry | quote }}
             {{- end }}
             {{- if .Values.global.imagePullSecrets }}
             - name: PIPECAT_DEFAULT_IMAGE_PULL_SECRETS
@@ -62,6 +62,9 @@ spec:
                   key: internalAuthSecret
             - name: PIPECAT_REQUIRE_NETWORK_POLICY
               value: {{ .Values.networkPolicy.enabled | quote }}
+            # E4: the operator verifies the live isolation policy still enforces this spec.
+            - name: PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON
+              value: {{ include "pipecat-k8s.agentNetworkPolicySpec" . | fromYaml | toJson | quote }}
             - name: PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS
               value: {{ join "," (.Values.agents.allowedServiceAccounts | default list) | quote }}
             - name: PIPECAT_ALLOWED_TOLERATION_KEYS

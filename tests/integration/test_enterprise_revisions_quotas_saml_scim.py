@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import json
 import xml.etree.ElementTree as ET
@@ -21,6 +22,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from lxml import etree as LET
 from pipecat_k8s_common.constants import PodState
 from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts, compute_revision
 from pipecat_k8s_common.models import AgentResponse
@@ -29,7 +31,8 @@ from pipecat_k8s_gateway.config import GatewaySettings
 from pipecat_k8s_gateway.db import SessionStore
 from pipecat_k8s_gateway.k8s_client import K8sControlPlane
 from pipecat_k8s_gateway.main import create_gateway_app
-from pipecat_k8s_gateway.saml import NS_SAML, NS_SAMLP, sign_saml_element
+from pipecat_k8s_gateway.saml import NS_SAML, NS_SAMLP
+from signxml import XMLSigner, methods
 
 
 class _EnterpriseFakeK8s(K8sControlPlane):
@@ -156,9 +159,20 @@ def _generate_idp_keypair() -> tuple[rsa.RSAPrivateKey, str]:
     return key, pem
 
 
+_EXC_C14N = "http://www.w3.org/2001/10/xml-exc-c14n#"
+
+
+def _sign_element(elem: ET.Element, key: rsa.RSAPrivateKey, cert_pem: str) -> LET._Element:
+    """Sign ``elem`` as an IdP does: enveloped RSA-SHA256 over exclusive C14N (via signxml)."""
+    lxml_elem = LET.fromstring(ET.tostring(elem))
+    signer = XMLSigner(method=methods.enveloped, c14n_algorithm=_EXC_C14N)
+    return signer.sign(lxml_elem, key=key, cert=cert_pem, reference_uri=elem.get("ID"))
+
+
 def _build_signed_saml_response(
     *,
     idp_key: rsa.RSAPrivateKey,
+    idp_cert_pem: str,
     idp_entity_id: str,
     sp_entity_id: str,
     acs_url: str,
@@ -228,15 +242,28 @@ def _build_signed_saml_response(
             ET.SubElement(attr, f"{{{NS_SAML}}}AttributeValue").text = v
 
     if sign_assertion:
-        sign_saml_element(assertion, idp_key)
+        signed_assertion = _sign_element(assertion, idp_key, idp_cert_pem)
+        resp.remove(assertion)
+        lxml_resp = LET.fromstring(ET.tostring(resp))
+        lxml_resp.append(signed_assertion)
     else:
-        sign_saml_element(resp, idp_key)
+        lxml_resp = _sign_element(resp, idp_key, idp_cert_pem)
+    xml_bytes = LET.tostring(lxml_resp)
 
     if tamper_after_sign:
-        name_id.text = "attacker@evil.example"
+        xml_bytes = xml_bytes.replace(subject.encode(), b"attacker@evil.example")
 
-    xml_bytes = ET.tostring(resp, encoding="utf-8")
     return base64.b64encode(xml_bytes).decode("ascii")
+
+
+async def _start_saml_login(client: httpx.AsyncClient) -> str:
+    """SP-initiated sign-in from ``client``'s browser; returns the AuthnRequest ID."""
+    init = await client.get("/auth/saml/login")
+    assert init.status_code == 302
+    req_b64 = parse_qs(urlparse(init.headers["location"]).query)["SAMLRequest"][0]
+    req_id = ET.fromstring(zlib.decompress(base64.b64decode(req_b64), -15)).get("ID")
+    assert req_id and req_id.startswith("_pipecat_")
+    return req_id
 
 
 async def _register_warm_pod(
@@ -448,7 +475,7 @@ async def test_revisions_rollback_canary_and_org_quotas(tmp_path, monkeypatch) -
 @pytest.mark.asyncio
 async def test_saml_sso_and_scim_provisioning_end_to_end(tmp_path) -> None:
     idp_key, idp_cert_pem = _generate_idp_keypair()
-    rogue_key, _ = _generate_idp_keypair()
+    rogue_key, rogue_cert_pem = _generate_idp_keypair()
 
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     k8s = _EnterpriseFakeK8s()
@@ -547,16 +574,36 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(tmp_path) -> None:
             assert flt.json()["Resources"][0]["userName"] == "alice@corp.example"
 
             # 5. SAML Login flow: Alice (pre-provisioned by SCIM) signs in via signed SAML Assertion
-            saml_init = await client.get("/auth/saml/login")
-            assert saml_init.status_code == 302
-            loc = urlparse(saml_init.headers["location"])
-            saml_req_b64 = parse_qs(loc.query)["SAMLRequest"][0]
-            saml_req_xml = zlib.decompress(base64.b64decode(saml_req_b64), -15)
-            req_id = ET.fromstring(saml_req_xml).get("ID")
-            assert req_id and req_id.startswith("_pipecat_")
+            alice_client = httpx.AsyncClient(
+                transport=transport, base_url="http://test", follow_redirects=False
+            )
+            req_id = await _start_saml_login(alice_client)
+
+            # A response for Alice's request, replayed from another browser, is refused (A3).
+            other_browser_saml = _build_signed_saml_response(
+                idp_key=idp_key,
+                idp_cert_pem=idp_cert_pem,
+                idp_entity_id="https://idp.example.com/saml",
+                sp_entity_id="http://test/auth/saml/metadata",
+                acs_url="http://test/auth/saml/acs",
+                in_response_to=req_id,
+                email="alice@corp.example",
+                name="Alice Engineer",
+                subject="saml-sub-alice-42",
+                groups=["voice-admins"],
+                assertion_id="_assert_alice_other_browser",
+            )
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test", follow_redirects=False
+            ) as attacker_browser:
+                r_other = await attacker_browser.post(
+                    "/auth/saml/acs", data={"SAMLResponse": other_browser_saml}
+                )
+                assert r_other.status_code == 401
 
             valid_saml = _build_signed_saml_response(
                 idp_key=idp_key,
+                idp_cert_pem=idp_cert_pem,
                 idp_entity_id="https://idp.example.com/saml",
                 sp_entity_id="http://test/auth/saml/metadata",
                 acs_url="http://test/auth/saml/acs",
@@ -567,10 +614,8 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(tmp_path) -> None:
                 groups=["voice-admins"],
                 assertion_id="_assert_alice_1",
             )
-            # Use a fresh client for Alice's browser session
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://test", follow_redirects=False
-            ) as alice_client:
+            # Alice's own browser completes the sign-in it started.
+            async with contextlib.aclosing(alice_client):
                 acs_ok = await alice_client.post(
                     "/auth/saml/acs",
                     data={"SAMLResponse": valid_saml, "RelayState": "/agents"},
@@ -608,12 +653,14 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(tmp_path) -> None:
 
             # 7. SAML Security Hardening Negative Tests
             # 7a. Tampered XML after signing -> 401
+            req_tampered = await _start_saml_login(client)
             tampered = _build_signed_saml_response(
                 idp_key=idp_key,
+                idp_cert_pem=idp_cert_pem,
                 idp_entity_id="https://idp.example.com/saml",
                 sp_entity_id="http://test/auth/saml/metadata",
                 acs_url="http://test/auth/saml/acs",
-                in_response_to=None,
+                in_response_to=req_tampered,
                 email="bob@corp.example",
                 name="Bob",
                 subject="saml-bob",
@@ -625,12 +672,14 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(tmp_path) -> None:
             assert r_tampered.status_code == 401
 
             # 7b. Wrong signing key -> 401
+            req_forged = await _start_saml_login(client)
             forged = _build_signed_saml_response(
                 idp_key=rogue_key,
+                idp_cert_pem=rogue_cert_pem,
                 idp_entity_id="https://idp.example.com/saml",
                 sp_entity_id="http://test/auth/saml/metadata",
                 acs_url="http://test/auth/saml/acs",
-                in_response_to=None,
+                in_response_to=req_forged,
                 email="bob@corp.example",
                 name="Bob",
                 subject="saml-bob",
@@ -641,12 +690,14 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(tmp_path) -> None:
             assert r_forged.status_code == 401
 
             # 7c. Expired assertion -> 401
+            req_expired = await _start_saml_login(client)
             expired = _build_signed_saml_response(
                 idp_key=idp_key,
+                idp_cert_pem=idp_cert_pem,
                 idp_entity_id="https://idp.example.com/saml",
                 sp_entity_id="http://test/auth/saml/metadata",
                 acs_url="http://test/auth/saml/acs",
-                in_response_to=None,
+                in_response_to=req_expired,
                 email="bob@corp.example",
                 name="Bob",
                 subject="saml-bob",
@@ -665,12 +716,14 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(tmp_path) -> None:
             assert r_xxe.status_code == 400
 
             # 7e. SAML cannot hijack existing local admin@corp.example account -> 409
+            req_hijack = await _start_saml_login(client)
             hijack = _build_signed_saml_response(
                 idp_key=idp_key,
+                idp_cert_pem=idp_cert_pem,
                 idp_entity_id="https://idp.example.com/saml",
                 sp_entity_id="http://test/auth/saml/metadata",
                 acs_url="http://test/auth/saml/acs",
-                in_response_to=None,
+                in_response_to=req_hijack,
                 email="admin@corp.example",
                 name="Fake Admin",
                 subject="saml-attacker",

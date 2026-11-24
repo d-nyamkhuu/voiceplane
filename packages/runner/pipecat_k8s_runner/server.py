@@ -416,6 +416,8 @@ class AgentRunner:
             events_url=derive_events_url(req.gatewayCallbackUrl),
             callback_token=req.callbackToken,
             callback_key=self.callback_key,
+            capture_transcripts=req.captureTranscripts,
+            capture_tool_payloads=req.captureToolPayloads,
         )
         runner_args.timeline = collector
         collector.start()

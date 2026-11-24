@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,9 +17,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# helm template has no cluster access: productionGuard accepts it only as a declared client-side
+# render (see global.clientSideRender in values.yaml and tests/unit/test_chart_guards.py).
+PROD_ARGS: tuple[str, ...] = (
+    "--set", "global.clientSideRender=true",
+    "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
+    "--set", "gateway.existingSecret=pipecat-app",
+    "--set", f"gateway.proxySharedSecret={secrets.token_hex(24)}",
+    "--set", f"livekit.apiKey=API{secrets.token_hex(8)}",
+    "--set", f"livekit.apiSecret={secrets.token_hex(24)}",
+    "--set", f"redis.password={secrets.token_hex(24)}",
+)  # fmt: skip
+
+
 def _helm_template(*extra_args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["helm", "template", "pipecat", str(CHART_DIR), *extra_args],
+        ["helm", "template", "pipecat", str(CHART_DIR), *PROD_ARGS, *extra_args],
         capture_output=True,
         text=True,
         check=check,

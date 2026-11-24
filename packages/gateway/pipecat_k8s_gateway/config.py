@@ -29,6 +29,10 @@ KNOWN_INSECURE_SECRET_VALUES: frozenset[str] = frozenset(
 MIN_SECRET_LENGTH = 32
 
 
+# Static API keys hard-coded by local/kind scripts; never valid on a real install (E2).
+_KNOWN_DEV_API_KEYS = frozenset({"dev-token", "pk_dev_test", "sk_dev_test", "changeme"})
+
+
 class GatewaySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PIPECAT_", extra="ignore")
 
@@ -65,6 +69,9 @@ class GatewaySettings(BaseSettings):
 
     # Redis sliding-window rate limits (0 disables)
     rate_limit_login_rpm: int = 20
+    # C1: call timeline events (which may hold transcripts and tool payloads) are deleted this
+    # many days after their session started. 0 keeps them forever (not recommended).
+    session_event_retention_days: int = Field(default=30, ge=0)
     rate_limit_start_rpm: int = 120
 
     # Local admin bootstrap (enabled by default for immediate kind/self-hosted setup)
@@ -113,6 +120,9 @@ class GatewaySettings(BaseSettings):
     saml_group_role_map_json: str = "{}"
     saml_group_namespace_map_json: str = "{}"
     saml_clock_skew_seconds: int = 120
+    # IdP-initiated sign-on (a response that answers no AuthnRequest) cannot be bound to the
+    # browser and enables login CSRF, so it is refused unless explicitly enabled (A3).
+    saml_allow_idp_initiated: bool = False
 
     # SCIM 2.0 Automated User Provisioning (Okta, Entra ID, JumpCloud)
     scim_enabled: bool = True
@@ -174,7 +184,8 @@ class GatewaySettings(BaseSettings):
     moq_verify_ssl: bool = True
 
     # Direct Python bot.py deployment base image & runtime extensible AI provider catalog
-    default_runner_image: str = "pipecat-k8s/runner-base:dev"
+    # E1: fully qualified; the chart always sets PIPECAT_DEFAULT_RUNNER_IMAGE explicitly.
+    default_runner_image: str = "ghcr.io/d-nyamkhuu/pipecat-k8s/runner-base:0.1.0"
     extra_providers_json: str = ""
     extra_providers_file: str = ""
 
@@ -240,6 +251,24 @@ class GatewaySettings(BaseSettings):
                 problems.append(f"{name} is a published default value")
             elif len(value) < MIN_SECRET_LENGTH:
                 problems.append(f"{name} is shorter than {MIN_SECRET_LENGTH} characters")
+        # E2: static keys grant system_admin (private) or session starts (public) on their
+        # namespaces, so they get the same strength rules as the platform secrets.
+        for env_name, keys in (
+            ("PIPECAT_PRIVATE_API_KEYS", self.parsed_private_keys()),
+            ("PIPECAT_PUBLIC_API_KEYS", self.parsed_public_keys()),
+        ):
+            for idx, key in enumerate(keys, start=1):
+                if key in KNOWN_INSECURE_SECRET_VALUES or key in _KNOWN_DEV_API_KEYS:
+                    problems.append(f"{env_name} entry {idx} is a published default value")
+                elif len(key) < MIN_SECRET_LENGTH:
+                    problems.append(
+                        f"{env_name} entry {idx} is shorter than {MIN_SECRET_LENGTH} characters"
+                    )
+        if self.auth_mode == "optional":
+            problems.append(
+                "PIPECAT_AUTH_MODE=optional grants anonymous system_admin access while no "
+                "private key exists; use 'enforced'"
+            )
         if self.livekit_enabled and self.livekit_api_key in KNOWN_INSECURE_SECRET_VALUES:
             problems.append("PIPECAT_LIVEKIT_API_KEY is a published default value")
         if self.local_auth_enabled and self.admin_password in KNOWN_INSECURE_SECRET_VALUES:

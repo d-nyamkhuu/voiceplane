@@ -48,10 +48,15 @@ class _K8sSessionMixin:
     def create_timeline_observer(
         self,
         *,
-        capture_transcripts: bool = True,
-        capture_tool_payloads: bool = True,
+        capture_transcripts: bool | None = None,
+        capture_tool_payloads: bool | None = None,
     ) -> Any:
-        """Create a Pipecat BaseObserver wired to this session's Call Session Viewer timeline."""
+        """Create a Pipecat BaseObserver wired to this session's Call Session Viewer timeline.
+
+        Transcript text and tool payloads are captured only when the agent opts in through
+        ``spec.observability.captureTranscripts`` / ``captureToolPayloads``. Passing ``True``
+        here does not override that: the gateway redacts content the agent did not opt into.
+        """
         from pipecat_k8s_runner.timeline import SessionTimelineCollector, SessionTimelineObserver
 
         collector = self.timeline

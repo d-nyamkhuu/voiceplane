@@ -213,7 +213,8 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
     try {
       await api.updateUser(editUser.id, {
         name: editName.trim() || undefined,
-        password: editPassword.trim() || undefined
+        password:
+          (editUser.authProvider ?? "local") === "local" ? editPassword.trim() || undefined : undefined
       });
       toast.success(
         `Updated '${editUser.email}'`,
@@ -860,6 +861,7 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
               className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
             />
           </label>
+          {editUser && (editUser.authProvider ?? "local") === "local" ? (
           <label className="block text-xs">
             <span className="font-semibold text-slate-800">
               New Password{" "}
@@ -874,6 +876,12 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
               className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
             />
           </label>
+          ) : (
+            <p className="text-xs text-slate-500">
+              This account signs in through SSO ({editUser?.authProvider}). Its password is managed
+              by the identity provider.
+            </p>
+          )}
         </form>
       </Modal>
 

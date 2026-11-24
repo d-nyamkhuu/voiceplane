@@ -8,6 +8,7 @@ and the hardening nits.
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
@@ -46,17 +47,53 @@ PRIVATE_EXCEPTS = {
 }
 
 
-def _render(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _secret() -> str:
+    return secrets.token_hex(24)
+
+
+# helm template has no cluster access, so productionGuard only accepts it as a declared
+# client-side (GitOps) render with the inputs that keep it safe and stable. Every render below
+# starts from this baseline unless a test passes its own `base`.
+PROD_ARGS: tuple[str, ...] = (
+    "--set", "global.clientSideRender=true",
+    "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
+    "--set", "gateway.existingSecret=pipecat-app",
+    "--set", f"gateway.proxySharedSecret={_secret()}",
+    "--set", f"livekit.apiKey=API{secrets.token_hex(8)}",
+    "--set", f"livekit.apiSecret={_secret()}",
+    "--set", f"redis.password={_secret()}",
+    "--set", f"coturn.sharedSecret={_secret()}",
+)  # fmt: skip
+# Chart-generated secrets can only be observed offline with the guard off (a real install has
+# cluster access and keeps them stable via lookup).
+GENERATED_ARGS: tuple[str, ...] = (
+    "--set", "global.productionGuard=false",
+    "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
+)  # fmt: skip
+
+
+def _render(
+    *args: str, check: bool = True, base: tuple[str, ...] = PROD_ARGS
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["helm", "template", "pipecat", str(CHART_DIR), "--namespace", "pipecat-system", *args],
+        [
+            "helm", "template", "pipecat", str(CHART_DIR), "--namespace", "pipecat-system",
+            *base, *args,
+        ],
         capture_output=True,
         text=True,
         check=check,
-    )
+    )  # fmt: skip
 
 
-def _docs(*args: str) -> list[dict[str, Any]]:
-    return [d for d in yaml.safe_load_all(_render(*args).stdout) if d]
+def _docs(*args: str, base: tuple[str, ...] = PROD_ARGS) -> list[dict[str, Any]]:
+    return [d for d in yaml.safe_load_all(_render(*args, base=base).stdout) if d]
+
+
+def _fails(*args: str, message: str, base: tuple[str, ...] = PROD_ARGS) -> None:
+    res = _render(*args, check=False, base=base)
+    assert res.returncode != 0, args
+    assert message in res.stderr, (args, res.stderr)
 
 
 def _find(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
@@ -75,7 +112,7 @@ def _env(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def test_default_render_generates_all_chart_secrets_without_published_defaults() -> None:
-    res = _render()
+    res = _render("--set", "coturn.enabled=true", base=GENERATED_ARGS)
     for bad in KNOWN_DEFAULTS:
         assert bad not in res.stdout, bad
     docs = [d for d in yaml.safe_load_all(res.stdout) if d]
@@ -112,36 +149,42 @@ def test_values_yaml_has_no_published_credentials_and_guard_on() -> None:
 
 
 def test_production_guard_rejects_explicit_dev_defaults() -> None:
-    for flag in (
-        "gateway.auth.adminPassword=admin123",
-        "gateway.auth.jwtSecret=dev-insecure-jwt-secret-change-in-prod",
-        "redis.password=dev-insecure-redis-password-change-in-prod",
-        "livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars",
-        "gateway.sessionTokenSecret=short",
+    _render()  # the baseline itself passes the guard
+    for flag, message in (
+        ("gateway.auth.adminPassword=admin123", "gateway.auth.adminPassword is a published"),
+        (
+            "gateway.auth.jwtSecret=dev-insecure-jwt-secret-change-in-prod",
+            "gateway.auth.jwtSecret is a published",
+        ),
+        (
+            "redis.password=dev-insecure-redis-password-change-in-prod",
+            "redis.password is a published",
+        ),
+        (
+            "livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars",
+            "livekit.apiSecret is a published",
+        ),
+        ("gateway.sessionTokenSecret=short", "gateway.sessionTokenSecret must be at least 32"),
     ):
-        res = _render("--set", flag, check=False)
-        assert res.returncode != 0, flag
-        assert "productionGuard" in res.stderr, flag
+        _fails("--set", flag, message=message)
 
 
 def test_existing_secret_still_enforces_livekit_coturn_redis_guards() -> None:
     base = ("--set", "gateway.existingSecret=x")
-    for flag in (
-        "livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars",
-        "livekit.apiKey=devkey",
-        "redis.password=dev-insecure-redis-password-change-in-prod",
+    for flag, message in (
+        ("livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars", "livekit.apiSecret is a"),
+        ("livekit.apiKey=devkey", "livekit.apiKey is a published"),
+        ("redis.password=dev-insecure-redis-password-change-in-prod", "redis.password is a"),
     ):
-        res = _render(*base, "--set", flag, check=False)
-        assert res.returncode != 0, flag
-        assert "productionGuard" in res.stderr, flag
-    res = _render(
-        *base, "--set", "coturn.enabled=true", "--set", "coturn.sharedSecret=changeme", check=False
-    )
-    assert res.returncode != 0 and "productionGuard" in res.stderr
-    res = _render(
-        *base, "--set", "coturn.enabled=true", "--set", "coturn.password=changeme", check=False
-    )
-    assert res.returncode != 0 and "coturn.username/coturn.password" in res.stderr
+        _fails(*base, "--set", flag, message=message)
+    _fails(
+        *base, "--set", "coturn.enabled=true", "--set", "coturn.sharedSecret=changeme",
+        message="coturn.sharedSecret is a published",
+    )  # fmt: skip
+    _fails(
+        *base, "--set", "coturn.enabled=true", "--set", "coturn.password=changeme",
+        message="coturn.username/coturn.password",
+    )  # fmt: skip
 
 
 def test_existing_secret_render_keeps_infra_secret_and_app_keys_from_existing_secret() -> None:
@@ -236,6 +279,11 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     assert verbs("pipecat-gateway-tenant", "secrets") == {
         "get", "list", "create", "update", "delete",
     }  # fmt: skip
+    # E4: the gateway reads, creates and replaces the isolation policy (k8s_client
+    # ensure_project_network_policy); it has no patch/delete on it. Pods: state labels via patch.
+    assert verbs("pipecat-gateway-tenant", "networkpolicies") == {"get", "create", "update"}
+    assert verbs("pipecat-gateway-tenant", "resourcequotas") == {"get", "create", "update"}
+    assert verbs("pipecat-gateway-tenant", "pods") == {"get", "list", "watch", "patch"}
 
     rbs = {
         (d["metadata"]["namespace"], d["roleRef"]["name"]): d
@@ -265,9 +313,10 @@ def test_validating_admission_policy_scopes_gateway() -> None:
     binding = _find(docs, "ValidatingAdmissionPolicyBinding", "pipecat-gateway-tenant-scope")
     assert binding["spec"]["validationActions"] == ["Deny"]
     assert not [
-        d for d in _docs("--set", "rbac.admissionPolicy.enabled=false")
+        d for d in _docs("--set", "rbac.admissionPolicy.enabled=false", base=GENERATED_ARGS)
         if d["kind"].startswith("ValidatingAdmissionPolicy")
     ]  # fmt: skip
+    _fails("--set", "rbac.admissionPolicy.enabled=false", message="rbac.admissionPolicy")
 
 
 def test_agents_namespace_labels_and_gateway_rbac_env() -> None:
@@ -295,9 +344,16 @@ def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
     env = _env(_container(docs, "pipecat-gateway"))
     assert json.loads(env["PIPECAT_TENANT_RESOURCE_QUOTA_JSON"]["value"]) == quota["spec"]["hard"]
     assert json.loads(env["PIPECAT_TENANT_LIMIT_RANGE_JSON"]["value"]) == limits["spec"]["limits"]
-    assert "requests.cpu" in quota["spec"]["hard"]
+    hard = quota["spec"]["hard"]
+    assert "requests.cpu" in hard
+    # E6: disk, GPUs and PipecatAgent objects are bounded per tenant namespace.
+    assert hard["requests.ephemeral-storage"] and hard["limits.ephemeral-storage"]
+    assert hard["requests.nvidia.com/gpu"] == "0"
+    assert hard["count/pipecatagents.pipecat.ai"]
     container_limit = next(i for i in limits["spec"]["limits"] if i["type"] == "Container")
     assert container_limit["default"] and container_limit["defaultRequest"]
+    for section in ("default", "defaultRequest", "max"):
+        assert container_limit[section]["ephemeral-storage"], section
     for name in ("pipecat-livekit", "pipecat-gateway", "pipecat-operator", "pipecat-redis"):
         assert _container(docs, name)["resources"]["limits"], name
 
@@ -533,12 +589,17 @@ def test_dashboard_and_gateway_share_proxy_secret() -> None:
 
 def test_image_digest_pinning() -> None:
     digest = "sha256:" + "a" * 64
+    app_version = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text())["appVersion"]
     docs = _docs(
         "--set", f"gateway.image.digest={digest}", "--set", f"livekit.imageDigest={digest}",
     )  # fmt: skip
-    assert _container(docs, "pipecat-gateway")["image"] == f"pipecat-k8s/gateway@{digest}"
+    assert _container(docs, "pipecat-gateway")["image"] == (
+        f"ghcr.io/d-nyamkhuu/pipecat-k8s/gateway@{digest}"
+    )
     assert _container(docs, "pipecat-livekit")["image"].endswith(f"@{digest}")
-    assert _container(docs, "pipecat-operator")["image"] == "pipecat-k8s/operator:dev"
+    assert _container(docs, "pipecat-operator")["image"] == (
+        f"ghcr.io/d-nyamkhuu/pipecat-k8s/operator:{app_version}"
+    )
 
 
 def test_kind_values_render_with_node_ports_and_no_bridge_exception() -> None:

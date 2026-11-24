@@ -26,6 +26,7 @@ from pipecat_k8s_common.models import (
 from pipecat_k8s_gateway.auth_service import (
     OAUTH_STATE_COOKIE_NAME,
     Principal,
+    api_key_owner_for,
     authenticate_private,
     build_oauth2_authorize_redirect,
     can_manage_scoped_resource,
@@ -41,12 +42,19 @@ from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
 from pipecat_k8s_gateway.routes.audit import record_audit
 from pipecat_k8s_gateway.saml import (
+    SAML_REQUEST_COOKIE_NAME,
+    SAML_REQUEST_TTL_SECONDS,
     build_authn_request_redirect,
     build_sp_metadata_xml,
     validate_saml_response,
 )
 
 router = APIRouter(tags=["auth"])
+
+
+def _is_local_account(auth_provider: str | None) -> bool:
+    """Rows written before ``auth_provider`` existed (NULL/empty) are local accounts."""
+    return (auth_provider or "local") == "local"
 
 
 def _get_ctx(request: Request) -> GatewayContext:
@@ -109,7 +117,13 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
     )
 
     user = await ctx.sessions.get_user_by_email(req.email)
-    if user is None or not verify_password(req.password, user.password_hash):
+    # D1: only local accounts sign in with a password. An SSO account never does, even if a
+    # password hash was set on it, so the IdP's MFA and offboarding cannot be bypassed.
+    if (
+        user is None
+        or not _is_local_account(user.auth_provider)
+        or not verify_password(req.password, user.password_hash)
+    ):
         await record_audit(
             ctx,
             request,
@@ -191,7 +205,7 @@ async def change_own_password(
     ctx = _get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     user = await ctx.sessions.get_user_by_id(principal.subject)
-    if user is None or user.auth_provider != "local":
+    if user is None or not _is_local_account(user.auth_provider):
         raise HTTPException(
             status_code=400,
             detail="Password rotation is only available for local accounts",
@@ -321,8 +335,21 @@ async def saml_login(request: Request, relay_state: str | None = None) -> Redire
         if relay_state and relay_state.startswith("/") and not relay_state.startswith("//")
         else None
     )
-    redirect_url, _ = await build_authn_request_redirect(ctx, relay_state=safe_relay)
-    return RedirectResponse(url=redirect_url, status_code=302)
+    redirect_url, req_id = await build_authn_request_redirect(ctx, relay_state=safe_relay)
+    resp = RedirectResponse(url=redirect_url, status_code=302)
+    # A3: bind the AuthnRequest to this browser. The IdP returns the user with a cross-site
+    # POST, so the cookie needs SameSite=None (which browsers only honour with Secure). Without
+    # Secure cookies (local http dev) the attribute is omitted and browser defaults apply.
+    resp.set_cookie(
+        key=SAML_REQUEST_COOKIE_NAME,
+        value=req_id,
+        max_age=SAML_REQUEST_TTL_SECONDS,
+        httponly=True,
+        samesite="none" if ctx.settings.cookie_secure else None,
+        secure=ctx.settings.cookie_secure,
+        path="/auth/saml/acs",
+    )
+    return resp
 
 
 @router.post("/auth/saml/acs")
@@ -349,7 +376,9 @@ async def saml_acs(request: Request) -> RedirectResponse:
     relay_vals = form.get("RelayState") or []
     RelayState = relay_vals[0] if relay_vals else None
 
-    assertion = await validate_saml_response(ctx, saml_response_b64)
+    assertion = await validate_saml_response(
+        ctx, saml_response_b64, bound_request_id=request.cookies.get(SAML_REQUEST_COOKIE_NAME)
+    )
     group_role_map = ctx.settings.parsed_saml_group_role_map()
     group_ns_map = ctx.settings.parsed_saml_group_namespace_map()
     synced_role, synced_ns = map_oidc_groups(
@@ -408,6 +437,9 @@ async def saml_acs(request: Request) -> RedirectResponse:
     )
     resp = RedirectResponse(url=redirect_to, status_code=302)
     _set_session_cookie(resp, ctx, token)
+    resp.delete_cookie(
+        SAML_REQUEST_COOKIE_NAME, path="/auth/saml/acs", secure=ctx.settings.cookie_secure
+    )
     return resp
 
 
@@ -545,6 +577,11 @@ async def update_user(
             status_code=403,
             detail="Insufficient permissions to modify this user account",
         )
+    if req.password is not None and not _is_local_account(target.auth_provider):
+        raise HTTPException(
+            status_code=400,
+            detail="Passwords can only be set on local accounts; this user signs in through SSO",
+        )
     if req.role is not None:
         enforce_role_ceiling(principal, req.role)
     validated_ns: list[str] | None = None
@@ -656,14 +693,18 @@ async def create_api_key(
         target_role=req.role,
         default_namespace=ctx.settings.agents_namespace,
     )
-    created = await ctx.sessions.create_api_key(
-        name=req.name,
-        key_type=req.keyType,
-        role=req.role,
-        created_by=principal.email,
-        expires_in_days=req.expiresInDays,
-        allowed_namespaces=allowed_ns,
-    )
+    try:
+        created = await ctx.sessions.create_api_key(
+            name=req.name,
+            key_type=req.keyType,
+            role=req.role,
+            created_by=principal.email,
+            expires_in_days=req.expiresInDays,
+            allowed_namespaces=allowed_ns,
+            owner_user_id=await api_key_owner_for(ctx, principal),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     await record_audit(
         ctx,
         request,
