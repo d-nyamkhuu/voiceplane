@@ -22,10 +22,15 @@ from pipecat_k8s_common.models import (
     SessionRecordResponse,
 )
 
-from pipecat_k8s_gateway.auth_service import Principal, authenticate_private
+from pipecat_k8s_gateway.auth_service import (
+    Principal,
+    authenticate_private,
+    enforce_namespace_access,
+)
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
 from pipecat_k8s_gateway.routes.audit import record_audit
+from pipecat_k8s_gateway.webhooks import emit_event
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.private")
 
@@ -74,20 +79,29 @@ async def cluster_overview(
 
 @router.get("/agents", response_model=list[AgentResponse])
 async def list_agents(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[AgentResponse]:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    return await ctx.k8s.list_agents()
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    return await ctx.k8s.list_agents(namespace=target_ns)
 
 
 @router.get("/agents/{name}", response_model=AgentResponse)
 async def get_agent(
-    name: str, request: Request, authorization: str | None = Header(default=None)
+    name: str,
+    request: Request,
+    namespace: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> AgentResponse:
     ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    agent = await ctx.k8s.get_agent(name)
+    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
+    target_ns = namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    agent = await ctx.k8s.get_agent(name, namespace=target_ns)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
     return agent
@@ -101,7 +115,9 @@ async def upsert_agent(
 ) -> AgentResponse:
     ctx = _get_ctx(request)
     principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    res = await ctx.k8s.upsert_agent(name=req.name, spec=req.spec, namespace=req.namespace)
+    target_ns = req.namespace or ctx.settings.agents_namespace
+    enforce_namespace_access(principal, target_ns)
+    res = await ctx.k8s.upsert_agent(name=req.name, spec=req.spec, namespace=target_ns)
     await record_audit(
         ctx,
         request,
@@ -109,7 +125,18 @@ async def upsert_agent(
         action="agent.upsert",
         resource_type="agent",
         resource_id=req.name,
-        details={"image": req.spec.image, "revision": res.revision},
+        details={"image": req.spec.image, "revision": res.revision, "namespace": target_ns},
+    )
+    await emit_event(
+        ctx,
+        "agent.deployed",
+        {
+            "agentName": req.name,
+            "namespace": target_ns,
+            "revision": res.revision,
+            "image": req.spec.image,
+        },
+        namespace=target_ns,
     )
     return res
 

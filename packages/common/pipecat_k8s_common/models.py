@@ -174,6 +174,7 @@ class UserResponse(BaseModel):
     name: str
     role: str  # admin | operator | viewer
     authProvider: str  # local | oauth2
+    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     isActive: bool
     createdAt: datetime
     lastLoginAt: datetime | None = None
@@ -184,11 +185,13 @@ class UserCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     password: str = Field(..., min_length=6, max_length=128)
     role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
+    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
 
 
 class UserUpdateRequest(BaseModel):
     name: str | None = None
     role: str | None = Field(default=None, pattern=r"^(admin|operator|viewer)$")
+    allowedNamespaces: list[str] | None = None
     isActive: bool | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)
 
@@ -211,6 +214,7 @@ class ApiKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     keyType: str = Field(default="public", pattern=r"^(public|private)$")
     role: str = Field(default="operator", pattern=r"^(admin|operator|viewer)$")
+    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     expiresInDays: int | None = Field(default=None, ge=1, le=3650)
 
 
@@ -220,6 +224,7 @@ class ApiKeyResponse(BaseModel):
     keyType: str  # public | private
     keyPrefix: str
     role: str
+    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     createdBy: str | None = None
     createdAt: datetime
     lastUsedAt: datetime | None = None
@@ -283,3 +288,70 @@ class AuditLogResponse(BaseModel):
     ipAddress: str | None = None
     outcome: str = "success"
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectCreateRequest(BaseModel):
+    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    namespace: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    description: str = ""
+
+
+class ProjectResponse(BaseModel):
+    id: str
+    name: str
+    namespace: str
+    description: str = ""
+    createdAt: datetime
+
+
+class WebhookCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    url: str = Field(..., pattern=r"^https?://.+")
+    events: list[str] = Field(
+        default_factory=lambda: [
+            "session.started",
+            "session.completed",
+            "session.error",
+            "pool.saturated_429",
+            "agent.deployed",
+        ]
+    )
+    namespace: str = "*"
+    secret: str | None = None
+
+
+class WebhookResponse(BaseModel):
+    id: str
+    name: str
+    url: str
+    events: list[str]
+    namespace: str
+    isActive: bool
+    hasSecret: bool = True
+    createdAt: datetime
+
+
+class WebhookCreatedResponse(WebhookResponse):
+    secret: str
+
+
+class WebhookDeliveryResponse(BaseModel):
+    id: str
+    webhookId: str
+    eventType: str
+    statusCode: int | None = None
+    success: bool
+    error: str | None = None
+    createdAt: datetime
+
+
+class SessionAnalyticsResponse(BaseModel):
+    totalSessions: int
+    activeSessions: int
+    completedSessions: int
+    errorSessions: int
+    avgDurationMs: float
+    avgTtfbMs: float | None = None
+    avgTtfaMs: float | None = None
+    totalLlmTokens: int = 0
+    totalTtsChars: int = 0

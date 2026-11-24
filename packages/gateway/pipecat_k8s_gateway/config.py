@@ -49,6 +49,9 @@ class GatewaySettings(BaseSettings):
     oauth2_scopes: str = "openid email profile"
     oauth2_allowed_domains: str = ""  # Optional comma-separated email domains
     oauth2_default_role: str = "operator"
+    oauth2_groups_claim: str = "groups"
+    oauth2_group_role_map_json: str = "{}"  # e.g. {"voice-admins":"admin","voice-devs":"operator"}
+    oauth2_group_namespace_map_json: str = "{}"  # e.g. {"team-sales":["pipecat-sales"]}
 
     # Infrastructure
     redis_url: str = "redis://localhost:6379/0"
@@ -97,3 +100,23 @@ class GatewaySettings(BaseSettings):
         if self.oauth2_redirect_uri:
             return self.oauth2_redirect_uri
         return f"{self.gateway_public_url.rstrip('/')}/auth/oauth2/callback"
+
+    def parsed_group_role_map(self) -> dict[str, str]:
+        try:
+            data = json.loads(self.oauth2_group_role_map_json)
+            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def parsed_group_namespace_map(self) -> dict[str, list[str]]:
+        try:
+            data = json.loads(self.oauth2_group_namespace_map_json)
+            if not isinstance(data, dict):
+                return {}
+            return {
+                str(k): [str(ns) for ns in v]
+                for k, v in data.items()
+                if isinstance(v, list)
+            }
+        except Exception:
+            return {}

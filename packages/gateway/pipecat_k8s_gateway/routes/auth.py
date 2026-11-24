@@ -24,6 +24,7 @@ from pipecat_k8s_gateway.auth_service import (
     authenticate_private,
     build_oauth2_authorize_redirect,
     exchange_oauth2_callback,
+    map_oidc_groups,
     mint_user_jwt,
 )
 from pipecat_k8s_gateway.context import GatewayContext
@@ -153,12 +154,19 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
     if not ctx.settings.oauth2_enabled:
         raise HTTPException(status_code=400, detail="OAuth2 authentication is not enabled")
 
-    email, name, subject = await exchange_oauth2_callback(ctx, code=code, state=state)
+    email, name, subject, groups = await exchange_oauth2_callback(ctx, code=code, state=state)
+    synced_role, synced_ns = map_oidc_groups(
+        groups=groups,
+        group_role_map=ctx.settings.parsed_group_role_map(),
+        group_ns_map=ctx.settings.parsed_group_namespace_map(),
+    )
     user = await ctx.sessions.upsert_oauth_user(
         email=email,
         name=name,
         subject=subject,
         default_role=ctx.settings.oauth2_default_role,
+        synced_role=synced_role,
+        allowed_namespaces=synced_ns,
     )
     if not user.isActive:
         raise HTTPException(status_code=403, detail="User account is disabled")
@@ -200,7 +208,12 @@ async def create_user(
     if existing is not None:
         raise HTTPException(status_code=409, detail=f"User '{req.email}' already exists")
     created = await ctx.sessions.create_user(
-        email=req.email, name=req.name, role=req.role, password=req.password, auth_provider="local"
+        email=req.email,
+        name=req.name,
+        role=req.role,
+        password=req.password,
+        auth_provider="local",
+        allowed_namespaces=req.allowedNamespaces,
     )
     await record_audit(
         ctx,
@@ -229,6 +242,7 @@ async def update_user(
         role=req.role,
         is_active=req.isActive,
         password=req.password,
+        allowed_namespaces=req.allowedNamespaces,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -278,6 +292,7 @@ async def create_api_key(
         role=req.role,
         created_by=principal.email,
         expires_in_days=req.expiresInDays,
+        allowed_namespaces=req.allowedNamespaces,
     )
     await record_audit(
         ctx,

@@ -193,6 +193,41 @@ export interface AuditLogEntry {
   details: Record<string, unknown>;
 }
 
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  namespace: string;
+  description: string;
+  createdAt: string;
+}
+
+export interface WebhookRecord {
+  id: string;
+  name: string;
+  url: string;
+  events: string[];
+  namespace: string;
+  isActive: boolean;
+  hasSecret: boolean;
+  createdAt: string;
+}
+
+export interface WebhookCreated extends WebhookRecord {
+  secret: string;
+}
+
+export interface SessionAnalytics {
+  totalSessions: number;
+  activeSessions: number;
+  completedSessions: number;
+  errorSessions: number;
+  avgDurationMs: number;
+  avgTtfbMs?: number | null;
+  avgTtfaMs?: number | null;
+  totalLlmTokens: number;
+  totalTtsChars: number;
+}
+
 function authHeaders(isPublic = false): Record<string, string> {
   const key = localStorage.getItem(isPublic ? "pipecat_public_key" : "pipecat_private_key") || "";
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -270,6 +305,26 @@ export const api = {
     }),
   revokeApiKey: (keyId: string) =>
     req<ApiKeyRecord>(`/v1/api-keys/${encodeURIComponent(keyId)}`, { method: "DELETE" }),
+
+  // Projects & Signed Webhooks & Analytics
+  listProjects: () => req<ProjectRecord[]>("/v1/projects"),
+  createProject: (payload: { name: string; namespace: string; description?: string }) =>
+    req<ProjectRecord>("/v1/projects", { method: "POST", body: JSON.stringify(payload) }),
+  deleteProject: (id: string) =>
+    req<{ deleted: boolean }>(`/v1/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  listWebhooks: () => req<WebhookRecord[]>("/v1/webhooks"),
+  createWebhook: (payload: { name: string; url: string; events: string[]; namespace?: string }) =>
+    req<WebhookCreated>("/v1/webhooks", { method: "POST", body: JSON.stringify(payload) }),
+  testWebhook: (id: string) =>
+    req<{ success: boolean; statusCode?: number; error?: string }>(
+      `/v1/webhooks/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+  deleteWebhook: (id: string) =>
+    req<{ deleted: boolean }>(`/v1/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  getSessionAnalytics: () => req<SessionAnalytics>("/v1/sessions/analytics"),
 
   // Audit Logs
   listAuditLogs: (params?: { action?: string; actor?: string; limit?: number }) => {

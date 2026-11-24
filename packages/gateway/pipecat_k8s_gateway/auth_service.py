@@ -7,7 +7,7 @@ import hashlib
 import json
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
 
@@ -31,6 +31,39 @@ class Principal:
     name: str
     role: str  # viewer | operator | admin
     auth_type: str  # user_jwt | api_key | env_key | dev_open
+    allowed_namespaces: list[str] = field(default_factory=lambda: ["*"])
+
+
+def enforce_namespace_access(principal: Principal, namespace: str) -> None:
+    """Enforce multi-tenant namespace scoping for non-wildcard users & API keys."""
+    if principal.role == "admin" or "*" in principal.allowed_namespaces:
+        return
+    if namespace not in principal.allowed_namespaces:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Access denied for namespace '{namespace}'",
+        )
+
+
+def map_oidc_groups(
+    groups: list[str],
+    group_role_map: dict[str, str],
+    group_ns_map: dict[str, list[str]],
+) -> tuple[str | None, list[str] | None]:
+    """Map IdP OIDC groups to the highest matching RBAC role and union of allowed namespaces."""
+    best_role: str | None = None
+    best_level = 0
+    namespaces: set[str] = set()
+    for g in groups:
+        mapped_role = group_role_map.get(g)
+        if mapped_role and ROLE_LEVEL.get(mapped_role, 0) > best_level:
+            best_role = mapped_role
+            best_level = ROLE_LEVEL[mapped_role]
+        for ns in group_ns_map.get(g, []):
+            namespaces.add(ns)
+    if best_role == "admin":
+        return best_role, ["*"]
+    return best_role, sorted(namespaces) if namespaces else None
 
 
 def mint_user_jwt(secret: str, user_id: str, email: str, name: str, role: str, ttl: int) -> str:
@@ -163,6 +196,7 @@ async def authenticate_private(
                     db_key.name,
                     db_key.role,
                     "api_key",
+                    db_key.allowedNamespaces,
                 )
             else:
                 claims = verify_user_jwt(ctx.settings.jwt_secret, token)
@@ -170,7 +204,14 @@ async def authenticate_private(
                     user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
                     if user is None or not user.is_active:
                         raise HTTPException(status_code=401, detail="User account is inactive")
-                    principal = Principal(user.id, user.email, user.name, user.role, "user_jwt")
+                    principal = Principal(
+                        user.id,
+                        user.email,
+                        user.name,
+                        user.role,
+                        "user_jwt",
+                        user.parsed_namespaces(),
+                    )
                 elif (
                     ctx.settings.auth_mode != "enforced"
                     and not env_private
@@ -188,7 +229,14 @@ async def authenticate_private(
         if claims is not None:
             user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
             if user is not None and user.is_active:
-                principal = Principal(user.id, user.email, user.name, user.role, "user_jwt")
+                principal = Principal(
+                    user.id,
+                    user.email,
+                    user.name,
+                    user.role,
+                    "user_jwt",
+                    user.parsed_namespaces(),
+                )
         if principal is None and ctx.settings.auth_mode == "enforced":
             raise HTTPException(status_code=401, detail="Session expired; please sign in")
 
@@ -273,7 +321,7 @@ async def build_oauth2_authorize_redirect(ctx: GatewayContext) -> str:
 
 async def exchange_oauth2_callback(
     ctx: GatewayContext, code: str, state: str
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, list[str]]:
     """Validate CSRF state, exchange code+PKCE for token, and fetch (email, name, subject)."""
     raw_state = await ctx.redis.get(_oauth_state_key(state))
     if not raw_state:
@@ -341,4 +389,6 @@ async def exchange_oauth2_callback(
 
     subject = str(profile.get("sub") or profile.get("id") or email)
     name = str(profile.get("name") or profile.get("login") or email.split("@", 1)[0])
-    return str(email).lower(), name, subject
+    raw_groups = profile.get(ctx.settings.oauth2_groups_claim) or []
+    groups = [str(g) for g in raw_groups] if isinstance(raw_groups, list) else []
+    return str(email).lower(), name, subject, groups

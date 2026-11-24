@@ -102,6 +102,12 @@ spec:
               value: {{ .Values.gateway.auth.oauth2.allowedDomains | quote }}
             - name: PIPECAT_OAUTH2_DEFAULT_ROLE
               value: {{ .Values.gateway.auth.oauth2.defaultRole | quote }}
+            - name: PIPECAT_OAUTH2_GROUPS_CLAIM
+              value: {{ .Values.gateway.auth.oauth2.groupsClaim | quote }}
+            - name: PIPECAT_OAUTH2_GROUP_ROLE_MAP_JSON
+              value: {{ .Values.gateway.auth.oauth2.groupRoleMapJson | quote }}
+            - name: PIPECAT_OAUTH2_GROUP_NAMESPACE_MAP_JSON
+              value: {{ .Values.gateway.auth.oauth2.groupNamespaceMapJson | quote }}
             - name: PIPECAT_LIVEKIT_ENABLED
               value: {{ .Values.livekit.enabled | quote }}
             - name: PIPECAT_LIVEKIT_URL

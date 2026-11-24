@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
+  Bell,
   Cpu,
   FileCheck2,
   Key,
@@ -26,6 +27,7 @@ import {
 import { Agents } from "./pages/Agents";
 import { ApiKeys } from "./pages/ApiKeys";
 import { AuditLogs } from "./pages/AuditLogs";
+import { Governance } from "./pages/Governance";
 import { Login } from "./pages/Login";
 import { Overview } from "./pages/Overview";
 import { Playground } from "./pages/Playground";
@@ -127,6 +129,7 @@ export default function App() {
     { id: "sessions", label: "Sessions", icon: Activity },
     { id: "secrets", label: "AI Providers & Secrets", icon: KeyRound },
     { id: "apikeys", label: "API Keys", icon: Key },
+    { id: "governance", label: "Webhooks & Projects", icon: Bell },
     ...(isAdmin
       ? [
           { id: "users", label: "Users & RBAC", icon: UsersIcon },
@@ -240,6 +243,7 @@ export default function App() {
             <Secrets secrets={secrets} agents={agents} onRefresh={refresh} />
           )}
           {tab === "apikeys" && <ApiKeys />}
+          {tab === "governance" && <Governance />}
           {tab === "users" && <Users />}
           {tab === "audit" && <AuditLogs />}
           {tab === "playground" && <Playground agents={agents} onRefresh={refresh} />}

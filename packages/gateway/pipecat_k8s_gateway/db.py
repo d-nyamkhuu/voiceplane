@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -12,8 +13,13 @@ from pipecat_k8s_common.models import (
     ApiKeyCreatedResponse,
     ApiKeyResponse,
     AuditLogResponse,
+    ProjectResponse,
+    SessionAnalyticsResponse,
     SessionRecordResponse,
     UserResponse,
+    WebhookCreatedResponse,
+    WebhookDeliveryResponse,
+    WebhookResponse,
 )
 from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
@@ -212,6 +218,7 @@ class SessionStore:
         password: str | None = None,
         auth_provider: str = "local",
         oauth_subject: str | None = None,
+        allowed_namespaces: list[str] | None = None,
     ) -> UserResponse:
         row = UserRow(
             id=str(uuid.uuid4()),
@@ -221,6 +228,7 @@ class SessionStore:
             auth_provider=auth_provider,
             oauth_subject=oauth_subject,
             password_hash=hash_password(password) if password else None,
+            allowed_namespaces_json=json.dumps(allowed_namespaces or ["*"]),
             is_active=True,
             created_at=datetime.now(UTC),
         )
@@ -231,7 +239,13 @@ class SessionStore:
             return row.to_response()
 
     async def upsert_oauth_user(
-        self, email: str, name: str, subject: str, default_role: str = "operator"
+        self,
+        email: str,
+        name: str,
+        subject: str,
+        default_role: str = "operator",
+        synced_role: str | None = None,
+        allowed_namespaces: list[str] | None = None,
     ) -> UserResponse:
         norm_email = email.strip().lower()
         async with self.session_factory() as db:
@@ -240,7 +254,7 @@ class SessionStore:
             now = datetime.now(UTC)
             if row is None:
                 user_count = (await db.execute(select(func.count(UserRow.id)))).scalar_one()
-                role = "admin" if user_count == 0 else default_role
+                role = synced_role or ("admin" if user_count == 0 else default_role)
                 row = UserRow(
                     id=str(uuid.uuid4()),
                     email=norm_email,
@@ -248,6 +262,7 @@ class SessionStore:
                     role=role,
                     auth_provider="oauth2",
                     oauth_subject=subject,
+                    allowed_namespaces_json=json.dumps(allowed_namespaces or ["*"]),
                     is_active=True,
                     created_at=now,
                     last_login_at=now,
@@ -257,6 +272,10 @@ class SessionStore:
                 row.oauth_subject = subject
                 if name.strip():
                     row.name = name.strip()
+                if synced_role:
+                    row.role = synced_role
+                if allowed_namespaces:
+                    row.allowed_namespaces_json = json.dumps(allowed_namespaces)
                 row.last_login_at = now
             await db.commit()
             await db.refresh(row)
@@ -276,6 +295,7 @@ class SessionStore:
         role: str | None = None,
         is_active: bool | None = None,
         password: str | None = None,
+        allowed_namespaces: list[str] | None = None,
     ) -> UserResponse | None:
         async with self.session_factory() as db:
             row = await db.get(UserRow, user_id)
@@ -285,6 +305,8 @@ class SessionStore:
                 row.name = name
             if role is not None:
                 row.role = role
+            if allowed_namespaces is not None:
+                row.allowed_namespaces_json = json.dumps(allowed_namespaces)
             if is_active is not None:
                 row.is_active = is_active
             if password is not None:
@@ -311,6 +333,7 @@ class SessionStore:
         role: str = "operator",
         created_by: str | None = None,
         expires_in_days: int | None = None,
+        allowed_namespaces: list[str] | None = None,
     ) -> ApiKeyCreatedResponse:
         plaintext, prefix, key_hash = generate_api_key(key_type)
         now = datetime.now(UTC)
@@ -322,6 +345,7 @@ class SessionStore:
             key_prefix=prefix,
             key_hash=key_hash,
             role=role,
+            allowed_namespaces_json=json.dumps(allowed_namespaces or ["*"]),
             created_by=created_by,
             created_at=now,
             expires_at=expires_at,
@@ -433,6 +457,173 @@ class SessionStore:
             res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
 
+    # ---------- Multi-Tenant Projects ----------
+
+    async def create_project(
+        self, name: str, namespace: str, description: str = ""
+    ) -> ProjectResponse:
+        row = ProjectRow(
+            id=str(uuid.uuid4()),
+            name=name,
+            namespace=namespace,
+            description=description,
+            created_at=datetime.now(UTC),
+        )
+        async with self.session_factory() as db:
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
+
+    async def list_projects(self) -> list[ProjectResponse]:
+        async with self.session_factory() as db:
+            res = await db.execute(select(ProjectRow).order_by(ProjectRow.created_at.asc()))
+            return [r.to_response() for r in res.scalars().all()]
+
+    async def delete_project(self, project_id: str) -> bool:
+        async with self.session_factory() as db:
+            row = await db.get(ProjectRow, project_id)
+            if row is None:
+                return False
+            await db.delete(row)
+            await db.commit()
+            return True
+
+    # ---------- Signed Outbound Webhooks ----------
+
+    async def create_webhook(
+        self,
+        name: str,
+        url: str,
+        events: list[str],
+        namespace: str = "*",
+        secret: str | None = None,
+    ) -> WebhookCreatedResponse:
+        signing_secret = secret or f"whsec_{secrets.token_hex(24)}"
+        row = WebhookRow(
+            id=str(uuid.uuid4()),
+            name=name.strip(),
+            url=url.strip(),
+            secret=signing_secret,
+            events_json=json.dumps(events),
+            namespace=namespace,
+            is_active=True,
+            created_at=datetime.now(UTC),
+        )
+        async with self.session_factory() as db:
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            base = row.to_response()
+            return WebhookCreatedResponse(**base.model_dump(), secret=signing_secret)
+
+    async def list_webhooks(self) -> list[WebhookResponse]:
+        async with self.session_factory() as db:
+            res = await db.execute(select(WebhookRow).order_by(WebhookRow.created_at.desc()))
+            return [r.to_response() for r in res.scalars().all()]
+
+    async def get_webhook(self, webhook_id: str) -> WebhookRow | None:
+        async with self.session_factory() as db:
+            return await db.get(WebhookRow, webhook_id)
+
+    async def list_matching_webhooks(
+        self, event_type: str, namespace: str = "*"
+    ) -> list[WebhookRow]:
+        async with self.session_factory() as db:
+            res = await db.execute(select(WebhookRow).where(WebhookRow.is_active.is_(True)))
+            matched: list[WebhookRow] = []
+            for row in res.scalars().all():
+                events = json.loads(row.events_json or "[]")
+                ns_ok = row.namespace == "*" or namespace == "*" or row.namespace == namespace
+                if ns_ok and ("*" in events or event_type in events):
+                    matched.append(row)
+            return matched
+
+    async def delete_webhook(self, webhook_id: str) -> bool:
+        async with self.session_factory() as db:
+            row = await db.get(WebhookRow, webhook_id)
+            if row is None:
+                return False
+            await db.delete(row)
+            await db.commit()
+            return True
+
+    async def record_webhook_delivery(
+        self,
+        webhook_id: str,
+        event_type: str,
+        status_code: int | None,
+        success: bool,
+        error: str | None = None,
+    ) -> WebhookDeliveryResponse:
+        row = WebhookDeliveryRow(
+            id=str(uuid.uuid4()),
+            webhook_id=webhook_id,
+            event_type=event_type,
+            status_code=status_code,
+            success=success,
+            error=error,
+            created_at=datetime.now(UTC),
+        )
+        async with self.session_factory() as db:
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
+
+    async def list_webhook_deliveries(
+        self, webhook_id: str, limit: int = 50
+    ) -> list[WebhookDeliveryResponse]:
+        stmt = (
+            select(WebhookDeliveryRow)
+            .where(WebhookDeliveryRow.webhook_id == webhook_id)
+            .order_by(WebhookDeliveryRow.created_at.desc())
+            .limit(limit)
+        )
+        async with self.session_factory() as db:
+            res = await db.execute(stmt)
+            return [r.to_response() for r in res.scalars().all()]
+
+    # ---------- Session Latency & Usage Analytics ----------
+
+    async def compute_session_analytics(
+        self, namespace: str | None = None
+    ) -> SessionAnalyticsResponse:
+        stmt = select(SessionRow)
+        if namespace:
+            stmt = stmt.where(SessionRow.namespace == namespace)
+        async with self.session_factory() as db:
+            rows = list((await db.execute(stmt)).scalars().all())
+
+        durations = [r.duration_ms for r in rows if r.duration_ms is not None]
+        ttfbs: list[float] = []
+        ttfas: list[float] = []
+        llm_tokens = 0
+        tts_chars = 0
+        for r in rows:
+            try:
+                m = json.loads(r.metadata_json or "{}")
+            except Exception:
+                m = {}
+            if isinstance(m.get("ttfbMs"), (int, float)):
+                ttfbs.append(float(m["ttfbMs"]))
+            if isinstance(m.get("ttfaMs"), (int, float)):
+                ttfas.append(float(m["ttfaMs"]))
+            llm_tokens += int(m.get("llmTokens", 0) or 0)
+            tts_chars += int(m.get("ttsChars", 0) or 0)
+
+        return SessionAnalyticsResponse(
+            totalSessions=len(rows),
+            activeSessions=sum(1 for r in rows if r.status == "active"),
+            completedSessions=sum(1 for r in rows if r.status == "completed"),
+            errorSessions=sum(1 for r in rows if r.status == "error"),
+            avgDurationMs=round(sum(durations) / len(durations), 1) if durations else 0.0,
+            avgTtfbMs=round(sum(ttfbs) / len(ttfbs), 1) if ttfbs else None,
+            avgTtfaMs=round(sum(ttfas) / len(ttfas), 1) if ttfas else None,
+            totalLlmTokens=llm_tokens,
+            totalTtsChars=tts_chars,
+        )
+
 
 class UserRow(Base):
     __tablename__ = "users"
@@ -444,11 +635,19 @@ class UserRow(Base):
     auth_provider: Mapped[str] = mapped_column(String(32), default="local")
     oauth_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
     password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    allowed_namespaces_json: Mapped[str] = mapped_column(Text, default='["*"]')
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    def parsed_namespaces(self) -> list[str]:
+        try:
+            vals = json.loads(self.allowed_namespaces_json or '["*"]')
+            return [str(v) for v in vals] if isinstance(vals, list) else ["*"]
+        except Exception:
+            return ["*"]
 
     def to_response(self) -> UserResponse:
         return UserResponse(
@@ -457,6 +656,7 @@ class UserRow(Base):
             name=self.name,
             role=self.role,
             authProvider=self.auth_provider,
+            allowedNamespaces=self.parsed_namespaces(),
             isActive=self.is_active,
             createdAt=self.created_at,
             lastLoginAt=self.last_login_at,
@@ -472,6 +672,7 @@ class ApiKeyRow(Base):
     key_prefix: Mapped[str] = mapped_column(String(32))
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     role: Mapped[str] = mapped_column(String(32), default="operator")
+    allowed_namespaces_json: Mapped[str] = mapped_column(Text, default='["*"]')
     created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
@@ -480,6 +681,13 @@ class ApiKeyRow(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    def parsed_namespaces(self) -> list[str]:
+        try:
+            vals = json.loads(self.allowed_namespaces_json or '["*"]')
+            return [str(v) for v in vals] if isinstance(vals, list) else ["*"]
+        except Exception:
+            return ["*"]
+
     def to_response(self) -> ApiKeyResponse:
         return ApiKeyResponse(
             id=self.id,
@@ -487,6 +695,7 @@ class ApiKeyRow(Base):
             keyType=self.key_type,
             keyPrefix=self.key_prefix,
             role=self.role,
+            allowedNamespaces=self.parsed_namespaces(),
             createdBy=self.created_by,
             createdAt=self.created_at,
             lastUsedAt=self.last_used_at,
@@ -530,4 +739,77 @@ class AuditLogRow(Base):
             ipAddress=self.ip_address,
             outcome=self.outcome,
             details=details,
+        )
+
+
+class ProjectRow(Base):
+    __tablename__ = "projects"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    namespace: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+    def to_response(self) -> ProjectResponse:
+        return ProjectResponse(
+            id=self.id,
+            name=self.name,
+            namespace=self.namespace,
+            description=self.description,
+            createdAt=self.created_at,
+        )
+
+
+class WebhookRow(Base):
+    __tablename__ = "webhooks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    url: Mapped[str] = mapped_column(Text)
+    secret: Mapped[str] = mapped_column(String(128))
+    events_json: Mapped[str] = mapped_column(Text, default="[]")
+    namespace: Mapped[str] = mapped_column(String(64), default="*")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+    def to_response(self) -> WebhookResponse:
+        return WebhookResponse(
+            id=self.id,
+            name=self.name,
+            url=self.url,
+            events=json.loads(self.events_json or "[]"),
+            namespace=self.namespace,
+            isActive=self.is_active,
+            hasSecret=bool(self.secret),
+            createdAt=self.created_at,
+        )
+
+
+class WebhookDeliveryRow(Base):
+    __tablename__ = "webhook_deliveries"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    webhook_id: Mapped[str] = mapped_column(String(64), index=True)
+    event_type: Mapped[str] = mapped_column(String(64))
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    success: Mapped[bool] = mapped_column(Boolean, default=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+    def to_response(self) -> WebhookDeliveryResponse:
+        return WebhookDeliveryResponse(
+            id=self.id,
+            webhookId=self.webhook_id,
+            eventType=self.event_type,
+            statusCode=self.status_code,
+            success=self.success,
+            error=self.error,
+            createdAt=self.created_at,
         )

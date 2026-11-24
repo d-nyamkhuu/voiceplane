@@ -24,6 +24,7 @@ from pipecat_k8s_gateway.routes import (
     internal,
     pcc_compat,
     private,
+    projects_webhooks,
     providers,
     public,
 )
@@ -97,6 +98,7 @@ def create_gateway_app(
 
     app.include_router(auth.router)
     app.include_router(audit.router)
+    app.include_router(projects_webhooks.router)
     app.include_router(providers.router)
     app.include_router(public.router)
     app.include_router(private.router)

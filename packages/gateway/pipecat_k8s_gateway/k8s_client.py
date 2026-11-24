@@ -453,6 +453,22 @@ class K8sControlPlane:
                 return None
             raise
 
+    async def ensure_namespace(self, name: str) -> None:
+        """Create a Kubernetes Namespace for a multi-tenant project if it does not exist."""
+        if not self.connected or self._core is None:
+            return
+        try:
+            await self._core.read_namespace(name=name)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            body = client.V1Namespace(
+                metadata=client.V1ObjectMeta(
+                    name=name, labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE}
+                )
+            )
+            await self._core.create_namespace(body=body)
+
     async def delete_secret_key(
         self, name: str, key: str, namespace: str | None = None
     ) -> bool:

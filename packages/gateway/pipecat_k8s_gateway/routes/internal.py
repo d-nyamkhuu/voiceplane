@@ -11,6 +11,7 @@ from pipecat_k8s_common.models import SessionCompletionRequest
 
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
+from pipecat_k8s_gateway.webhooks import emit_event
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.internal")
 
@@ -57,7 +58,7 @@ async def session_complete(
     )
 
     if session.status == "active":
-        await ctx.sessions.complete_session(
+        updated = await ctx.sessions.complete_session(
             session_id=session_id,
             status=payload.status,
             exit_reason=payload.exitReason,
@@ -65,6 +66,20 @@ async def session_complete(
         )
         SESSIONS_ACTIVE.labels(agent=session.agentName).dec()
         SESSIONS_COMPLETED.labels(agent=session.agentName, status=payload.status).inc()
+        evt = "session.error" if payload.status == "error" else "session.completed"
+        await emit_event(
+            ctx,
+            evt,
+            {
+                "sessionId": session_id,
+                "agentName": session.agentName,
+                "status": payload.status,
+                "durationMs": updated.durationMs if updated else None,
+                "exitReason": payload.exitReason,
+                "metrics": payload.metrics,
+            },
+            namespace=session.namespace,
+        )
 
     logger.info(
         "Session %s (%s) completed with status=%s (pod=%s)",

@@ -18,6 +18,41 @@ spec:
       path: /metrics
       interval: 15s
 {{- end }}
+{{- if .Values.observability.prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "pipecat-k8s.fullname" . }}-alerts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pipecat-k8s.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: pipecat-kubernetes.rules
+      rules:
+        - alert: PipecatPoolSaturated429
+          expr: sum by (agent) (rate(pipecat_gateway_rejected_429_total[5m])) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pipecat agent {{`{{ $labels.agent }}`}} is hitting maxAgents saturation (HTTP 429)"
+        - alert: PipecatWarmPoolDepleted
+          expr: sum by (agent) (pipecat_operator_pool_pods{state="warm"}) == 0 and sum by (agent) (pipecat_operator_pool_pods{state="active"}) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pipecat agent {{`{{ $labels.agent }}`}} has 0 warm pods standing by under active load"
+        - alert: PipecatHighSessionErrorRate
+          expr: sum by (agent) (rate(pipecat_gateway_sessions_completed_total{status="error"}[5m])) / clamp_min(sum by (agent) (rate(pipecat_gateway_sessions_completed_total[5m])), 1) > 0.1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pipecat agent {{`{{ $labels.agent }}`}} session error rate exceeded 10%"
+{{- end }}
 {{- if .Values.observability.grafanaDashboard.enabled }}
 ---
 apiVersion: v1

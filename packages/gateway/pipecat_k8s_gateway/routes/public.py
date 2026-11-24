@@ -35,6 +35,7 @@ from pipecat_k8s_gateway.transports.websocket import (
     proxy_websocket_to_pod,
     read_telephony_handshake,
 )
+from pipecat_k8s_gateway.webhooks import emit_event
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.public")
 
@@ -114,6 +115,12 @@ async def _start_agent_session(
             namespace=ns, agent=agent_name, spec=spec, session_id=session_id
         )
     except PoolSaturatedError as exc:
+        await emit_event(
+            ctx,
+            "pool.saturated_429",
+            {"agentName": agent_name, "namespace": ns, "maxAgents": spec.scaling.maxAgents},
+            namespace=ns,
+        )
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except ColdStartTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -214,6 +221,19 @@ async def _start_agent_session(
         agent=agent_name, transport=transport.value, claim_type=claimed.claim_type
     ).inc()
     SESSIONS_ACTIVE.labels(agent=agent_name).inc()
+    await emit_event(
+        ctx,
+        "session.started",
+        {
+            "sessionId": session_id,
+            "agentName": agent_name,
+            "namespace": ns,
+            "podName": claimed.pod_name,
+            "transport": transport.value,
+            "claimType": claimed.claim_type,
+        },
+        namespace=ns,
+    )
     return response, claimed
 
 
