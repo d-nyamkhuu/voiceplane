@@ -23,6 +23,7 @@ from pipecat_k8s_common.models import SessionRecordResponse
 
 from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
+from pipecat_k8s_gateway.transports.livekit import livekit_room_lock_key
 from pipecat_k8s_gateway.webhooks import emit_event
 
 logger = logging.getLogger("pipecat_k8s_gateway.session_lifecycle")
@@ -137,7 +138,7 @@ async def finish_session(
     # roomName is gateway-owned metadata (runner metrics live under runnerMetrics)
     room_name = (session.metadata or {}).get("roomName")
     if isinstance(room_name, str) and room_name:
-        await ctx.redis.delete(f"pipecat:lkroom:{room_name}")
+        await ctx.redis.delete(livekit_room_lock_key(room_name))
         if delete_livekit_room and ctx.livekit is not None and ctx.settings.livekit_enabled:
             await ctx.livekit.delete_room_best_effort(room_name)
 

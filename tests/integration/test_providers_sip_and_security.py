@@ -3,21 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
-import fakeredis.aioredis
 import httpx
 import jwt
-import pytest
-from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.db import SessionStore
 from pipecat_k8s_gateway.k8s_client import K8sControlPlane
-from pipecat_k8s_gateway.main import create_gateway_app
 from pipecat_k8s_gateway.routes.providers import discover_upstream_models
 from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner, mint_livekit_sip_token
 
 
-@pytest.mark.asyncio
 async def test_dynamic_model_discovery_openai_ollama_gemini_anthropic() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -89,15 +84,14 @@ def test_livekit_sip_token_claims() -> None:
     assert claims["sip"]["call"] is True
 
 
-@pytest.mark.asyncio
-async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Path) -> None:
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'sec.db'}")
+async def test_webhook_tenant_scoping_password_rotation_and_sip_api(
+    tmp_path: Path, gateway_app, asgi_client, login, store
+) -> None:
     await store.init_db()
     # M12: tenant routes only serve registered projects
     await store.create_project(name="team-sales", namespace="team-sales")
     await store.create_project(name="team-hr", namespace="team-hr")
-    settings = GatewaySettings(
+    settings: dict[str, Any] = dict(
         auth_mode="enforced",
         jwt_secret="test-jwt-secret-key-32-chars-minimum",
         admin_email="admin@sec.local",
@@ -109,19 +103,14 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Pa
         livekit_api_secret="secret-dev-livekit-key-at-least-32-chars",
         dashboard_dist_dir=str(tmp_path / "no-dist"),
     )
-    app = create_gateway_app(
-        settings=settings,
-        redis_client=redis,
-        k8s_client=K8sControlPlane(default_namespace="pipecat-agents"),
-        session_store=store,
-    )
+    app = gateway_app(k8s_client=K8sControlPlane(default_namespace="pipecat-agents"), **settings)
 
     async with app.router.lifespan_context(app):
         lk = LiveKitProvisioner(
-            settings.livekit_url,
-            settings.livekit_internal_url,
-            settings.livekit_api_key,
-            settings.livekit_api_secret,
+            settings["livekit_url"],
+            settings["livekit_internal_url"],
+            settings["livekit_api_key"],
+            settings["livekit_api_secret"],
         )
         lk.list_sip_inbound_trunks = AsyncMock(  # type: ignore[method-assign]
             return_value=[{"sip_trunk_id": "ST_1", "name": "t1"}]
@@ -137,13 +126,8 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Pa
         )
         app.state.ctx.livekit = lk
 
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            login = await client.post(
-                "/auth/login",
-                json={"email": "admin@sec.local", "password": "OldPassword123!"},
-            )
-            admin_hdr = {"Authorization": f"Bearer {login.cookies["__Host-pipecat_session"]}"}
+        async with asgi_client(app) as client:
+            admin_hdr = await login(client, "admin@sec.local", "OldPassword123!")
 
             # 1. Self-service password rotation
             bad_pw = await client.post(
@@ -203,11 +187,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Pa
                     "allowedNamespaces": ["team-sales"],
                 },
             )
-            s_login = await client.post(
-                "/auth/login",
-                json={"email": "sales@sec.local", "password": "SalesPassword123!"},
-            )
-            sales_hdr = {"Authorization": f"Bearer {s_login.cookies["__Host-pipecat_session"]}"}
+            sales_hdr = await login(client, "sales@sec.local", "SalesPassword123!")
 
             visible_hooks = (await client.get("/v1/webhooks", headers=sales_hdr)).json()
             assert [h["name"] for h in visible_hooks] == ["sales-hook"]
@@ -245,6 +225,3 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(tmp_path: Pa
                 assert p["namespace"] == "team-sales"
                 for cf in p["configFields"]:
                     assert cf["options"] == []
-
-    await redis.aclose()
-    await store.close()

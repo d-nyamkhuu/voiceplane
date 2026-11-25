@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -33,6 +34,10 @@ BLOCKED_SUFFIXES: tuple[str, ...] = (
 
 class SSRFBlockedError(ValueError):
     """Raised when an outbound URL targets a forbidden scheme, host, or IP range."""
+
+
+class _UnresolvableHostError(SSRFBlockedError):
+    """The hostname did not resolve (a DNS failure rather than a policy hit)."""
 
 
 def _is_host_allowlisted(hostname: str, allow_hosts: list[str] | None) -> bool:
@@ -72,6 +77,47 @@ def _resolve_host_ips(hostname: str, port: int) -> list[str]:
     return list({info[4][0] for info in infos})
 
 
+async def _checked_target_ips(
+    host: str, port: Callable[[], int], allow_hosts: list[str] | None, *, resolve_dns: bool = True
+) -> list[str] | None:
+    """Apply the host/IP policy to ``host`` (raises :class:`SSRFBlockedError`).
+
+    Returns None for an allowlisted host (use it as is); otherwise the vetted addresses: the
+    IP literal itself, or every address the hostname resolves to (``[]`` without DNS).
+    ``port`` is only evaluated for the DNS lookup.
+    """
+    hostname = host.lower().rstrip(".")
+    if _is_host_allowlisted(hostname, allow_hosts):
+        return None
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        if _is_forbidden_ip(hostname):
+            raise SSRFBlockedError(
+                f"Target IP '{hostname}' is in a restricted/private network range"
+            )
+        return [hostname]
+
+    if hostname in BLOCKED_HOSTNAMES or any(hostname.endswith(s) for s in BLOCKED_SUFFIXES):
+        raise SSRFBlockedError(
+            f"Target hostname '{hostname}' is restricted; add it to "
+            "PIPECAT_ALLOWED_INTERNAL_HOSTS if intentional"
+        )
+    if not resolve_dns:
+        return []
+    try:
+        ips = await asyncio.to_thread(_resolve_host_ips, hostname, port())
+    except OSError as exc:
+        raise _UnresolvableHostError(f"Could not resolve target hostname '{hostname}'") from exc
+    if not ips:
+        raise SSRFBlockedError(f"Hostname '{hostname}' resolved to no addresses")
+    if any(_is_forbidden_ip(ip_str) for ip_str in ips):
+        raise SSRFBlockedError(f"Target hostname '{hostname}' resolved to restricted address")
+    return ips
+
+
 async def validate_outbound_url(
     url: str,
     *,
@@ -97,45 +143,12 @@ async def validate_outbound_url(
     if parsed.username or parsed.password:
         raise SSRFBlockedError("URL must not contain embedded credentials")
 
-    hostname = parsed.hostname.lower().rstrip(".")
-    if _is_host_allowlisted(hostname, allow_internal_hosts):
-        return cleaned
-
-    # Direct IP literal check
-    is_ip_literal = False
-    try:
-        ipaddress.ip_address(hostname)
-        is_ip_literal = True
-    except ValueError:
-        is_ip_literal = False
-
-    if is_ip_literal:
-        if _is_forbidden_ip(hostname):
-            raise SSRFBlockedError(
-                f"Target IP '{hostname}' is in a restricted/private network range"
-            )
-        return cleaned
-
-    if hostname in BLOCKED_HOSTNAMES or any(hostname.endswith(s) for s in BLOCKED_SUFFIXES):
-        raise SSRFBlockedError(
-            f"Target hostname '{hostname}' is restricted; add it to "
-            "PIPECAT_ALLOWED_INTERNAL_HOSTS if intentional"
-        )
-
-    if resolve_dns:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        try:
-            ips = await asyncio.to_thread(_resolve_host_ips, hostname, port)
-        except OSError as exc:
-            raise SSRFBlockedError(f"Could not resolve target hostname '{hostname}'") from exc
-        if not ips:
-            raise SSRFBlockedError(f"Hostname '{hostname}' resolved to no addresses")
-        for ip_str in ips:
-            if _is_forbidden_ip(ip_str):
-                raise SSRFBlockedError(
-                    f"Target hostname '{hostname}' resolved to restricted address"
-                )
-
+    await _checked_target_ips(
+        parsed.hostname,
+        lambda: parsed.port or (443 if parsed.scheme == "https" else 80),
+        allow_internal_hosts,
+        resolve_dns=resolve_dns,
+    )
     return cleaned
 
 
@@ -164,29 +177,16 @@ class _SafeNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
-        hostname = host.lower().rstrip(".")
-        if _is_host_allowlisted(hostname, self._allow):
-            return await self._inner.connect_tcp(
-                host, port, timeout=timeout, local_address=local_address,
-                socket_options=socket_options,
-            )
         try:
-            ipaddress.ip_address(hostname)
-            candidates = [hostname]
-        except ValueError:
-            if hostname in BLOCKED_HOSTNAMES or any(hostname.endswith(s) for s in BLOCKED_SUFFIXES):
-                raise httpcore.ConnectError(f"Blocked by SSRF policy: '{hostname}'") from None
-            try:
-                candidates = await asyncio.to_thread(_resolve_host_ips, hostname, port)
-            except OSError as exc:
-                raise httpcore.ConnectError(f"Could not resolve '{hostname}'") from exc
-        if not candidates or any(_is_forbidden_ip(ip) for ip in candidates):
-            raise httpcore.ConnectError(
-                f"Blocked by SSRF policy: '{hostname}' resolves to a restricted address"
-            )
+            ips = await _checked_target_ips(host, lambda: port, self._allow)
+        except _UnresolvableHostError as exc:
+            raise httpcore.ConnectError(str(exc)) from exc
+        except SSRFBlockedError as exc:
+            raise httpcore.ConnectError(f"Blocked by SSRF policy: {exc}") from exc
+        # Connect to the address that was checked, never re-resolve (allowlisted: as given).
         return await self._inner.connect_tcp(
-            candidates[0], port, timeout=timeout, local_address=local_address,
-            socket_options=socket_options,
+            host if ips is None else ips[0], port, timeout=timeout,
+            local_address=local_address, socket_options=socket_options,
         )
 
     async def sleep(self, seconds: float) -> None:

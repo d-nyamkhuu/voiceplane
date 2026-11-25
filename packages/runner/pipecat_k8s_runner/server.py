@@ -14,16 +14,19 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
-import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pipecat_k8s_common.auth import sign_internal_request, verify_internal_request
+from pipecat_k8s_common.auth import verify_internal_request
 from pipecat_k8s_common.constants import PodState, ReusePolicy, TransportType
 from pipecat_k8s_common.models import ActivatePodRequest, SessionCompletionRequest
 
-from pipecat_k8s_runner.timeline import SessionTimelineCollector, derive_events_url
+from pipecat_k8s_runner.timeline import (
+    SessionTimelineCollector,
+    derive_events_url,
+    post_signed_callback,
+)
 from pipecat_k8s_runner.types import (
     CallData,
     DailyRunnerArguments,
@@ -250,83 +253,55 @@ class AgentRunner:
 
         assert self._cancel_event is not None
         sdp_str = str(offer.get("sdp", ""))
+        if not sdp_str.strip().startswith("v="):
+            raise HTTPException(status_code=400, detail="Invalid SDP offer")
         offer_type = str(offer.get("type", "offer"))
         pc_id = offer.get("pc_id") or offer.get("pcId")
         restart_pc = offer.get("restart_pc") or offer.get("restartPc")
 
-        # Prefer real Pipecat SmallWebRTCRequestHandler (aiortc) whenever installed
-        try:
-            from pipecat.transports.smallwebrtc.request_handler import (
-                ConnectionMode,
-                SmallWebRTCRequest,
-                SmallWebRTCRequestHandler,
+        # pipecat-ai[webrtc] is a hard dependency of the runner (see pyproject.toml).
+        from pipecat.transports.smallwebrtc.request_handler import (
+            ConnectionMode,
+            SmallWebRTCRequest,
+            SmallWebRTCRequestHandler,
+        )
+
+        if self._smallwebrtc_handler is None:
+            ice_servers = self._build_ice_servers(req.iceServers)
+            self._smallwebrtc_handler = SmallWebRTCRequestHandler(
+                ice_servers=ice_servers or None,
+                connection_mode=ConnectionMode.SINGLE,
             )
 
-            has_pipecat_webrtc = True
-        except ImportError:
-            has_pipecat_webrtc = False
-
-        if has_pipecat_webrtc and sdp_str.strip().startswith("v="):
-            if self._smallwebrtc_handler is None:
-                ice_servers = self._build_ice_servers(req.iceServers)
-                self._smallwebrtc_handler = SmallWebRTCRequestHandler(
-                    ice_servers=ice_servers or None,
-                    connection_mode=ConnectionMode.SINGLE,
-                )
-
-            async def _on_connection(webrtc_connection: Any) -> None:
-                runner_args = SmallWebRTCRunnerArguments(
-                    session_id=req.sessionId,
-                    body=req.body,
-                    idle_timeout_seconds=req.idleTimeoutSeconds,
-                    cancel_event=self._cancel_event,
-                    webrtc_connection=webrtc_connection,
-                    offer_sdp=sdp_str,
-                    offer_type=offer_type,
-                    ice_servers=req.iceServers or [],
-                )
-                self._offer_received.set()
-                self._active_task = asyncio.create_task(
-                    self._run_session_wrapper(req, runner_args),
-                    name=f"session-{req.sessionId}",
-                )
-
-            sw_req = SmallWebRTCRequest(
-                sdp=sdp_str,
-                type=offer_type,
-                pc_id=str(pc_id) if pc_id else None,
-                restart_pc=bool(restart_pc) if restart_pc is not None else None,
-                request_data=offer.get("request_data") or offer.get("requestData"),
+        async def _on_connection(webrtc_connection: Any) -> None:
+            runner_args = SmallWebRTCRunnerArguments(
+                session_id=req.sessionId,
+                body=req.body,
+                idle_timeout_seconds=req.idleTimeoutSeconds,
+                cancel_event=self._cancel_event,
+                webrtc_connection=webrtc_connection,
+                offer_type=offer_type,
+                ice_servers=req.iceServers or [],
             )
-            answer = await self._smallwebrtc_handler.handle_web_request(sw_req, _on_connection)
-            if not answer:
-                raise HTTPException(status_code=500, detail="SmallWebRTC produced no SDP answer")
-            if isinstance(answer, dict) and answer.get("pc_id"):
-                self._smallwebrtc_pc_id = str(answer["pc_id"])
-            return answer
+            self._offer_received.set()
+            self._active_task = asyncio.create_task(
+                self._run_session_wrapper(req, runner_args),
+                name=f"session-{req.sessionId}",
+            )
 
-        # Fallback when pipecat-ai[webrtc] is not installed
-        loop = asyncio.get_running_loop()
-        answer_future: asyncio.Future[dict[str, Any]] = loop.create_future()
-        runner_args = SmallWebRTCRunnerArguments(
-            session_id=req.sessionId,
-            body=req.body,
-            idle_timeout_seconds=req.idleTimeoutSeconds,
-            cancel_event=self._cancel_event,
-            offer_sdp=sdp_str,
-            offer_type=offer_type,
-            ice_servers=req.iceServers or [],
-            answer_future=answer_future,
+        sw_req = SmallWebRTCRequest(
+            sdp=sdp_str,
+            type=offer_type,
+            pc_id=str(pc_id) if pc_id else None,
+            restart_pc=bool(restart_pc) if restart_pc is not None else None,
+            request_data=offer.get("request_data") or offer.get("requestData"),
         )
-        self._offer_received.set()
-        self._active_task = asyncio.create_task(
-            self._run_session_wrapper(req, runner_args),
-            name=f"session-{req.sessionId}",
-        )
-        try:
-            return await asyncio.wait_for(answer_future, timeout=30.0)
-        except TimeoutError as exc:
-            raise HTTPException(status_code=504, detail="Timed out waiting for SDP answer") from exc
+        answer = await self._smallwebrtc_handler.handle_web_request(sw_req, _on_connection)
+        if not answer:
+            raise HTTPException(status_code=500, detail="SmallWebRTC produced no SDP answer")
+        if isinstance(answer, dict) and answer.get("pc_id"):
+            self._smallwebrtc_pc_id = str(answer["pc_id"])
+        return answer
 
     async def handle_smallwebrtc_patch(self, patch: dict[str, Any]) -> dict[str, Any]:
         """Accept trickle ICE candidates (PATCH /api/offer) for an active SmallWebRTC session."""
@@ -493,17 +468,13 @@ class AgentRunner:
             metrics=metrics or {},
         )
         raw_body = payload.model_dump_json().encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if req.callbackToken:
-            headers["X-Pipecat-Callback-Token"] = req.callbackToken
-        if self.callback_key:
-            cb_path = urlparse(req.gatewayCallbackUrl).path
-            headers.update(
-                sign_internal_request(self.callback_key, raw_body, method="POST", path=cb_path)
-            )
         try:
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
-                await client.post(req.gatewayCallbackUrl, content=raw_body, headers=headers)
+            await post_signed_callback(
+                req.gatewayCallbackUrl,
+                raw_body,
+                callback_token=req.callbackToken,
+                callback_key=self.callback_key,
+            )
         except Exception:
             logger.warning(
                 "Failed to report session %s completion to %s",
@@ -723,48 +694,22 @@ def create_runner_app(
             resp.headers.append("Link", link)
         return resp
 
-    @app.post("/api/offer")
-    async def smallwebrtc_offer(request: Request) -> Response:
-        content_type = (request.headers.get("content-type") or "").lower()
-        if content_type.startswith("application/sdp"):
-            raw_sdp = (await request.body()).decode("utf-8", errors="replace")
-            answer = await runner.handle_smallwebrtc_offer({"sdp": raw_sdp, "type": "offer"})
+    def _content_type(request: Request) -> str:
+        return (request.headers.get("content-type") or "").lower()
+
+    async def _offer_response(request: Request, *, raw_sdp: bool) -> Response:
+        """Answer a raw application/sdp offer as WHIP (201 + Location/ETag) or JSON as JSON."""
+        if raw_sdp:
+            sdp = (await request.body()).decode("utf-8", errors="replace")
+            answer = await runner.handle_smallwebrtc_offer({"sdp": sdp, "type": "offer"})
             return _build_whip_sdp_response(answer)
-        offer = await request.json()
-        answer = await runner.handle_smallwebrtc_offer(offer)
-        return JSONResponse(answer)
+        return JSONResponse(await runner.handle_smallwebrtc_offer(await request.json()))
 
-    @app.patch("/api/offer")
-    async def smallwebrtc_patch(request: Request) -> Response:
-        content_type = (request.headers.get("content-type") or "").lower()
-        if content_type.startswith("application/trickle-ice-sdpfrag"):
-            raw_frag = (await request.body()).decode("utf-8", errors="replace")
-            if_match = (request.headers.get("if-match") or "").strip().strip('"')
-            pc_id = if_match if if_match and if_match != "*" else (runner._smallwebrtc_pc_id or "")
-            candidates = _parse_trickle_ice_sdpfrag(raw_frag)
-            await runner.handle_smallwebrtc_patch({"pc_id": pc_id, "candidates": candidates})
-            return Response(status_code=204)
-        patch = await request.json()
-        return JSONResponse(await runner.handle_smallwebrtc_patch(patch))
-
-    @app.post("/api/whip")
-    async def whip_offer(request: Request) -> Response:
-        """RFC 9725 WHIP ingress endpoint accepting raw application/sdp or JSON offers."""
-        content_type = (request.headers.get("content-type") or "").lower()
-        if content_type.startswith("application/json"):
-            offer = await request.json()
-            answer = await runner.handle_smallwebrtc_offer(offer)
-            return JSONResponse(answer)
-        raw_sdp = (await request.body()).decode("utf-8", errors="replace")
-        answer = await runner.handle_smallwebrtc_offer({"sdp": raw_sdp, "type": "offer"})
-        return _build_whip_sdp_response(answer)
-
-    @app.patch("/api/whip")
-    @app.patch("/api/whip/{pc_id}")
-    async def whip_patch(request: Request, pc_id: str | None = None) -> Response:
-        """RFC 9725 / RFC 8840 WHIP trickle ICE endpoint."""
-        content_type = (request.headers.get("content-type") or "").lower()
-        if content_type.startswith("application/json"):
+    async def _patch_response(
+        request: Request, *, sdpfrag: bool, pc_id: str | None = None
+    ) -> Response:
+        """Apply trickle ICE from an RFC 8840 sdpfrag (204) or a JSON patch (200 JSON)."""
+        if not sdpfrag:
             patch = await request.json()
             if pc_id and not patch.get("pc_id"):
                 patch["pc_id"] = pc_id
@@ -780,6 +725,37 @@ def create_runner_app(
         candidates = _parse_trickle_ice_sdpfrag(raw_frag)
         await runner.handle_smallwebrtc_patch({"pc_id": resolved_pc_id, "candidates": candidates})
         return Response(status_code=204)
+
+    # /api/offer defaults to JSON (Pipecat client); /api/whip defaults to raw SDP (RFC 9725).
+    @app.post("/api/offer")
+    async def smallwebrtc_offer(request: Request) -> Response:
+        return await _offer_response(
+            request, raw_sdp=_content_type(request).startswith("application/sdp")
+        )
+
+    @app.patch("/api/offer")
+    async def smallwebrtc_patch(request: Request) -> Response:
+        return await _patch_response(
+            request,
+            sdpfrag=_content_type(request).startswith("application/trickle-ice-sdpfrag"),
+        )
+
+    @app.post("/api/whip")
+    async def whip_offer(request: Request) -> Response:
+        """RFC 9725 WHIP ingress endpoint accepting raw application/sdp or JSON offers."""
+        return await _offer_response(
+            request, raw_sdp=not _content_type(request).startswith("application/json")
+        )
+
+    @app.patch("/api/whip")
+    @app.patch("/api/whip/{pc_id}")
+    async def whip_patch(request: Request, pc_id: str | None = None) -> Response:
+        """RFC 9725 / RFC 8840 WHIP trickle ICE endpoint."""
+        return await _patch_response(
+            request,
+            sdpfrag=not _content_type(request).startswith("application/json"),
+            pc_id=pc_id,
+        )
 
     @app.delete("/api/whip")
     @app.delete("/api/whip/{pc_id}")

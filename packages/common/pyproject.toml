@@ -12,5 +12,9 @@ dependencies = [
   "pydantic-settings>=2.2.0",
 ]
 
+[project.optional-dependencies]
+# Needed only by pipecat_k8s_common.k8s (used by the operator and the gateway).
+k8s = ["kubernetes-asyncio>=30.1.0"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["pipecat_k8s_common"]

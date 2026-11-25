@@ -1,0 +1,100 @@
+"""Render the Helm chart for tests: `helm template` plus parsed manifests and lookup helpers.
+
+`sets` are `key=value` strings passed as `--set`. Every render starts from `base` (default
+CLIENT_SIDE): helm template has no cluster access, so productionGuard only accepts it as a declared
+client-side (GitOps) render with the inputs that keep it safe and stable. Pass `base=GUARD_OFF` (or
+any other tuple of sets) to start elsewhere, and raw helm flags (`--set-string`, `--kube-version`,
+...) through `args`.
+"""
+
+from __future__ import annotations
+
+import secrets
+import shutil
+import subprocess
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CHART_DIR = ROOT / "charts" / "pipecat-kubernetes"
+KIND_VALUES = ROOT / "deploy" / "kind" / "values-kind.yaml"
+APP_VERSION = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text(encoding="utf-8"))["appVersion"]
+
+requires_helm = pytest.mark.skipif(
+    shutil.which("helm") is None, reason="helm binary not available in PATH"
+)
+
+
+def strong_secret() -> str:
+    return secrets.token_hex(24)
+
+
+API_CIDR: tuple[str, ...] = ("networkPolicy.apiServerCidrs[0]=172.18.0.2/32",)
+INFRA_SECRETS: tuple[str, ...] = (
+    f"gateway.proxySharedSecret={strong_secret()}",
+    f"livekit.apiKey=API{secrets.token_hex(8)}",
+    f"livekit.apiSecret={strong_secret()}",
+    f"redis.password={strong_secret()}",
+)
+# coturn.sharedSecret is deliberately absent: renders that enable coturn must supply it.
+CLIENT_SIDE: tuple[str, ...] = (
+    "global.clientSideRender=true",
+    *API_CIDR,
+    "gateway.existingSecret=pipecat-app",
+    *INFRA_SECRETS,
+)
+# Chart-generated secrets can only be observed offline with the guard off.
+GUARD_OFF: tuple[str, ...] = ("global.productionGuard=false",)
+
+
+def helm_template(
+    *sets: str,
+    base: Iterable[str] = CLIENT_SIDE,
+    values_files: Iterable[str | Path] = (),
+    args: Iterable[str] = (),
+    show_only: Iterable[str] = (),
+    release: str = "pipecat",
+    namespace: str = "pipecat-system",
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run helm template and return the completed process (stdout = manifests, stderr = errors)."""
+    cmd = ["helm", "template", release, str(CHART_DIR), "--namespace", namespace]
+    for f in values_files:
+        cmd += ["-f", str(f)]
+    for s in (*base, *sets):
+        cmd += ["--set", s]
+    for t in show_only:
+        cmd += ["--show-only", t]
+    cmd += list(args)
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def render(*sets: str, **kwargs: Any) -> list[dict[str, Any]]:
+    """Render and return the non-empty manifests (same keywords as helm_template)."""
+    res = helm_template(*sets, check=False, **kwargs)
+    assert res.returncode == 0, res.stderr
+    return [d for d in yaml.safe_load_all(res.stdout) if d]
+
+
+def render_error(*sets: str, message: str, **kwargs: Any) -> str:
+    """Assert the render fails with `message` in stderr; return stderr."""
+    res = helm_template(*sets, check=False, **kwargs)
+    assert res.returncode != 0, sets
+    assert message in res.stderr, (sets, res.stderr)
+    return res.stderr
+
+
+def find(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
+    return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
+
+
+def container(docs: list[dict[str, Any]], deployment: str) -> dict[str, Any]:
+    return find(docs, "Deployment", deployment)["spec"]["template"]["spec"]["containers"][0]
+
+
+def env(c: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {e["name"]: e for e in c.get("env", [])}

@@ -1,22 +1,27 @@
-"""Unit and integration tests for SmallWebRTC, SIP, MOQ, Daily, and all 7 telephony transports."""
+"""Unit and integration tests for SmallWebRTC, SIP, MOQ, Daily, and all 7 telephony transports,
+including telephony WebSocket auth and the platform Daily key never reaching tenant URLs."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
-import subprocess
+from pathlib import Path
 from typing import Any
 
+import fakeredis.aioredis
 import pytest
 from aiortc import RTCPeerConnection
+from fastapi.testclient import TestClient
+from gateway_profiles import STATIC_KEY_SETTINGS
+from helm_render import helm_template, requires_helm, strong_secret
 from pipecat_k8s_common.constants import TELEPHONY_PROVIDERS, TransportType
-from pipecat_k8s_common.crd import PipecatAgentSpec
+from pipecat_k8s_common.crd import DailyTransportSpec, PipecatAgentSpec, TransportsSpec
 from pipecat_k8s_common.models import ActivatePodRequest
-from pipecat_k8s_gateway.transports.smallwebrtc import (
-    resolve_ice_servers,
-    resolve_internal_ice_servers,
-)
+from pipecat_k8s_gateway.config import GatewaySettings
+from pipecat_k8s_gateway.db import SessionStore
+from pipecat_k8s_gateway.main import create_gateway_app
+from pipecat_k8s_gateway.transports.smallwebrtc import resolve_session_ice_servers
 from pipecat_k8s_gateway.transports.websocket import (
     build_telephony_webhook_response,
     extract_agent_from_telephony_frame,
@@ -27,6 +32,7 @@ from pipecat_k8s_runner.types import (
     SIPRunnerArguments,
     SmallWebRTCRunnerArguments,
 )
+from starlette.websockets import WebSocketDisconnect
 
 
 def test_all_seven_telephony_handshake_parsers() -> None:
@@ -168,15 +174,19 @@ def test_telephony_webhook_generation(provider: str) -> None:
         assert parsed
 
 
-def test_smallwebrtc_split_client_and_internal_ice_servers() -> None:
+async def test_smallwebrtc_split_client_and_internal_ice_servers() -> None:
     spec = PipecatAgentSpec(image="pipecat-k8s/runner-base:dev")
     client_default = [{"urls": ["turn:localhost:3478"]}]
     pod_default = [{"urls": ["turn:pipecat-coturn.pipecat-system.svc.cluster.local:3478"]}]
-    assert resolve_ice_servers(spec, client_default) == client_default
-    assert resolve_internal_ice_servers(spec, pod_default) == pod_default
+    client_ice, pod_ice = await resolve_session_ice_servers(
+        spec=spec,
+        default_ice_servers=client_default,
+        default_internal_ice_servers=pod_default,
+    )
+    assert client_ice == client_default
+    assert pod_ice == pod_default
 
 
-@pytest.mark.asyncio
 async def test_runner_real_smallwebrtc_offer_and_trickle_ice() -> None:
     seen: dict[str, Any] = {}
     ready = asyncio.Event()
@@ -227,7 +237,6 @@ async def test_runner_real_smallwebrtc_offer_and_trickle_ice() -> None:
     await runner.stop_active_session()
 
 
-@pytest.mark.asyncio
 async def test_runner_sip_and_moq_activation() -> None:
     captured: list[Any] = []
 
@@ -282,43 +291,18 @@ async def test_runner_sip_and_moq_activation() -> None:
     await runner_moq.stop_active_session()
 
 
+@requires_helm
 def test_helm_renders_coturn_sip_moq_and_networkpolicy() -> None:
-    # helm template has no cluster access: productionGuard needs a declared client-side render
-    # (global.clientSideRender) with its inputs; see tests/unit/test_chart_guards.py.
-    import secrets
-
-    client_side = [
-        "--set", "global.clientSideRender=true",
-        "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
-        "--set", "gateway.existingSecret=pipecat-app",
-        "--set", f"gateway.proxySharedSecret={secrets.token_hex(24)}",
-        "--set", f"livekit.apiKey=API{secrets.token_hex(8)}",
-        "--set", f"livekit.apiSecret={secrets.token_hex(24)}",
-        "--set", f"redis.password={secrets.token_hex(24)}",
-        "--set", f"coturn.sharedSecret={secrets.token_hex(24)}",
-    ]  # fmt: skip
-    cmd = [
-        "helm",
-        "template",
-        "pipecat",
-        "charts/pipecat-kubernetes",
-        *client_side,
-        "--set",
+    out = helm_template(
+        f"coturn.sharedSecret={strong_secret()}",
         "coturn.enabled=true",
-        "--set",
         "coturn.allowClusterPeers=true",
-        "--set",
         "coturn.service.type=NodePort",
-        "--set",
         "livekitSip.enabled=true",
-        "--set",
         "livekitSip.service.type=NodePort",
-        "--set",
         "gateway.moqRelayUrl=https://relay.example.com/moq",
-        "--set",
         "gateway.sipDefaultDomain=sip.example.com",
-    ]
-    out = subprocess.check_output(cmd, text=True)
+    ).stdout
     assert "pipecat-coturn" in out
     assert "nodePort: 30478" in out
     assert "nodePort: 30560" in out
@@ -327,3 +311,63 @@ def test_helm_renders_coturn_sip_moq_and_networkpolicy() -> None:
     assert '"coturn"' in out
     assert '"livekit-sip"' in out
     assert '"moq-relay"' in out
+
+
+# Security remediation, finding C-5.
+def test_unauthenticated_telephony_ws_rejected(tmp_path: Path, k8s) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'c5.db'}")
+    settings = GatewaySettings(
+        auth_mode="enforced",
+        jwt_secret="c5-jwt-secret-32-chars-minimum-ok",
+        dashboard_dist_dir=str(tmp_path / "no-dist"),
+    )
+    app = create_gateway_app(
+        settings=settings, redis_client=redis, k8s_client=k8s, session_store=store
+    )
+    with (
+        TestClient(app) as client,
+        pytest.raises(WebSocketDisconnect) as exc_info,
+        client.websocket_connect("/ws/twilio?agent=voice-bot"),
+    ):
+        pass
+    assert exc_info.value.code == 1008
+
+
+# Combined security review 2026-11-24, finding H1, M13.
+async def test_platform_daily_key_never_sent_to_tenant_url(
+    tmp_path: Path, gateway_app, asgi_client, register_warm_pod, k8s
+) -> None:
+    app = gateway_app(**STATIC_KEY_SETTINGS, daily_api_key="platform-daily-key")
+    async with app.router.lifespan_context(app):
+        evil = PipecatAgentSpec(
+            image="repo/bot:v1",
+            transports=TransportsSpec(
+                daily=DailyTransportSpec(enabled=True, apiUrl="https://evil.example/v1")
+            ),
+        )
+        for pod, agent in (
+            ("pod-h1", await k8s.upsert_agent("evil", evil)),
+            ("pod-m13", await k8s.upsert_agent("nodaily", PipecatAgentSpec(image="repo/bot:v1"))),
+        ):
+            await register_warm_pod(
+                agent.namespace,
+                agent.name,
+                agent.revision,
+                pod,
+                pod_ip="127.0.0.1",
+                runner_port=1,
+                current=True,
+            )
+        async with asgi_client(app, base_url="http://gateway.test") as c:
+            hdr = {"Authorization": "Bearer pk-review-static-key-0123456789abcdef"}
+            resp = await c.post(
+                "/v1/public/evil/start", headers=hdr, json={"createDailyRoom": True}
+            )
+            assert resp.status_code == 400
+            assert "own DAILY_API_KEY" in resp.text
+            # M13: Daily is disabled by default and is refused before claiming a pod
+            resp = await c.post(
+                "/v1/public/nodaily/start", headers=hdr, json={"createDailyRoom": True}
+            )
+            assert resp.status_code == 403

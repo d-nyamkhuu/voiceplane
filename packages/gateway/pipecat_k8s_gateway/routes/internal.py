@@ -15,6 +15,7 @@ from pipecat_k8s_common.models import (
 from pydantic import ValidationError
 
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.deps import get_ctx
 from pipecat_k8s_gateway.session_lifecycle import (
     callback_token_secret,
     finish_session,
@@ -81,7 +82,7 @@ async def _authenticate_internal_session_callback(
 @router.post("/sessions/{session_id}/events")
 async def ingest_session_events(session_id: str, request: Request) -> dict[str, int]:
     """Runner -> gateway batched call-timeline event ingestion (transcripts, tools, latencies)."""
-    ctx: GatewayContext = request.app.state.ctx
+    ctx = get_ctx(request)
     session, raw_body = await _authenticate_internal_session_callback(ctx, session_id, request)
     try:
         payload = SessionEventsBatchRequest.model_validate_json(raw_body)
@@ -108,7 +109,7 @@ async def ingest_session_events(session_id: str, request: Request) -> dict[str, 
 @router.post("/sessions/{session_id}/complete")
 async def session_complete(session_id: str, request: Request) -> dict[str, bool]:
     """Runner -> gateway completion callback."""
-    ctx: GatewayContext = request.app.state.ctx
+    ctx = get_ctx(request)
     session, raw_body = await _authenticate_internal_session_callback(ctx, session_id, request)
 
     # Parse only after authentication, so unauthenticated callers learn nothing.

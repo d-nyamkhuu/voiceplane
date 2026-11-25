@@ -36,6 +36,13 @@ def _b64url_decode(encoded: str) -> bytes:
     return base64.urlsafe_b64decode(encoded + padding)
 
 
+def _sign_token(secret: str, payload: dict[str, Any]) -> str:
+    """``b64url(json payload).b64url(HMAC-SHA256(secret, b64 payload))`` (no JOSE header)."""
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{payload_b64}.{_b64url_encode(sig)}"
+
+
 def mint_session_token(
     secret: str,
     session_id: str,
@@ -54,9 +61,7 @@ def mint_session_token(
     }
     if namespace:
         payload["ns"] = namespace
-    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
-    return f"{payload_b64}.{_b64url_encode(sig)}"
+    return _sign_token(secret, payload)
 
 
 def verify_session_token(
@@ -206,9 +211,7 @@ def mint_callback_token(
         "exp": int(time.time()) + ttl_seconds,
         "jti": secrets.token_hex(8),
     }
-    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
-    return f"{payload_b64}.{_b64url_encode(sig)}"
+    return _sign_token(secret, payload)
 
 
 def verify_callback_token(

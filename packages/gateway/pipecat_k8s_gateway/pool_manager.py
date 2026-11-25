@@ -99,6 +99,54 @@ class PoolManager:
             return "OK", meta
         return status, None
 
+    async def _claim(
+        self,
+        namespace: str,
+        agent: str,
+        spec: PipecatAgentSpec,
+        session_id: str,
+        revision: str,
+        claim_type: str,
+        started: float,
+    ) -> ClaimedPod | None:
+        """One claim attempt: the claimed pod (marked ACTIVE), or ``None`` if none is warm.
+
+        Raises :class:`PoolSaturatedError` when the agent is at ``maxAgents``.
+        """
+        status, meta = await self._try_claim_once(
+            namespace=namespace,
+            agent=agent,
+            revision=revision,
+            session_id=session_id,
+            max_agents=spec.scaling.maxAgents,
+            session_ttl=spec.session.maxDurationSeconds + 120,
+        )
+        if status == "FULL":
+            REJECTED_429.labels(agent=agent).inc()
+            raise PoolSaturatedError(
+                f"Agent '{agent}' reached maxAgents ({spec.scaling.maxAgents})"
+            )
+        if status != "OK" or meta is None:
+            return None
+        POD_CLAIM_DURATION.labels(agent=agent, claim_type=claim_type).observe(
+            time.perf_counter() - started
+        )
+        await self.k8s.patch_pod_state(
+            pod_name=meta["podName"],
+            state=PodState.ACTIVE,
+            namespace=namespace,
+            session_id=session_id,
+        )
+        return ClaimedPod(
+            pod_name=meta["podName"],
+            namespace=namespace,
+            agent_name=agent,
+            revision=meta.get("revision", revision),
+            pod_ip=meta["podIp"],
+            runner_port=int(meta.get("runnerPort", spec.runnerPort)),
+            claim_type=claim_type,
+        )
+
     async def claim_pod(
         self,
         namespace: str,
@@ -114,42 +162,11 @@ class PoolManager:
             or await self.redis.get(agent_revision_key(namespace, agent))
             or compute_revision(spec)
         )
-        session_ttl = spec.session.maxDurationSeconds + 120
 
         # Fast path: claim from warm pool (<10ms)
-        status, meta = await self._try_claim_once(
-            namespace=namespace,
-            agent=agent,
-            revision=revision,
-            session_id=session_id,
-            max_agents=spec.scaling.maxAgents,
-            session_ttl=session_ttl,
-        )
-        if status == "FULL":
-            REJECTED_429.labels(agent=agent).inc()
-            raise PoolSaturatedError(
-                f"Agent '{agent}' reached maxAgents ({spec.scaling.maxAgents})"
-            )
-
-        if status == "OK" and meta is not None:
-            POD_CLAIM_DURATION.labels(agent=agent, claim_type="warm").observe(
-                time.perf_counter() - t0
-            )
-            await self.k8s.patch_pod_state(
-                pod_name=meta["podName"],
-                state=PodState.ACTIVE,
-                namespace=namespace,
-                session_id=session_id,
-            )
-            return ClaimedPod(
-                pod_name=meta["podName"],
-                namespace=namespace,
-                agent_name=agent,
-                revision=meta.get("revision", revision),
-                pod_ip=meta["podIp"],
-                runner_port=int(meta.get("runnerPort", spec.runnerPort)),
-                claim_type="warm",
-            )
+        claimed = await self._claim(namespace, agent, spec, session_id, revision, "warm", t0)
+        if claimed is not None:
+            return claimed
 
         # Cold-start path: signal Operator and wait for a pod to become WARM
         logger.info(
@@ -185,38 +202,11 @@ class PoolManager:
                     or await self.redis.get(agent_revision_key(namespace, agent))
                     or revision
                 )
-                status, meta = await self._try_claim_once(
-                    namespace=namespace,
-                    agent=agent,
-                    revision=current_rev,
-                    session_id=session_id,
-                    max_agents=spec.scaling.maxAgents,
-                    session_ttl=session_ttl,
+                claimed = await self._claim(
+                    namespace, agent, spec, session_id, current_rev, "cold", t0
                 )
-                if status == "FULL":
-                    REJECTED_429.labels(agent=agent).inc()
-                    raise PoolSaturatedError(
-                        f"Agent '{agent}' reached maxAgents ({spec.scaling.maxAgents})"
-                    )
-                if status == "OK" and meta is not None:
-                    POD_CLAIM_DURATION.labels(agent=agent, claim_type="cold").observe(
-                        time.perf_counter() - t0
-                    )
-                    await self.k8s.patch_pod_state(
-                        pod_name=meta["podName"],
-                        state=PodState.ACTIVE,
-                        namespace=namespace,
-                        session_id=session_id,
-                    )
-                    return ClaimedPod(
-                        pod_name=meta["podName"],
-                        namespace=namespace,
-                        agent_name=agent,
-                        revision=meta.get("revision", current_rev),
-                        pod_ip=meta["podIp"],
-                        runner_port=int(meta.get("runnerPort", spec.runnerPort)),
-                        claim_type="cold",
-                    )
+                if claimed is not None:
+                    return claimed
 
                 remaining = max(0.05, min(0.5, deadline - time.monotonic()))
                 with contextlib.suppress(TimeoutError):

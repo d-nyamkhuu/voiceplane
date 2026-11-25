@@ -12,6 +12,9 @@ from typing import Any
 
 import websockets
 from fastapi import WebSocket, WebSocketDisconnect
+from pipecat_k8s_common.auth import mint_session_token
+
+from pipecat_k8s_gateway.transports.session import SessionStart
 
 logger = logging.getLogger("pipecat_k8s_gateway.transports.ws")
 
@@ -383,3 +386,29 @@ async def proxy_websocket_to_pod(
         for task in done:
             if not task.cancelled() and task.exception():
                 logger.debug("WS proxy task ended with: %s", task.exception())
+
+
+def http_to_ws(url: str) -> str:
+    if url.startswith("https://"):
+        return "wss://" + url[len("https://") :]
+    if url.startswith("http://"):
+        return "ws://" + url[len("http://") :]
+    return url
+
+
+async def prepare(start: SessionStart) -> None:
+    """Mint the one-time ``/ws/session`` token (also carries telephony call data to the pod)."""
+    settings = start.ctx.settings
+    ws_token = mint_session_token(
+        secret=settings.session_token_secret,
+        session_id=start.session_id,
+        agent_name=start.agent_name,
+        namespace=start.namespace,
+        ttl_seconds=120,
+    )
+    start.activate.wsToken = ws_token
+    start.activate.telephonyProvider = start.telephony_provider
+    start.activate.callData = start.call_data
+    ws_base = http_to_ws(settings.gateway_public_url.rstrip("/"))
+    start.response.wsToken = ws_token
+    start.response.wsUrl = f"{ws_base}/ws/session/{start.session_id}?token={ws_token}"

@@ -882,14 +882,6 @@ async def _run_pipecat_transport_pipeline(
 
 async def _run_smallwebrtc_agent(args: SmallWebRTCRunnerArguments) -> None:
     """Run real Pipecat SmallWebRTCTransport over aiortc PeerConnection."""
-    if args.webrtc_connection is None:
-        logger.info("Handling SmallWebRTC fallback SDP offer for session=%s", args.session_id)
-        args.set_answer(sdp=args.offer_sdp, sdp_type="answer")
-        hold = float(args.body.get("holdSeconds", 30))
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(args.cancel_event.wait(), timeout=hold)
-        return
-
     from pipecat.transports.base_transport import TransportParams
     from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 

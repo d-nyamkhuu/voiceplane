@@ -7,7 +7,6 @@ import hashlib
 import hmac
 import logging
 import posixpath
-import re
 import secrets
 import time
 import uuid
@@ -16,7 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, WebSocket
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, WebSocket
 from pipecat_k8s_common.auth import (
     constant_time_compare,
     mint_callback_token,
@@ -44,6 +43,7 @@ from pipecat_k8s_gateway.auth_service import (
     resolve_target_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.deps import Ctx, get_ctx
 from pipecat_k8s_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_STARTED
 from pipecat_k8s_gateway.pool_manager import (
     ClaimedPod,
@@ -58,18 +58,17 @@ from pipecat_k8s_gateway.session_lifecycle import (
     runner_access_token_key,
     runner_command_headers,
 )
-from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 from pipecat_k8s_gateway.timeline_privacy import (
     META_CAPTURE_TOOL_PAYLOADS,
     META_CAPTURE_TRANSCRIPTS,
 )
-from pipecat_k8s_gateway.transports.daily import DailyProvisioner
-from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
-from pipecat_k8s_gateway.transports.smallwebrtc import (
-    resolve_session_ice_servers,
-)
+from pipecat_k8s_gateway.transports import daily, livekit, moq, sip, smallwebrtc, websocket
+from pipecat_k8s_gateway.transports.livekit import livekit_room_for as livekit_room_for
+from pipecat_k8s_gateway.transports.livekit import livekit_room_lock_key
+from pipecat_k8s_gateway.transports.session import SessionStart
 from pipecat_k8s_gateway.transports.websocket import (
     build_telephony_webhook_response,
+    http_to_ws,
     proxy_websocket_to_pod,
     read_telephony_handshake,
 )
@@ -80,7 +79,6 @@ logger = logging.getLogger("pipecat_k8s_gateway.routes.public")
 router = APIRouter()
 
 TELEPHONY_PROVIDERS = set(_TELEPHONY_PROVIDER_TUPLE)
-_ROOM_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _RESERVED_RUNNER_PATHS = frozenset({"activate", "stop", "status", "healthz", "ws"})
 _STRIPPED_PROXY_HEADERS = frozenset(
     {
@@ -104,17 +102,15 @@ _STRIPPED_PROXY_HEADERS = frozenset(
 )
 
 
-LIVEKIT_ROOM_NS_SEPARATOR = "_"
-
-
-def livekit_room_for(namespace: str, room: str) -> str:
-    """Tenant-scoped LiveKit room name. Kubernetes namespace names cannot contain ``_``, so the
-    first separator unambiguously ends the namespace part."""
-    return f"{namespace}{LIVEKIT_ROOM_NS_SEPARATOR}{room}"
-
-
-def _livekit_room_lock_key(room_name: str) -> str:
-    return f"pipecat:lkroom:{room_name}"
+# One session-start step per transport (see transports/session.py).
+_PREPARE_TRANSPORT = {
+    TransportType.LIVEKIT: livekit.prepare,
+    TransportType.DAILY: daily.prepare,
+    TransportType.WEBSOCKET: websocket.prepare,
+    TransportType.SMALLWEBRTC: smallwebrtc.prepare,
+    TransportType.SIP: sip.prepare,
+    TransportType.MOQ: moq.prepare,
+}
 
 
 def _verify_twilio_ws_signature(auth_token: str, full_url: str, signature: str | None) -> bool:
@@ -156,7 +152,7 @@ async def _authenticate_telephony_ws(
     # 1. Twilio HMAC-SHA1 signature validation when configured
     if provider == "twilio" and ctx.settings.twilio_auth_token:
         sig = websocket.headers.get("x-twilio-signature")
-        ws_base = _http_to_ws(ctx.settings.gateway_public_url.rstrip("/"))
+        ws_base = http_to_ws(ctx.settings.gateway_public_url.rstrip("/"))
         qs = f"?{websocket.url.query}" if websocket.url.query else ""
         full_url = f"{ws_base}{websocket.url.path}{qs}"
         if _verify_twilio_ws_signature(ctx.settings.twilio_auth_token, full_url, sig):
@@ -221,96 +217,16 @@ async def _authenticate_telephony_ws(
     return _TelephonyAuthResult(ok=not has_auth, allowed_namespaces=("*",))
 
 
-def _get_ctx(request_or_ws: Request | WebSocket) -> GatewayContext:
-    return request_or_ws.app.state.ctx
-
-
-async def _require_public_auth(
-    ctx: GatewayContext, request: Request, authorization: str | None
+async def _public_principal(
+    request: Request, authorization: str | None = Header(default=None)
 ) -> Principal:
-    return await authenticate_public(ctx, request, authorization)
-
-
-def _http_to_ws(url: str) -> str:
-    if url.startswith("https://"):
-        return "wss://" + url[len("https://") :]
-    if url.startswith("http://"):
-        return "ws://" + url[len("http://") :]
-    return url
-
-
-def _ws_to_http_url(url: str) -> str:
-    if url.startswith("wss://"):
-        return "https://" + url[len("wss://") :]
-    if url.startswith("ws://"):
-        return "http://" + url[len("ws://") :]
-    return url
-
-
-def _turn_rest_credentials(secret: str, user: str, ttl_seconds: int) -> tuple[str, str]:
-    """coturn "use-auth-secret" (TURN REST API) time-limited credentials."""
-    username = f"{int(time.time()) + ttl_seconds}:{user}"
-    digest = hmac.new(secret.encode("utf-8"), username.encode("utf-8"), hashlib.sha1).digest()
-    return username, base64.b64encode(digest).decode("ascii")
-
-
-def _with_turn_credentials(
-    ctx: GatewayContext,
-    session_id: str,
-    client_ice: list[dict[str, Any]],
-    pod_ice: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Append per-session, expiring TURN credentials when the platform coturn is configured."""
-    cfg = ctx.settings
-    if not cfg.turn_shared_secret or not cfg.parsed_turn_urls():
-        return client_ice, pod_ice
-    ttl = max(60, cfg.turn_credential_ttl_seconds)
-    user, cred = _turn_rest_credentials(cfg.turn_shared_secret, f"c-{session_id[:12]}", ttl)
-    bot_user, bot_cred = _turn_rest_credentials(
-        cfg.turn_shared_secret, f"b-{session_id[:12]}", ttl
-    )
-    client_entry = {"urls": cfg.parsed_turn_urls(), "username": user, "credential": cred}
-    pod_entry = {
-        "urls": cfg.parsed_internal_turn_urls(),
-        "username": bot_user,
-        "credential": bot_cred,
-    }
-    return [*client_ice, client_entry], [*pod_ice, pod_entry]
+    """Public API caller (API key, user JWT or dashboard cookie; see ``authenticate_public``)."""
+    return await authenticate_public(get_ctx(request), request, authorization)
 
 
 async def _runner_headers(ctx: GatewayContext, session_id: str) -> dict[str, str]:
     token = await ctx.redis.get(runner_access_token_key(session_id))
     return {"X-Pipecat-Session-Token": token} if token else {}
-
-
-async def _collect_agent_transport_config(
-    ctx: GatewayContext,
-    spec: Any,
-    namespace: str,
-    explicit_secret_ref: str | None = None,
-) -> dict[str, str]:
-    """Merge agent env vars and referenced Opaque secrets server-side (never exposed to clients)."""
-    merged: dict[str, str] = {e.name: e.value for e in (spec.env or []) if e.name}
-    get_secret_data = getattr(ctx.k8s, "get_secret_data", None)
-    if callable(get_secret_data) and getattr(ctx.k8s, "connected", False):
-        secret_names: list[str] = list(spec.secretRefs or [])
-        if explicit_secret_ref and explicit_secret_ref not in secret_names:
-            secret_names.append(explicit_secret_ref)
-        elif explicit_secret_ref and explicit_secret_ref in secret_names:
-            # Ensure explicit transport secretRef takes highest precedence
-            secret_names = [s for s in secret_names if s != explicit_secret_ref] + [
-                explicit_secret_ref
-            ]
-        for sec_name in secret_names:
-            try:
-                data = await get_secret_data(
-                    sec_name, namespace=namespace, allow_external=True
-                )
-            except TypeError:
-                data = await get_secret_data(sec_name, namespace=namespace)
-            if isinstance(data, dict):
-                merged.update({str(k): str(v) for k, v in data.items() if v is not None})
-    return merged
 
 
 async def _activate_claimed_pod(
@@ -505,18 +421,13 @@ async def _start_agent_session(
     target_revision, release_track = _select_release_track(spec, canary_header=canary_header)
     session_id = str(uuid.uuid4())
     try:
-        try:
-            claimed = await ctx.pool.claim_pod(
-                namespace=ns,
-                agent=agent_name,
-                spec=spec,
-                session_id=session_id,
-                target_revision=target_revision,
-            )
-        except TypeError:
-            claimed = await ctx.pool.claim_pod(
-                namespace=ns, agent=agent_name, spec=spec, session_id=session_id
-            )
+        claimed = await ctx.pool.claim_pod(
+            namespace=ns,
+            agent=agent_name,
+            spec=spec,
+            session_id=session_id,
+            target_revision=target_revision,
+        )
     except PoolSaturatedError as exc:
         await emit_event(
             ctx,
@@ -566,291 +477,25 @@ async def _start_agent_session(
         sessionToken=client_token,
     )
 
-    locked_lk_room: str | None = None
+    start = SessionStart(
+        ctx=ctx,
+        agent_name=agent_name,
+        namespace=ns,
+        spec=spec,
+        session_id=session_id,
+        req=req,
+        activate=activate_req,
+        response=response,
+        telephony_provider=telephony_provider,
+        call_data=call_data,
+    )
     try:
-        if transport == TransportType.LIVEKIT:
-            if req.livekitRoomName:
-                raw_room = req.livekitRoomName.strip()
-                if not _ROOM_NAME_RE.match(raw_room):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "Invalid livekitRoomName format "
-                            "(allowed: [a-zA-Z0-9_-], max 64 chars)"
-                        ),
-                    )
-                # C4: always prefix, never trust a caller-supplied prefix, and separate with
-                # "_", which cannot occur in a namespace name, so "acme" + "prod-x" can never
-                # name the same room as "acme-prod" + "x".
-                scoped_room = livekit_room_for(ns, raw_room)
-            else:
-                scoped_room = livekit_room_for(ns, f"{agent_name}-{session_id[:12]}")
-
-            room_ttl = spec.session.maxDurationSeconds + 300
-            acquired = await ctx.redis.set(
-                _livekit_room_lock_key(scoped_room), session_id, nx=True, ex=room_ttl
-            )
-            if not acquired:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Requested LiveKit room is already active",
-                )
-            locked_lk_room = scoped_room
-
-            lk_provisioner = ctx.livekit
-            lk_spec = spec.transports.livekit
-            lk_cfg = await _collect_agent_transport_config(
-                ctx, spec, ns, explicit_secret_ref=lk_spec.secretRef
-            )
-            custom_lk_url = (lk_spec.url or lk_cfg.get("LIVEKIT_URL") or "").strip()
-            if custom_lk_url or lk_spec.secretRef:
-                if not custom_lk_url.startswith(("ws://", "wss://", "http://", "https://")):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "Custom LiveKit transport requires a valid ws:// or wss:// URL "
-                            "(spec.transports.livekit.url or LIVEKIT_URL)"
-                        ),
-                    )
-                custom_lk_key = (lk_cfg.get("LIVEKIT_API_KEY") or "").strip()
-                custom_lk_secret = (lk_cfg.get("LIVEKIT_API_SECRET") or "").strip()
-                if not custom_lk_key or not custom_lk_secret:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "Custom LiveKit transport requires LIVEKIT_API_KEY and "
-                            "LIVEKIT_API_SECRET in the agent's secretRef or secretRefs"
-                        ),
-                    )
-                custom_lk_internal = (
-                    lk_spec.internalUrl
-                    or lk_cfg.get("LIVEKIT_INTERNAL_URL")
-                    or custom_lk_url
-                ).strip()
-                allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
-                try:
-                    # Static checks now; every actual connection is re-checked by the
-                    # SSRF-safe client (restrict_outbound) so DNS rebinding can't bypass it.
-                    await validate_outbound_url(
-                        _ws_to_http_url(custom_lk_internal),
-                        allow_internal_hosts=allow_hosts,
-                        resolve_dns=False,
-                    )
-                except SSRFBlockedError as exc:
-                    raise HTTPException(
-                        status_code=400, detail=f"Invalid LiveKit internal URL: {exc}"
-                    ) from exc
-                lk_provisioner = LiveKitProvisioner(
-                    client_url=custom_lk_url,
-                    internal_url=custom_lk_internal,
-                    api_key=custom_lk_key,
-                    api_secret=custom_lk_secret,
-                    restrict_outbound=True,
-                    allow_internal_hosts=allow_hosts,
-                )
-
-            creds = await lk_provisioner.provision(
-                session_id=session_id,
-                agent_name=agent_name,
-                room_name=scoped_room,
-                participant_identity=req.livekitParticipantIdentity,
-                ttl_seconds=room_ttl,
-            )
-            activate_req.livekitUrl = creds.internal_url
-            activate_req.livekitToken = creds.bot_token
-            activate_req.roomName = creds.room_name
-            response.livekitUrl = creds.client_url
-            response.livekitToken = creds.user_token
-            response.roomName = creds.room_name
-
-        elif transport == TransportType.DAILY:
-            daily_provisioner = ctx.daily
-            daily_spec = spec.transports.daily
-            daily_cfg = await _collect_agent_transport_config(
-                ctx, spec, ns, explicit_secret_ref=daily_spec.secretRef
-            )
-            custom_daily_key = (daily_cfg.get("DAILY_API_KEY") or "").strip()
-            custom_daily_url = (
-                daily_spec.apiUrl or daily_cfg.get("DAILY_API_URL") or ""
-            ).strip().rstrip("/")
-            platform_url = ctx.daily.api_url.rstrip("/")
-            if custom_daily_url and custom_daily_url != platform_url:
-                # H1: the platform key is bound to the administrator-configured Daily origin.
-                # A tenant-chosen endpoint must come with the tenant's own key.
-                if not custom_daily_key:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "A custom Daily API URL requires the agent's own DAILY_API_KEY "
-                            "(the platform key is only sent to the platform Daily endpoint)"
-                        ),
-                    )
-                allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
-                try:
-                    await validate_outbound_url(
-                        custom_daily_url, allow_internal_hosts=allow_hosts
-                    )
-                except SSRFBlockedError as exc:
-                    raise HTTPException(
-                        status_code=400, detail=f"Invalid Daily API URL: {exc}"
-                    ) from exc
-                daily_provisioner = DailyProvisioner(
-                    api_key=custom_daily_key,
-                    api_url=custom_daily_url,
-                    restrict_outbound=True,
-                    allow_internal_hosts=allow_hosts,
-                )
-            elif custom_daily_key:
-                daily_provisioner = DailyProvisioner(
-                    api_key=custom_daily_key, api_url=platform_url
-                )
-            creds = await daily_provisioner.provision(
-                session_id=session_id,
-                room_properties=req.dailyRoomProperties,
-                ttl_seconds=spec.session.maxDurationSeconds + 300,
-            )
-            activate_req.dailyRoom = creds.room_url
-            activate_req.dailyToken = creds.bot_token
-            response.dailyRoom = creds.room_url
-            response.dailyToken = creds.user_token
-
-        elif transport == TransportType.WEBSOCKET:
-            ws_token = mint_session_token(
-                secret=ctx.settings.session_token_secret,
-                session_id=session_id,
-                agent_name=agent_name,
-                namespace=ns,
-                ttl_seconds=120,
-            )
-            activate_req.wsToken = ws_token
-            activate_req.telephonyProvider = telephony_provider
-            activate_req.callData = call_data
-            ws_base = _http_to_ws(ctx.settings.gateway_public_url.rstrip("/"))
-            response.wsToken = ws_token
-            response.wsUrl = f"{ws_base}/ws/session/{session_id}?token={ws_token}"
-
-        elif transport == TransportType.SMALLWEBRTC:
-            sw_cfg = await _collect_agent_transport_config(
-                ctx, spec, ns, explicit_secret_ref=spec.transports.smallwebrtc.secretRef
-            )
-            try:
-                client_ice, pod_ice = await resolve_session_ice_servers(
-                    spec=spec,
-                    default_ice_servers=ctx.settings.parsed_ice_servers(),
-                    default_internal_ice_servers=ctx.settings.parsed_internal_ice_servers(),
-                    default_credentials_url=ctx.settings.ice_credentials_url,
-                    request_ice_servers=req.iceServers,
-                    secret_config=sw_cfg,
-                    allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            client_ice, pod_ice = _with_turn_credentials(ctx, session_id, client_ice, pod_ice)
-            activate_req.iceServers = pod_ice
-            pub = ctx.settings.gateway_public_url.rstrip("/")
-            response.offerUrl = f"{pub}/v1/public/{agent_name}/sessions/{session_id}/api/offer"
-            response.whipUrl = f"{pub}/v1/public/{agent_name}/sessions/{session_id}/api/whip"
-            response.iceServers = client_ice
-
-        elif transport == TransportType.SIP:
-            sip_overrides = spec.transports.sip.allowSessionOverrides
-            if not sip_overrides and (req.sipDomain or req.sipPassword or req.sipDialoutUri):
-                raise HTTPException(
-                    status_code=403,
-                    detail=(
-                        "Per-session sipDomain/sipPassword/sipDialoutUri overrides are disabled "
-                        f"for '{agent_name}' (spec.transports.sip.allowSessionOverrides)"
-                    ),
-                )
-            sip_domain = (
-                (req.sipDomain if sip_overrides else None)
-                or spec.transports.sip.domain
-                or ctx.settings.sip_default_domain
-            )
-            if not sip_domain:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "SIP transport requires sipDomain in request, agent spec.transports.sip, "
-                        "or PIPECAT_SIP_DEFAULT_DOMAIN"
-                    ),
-                )
-            sip_user = (
-                req.sipUser
-                or spec.transports.sip.user
-                or ctx.settings.sip_default_user
-                or f"pipecat-{session_id[:8]}"
-            )
-            sip_transport = (
-                req.sipTransport
-                or spec.transports.sip.transport
-                or ctx.settings.sip_default_transport
-                or "udp"
-            ).lower()
-            if sip_transport not in ("udp", "tcp", "tls"):
-                raise HTTPException(
-                    status_code=400,
-                    detail="sipTransport must be one of: udp, tcp, tls",
-                )
-            activate_req.sipUser = sip_user
-            activate_req.sipDomain = sip_domain
-            activate_req.sipPassword = req.sipPassword if sip_overrides else None
-            activate_req.sipTransport = sip_transport
-            activate_req.sipDialoutUri = req.sipDialoutUri if sip_overrides else None
-            response.sipUri = f"sip:{sip_user}@{sip_domain}"
-            response.sipDomain = sip_domain
-            response.sipTransport = sip_transport
-
-        elif transport == TransportType.MOQ:
-            moq_overrides = spec.transports.moq.allowSessionOverrides
-            if not moq_overrides and (req.moqRelayUrl or req.moqVerifySsl is not None):
-                raise HTTPException(
-                    status_code=403,
-                    detail=(
-                        "Per-session moqRelayUrl/moqVerifySsl overrides are disabled for "
-                        f"'{agent_name}' (spec.transports.moq.allowSessionOverrides)"
-                    ),
-                )
-            client_relay = (
-                req.moqRelayUrl
-                or spec.transports.moq.relayUrl
-                or ctx.settings.moq_relay_url
-            )
-            internal_relay = (
-                req.moqRelayUrl
-                or spec.transports.moq.internalRelayUrl
-                or ctx.settings.moq_internal_relay_url
-                or client_relay
-            )
-            if not internal_relay:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "MOQ transport requires moqRelayUrl in request, agent spec.transports.moq, "
-                        "or PIPECAT_MOQ_RELAY_URL"
-                    ),
-                )
-            moq_ns = (req.moqNamespace or f"{ns}-{agent_name}-{session_id[:12]}").strip()
-            verify_ssl = (
-                req.moqVerifySsl
-                if req.moqVerifySsl is not None
-                else (spec.transports.moq.verifySsl and ctx.settings.moq_verify_ssl)
-            )
-            activate_req.moqRelayUrl = internal_relay
-            activate_req.moqNamespace = moq_ns
-            activate_req.moqParticipantId = "bot"
-            activate_req.moqPeerId = "user"
-            activate_req.moqVerifySsl = verify_ssl
-            response.moqRelayUrl = client_relay or internal_relay
-            response.moqNamespace = moq_ns
-            response.moqParticipantId = "user"
-            response.moqPeerId = "bot"
-
+        await _PREPARE_TRANSPORT[transport](start)
         await _activate_claimed_pod(ctx, claimed, activate_req)
     except Exception:
         # Roll back pod claim and room lock if provisioning or activation fails
-        if locked_lk_room:
-            await ctx.redis.delete(_livekit_room_lock_key(locked_lk_room))
+        if start.locked_livekit_room:
+            await ctx.redis.delete(livekit_room_lock_key(start.locked_livekit_room))
         await ctx.redis.delete(
             runner_access_token_key(session_id), client_session_token_key(session_id)
         )
@@ -901,23 +546,17 @@ async def _start_agent_session(
     return response, claimed
 
 
-@router.post("/v1/public/{agent_name}/start", response_model=StartSessionResponse)
-async def start_session(
+async def _start_public_session(
+    ctx: GatewayContext,
+    request: Request,
+    principal: Principal,
     agent_name: str,
     req: StartSessionRequest,
-    request: Request,
-    namespace: str | None = Query(default=None),
-    org: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
-    x_pipecat_canary: str | None = Header(default=None, alias="X-Pipecat-Canary"),
+    org_or_ns: str | None,
+    canary_header: str | None,
 ) -> StartSessionResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_public_auth(ctx, request, authorization)
     raw_ns = resolve_target_namespace(
-        principal,
-        namespace or org,
-        ctx.settings.agents_namespace,
-        action="start an agent session",
+        principal, org_or_ns, ctx.settings.agents_namespace, action="start an agent session"
     )
     enforce_concrete_namespace(raw_ns, "start an agent session")
     target_ns = await _resolve_org_to_namespace(ctx, raw_ns)
@@ -929,9 +568,25 @@ async def start_session(
         limit_per_minute=ctx.settings.rate_limit_start_rpm,
     )
     response, _ = await _start_agent_session(
-        ctx, agent_name, req, namespace=target_ns, canary_header=x_pipecat_canary
+        ctx, agent_name, req, namespace=target_ns, canary_header=canary_header
     )
     return response
+
+
+@router.post("/v1/public/{agent_name}/start", response_model=StartSessionResponse)
+async def start_session(
+    agent_name: str,
+    req: StartSessionRequest,
+    request: Request,
+    ctx: Ctx,
+    namespace: str | None = Query(default=None),
+    org: str | None = Query(default=None),
+    x_pipecat_canary: str | None = Header(default=None, alias="X-Pipecat-Canary"),
+    principal: Principal = Depends(_public_principal),
+) -> StartSessionResponse:
+    return await _start_public_session(
+        ctx, request, principal, agent_name, req, namespace or org, x_pipecat_canary
+    )
 
 
 @router.post("/v1/public/orgs/{org}/{agent_name}/start", response_model=StartSessionResponse)
@@ -940,18 +595,13 @@ async def start_org_session(
     agent_name: str,
     req: StartSessionRequest,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
     x_pipecat_canary: str | None = Header(default=None, alias="X-Pipecat-Canary"),
+    principal: Principal = Depends(_public_principal),
 ) -> StartSessionResponse:
     """Explicit organization-scoped session start endpoint."""
-    return await start_session(
-        agent_name=agent_name,
-        req=req,
-        request=request,
-        namespace=None,
-        org=org,
-        authorization=authorization,
-        x_pipecat_canary=x_pipecat_canary,
+    return await _start_public_session(
+        ctx, request, principal, agent_name, req, org, x_pipecat_canary
     )
 
 
@@ -1007,7 +657,7 @@ async def proxy_session_http(
     authorization: str | None = Header(default=None),
 ) -> Response:
     """Proxy HTTP requests (SmallWebRTC /api/offer or custom bot RPCs) to the active pod."""
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await _authenticate_session_proxy(ctx, request, session_id, authorization)
 
     claimed = await ctx.pool.get_session_pod(session_id)
@@ -1082,7 +732,7 @@ async def websocket_session_proxy(
     token: str | None = Query(default=None),
 ) -> None:
     """Authenticate one-time WS token and proxy bidirectional frames to the claimed pod."""
-    ctx = _get_ctx(websocket)
+    ctx = get_ctx(websocket)
     if not token:
         await websocket.close(code=1008, reason="Missing session token")
         return
@@ -1133,7 +783,7 @@ async def websocket_telephony_proxy(
         await websocket.close(code=1008, reason=f"Unsupported provider: {provider}")
         return
 
-    ctx = _get_ctx(websocket)
+    ctx = get_ctx(websocket)
     try:
         await enforce_rate_limit(
             ctx.redis,
@@ -1234,7 +884,7 @@ async def _handle_telephony_webhook(
         and ctx.settings.telephony_auth_secret
         and constant_time_compare(token, ctx.settings.telephony_auth_secret)
     ):
-        principal = await _require_public_auth(ctx, request, authorization)
+        principal = await authenticate_public(ctx, request, authorization)
 
     ns = await _resolve_org_to_namespace(ctx, org_or_ns)
     if principal is not None:
@@ -1254,7 +904,7 @@ async def _handle_telephony_webhook(
             detail=f"Telephony provider '{provider}' is not enabled for '{agent_name}'",
         )
 
-    ws_base = _http_to_ws(ctx.settings.gateway_public_url.rstrip("/"))
+    ws_base = http_to_ws(ctx.settings.gateway_public_url.rstrip("/"))
     ws_url = f"{ws_base}/ws/{provider}"
     ws_token = mint_session_token(
         secret=ctx.settings.session_token_secret,
@@ -1287,7 +937,7 @@ async def pcc_telephony_inbound_webhook(
 ) -> Response:
     """Pipecat Cloud-compatible org-scoped inbound telephony webhook."""
     return await _handle_telephony_webhook(
-        ctx=_get_ctx(request),
+        ctx=get_ctx(request),
         agent_name=agent_name,
         provider=provider,
         org_or_ns=org,
@@ -1311,7 +961,7 @@ async def telephony_inbound_webhook(
 ) -> Response:
     """Backwards-compatible alias for org-scoped inbound telephony webhook."""
     return await _handle_telephony_webhook(
-        ctx=_get_ctx(request),
+        ctx=get_ctx(request),
         agent_name=agent_name,
         provider=provider,
         org_or_ns=namespace,

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pipecat_k8s_common.models import (
     OrgQuotaResponse,
     OrgQuotaUpdateRequest,
@@ -19,13 +21,15 @@ from pipecat_k8s_common.models import (
 )
 
 from pipecat_k8s_gateway.auth_service import (
-    authenticate_private,
+    Principal,
     enforce_concrete_namespace,
     enforce_namespace_access,
     enforce_registered_namespace,
     enforce_workload_namespace,
 )
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.db import WebhookRow
+from pipecat_k8s_gateway.deps import Ctx, enforce_tenant_namespace, get_ctx, require_role
 from pipecat_k8s_gateway.routes.audit import record_audit
 from pipecat_k8s_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 from pipecat_k8s_gateway.webhooks import deliver_single_webhook
@@ -35,8 +39,37 @@ logger = logging.getLogger("pipecat_k8s_gateway.routes.projects")
 router = APIRouter(prefix="/v1", tags=["governance"])
 
 
-def _get_ctx(request: Request) -> GatewayContext:
-    return request.app.state.ctx
+_viewer = require_role("viewer")
+_operator = require_role("operator")
+_system_admin = require_role("system_admin")
+
+
+@dataclass(frozen=True)
+class _ScopedWebhook:
+    principal: Principal
+    hook: WebhookRow
+
+
+def _scoped_webhook(
+    role_dep: Callable[..., Awaitable[Principal]],
+) -> Callable[..., Awaitable[_ScopedWebhook]]:
+    """The ``{webhook_id}`` webhook (404 "Webhook not found"), then 403 unless the principal
+    may access its namespace."""
+
+    async def scoped_webhook(
+        webhook_id: str, request: Request, principal: Principal = Depends(role_dep)
+    ) -> _ScopedWebhook:
+        hook = await get_ctx(request).sessions.get_webhook(webhook_id)
+        if hook is None:
+            raise HTTPException(status_code=404, detail="Webhook not found")
+        enforce_namespace_access(principal, hook.namespace)
+        return _ScopedWebhook(principal, hook)
+
+    return scoped_webhook
+
+
+_viewer_webhook = _scoped_webhook(_viewer)
+_operator_webhook = _scoped_webhook(_operator)
 
 
 # ---------- Multi-Tenant Projects (Namespaces) ----------
@@ -44,10 +77,8 @@ def _get_ctx(request: Request) -> GatewayContext:
 
 @router.get("/projects", response_model=list[ProjectResponse])
 async def list_projects(
-    request: Request, authorization: str | None = Header(default=None)
+    ctx: Ctx, principal: Principal = Depends(_viewer)
 ) -> list[ProjectResponse]:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     projects = await ctx.sessions.list_projects()
     if principal.is_system_admin or "*" in principal.allowed_namespaces:
         return projects
@@ -59,10 +90,9 @@ async def list_projects(
 async def create_project(
     req: ProjectCreateRequest,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_system_admin),
 ) -> ProjectResponse:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
     enforce_concrete_namespace(req.namespace, "create an organization")
     enforce_workload_namespace(req.namespace)
     try:
@@ -101,10 +131,9 @@ async def create_project(
 async def delete_project(
     project_id: str,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_system_admin),
 ) -> dict[str, bool]:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
     deleted = await ctx.sessions.delete_project(project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Organization not found")
@@ -124,12 +153,10 @@ async def delete_project(
 
 @router.get("/webhooks", response_model=list[WebhookResponse])
 async def list_webhooks(
-    request: Request,
+    ctx: Ctx,
     namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    principal: Principal = Depends(_viewer),
 ) -> list[WebhookResponse]:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     if namespace:
         enforce_namespace_access(principal, namespace)
     hooks = await ctx.sessions.list_webhooks()
@@ -144,10 +171,9 @@ async def list_webhooks(
 async def create_webhook(
     req: WebhookCreateRequest,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_operator),
 ) -> WebhookCreatedResponse:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     if req.namespace != "*":
         enforce_workload_namespace(req.namespace)
     enforce_namespace_access(principal, req.namespace)
@@ -182,21 +208,16 @@ async def create_webhook(
 async def delete_webhook(
     webhook_id: str,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scoped: _ScopedWebhook = Depends(_operator_webhook),
 ) -> dict[str, bool]:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
-    hook = await ctx.sessions.get_webhook(webhook_id)
-    if hook is None:
-        raise HTTPException(status_code=404, detail="Webhook not found")
-    enforce_namespace_access(principal, hook.namespace)
     deleted = await ctx.sessions.delete_webhook(webhook_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Webhook not found")
     await record_audit(
         ctx,
         request,
-        principal,
+        scoped.principal,
         action="webhook.delete",
         resource_type="webhook",
         resource_id=webhook_id,
@@ -206,16 +227,9 @@ async def delete_webhook(
 
 @router.post("/webhooks/{webhook_id}/test")
 async def test_webhook(
-    webhook_id: str,
-    request: Request,
-    authorization: str | None = Header(default=None),
+    webhook_id: str, ctx: Ctx, scoped: _ScopedWebhook = Depends(_operator_webhook)
 ) -> dict[str, Any]:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
-    hook = await ctx.sessions.get_webhook(webhook_id)
-    if hook is None:
-        raise HTTPException(status_code=404, detail="Webhook not found")
-    enforce_namespace_access(principal, hook.namespace)
+    hook = scoped.hook
     ok, code, err = await deliver_single_webhook(
         ctx=ctx,
         webhook_id=hook.id,
@@ -230,16 +244,10 @@ async def test_webhook(
 @router.get("/webhooks/{webhook_id}/deliveries", response_model=list[WebhookDeliveryResponse])
 async def list_webhook_deliveries(
     webhook_id: str,
-    request: Request,
+    ctx: Ctx,
     limit: int = Query(default=50, ge=1, le=500),
-    authorization: str | None = Header(default=None),
+    _scoped: _ScopedWebhook = Depends(_viewer_webhook),
 ) -> list[WebhookDeliveryResponse]:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
-    hook = await ctx.sessions.get_webhook(webhook_id)
-    if hook is None:
-        raise HTTPException(status_code=404, detail="Webhook not found")
-    enforce_namespace_access(principal, hook.namespace)
     return await ctx.sessions.list_webhook_deliveries(webhook_id, limit=limit)
 
 
@@ -248,12 +256,10 @@ async def list_webhook_deliveries(
 
 @router.get("/sessions/analytics", response_model=SessionAnalyticsResponse)
 async def session_analytics(
-    request: Request,
+    ctx: Ctx,
     namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    principal: Principal = Depends(_viewer),
 ) -> SessionAnalyticsResponse:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     if namespace:
         enforce_namespace_access(principal, namespace)
         return await ctx.sessions.compute_session_analytics(namespace=namespace)
@@ -270,7 +276,7 @@ async def _build_org_quota_response(
 ) -> OrgQuotaResponse:
     quota = await ctx.sessions.get_org_quota(namespace)
     agent_count = 0
-    if getattr(ctx.k8s, "connected", False):
+    if ctx.k8s.connected:
         try:
             agent_count = len(await ctx.k8s.list_agents(namespace=namespace))
         except Exception:
@@ -290,11 +296,8 @@ async def _build_org_quota_response(
 
 @router.get("/quotas", response_model=list[OrgQuotaResponse])
 async def list_org_quotas(
-    request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx, principal: Principal = Depends(_viewer)
 ) -> list[OrgQuotaResponse]:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     projects = await ctx.sessions.list_projects()
     ns_to_name: dict[str, str | None] = {ctx.settings.agents_namespace: "default"}
     for p in projects:
@@ -314,15 +317,10 @@ async def list_org_quotas(
 @router.get("/quotas/{namespace}", response_model=OrgQuotaResponse)
 async def get_org_quota(
     namespace: str,
-    request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_viewer),
 ) -> OrgQuotaResponse:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
-    enforce_concrete_namespace(namespace, "inspect organization quotas")
-    enforce_workload_namespace(namespace)
-    enforce_namespace_access(principal, namespace)
-    await enforce_registered_namespace(ctx, namespace)
+    await enforce_tenant_namespace(ctx, principal, namespace, "inspect organization quotas")
     proj = await ctx.sessions.get_project_by_org(namespace)
     proj_name = (
         proj.name if proj else ("default" if namespace == ctx.settings.agents_namespace else None)
@@ -335,10 +333,10 @@ async def upsert_org_quota(
     namespace: str,
     req: OrgQuotaUpdateRequest,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_system_admin),
 ) -> OrgQuotaResponse:
-    ctx = _get_ctx(request)
-    principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    # system_admin only, so no per-namespace access check is needed.
     enforce_concrete_namespace(namespace, "update organization quotas")
     enforce_workload_namespace(namespace)
     await enforce_registered_namespace(ctx, namespace)

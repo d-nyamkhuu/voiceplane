@@ -3,17 +3,23 @@
   barge-ins, latencies, errors, deduplication, and PII/payload redaction).
 - Authenticated Runner -> Gateway POST /internal/sessions/{id}/events ingestion (HMAC + token).
 - RBAC-scoped GET /v1/sessions/{id}/timeline with turn latency rollups and tool call summaries.
+- Content capture is opt-in per agent, redacted for viewers, closed after the session ends,
+  and purged on expiry.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
-import fakeredis.aioredis
-import httpx
-import pytest
+from gateway_profiles import (
+    HARDENED_ADMIN_EMAIL,
+    HARDENED_ADMIN_PASSWORD,
+    HARDENED_INTERNAL_SECRET,
+    hardened_settings,
+)
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -42,11 +48,9 @@ from pipecat_k8s_common.auth import (
     runner_callback_key,
     sign_internal_request,
 )
-from pipecat_k8s_common.models import SessionEventsBatchRequest
+from pipecat_k8s_common.models import SessionEventInput, SessionEventsBatchRequest
 from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.db import SessionStore
 from pipecat_k8s_gateway.k8s_client import K8sControlPlane
-from pipecat_k8s_gateway.main import create_gateway_app
 from pipecat_k8s_gateway.session_lifecycle import callback_token_secret
 from pipecat_k8s_runner.timeline import SessionTimelineCollector, SessionTimelineObserver
 
@@ -67,7 +71,6 @@ def _push(frame: Any, source_name: str = "OpenAILLMService", *, first_push: bool
     )
 
 
-@pytest.mark.asyncio
 async def test_session_timeline_observer_captures_turns_tools_metrics_and_redaction() -> None:
     # The agent opted into content capture (spec.observability.captureTranscripts/ToolPayloads).
     collector = SessionTimelineCollector(
@@ -181,13 +184,12 @@ async def test_session_timeline_observer_captures_turns_tools_metrics_and_redact
     assert redacted_collector.recorded_events[1].payload["result"] == "[redacted]"
 
 
-@pytest.mark.asyncio
-async def test_gateway_timeline_ingest_auth_and_rbac(tmp_path) -> None:
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    k8s = K8sControlPlane(default_namespace="pipecat-agents")
-    store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'timeline.db'}")
+async def test_gateway_timeline_ingest_auth_and_rbac(
+    tmp_path, gateway_app, asgi_client, login, store
+) -> None:
     master_secret = "timeline-internal-master-secret-32-chars"
-    settings = GatewaySettings(
+    app = gateway_app(
+        k8s_client=K8sControlPlane(default_namespace="pipecat-agents"),
         auth_mode="enforced",
         jwt_secret="timeline-jwt-secret-32-chars-minimum",
         session_token_secret="timeline-sess-secret-32-chars-min",
@@ -198,9 +200,6 @@ async def test_gateway_timeline_ingest_auth_and_rbac(tmp_path) -> None:
         admin_password="SuperSecureAdminPassword123!",
         cookie_secure=False,
         dashboard_dist_dir=str(tmp_path / "no-dist"),
-    )
-    app = create_gateway_app(
-        settings=settings, redis_client=redis, k8s_client=k8s, session_store=store
     )
 
     async with app.router.lifespan_context(app):
@@ -272,7 +271,7 @@ async def test_gateway_timeline_ingest_auth_and_rbac(tmp_path) -> None:
         )
         raw_body = batch.model_dump_json().encode("utf-8")
         cb_token = mint_callback_token(
-            secret=callback_token_secret(SimpleNamespace(settings=settings)),  # type: ignore[arg-type]
+            secret=callback_token_secret(app.state.ctx),  # type: ignore[arg-type]
             session_id="sess-tl-1",
             pod_name="support-bot-pod-1",
             ttl_seconds=600,
@@ -286,8 +285,7 @@ async def test_gateway_timeline_ingest_auth_and_rbac(tmp_path) -> None:
             ),
         }
 
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with asgi_client(app) as client:
             # Unauthenticated ingest -> 401
             unauth = await client.post("/internal/sessions/sess-tl-1/events", content=raw_body)
             assert unauth.status_code == 401
@@ -309,14 +307,7 @@ async def test_gateway_timeline_ingest_auth_and_rbac(tmp_path) -> None:
             await store.complete_session("sess-tl-1", status="completed", exit_reason="user_hangup")
 
             # Admin fetches timeline -> sees lifecycle + transcript + tool call + turn breakdown
-            login = await client.post(
-                "/auth/login",
-                json={
-                    "email": "admin@timeline.local",
-                    "password": "SuperSecureAdminPassword123!",
-                },
-            )
-            assert login.status_code == 200
+            await login(client, "admin@timeline.local", "SuperSecureAdminPassword123!")
 
             tl_resp = await client.get("/v1/sessions/sess-tl-1/timeline")
             assert tl_resp.status_code == 200
@@ -340,13 +331,162 @@ async def test_gateway_timeline_ingest_auth_and_rbac(tmp_path) -> None:
                 password="OtherTenantPassword123!",
                 allowed_namespaces=["pipecat-other"],
             )
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as other_c:
-                await other_c.post(
-                    "/auth/login",
-                    json={
-                        "email": "other@timeline.local",
-                        "password": "OtherTenantPassword123!",
-                    },
-                )
+            async with asgi_client(app) as other_c:
+                await login(other_c, "other@timeline.local", "OtherTenantPassword123!")
                 denied = await other_c.get("/v1/sessions/sess-tl-1/timeline")
                 assert denied.status_code == 403
+
+
+def _signed_events(
+    session_id: str, pod: str, events: list[SessionEventInput]
+) -> tuple[bytes, dict[str, str]]:
+    raw = SessionEventsBatchRequest(podName=pod, events=events).model_dump_json().encode()
+    token = mint_callback_token(
+        secret=callback_token_secret(SimpleNamespace(settings=_settings_stub())),  # type: ignore[arg-type]
+        session_id=session_id,
+        pod_name=pod,
+        ttl_seconds=600,
+    )
+    hdrs = {
+        "Content-Type": "application/json",
+        "X-Pipecat-Callback-Token": token,
+        **sign_internal_request(
+            runner_callback_key(HARDENED_INTERNAL_SECRET, "pipecat-agents", pod),
+            raw,
+            method="POST",
+            path=f"/internal/sessions/{session_id}/events",
+        ),
+    }
+    return raw, hdrs
+
+
+def _settings_stub() -> GatewaySettings:
+    import pathlib
+
+    return hardened_settings(pathlib.Path("/nonexistent"))
+
+
+def _call_events() -> list[SessionEventInput]:
+    return [
+        SessionEventInput(
+            category="transcript",
+            eventType="user.transcript",
+            actor="user",
+            title="User transcript",
+            text="My card number is 4111 1111 1111 1111",
+            offsetMs=100,
+            turnIndex=1,
+        ),
+        SessionEventInput(
+            category="tool",
+            eventType="tool.completed",
+            actor="tool",
+            title="Tool completed: charge",
+            offsetMs=200,
+            turnIndex=1,
+            payload={"toolName": "charge", "arguments": {"card": "4111"}, "result": {"ok": 1}},
+        ),
+        SessionEventInput(
+            category="llm",
+            eventType="llm.response",
+            actor="bot",
+            title="Assistant response",
+            text="Charged.",
+            offsetMs=300,
+            turnIndex=1,
+        ),
+    ]
+
+
+# Post-remediation review 2026-11-24, finding C1.
+async def test_timeline_content_redacted_unless_agent_opted_in(
+    hardened_gateway, asgi_client, login
+) -> None:
+    async with hardened_gateway() as (app, store), asgi_client(app) as admin:
+        await login(admin, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)
+        for sid, opted_in in (("s-off", False), ("s-on", True)):
+            await store.create_session(
+                session_id=sid,
+                agent_name="bot",
+                namespace="pipecat-agents",
+                pod_name=f"pod-{sid}",
+                revision="abc1234567",
+                transport="livekit",
+                metadata={"captureTranscripts": opted_in, "captureToolPayloads": opted_in},
+            )
+            raw, hdrs = _signed_events(sid, f"pod-{sid}", _call_events())
+            r = await admin.post(f"/internal/sessions/{sid}/events", content=raw, headers=hdrs)
+            assert r.status_code == 200, r.text
+
+        off = (await admin.get("/v1/sessions/s-off/timeline")).json()
+        texts = [e["text"] for e in off["events"] if e["category"] in ("transcript", "llm")]
+        assert texts == ["[redacted]", "[redacted]"]
+        tool = next(e for e in off["events"] if e["category"] == "tool")
+        assert tool["payload"]["arguments"] == "[redacted]"
+        assert tool["payload"]["toolName"] == "charge"
+
+        on = (await admin.get("/v1/sessions/s-on/timeline")).json()
+        assert on["turns"][0]["userText"].startswith("My card number")
+
+        # A viewer in the same namespace sees the timeline shape but not the content.
+        await store.create_user(
+            email="v@corp.example",
+            name="V",
+            role="viewer",
+            password="ViewerPassword-123!",
+            allowed_namespaces=["pipecat-agents"],
+        )
+        async with asgi_client(app) as viewer:
+            await login(viewer, "v@corp.example", "ViewerPassword-123!")
+            tl = (await viewer.get("/v1/sessions/s-on/timeline")).json()
+            assert tl["turns"][0]["userText"] == "[redacted]"
+            assert tl["turns"][0]["botText"] == "[redacted]"
+            assert all(
+                e["text"] == "[redacted]"
+                for e in tl["events"]
+                if e["category"] in ("transcript", "llm") and e["text"]
+            )
+            assert all(
+                e["payload"].get("result") == "[redacted]"
+                for e in tl["events"]
+                if e["category"] == "tool"
+            )
+
+
+# Post-remediation review 2026-11-24, finding C1.
+async def test_finished_sessions_take_no_events_and_old_events_purge(
+    hardened_gateway, asgi_client
+) -> None:
+    async with hardened_gateway() as (app, store), asgi_client(app) as c:
+        await store.create_session(
+            session_id="s-done",
+            agent_name="bot",
+            namespace="pipecat-agents",
+            pod_name="pod-done",
+            revision="abc1234567",
+            transport="livekit",
+        )
+        await store.complete_session("s-done", status="completed", exit_reason="hangup")
+        # Within the final-flush grace window the runner's last batch is still accepted ...
+        raw, hdrs = _signed_events("s-done", "pod-done", _call_events()[:1])
+        assert (
+            await c.post("/internal/sessions/s-done/events", content=raw, headers=hdrs)
+        ).status_code == 200
+        # ... after it, nothing is.
+        async with store.session_factory() as db:
+            from pipecat_k8s_gateway.db import SessionRow
+
+            row = await db.get(SessionRow, "s-done")
+            row.ended_at = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+            await db.commit()
+        raw, hdrs = _signed_events("s-done", "pod-done", _call_events()[1:])
+        assert (
+            await c.post("/internal/sessions/s-done/events", content=raw, headers=hdrs)
+        ).status_code == 409
+
+        before = len((await store.get_session_timeline("s-done")).events)
+        assert before > 0
+        assert await store.purge_session_events(dt.datetime.now(dt.UTC) - dt.timedelta(days=1)) == 0
+        purged = await store.purge_session_events(dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1))
+        assert purged == before
+        assert (await store.get_session_timeline("s-done")).events == []

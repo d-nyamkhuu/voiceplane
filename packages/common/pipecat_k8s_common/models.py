@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from pipecat_k8s_common.constants import TransportType
 from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts
+
+# RFC 1123 DNS label: Kubernetes object and namespace names.
+DNS_LABEL_PATTERN = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+DnsLabel = Annotated[str, Field(pattern=DNS_LABEL_PATTERN, max_length=63)]
 
 
 class StartSessionRequest(BaseModel):
@@ -243,7 +247,7 @@ class SessionTimelineResponse(BaseModel):
 
 
 class AgentUpsertRequest(BaseModel):
-    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    name: DnsLabel
     namespace: str | None = None
     spec: PipecatAgentSpec
     botCode: str | None = Field(
@@ -352,6 +356,9 @@ class PodSummary(BaseModel):
     phase: str = "Pending"
     createdAt: str | None = None
     nodeName: str | None = None
+    # The pod has a deletionTimestamp: Kubernetes is shutting it down (its `state` label keeps
+    # the last pool state, e.g. a draining pod finishing its call).
+    terminating: bool = False
 
 
 class AgentResponse(BaseModel):
@@ -380,12 +387,12 @@ class SessionRecordResponse(BaseModel):
 
 
 class SecretSetUpsertRequest(BaseModel):
-    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    name: DnsLabel
     data: dict[str, str] = Field(default_factory=dict)
 
 
 class ImagePullSecretRequest(BaseModel):
-    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    name: DnsLabel
     server: str = Field(..., min_length=1)
     username: str = Field(..., min_length=1)
     password: str = Field(..., min_length=1)
@@ -561,11 +568,7 @@ class ProviderPresetResponse(BaseModel):
 
 
 class ProviderConfigureRequest(BaseModel):
-    secretSetName: str = Field(
-        default="ai-provider-secrets",
-        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-        max_length=63,
-    )
+    secretSetName: DnsLabel = "ai-provider-secrets"
     secrets: dict[str, str] = Field(default_factory=dict)
     attachToAgent: str | None = None
     agentEnv: dict[str, str] = Field(default_factory=dict)
@@ -627,8 +630,8 @@ class AuditLogResponse(BaseModel):
 
 
 class ProjectCreateRequest(BaseModel):
-    name: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
-    namespace: str = Field(..., pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    name: DnsLabel
+    namespace: DnsLabel
     description: str = ""
 
 

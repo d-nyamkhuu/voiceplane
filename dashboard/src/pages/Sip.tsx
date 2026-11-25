@@ -15,6 +15,7 @@ import { api, formatApiError, type AgentResponse, type TelephonyProviderName } f
 import { StatusBadge } from "../components/Badges";
 import { useToast } from "../components/Toast";
 import { ConfirmDialog, CopyChip, SlideOverDrawer } from "../components/ui";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 
 interface Props {
   agents: AgentResponse[];
@@ -54,7 +55,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
     contentType: string;
     body: string;
   } | null>(null);
-  const [copiedPreview, setCopiedPreview] = useState(false);
+  const { copied: copiedPreview, copy: copyPreview, reset: resetCopiedPreview } = useCopyFeedback();
   const [previewErr, setPreviewErr] = useState<string | null>(null);
   const [previewBusy, setPreviewBusy] = useState<string | null>(null);
 
@@ -115,7 +116,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
     if (!selectedAgent) return;
     setPreviewBusy(provider);
     setPreviewErr(null);
-    setCopiedPreview(false);
+    resetCopiedPreview();
     try {
       const res = await api.previewTelephonyWebhook(
         selectedAgent.name,
@@ -359,12 +360,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(preview.body).then(() => {
-                          setCopiedPreview(true);
-                          setTimeout(() => setCopiedPreview(false), 1600);
-                        });
-                      }}
+                      onClick={() => void copyPreview(preview.body)}
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     >
                       {copiedPreview ? (

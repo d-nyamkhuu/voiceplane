@@ -8,8 +8,7 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-gateway
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
   {{- with .Values.gateway.httpRoute.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -35,20 +34,15 @@ spec:
         - name: {{ include "pipecat-k8s.fullname" . }}-gateway
           port: {{ .Values.gateway.service.port }}
 
-    # Rule 2: Control-plane API, Auth, and Healthz
+    # Rule 2: the other public gateway paths (control-plane API, auth, SCIM, healthz)
     - matches:
+        {{- range $p := include "pipecat-k8s.gatewayPublicPaths" . | fromJsonArray }}
+        {{- if ne (index $p 0) "/ws" }}
         - path:
-            type: PathPrefix
-            value: /v1
-        - path:
-            type: PathPrefix
-            value: /auth
-        - path:
-            type: PathPrefix
-            value: /scim
-        - path:
-            type: Exact
-            value: /healthz
+            type: {{ if eq (index $p 1) "Exact" }}Exact{{ else }}PathPrefix{{ end }}
+            value: {{ index $p 0 }}
+        {{- end }}
+        {{- end }}
       {{- if or .Values.gateway.httpRoute.timeouts.request .Values.gateway.httpRoute.timeouts.backendRequest }}
       timeouts:
         {{- if .Values.gateway.httpRoute.timeouts.request }}
@@ -94,8 +88,7 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-livekit
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: livekit
+    {{- include "pipecat-k8s.componentLabels" (list . "livekit") | nindent 4 }}
   {{- with .Values.livekit.httpRoute.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}

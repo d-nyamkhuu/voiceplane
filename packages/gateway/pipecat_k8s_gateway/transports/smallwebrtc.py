@@ -13,16 +13,25 @@ Supports:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import re
+import time
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
+from fastapi import HTTPException
 from pipecat_k8s_common.crd import PipecatAgentSpec
 
 from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
+from pipecat_k8s_gateway.transports.session import SessionStart, collect_transport_config
+
+if TYPE_CHECKING:
+    from pipecat_k8s_gateway.config import GatewaySettings
 
 logger = logging.getLogger("pipecat_k8s_gateway.transports.smallwebrtc")
 
@@ -272,26 +281,6 @@ async def fetch_dynamic_ice_servers(
     return normalize_ice_servers(payload)
 
 
-def resolve_ice_servers(
-    spec: PipecatAgentSpec, default_ice_servers: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Return client-facing ICE/TURN servers for browser or external WebRTC peers."""
-    if spec.transports.smallwebrtc.iceServers:
-        return spec.transports.smallwebrtc.iceServers
-    return default_ice_servers
-
-
-def resolve_internal_ice_servers(
-    spec: PipecatAgentSpec, default_internal_ice_servers: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Return pod-facing ICE/TURN servers (allows separate TURN host inside NAT/kind)."""
-    if spec.transports.smallwebrtc.internalIceServers:
-        return spec.transports.smallwebrtc.internalIceServers
-    if spec.transports.smallwebrtc.iceServers:
-        return spec.transports.smallwebrtc.iceServers
-    return default_internal_ice_servers
-
-
 async def resolve_session_ice_servers(
     *,
     spec: PipecatAgentSpec,
@@ -371,3 +360,61 @@ async def resolve_session_ice_servers(
         pod_ice = default_internal_ice_servers
 
     return client_ice, pod_ice
+
+
+def _turn_rest_credentials(secret: str, user: str, ttl_seconds: int) -> tuple[str, str]:
+    """coturn "use-auth-secret" (TURN REST API) time-limited credentials."""
+    username = f"{int(time.time()) + ttl_seconds}:{user}"
+    digest = hmac.new(secret.encode("utf-8"), username.encode("utf-8"), hashlib.sha1).digest()
+    return username, base64.b64encode(digest).decode("ascii")
+
+
+def _with_turn_credentials(
+    settings: GatewaySettings,
+    session_id: str,
+    client_ice: list[dict[str, Any]],
+    pod_ice: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Append per-session, expiring TURN credentials when the platform coturn is configured."""
+    cfg = settings
+    if not cfg.turn_shared_secret or not cfg.parsed_turn_urls():
+        return client_ice, pod_ice
+    ttl = max(60, cfg.turn_credential_ttl_seconds)
+    user, cred = _turn_rest_credentials(cfg.turn_shared_secret, f"c-{session_id[:12]}", ttl)
+    bot_user, bot_cred = _turn_rest_credentials(
+        cfg.turn_shared_secret, f"b-{session_id[:12]}", ttl
+    )
+    client_entry = {"urls": cfg.parsed_turn_urls(), "username": user, "credential": cred}
+    pod_entry = {
+        "urls": cfg.parsed_internal_turn_urls(),
+        "username": bot_user,
+        "credential": bot_cred,
+    }
+    return [*client_ice, client_entry], [*pod_ice, pod_entry]
+
+
+async def prepare(start: SessionStart) -> None:
+    """Resolve client and pod ICE servers (plus platform TURN) and the proxied signalling URLs."""
+    settings, session_id = start.ctx.settings, start.session_id
+    sw_cfg = await collect_transport_config(
+        start, explicit_secret_ref=start.spec.transports.smallwebrtc.secretRef
+    )
+    try:
+        client_ice, pod_ice = await resolve_session_ice_servers(
+            spec=start.spec,
+            default_ice_servers=settings.parsed_ice_servers(),
+            default_internal_ice_servers=settings.parsed_internal_ice_servers(),
+            default_credentials_url=settings.ice_credentials_url,
+            request_ice_servers=start.req.iceServers,
+            secret_config=sw_cfg,
+            allow_internal_hosts=settings.parsed_allowed_internal_hosts(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    client_ice, pod_ice = _with_turn_credentials(settings, session_id, client_ice, pod_ice)
+    start.activate.iceServers = pod_ice
+    pub = settings.gateway_public_url.rstrip("/")
+    session_base = f"{pub}/v1/public/{start.agent_name}/sessions/{session_id}"
+    start.response.offerUrl = f"{session_base}/api/offer"
+    start.response.whipUrl = f"{session_base}/api/whip"
+    start.response.iceServers = client_ice

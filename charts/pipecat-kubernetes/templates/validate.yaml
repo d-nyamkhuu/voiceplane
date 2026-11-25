@@ -125,9 +125,9 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- /* Removed static TURN user (M5): refuse the old values instead of silently ignoring them. */ -}}
-{{- if and .Values.coturn.enabled (or (dig "username" "" .Values.coturn) (dig "password" "" .Values.coturn)) }}
-{{- fail "productionGuard: coturn.username/coturn.password are no longer supported; coturn uses use-auth-secret with coturn.sharedSecret (generated when empty)" }}
+{{- /* Removed static TURN user (M5): refuse the old password instead of silently ignoring it. */ -}}
+{{- if and .Values.coturn.enabled (dig "password" "" .Values.coturn) }}
+{{- fail "productionGuard: coturn.password is no longer supported; coturn uses use-auth-secret with coturn.sharedSecret (generated when empty)" }}
 {{- end }}
 
 {{- /* E3: renders without cluster access (helm template, GitOps) must not weaken egress or rotate secrets. */ -}}

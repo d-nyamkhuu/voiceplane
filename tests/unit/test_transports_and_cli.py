@@ -6,6 +6,7 @@ from pathlib import Path
 
 import jwt
 from pipecat_k8s_cli.config import load_pcc_deploy_toml, to_crd_manifest
+from pipecat_k8s_common.crd import PipecatAgentSpec
 from pipecat_k8s_gateway.transports.livekit import mint_livekit_token
 from pipecat_k8s_gateway.transports.websocket import extract_agent_from_telephony_frame
 
@@ -72,3 +73,17 @@ default = "livekit"
     assert crd["kind"] == "PipecatAgent"
     assert crd["metadata"]["name"] == "sales-voice"
     assert crd["spec"]["agentProfile"] == "agent-2x"
+
+
+def test_pcc_deploy_toml_image_pull_policy_uses_model_default_unless_set(tmp_path: Path) -> None:
+    toml_file = tmp_path / "pcc-deploy.toml"
+    toml_file.write_text('agent_name = "a"\nimage = "ghcr.io/acme/a:v1"\n', encoding="utf-8")
+    _, spec = load_pcc_deploy_toml(toml_file)
+    assert spec.imagePullPolicy == PipecatAgentSpec.model_fields["imagePullPolicy"].default
+
+    toml_file.write_text(
+        'agent_name = "a"\nimage = "ghcr.io/acme/a:v1"\nimage_pull_policy = "IfNotPresent"\n',
+        encoding="utf-8",
+    )
+    _, spec = load_pcc_deploy_toml(toml_file)
+    assert spec.imagePullPolicy == "IfNotPresent"

@@ -53,7 +53,6 @@ def test_runner_arguments_strict_isinstance_with_pipecat_ai() -> None:
 
     webrtc = SmallWebRTCRunnerArguments(
         session_id="s-webrtc",
-        offer_sdp="v=0...",
         ice_servers=[{"urls": ["stun:stun.l.google.com:19302"]}],
     )
     assert isinstance(webrtc, pipecat_types.SmallWebRTCRunnerArguments)

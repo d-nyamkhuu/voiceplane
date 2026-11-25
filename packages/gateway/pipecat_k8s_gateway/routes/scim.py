@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Header, Query, Request, Response
@@ -12,6 +13,7 @@ from pipecat_k8s_common.models import UserResponse
 
 from pipecat_k8s_gateway.auth_service import Principal
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.deps import get_ctx
 from pipecat_k8s_gateway.routes.audit import record_audit
 
 SCIM_MEDIA_TYPE = "application/scim+json"
@@ -28,10 +30,6 @@ _FILTER_EQ_RE = re.compile(
 _ALLOWED_SCIM_ROLES = frozenset({"viewer", "operator", "admin"})
 
 router = APIRouter(prefix="/scim/v2", tags=["scim"])
-
-
-def _get_ctx(request: Request) -> GatewayContext:
-    return request.app.state.ctx
 
 
 def _scim_response(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
@@ -203,6 +201,61 @@ def _extract_scim_namespaces(body: dict[str, Any], default_ns: str) -> list[str]
     return [default_ns]
 
 
+# PatchOp attribute path (lower-case) -> (update_scim_user keyword, parser). A parser returns
+# None to ignore the value; it gets (value, current role, default namespace).
+_PatchParser = Callable[[Any, str, str], Any]
+_PATCH_ATTRIBUTES: dict[str, tuple[str, _PatchParser]] = {
+    "active": ("is_active", lambda v, _r, _n: _parse_scim_bool(v, "active")),
+    "displayname": ("name", lambda v, _r, _n: v.strip() if isinstance(v, str) else None),
+    "name.formatted": ("name", lambda v, _r, _n: v.strip() if isinstance(v, str) else None),
+    "username": (
+        "email",
+        lambda v, _r, _n: v.strip().lower() if isinstance(v, str) and "@" in v else None,
+    ),
+    "externalid": ("external_id", lambda v, _r, _n: None if v is None else str(v).strip()),
+    "roles": ("role", lambda v, role, _n: _extract_scim_role({"roles": v}, role)),
+    "entitlements": (
+        "allowed_namespaces",
+        lambda v, _r, ns: _extract_scim_namespaces({"entitlements": v}, ns),
+    ),
+}
+# Attributes accepted in a path-less operation's value object (exact-case keys).
+_PATCH_VALUE_KEYS = ("active", "displayName", "userName", "externalId", "roles", "entitlements")
+
+
+def _patch_changes(ops: list[Any], *, current_role: str, default_ns: str) -> dict[str, Any]:
+    """Fold RFC 7644 PatchOp operations into ``update_scim_user`` keyword arguments.
+
+    Raises ``_ScimInvalidValue`` for a value that cannot be interpreted safely.
+    """
+    changes: dict[str, Any] = {}
+
+    def apply(path: str, value: Any, *, require_text: bool) -> None:
+        field, parse = _PATCH_ATTRIBUTES[path]
+        parsed = parse(value, current_role, default_ns)
+        if parsed is not None and not (require_text and field == "name" and not parsed):
+            changes[field] = parsed
+
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        action = str(op.get("op") or "replace").strip().lower()
+        path = str(op.get("path") or "").strip().lower()
+        val = op.get("value")
+        if action not in ("add", "replace", "remove"):
+            continue
+        if not path and isinstance(val, dict):
+            for key in _PATCH_VALUE_KEYS:
+                if key in val:
+                    apply(key.lower(), val[key], require_text=False)
+        elif path == "active" and action == "remove":
+            changes["is_active"] = False
+        elif path in _PATCH_ATTRIBUTES:
+            # A targeted displayName/name.formatted must be non-blank to apply.
+            apply(path, val, require_text=True)
+    return changes
+
+
 # ---------- Discovery Endpoints ----------
 
 
@@ -210,7 +263,7 @@ def _extract_scim_namespaces(body: dict[str, Any], default_ns: str) -> list[str]
 async def scim_service_provider_config(
     request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     _, err = await _authenticate_scim(ctx, authorization)
     if err is not None:
         return err
@@ -240,7 +293,7 @@ async def scim_service_provider_config(
 async def scim_resource_types(
     request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     _, err = await _authenticate_scim(ctx, authorization)
     if err is not None:
         return err
@@ -268,7 +321,7 @@ async def scim_resource_types(
 async def scim_schemas(
     request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     _, err = await _authenticate_scim(ctx, authorization)
     if err is not None:
         return err
@@ -300,7 +353,7 @@ async def scim_list_users(
     count: int = Query(default=100, ge=1, le=200),
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     _, err = await _authenticate_scim(ctx, authorization)
     if err is not None:
         return err
@@ -344,7 +397,7 @@ async def scim_get_user(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     _, err = await _authenticate_scim(ctx, authorization)
     if err is not None:
         return err
@@ -359,7 +412,7 @@ async def scim_create_user(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal, err = await _authenticate_scim(ctx, authorization)
     if err is not None or principal is None:
         return err or _scim_error(401, "Unauthorized")
@@ -420,7 +473,7 @@ async def scim_replace_user(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal, err = await _authenticate_scim(ctx, authorization)
     if err is not None or principal is None:
         return err or _scim_error(401, "Unauthorized")
@@ -480,7 +533,7 @@ async def scim_patch_user(
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     """RFC 7644 PatchOp support (Okta/Entra deprovisioning via active=false, name/role sync)."""
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal, err = await _authenticate_scim(ctx, authorization)
     if err is not None or principal is None:
         return err or _scim_error(401, "Unauthorized")
@@ -498,76 +551,14 @@ async def scim_patch_user(
             400, "SCIM PatchOp requires an 'Operations' array", scim_type="invalidSyntax"
         )
 
-    new_email: str | None = None
-    new_name: str | None = None
-    new_role: str | None = None
-    new_active: bool | None = None
-    new_ext_id: str | None = None
-    new_ns: list[str] | None = None
-
-    for op in ops:
-        if not isinstance(op, dict):
-            continue
-        action = str(op.get("op") or "replace").strip().lower()
-        path = str(op.get("path") or "").strip().lower()
-        val = op.get("value")
-        if action not in ("add", "replace", "remove"):
-            continue
-
-        if not path and isinstance(val, dict):
-            if "active" in val:
-                try:
-                    new_active = _parse_scim_bool(val["active"], "active")
-                except _ScimInvalidValue as exc:
-                    return _scim_error(400, str(exc), scim_type="invalidValue")
-            if "displayName" in val and isinstance(val["displayName"], str):
-                new_name = val["displayName"].strip()
-            if "userName" in val and isinstance(val["userName"], str) and "@" in val["userName"]:
-                new_email = val["userName"].strip().lower()
-            if "externalId" in val and val["externalId"] is not None:
-                new_ext_id = str(val["externalId"]).strip()
-            if "roles" in val:
-                new_role = _extract_scim_role(val, target.role)
-            if "entitlements" in val:
-                default_ns = (
-                    ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
-                )
-                new_ns = _extract_scim_namespaces(val, default_ns)
-        elif path == "active":
-            if action == "remove":
-                new_active = False
-            else:
-                try:
-                    new_active = _parse_scim_bool(val, "active")
-                except _ScimInvalidValue as exc:
-                    return _scim_error(400, str(exc), scim_type="invalidValue")
-        elif path in ("displayname", "name.formatted"):
-            if isinstance(val, str) and val.strip():
-                new_name = val.strip()
-        elif path == "username":
-            if isinstance(val, str) and "@" in val:
-                new_email = val.strip().lower()
-        elif path == "externalid":
-            if val is not None:
-                new_ext_id = str(val).strip()
-        elif path == "roles":
-            new_role = _extract_scim_role({"roles": val}, target.role)
-        elif path == "entitlements":
-            default_ns = (
-                ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
-            )
-            new_ns = _extract_scim_namespaces({"entitlements": val}, default_ns)
+    default_ns = ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
+    try:
+        changes = _patch_changes(ops, current_role=target.role, default_ns=default_ns)
+    except _ScimInvalidValue as exc:
+        return _scim_error(400, str(exc), scim_type="invalidValue")
 
     try:
-        updated = await ctx.sessions.update_scim_user(
-            user_id,
-            email=new_email,
-            name=new_name,
-            role=new_role,
-            is_active=new_active,
-            external_id=new_ext_id,
-            allowed_namespaces=new_ns,
-        )
+        updated = await ctx.sessions.update_scim_user(user_id, **changes)
     except ValueError as exc:
         return _scim_error(409, str(exc), scim_type="uniqueness")
 
@@ -594,7 +585,7 @@ async def scim_delete_user(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> Response:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal, err = await _authenticate_scim(ctx, authorization)
     if err is not None or principal is None:
         return err or _scim_error(401, "Unauthorized")

@@ -20,6 +20,18 @@ LABEL_SECRET_TYPE = "pipecat.ai/secret-type"
 LABEL_TENANT_NAMESPACE = "pipecat.ai/tenant"
 AGENT_NETWORK_POLICY_NAME = "pipecat-agents-isolation"
 
+
+def code_configmap_name(agent_name: str) -> str:
+    """Name of the managed ConfigMap holding an agent's bot.py (a valid 63-char DNS label)."""
+    return f"pipecat-code-{agent_name}"[:63].rstrip("-")
+
+
+def canary_code_configmap_name(agent_name: str) -> str:
+    """Name of the managed ConfigMap holding an agent's canary bot.py."""
+    base = f"pipecat-code-{agent_name}"[:56].rstrip("-")
+    return f"{base}-canary"
+
+
 ANNOTATION_SESSION_STARTED_AT = "pipecat.ai/session-started-at"
 ANNOTATION_COOLDOWN_UNTIL = "pipecat.ai/cooldown-until"
 ANNOTATION_DRAIN_STARTED_AT = "pipecat.ai/drain-started-at"

@@ -1,17 +1,20 @@
-"""LiveKit room provisioning and JWT access token minting."""
+"""LiveKit room provisioning, JWT access token minting and the session-start step."""
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass
 
 import httpx
 import jwt
+from fastapi import HTTPException
 
-from pipecat_k8s_gateway.ssrf import safe_async_client
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
+from pipecat_k8s_gateway.transports.session import SessionStart, collect_transport_config
 
 logger = logging.getLogger("pipecat_k8s_gateway.transports.livekit")
 
@@ -23,6 +26,23 @@ class LiveKitSessionCredentials:
     internal_url: str
     user_token: str
     bot_token: str
+
+
+def _mint(
+    api_key: str,
+    api_secret: str,
+    ttl_seconds: int,
+    grants: dict[str, object],
+    *,
+    jti: bool = True,
+    **claims: object,
+) -> str:
+    """Sign a LiveKit HS256 access token: issuer, validity window, ``grants`` and ``claims``."""
+    now = int(time.time())
+    payload: dict[str, object] = {"iss": api_key, **claims, "nbf": now, "exp": now + ttl_seconds}
+    if jti:
+        payload["jti"] = secrets.token_hex(8)
+    return jwt.encode({**payload, **grants}, api_secret, algorithm="HS256")
 
 
 def mint_livekit_token(
@@ -38,7 +58,6 @@ def mint_livekit_token(
     room_create: bool = False,
 ) -> str:
     """Mint a LiveKit-compatible HS256 JWT access token."""
-    now = int(time.time())
     video_grants: dict[str, object] = {
         "roomJoin": True,
         "room": room_name,
@@ -48,51 +67,29 @@ def mint_livekit_token(
     }
     if room_create:
         video_grants["roomCreate"] = True
-
-    claims = {
-        "iss": api_key,
-        "sub": identity,
-        "name": name or identity,
-        "nbf": now,
-        "exp": now + ttl_seconds,
-        "jti": secrets.token_hex(8),
-        "video": video_grants,
-    }
-    return jwt.encode(claims, api_secret, algorithm="HS256")
+    return _mint(
+        api_key,
+        api_secret,
+        ttl_seconds,
+        {"video": video_grants},
+        sub=identity,
+        name=name or identity,
+    )
 
 
-def mint_livekit_egress_token(
-    api_key: str,
-    api_secret: str,
-    ttl_seconds: int = 300,
-) -> str:
+def mint_livekit_egress_token(api_key: str, api_secret: str, ttl_seconds: int = 300) -> str:
     """Mint a LiveKit HS256 JWT with ``roomRecord`` grant for EgressService RPCs."""
-    now = int(time.time())
-    claims = {
-        "iss": api_key,
-        "nbf": now,
-        "exp": now + ttl_seconds,
-        "jti": secrets.token_hex(8),
-        "video": {"roomRecord": True},
-    }
-    return jwt.encode(claims, api_secret, algorithm="HS256")
+    return _mint(api_key, api_secret, ttl_seconds, {"video": {"roomRecord": True}})
 
 
-def mint_livekit_sip_token(
-    api_key: str,
-    api_secret: str,
-    ttl_seconds: int = 300,
-) -> str:
+def mint_livekit_sip_token(api_key: str, api_secret: str, ttl_seconds: int = 300) -> str:
     """Mint a LiveKit HS256 JWT with ``sip.admin`` grant for LiveKit SIPService RPCs."""
-    now = int(time.time())
-    claims = {
-        "iss": api_key,
-        "nbf": now,
-        "exp": now + ttl_seconds,
-        "jti": secrets.token_hex(8),
-        "sip": {"admin": True, "call": True},
-    }
-    return jwt.encode(claims, api_secret, algorithm="HS256")
+    return _mint(api_key, api_secret, ttl_seconds, {"sip": {"admin": True, "call": True}})
+
+
+def _mint_room_admin_token(api_key: str, api_secret: str) -> str:
+    """Short-lived ``roomCreate`` token for the RoomService RPCs (no ``jti``)."""
+    return _mint(api_key, api_secret, 60, {"video": {"roomCreate": True}}, jti=False)
 
 
 def _ws_to_http(url: str) -> str:
@@ -169,50 +166,38 @@ class LiveKitProvisioner:
             bot_token=bot_token,
         )
 
-    async def _ensure_room_best_effort(self, room_name: str) -> None:
-        http_base = _ws_to_http(self.internal_url)
-        admin_token = jwt.encode(
-            {
-                "iss": self.api_key,
-                "nbf": int(time.time()),
-                "exp": int(time.time()) + 60,
-                "video": {"roomCreate": True},
-            },
-            self.api_secret,
-            algorithm="HS256",
-        )
+    async def _twirp(
+        self, service: str, method: str, token: str, payload: dict[str, object], timeout: float
+    ) -> dict[str, object]:
+        """POST one Twirp RPC to the server's internal URL; raises on HTTP errors."""
+        async with self._client(timeout) as client:
+            resp = await client.post(
+                f"{_ws_to_http(self.internal_url)}/twirp/{service}/{method}",
+                headers={"Authorization": f"Bearer {token}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    async def _room_rpc_best_effort(
+        self, method: str, room_name: str, payload: dict[str, object]
+    ) -> None:
+        token = _mint_room_admin_token(self.api_key, self.api_secret)
         try:
-            async with self._client(3.0) as client:
-                await client.post(
-                    f"{http_base}/twirp/livekit.RoomService/CreateRoom",
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                    json={"name": room_name, "empty_timeout": 300, "max_participants": 10},
-                )
+            await self._twirp("livekit.RoomService", method, token, payload, 3.0)
         except Exception as exc:
-            logger.debug("LiveKit CreateRoom best-effort skipped (%s): %s", room_name, exc)
+            logger.debug("LiveKit %s best-effort skipped (%s): %s", method, room_name, exc)
+
+    async def _ensure_room_best_effort(self, room_name: str) -> None:
+        await self._room_rpc_best_effort(
+            "CreateRoom",
+            room_name,
+            {"name": room_name, "empty_timeout": 300, "max_participants": 10},
+        )
 
     async def delete_room_best_effort(self, room_name: str) -> None:
         """Best-effort Twirp DeleteRoom call to disconnect any lingering bot/client."""
-        http_base = _ws_to_http(self.internal_url)
-        admin_token = jwt.encode(
-            {
-                "iss": self.api_key,
-                "nbf": int(time.time()),
-                "exp": int(time.time()) + 60,
-                "video": {"roomCreate": True},
-            },
-            self.api_secret,
-            algorithm="HS256",
-        )
-        try:
-            async with self._client(3.0) as client:
-                await client.post(
-                    f"{http_base}/twirp/livekit.RoomService/DeleteRoom",
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                    json={"room": room_name},
-                )
-        except Exception as exc:
-            logger.debug("LiveKit DeleteRoom best-effort skipped (%s): %s", room_name, exc)
+        await self._room_rpc_best_effort("DeleteRoom", room_name, {"room": room_name})
 
     async def start_room_recording(
         self,
@@ -221,8 +206,6 @@ class LiveKitProvisioner:
         audio_only: bool = True,
     ) -> dict[str, object]:
         """Trigger LiveKit Egress StartRoomCompositeEgress via Twirp RPC."""
-        http_base = _ws_to_http(self.internal_url)
-        token = mint_livekit_egress_token(self.api_key, self.api_secret)
         payload: dict[str, object] = {
             "room_name": room_name,
             "audio_only": audio_only,
@@ -231,41 +214,21 @@ class LiveKitProvisioner:
                 "filepath": filepath or f"recordings/{room_name}.{'ogg' if audio_only else 'mp4'}",
             },
         }
-        async with self._client(10.0) as client:
-            resp = await client.post(
-                f"{http_base}/twirp/livekit.Egress/StartRoomCompositeEgress",
-                headers={"Authorization": f"Bearer {token}"},
-                json=payload,
-            )
-            resp.raise_for_status()
-            return dict(resp.json())
+        return await self._egress_rpc("StartRoomCompositeEgress", payload)
 
     async def stop_room_recording(self, egress_id: str) -> dict[str, object]:
         """Stop an active LiveKit Egress recording via Twirp RPC."""
-        http_base = _ws_to_http(self.internal_url)
+        return await self._egress_rpc("StopEgress", {"egress_id": egress_id})
+
+    async def _egress_rpc(self, method: str, payload: dict[str, object]) -> dict[str, object]:
         token = mint_livekit_egress_token(self.api_key, self.api_secret)
-        async with self._client(10.0) as client:
-            resp = await client.post(
-                f"{http_base}/twirp/livekit.Egress/StopEgress",
-                headers={"Authorization": f"Bearer {token}"},
-                json={"egress_id": egress_id},
-            )
-            resp.raise_for_status()
-            return dict(resp.json())
+        return await self._twirp("livekit.Egress", method, token, payload, 10.0)
 
     # ---------- LiveKit SIP Trunking & Dispatch Rules ----------
 
     async def _sip_rpc(self, method: str, payload: dict[str, object]) -> dict[str, object]:
-        http_base = _ws_to_http(self.internal_url)
         token = mint_livekit_sip_token(self.api_key, self.api_secret)
-        async with self._client(10.0) as client:
-            resp = await client.post(
-                f"{http_base}/twirp/livekit.SIP/{method}",
-                headers={"Authorization": f"Bearer {token}"},
-                json=payload,
-            )
-            resp.raise_for_status()
-            return dict(resp.json())
+        return await self._twirp("livekit.SIP", method, token, payload, 10.0)
 
     async def list_sip_inbound_trunks(self) -> list[dict[str, object]]:
         res = await self._sip_rpc("ListSIPInboundTrunk", {})
@@ -321,3 +284,112 @@ class LiveKitProvisioner:
         return await self._sip_rpc(
             "DeleteSIPDispatchRule", {"sip_dispatch_rule_id": sip_dispatch_rule_id}
         )
+
+
+# ---------- Session start ----------
+
+LIVEKIT_ROOM_NS_SEPARATOR = "_"
+_ROOM_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+def livekit_room_for(namespace: str, room: str) -> str:
+    """Tenant-scoped LiveKit room name. Kubernetes namespace names cannot contain ``_``, so the
+    first separator unambiguously ends the namespace part."""
+    return f"{namespace}{LIVEKIT_ROOM_NS_SEPARATOR}{room}"
+
+
+def livekit_room_lock_key(room_name: str) -> str:
+    return f"pipecat:lkroom:{room_name}"
+
+
+async def _session_provisioner(start: SessionStart) -> LiveKitProvisioner:
+    """The platform provisioner, or one for the agent's own LiveKit server (H9: SSRF-checked)."""
+    ctx = start.ctx
+    lk_spec = start.spec.transports.livekit
+    lk_cfg = await collect_transport_config(start, explicit_secret_ref=lk_spec.secretRef)
+    custom_lk_url = (lk_spec.url or lk_cfg.get("LIVEKIT_URL") or "").strip()
+    if not (custom_lk_url or lk_spec.secretRef):
+        return ctx.livekit
+    if not custom_lk_url.startswith(("ws://", "wss://", "http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Custom LiveKit transport requires a valid ws:// or wss:// URL "
+                "(spec.transports.livekit.url or LIVEKIT_URL)"
+            ),
+        )
+    custom_lk_key = (lk_cfg.get("LIVEKIT_API_KEY") or "").strip()
+    custom_lk_secret = (lk_cfg.get("LIVEKIT_API_SECRET") or "").strip()
+    if not custom_lk_key or not custom_lk_secret:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Custom LiveKit transport requires LIVEKIT_API_KEY and "
+                "LIVEKIT_API_SECRET in the agent's secretRef or secretRefs"
+            ),
+        )
+    custom_lk_internal = (
+        lk_spec.internalUrl or lk_cfg.get("LIVEKIT_INTERNAL_URL") or custom_lk_url
+    ).strip()
+    allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
+    try:
+        # Static checks now; every actual connection is re-checked by the
+        # SSRF-safe client (restrict_outbound) so DNS rebinding can't bypass it.
+        await validate_outbound_url(
+            _ws_to_http(custom_lk_internal),
+            allow_internal_hosts=allow_hosts,
+            resolve_dns=False,
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid LiveKit internal URL: {exc}"
+        ) from exc
+    return LiveKitProvisioner(
+        client_url=custom_lk_url,
+        internal_url=custom_lk_internal,
+        api_key=custom_lk_key,
+        api_secret=custom_lk_secret,
+        restrict_outbound=True,
+        allow_internal_hosts=allow_hosts,
+    )
+
+
+async def prepare(start: SessionStart) -> None:
+    """Lock a tenant-scoped room, provision it and mint the bot and user tokens."""
+    req, ns, session_id = start.req, start.namespace, start.session_id
+    if req.livekitRoomName:
+        raw_room = req.livekitRoomName.strip()
+        if not _ROOM_NAME_RE.match(raw_room):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid livekitRoomName format (allowed: [a-zA-Z0-9_-], max 64 chars)",
+            )
+        # C4: always prefix, never trust a caller-supplied prefix, and separate with "_", which
+        # cannot occur in a namespace name, so "acme" + "prod-x" can never name the same room
+        # as "acme-prod" + "x".
+        scoped_room = livekit_room_for(ns, raw_room)
+    else:
+        scoped_room = livekit_room_for(ns, f"{start.agent_name}-{session_id[:12]}")
+
+    room_ttl = start.spec.session.maxDurationSeconds + 300
+    acquired = await start.ctx.redis.set(
+        livekit_room_lock_key(scoped_room), session_id, nx=True, ex=room_ttl
+    )
+    if not acquired:
+        raise HTTPException(status_code=409, detail="Requested LiveKit room is already active")
+    start.locked_livekit_room = scoped_room
+
+    provisioner = await _session_provisioner(start)
+    creds = await provisioner.provision(
+        session_id=session_id,
+        agent_name=start.agent_name,
+        room_name=scoped_room,
+        participant_identity=req.livekitParticipantIdentity,
+        ttl_seconds=room_ttl,
+    )
+    start.activate.livekitUrl = creds.internal_url
+    start.activate.livekitToken = creds.bot_token
+    start.activate.roomName = creds.room_name
+    start.response.livekitUrl = creds.client_url
+    start.response.livekitToken = creds.user_token
+    start.response.roomName = creds.room_name

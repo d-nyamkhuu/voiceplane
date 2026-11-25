@@ -36,6 +36,7 @@ from fastapi import HTTPException
 from signxml import DigestAlgorithm, SignatureConfiguration, SignatureMethod, XMLVerifier
 from signxml.exceptions import SignXMLException
 
+from pipecat_k8s_gateway.auth_service import enforce_sso_admission
 from pipecat_k8s_gateway.config import GatewaySettings
 from pipecat_k8s_gateway.context import GatewayContext
 
@@ -248,19 +249,6 @@ async def build_authn_request_redirect(
         params["RelayState"] = relay_state
     sep = "&" if "?" in cfg.saml_idp_sso_url else "?"
     return f"{cfg.saml_idp_sso_url}{sep}{urlencode(params)}", req_id
-
-
-def saml_identity_admitted(ctx: GatewayContext, email: str, groups: list[str]) -> bool:
-    """Only admit SAML identities matched by allowed domain, mapped group, or admin email."""
-    cfg = ctx.settings
-    if cfg.saml_allow_open_registration:
-        return True
-    if email in cfg.parsed_saml_admin_emails():
-        return True
-    if cfg.parsed_saml_allowed_domains():
-        return True  # domain already checked by caller
-    group_map = cfg.parsed_saml_group_role_map()
-    return bool(group_map) and any(g in group_map for g in groups)
 
 
 def _extract_attributes(assertion: Any) -> dict[str, list[str]]:
@@ -488,17 +476,15 @@ async def validate_saml_response(
             groups = list(dict.fromkeys(attrs[key]))
             break
 
-    allowed_domains = cfg.parsed_saml_allowed_domains()
-    domain = norm_email.split("@")[-1]
-    if allowed_domains and domain not in allowed_domains:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Email domain '{domain}' is not permitted for SAML SSO on this cluster",
-        )
-    if not saml_identity_admitted(ctx, norm_email, groups):
-        raise HTTPException(
-            status_code=403, detail="This SAML identity is not authorized for this cluster"
-        )
+    enforce_sso_admission(
+        norm_email,
+        groups,
+        allowed_domains=cfg.parsed_saml_allowed_domains(),
+        admin_emails=cfg.parsed_saml_admin_emails(),
+        group_role_map=cfg.parsed_saml_group_role_map(),
+        open_registration=cfg.saml_allow_open_registration,
+        saml=True,
+    )
 
     return SamlAssertionResult(
         email=norm_email,

@@ -14,8 +14,7 @@ metadata:
   name: {{ $gwSa }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -23,16 +22,14 @@ metadata:
   name: {{ $opSa }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: {{ $fullname }}-gateway-cluster
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["namespaces"]
@@ -58,8 +55,7 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ $fullname }}-gateway-cluster
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -75,8 +71,7 @@ kind: ClusterRole
 metadata:
   name: {{ $gwTenant }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 rules:
   - apiGroups: ["pipecat.ai"]
     resources: ["pipecatagents"]
@@ -107,8 +102,7 @@ kind: ClusterRole
 metadata:
   name: {{ $fullname }}-operator-cluster
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 rules:
   - apiGroups: ["pipecat.ai"]
     resources: ["pipecatagents", "pipecatagents/status"]
@@ -134,8 +128,7 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ $fullname }}-operator-cluster
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -151,8 +144,7 @@ kind: ClusterRole
 metadata:
   name: {{ $opTenant }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["pods"]
@@ -165,8 +157,7 @@ metadata:
   name: {{ $gwTenant }}
   namespace: {{ .Values.global.agentsNamespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -182,8 +173,7 @@ metadata:
   name: {{ $opTenant }}
   namespace: {{ .Values.global.agentsNamespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -200,8 +190,7 @@ metadata:
   name: {{ $fullname }}-operator-leader
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
@@ -213,8 +202,7 @@ metadata:
   name: {{ $fullname }}-operator-leader
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -232,8 +220,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ $fullname }}-gateway-tenant-scope
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -278,8 +265,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: {{ $fullname }}-gateway-tenant-scope
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 spec:
   policyName: {{ $fullname }}-gateway-tenant-scope
   validationActions: ["Deny"]

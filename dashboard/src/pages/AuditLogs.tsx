@@ -9,6 +9,7 @@ import {
   TableSkeleton,
   formatShortDateTime
 } from "../components/ui";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 
 const COMMON_ACTIONS = [
   "agent.upsert",
@@ -35,7 +36,7 @@ export function AuditLogs() {
   const [outcomeFilter, setOutcomeFilter] = useState<"all" | "success" | "failed">("all");
   const [exporting, setExporting] = useState<"csv" | "json" | null>(null);
   const [inspectRow, setInspectRow] = useState<AuditLogEntry | null>(null);
-  const [copiedJson, setCopiedJson] = useState(false);
+  const { copied: copiedJson, copy: copyJson, reset: resetCopiedJson } = useCopyFeedback();
   const [error, setError] = useState<string | null>(null);
   const loadReqIdRef = useRef(0);
 
@@ -263,7 +264,7 @@ export function AuditLogs() {
                         <button
                           type="button"
                           onClick={() => {
-                            setCopiedJson(false);
+                            resetCopiedJson();
                             setInspectRow(r);
                           }}
                           className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700"
@@ -295,14 +296,7 @@ export function AuditLogs() {
             <>
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard
-                    .writeText(JSON.stringify(inspectRow, null, 2))
-                    .then(() => {
-                      setCopiedJson(true);
-                      setTimeout(() => setCopiedJson(false), 1600);
-                    });
-                }}
+                onClick={() => void copyJson(JSON.stringify(inspectRow, null, 2))}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
                 {copiedJson ? (

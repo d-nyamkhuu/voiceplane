@@ -114,18 +114,12 @@ class SmallWebRTCRunnerArguments(PipecatSmallWebRTCRunnerArguments, _K8sSessionM
     """SmallWebRTC arguments inheriting from `pipecat.runner.types.SmallWebRTCRunnerArguments`."""
 
     webrtc_connection: Any = None
-    offer_sdp: str = field(default="", kw_only=True)
     offer_type: str = field(default="offer", kw_only=True)
     ice_servers: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
-    answer_future: asyncio.Future[dict[str, Any]] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         super().__post_init__()
         self._apply_k8s_defaults()
-
-    def set_answer(self, sdp: str, sdp_type: str = "answer") -> None:
-        if self.answer_future and not self.answer_future.done():
-            self.answer_future.set_result({"sdp": sdp, "type": sdp_type})
 
 
 @dataclass

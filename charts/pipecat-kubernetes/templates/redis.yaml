@@ -5,31 +5,22 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-redis
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: redis
+    {{- include "pipecat-k8s.componentLabels" (list . "redis") | nindent 4 }}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: redis
+      {{- include "pipecat-k8s.selectorLabels" (list . "redis") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "pipecat-k8s.labels" . | nindent 8 }}
-        app.kubernetes.io/component: redis
+        {{- include "pipecat-k8s.componentLabels" (list . "redis") | nindent 8 }}
       annotations:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 999
-        runAsGroup: 1000
-        fsGroup: 1000
-        seccompProfile:
-          type: RuntimeDefault
+      {{- include "pipecat-k8s.podSecurityContext" (dict "user" 999 "group" 1000) | nindent 6 }}
       containers:
         - name: redis
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.redis.image "digest" .Values.redis.imageDigest) | quote }}
@@ -58,11 +49,7 @@ spec:
               port: {{ .Values.redis.port }}
             initialDelaySeconds: 5
             periodSeconds: 10
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+          {{- include "pipecat-k8s.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           volumeMounts:
             - name: data
               mountPath: /data
@@ -84,12 +71,10 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-redis
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: redis
+    {{- include "pipecat-k8s.componentLabels" (list . "redis") | nindent 4 }}
 spec:
   selector:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: redis
+    {{- include "pipecat-k8s.selectorLabels" (list . "redis") | nindent 4 }}
   ports:
     - name: redis
       port: {{ .Values.redis.port }}

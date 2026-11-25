@@ -5,28 +5,22 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-livekit-egress
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: livekit-egress
+    {{- include "pipecat-k8s.componentLabels" (list . "livekit-egress") | nindent 4 }}
 spec:
   replicas: {{ .Values.livekitEgress.replicas }}
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: livekit-egress
+      {{- include "pipecat-k8s.selectorLabels" (list . "livekit-egress") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "pipecat-k8s.labels" . | nindent 8 }}
-        app.kubernetes.io/component: livekit-egress
+        {{- include "pipecat-k8s.componentLabels" (list . "livekit-egress") | nindent 8 }}
       annotations:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
-      securityContext:
-        runAsNonRoot: true
-        seccompProfile:
-          type: RuntimeDefault
+      {{- include "pipecat-k8s.podSecurityContext" dict | nindent 6 }}
       containers:
         - name: livekit-egress
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekitEgress.image "digest" .Values.livekitEgress.imageDigest) | quote }}
@@ -66,10 +60,7 @@ spec:
           volumeMounts:
             - name: dshm
               mountPath: /dev/shm
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+          {{- include "pipecat-k8s.containerSecurityContext" dict | nindent 10 }}
           resources:
             {{- toYaml .Values.livekitEgress.resources | nindent 12 }}
       volumes:

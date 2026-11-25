@@ -61,7 +61,7 @@ export interface CanarySpec {
 
 export interface AgentSpec {
   image: string;
-  imagePullPolicy: string;
+  imagePullPolicy?: "Always" | "IfNotPresent" | "Never" | null;
   agentProfile: string;
   scaling: {
     minAgents: number;
@@ -88,7 +88,6 @@ export interface AgentSpec {
 export interface AgentObservabilitySpec {
   enableOtel?: boolean;
   otlpEndpoint?: string | null;
-  enableMetrics?: boolean;
   /** Store user/bot transcript text in the Call Session Viewer (off by default). */
   captureTranscripts?: boolean;
   /** Store tool-call arguments and results in the Call Session Viewer (off by default). */
@@ -203,6 +202,16 @@ export interface PodSummary {
   phase: string;
   createdAt?: string | null;
   nodeName?: string | null;
+  /** Kubernetes is deleting the pod; `state` keeps its last pool state. */
+  terminating?: boolean;
+}
+
+/** Pool state to show: a pod being deleted reads "terminating", unless it still serves (or
+ * drains) a call, where its pool state says more. */
+export function podDisplayState(pod: PodSummary): string {
+  return pod.terminating && pod.state !== "active" && pod.state !== "draining"
+    ? "terminating"
+    : pod.state;
 }
 
 export interface SessionRecord {
