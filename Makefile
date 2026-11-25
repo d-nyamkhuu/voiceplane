@@ -41,7 +41,7 @@ kind-up:
 	CLUSTER_NAME=$(CLUSTER_NAME) IMAGE_TAG=$(IMAGE_TAG) bash deploy/kind/scripts/kind-up.sh
 
 kind-e2e:
-	CLUSTER_NAME=$(CLUSTER_NAME) bash deploy/kind/scripts/kind-e2e.sh
+	CLUSTER_NAME=$(CLUSTER_NAME) IMAGE_TAG=$(IMAGE_TAG) bash deploy/kind/scripts/kind-e2e.sh
 
 kind-down:
 	kind delete cluster --name $(CLUSTER_NAME)
