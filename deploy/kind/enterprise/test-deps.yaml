@@ -1,0 +1,584 @@
+# Declarative Kubernetes test dependencies for `make kind-e2e-enterprise`.
+# Deployed into an isolated `voiceplane-test-deps` namespace inside `kind` so all enterprise
+# integrations (PostgreSQL, Dex OIDC, Keycloak SAML 2.0, Asterisk PJSIP PBX, RustFS S3, and an
+# in-cluster HMAC webhook receiver) run as real Kubernetes Pods alongside the Voiceplane Helm chart.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: voiceplane-test-deps
+---
+# S3 credentials Secret referenced by `livekitEgress.storage.existingSecret` in voiceplane-system.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: voiceplane-egress-s3-creds
+  namespace: voiceplane-system
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: rustfsadmin
+  AWS_SECRET_ACCESS_KEY: rustfsadmin
+---
+# 1. PostgreSQL 16 (backing multi-replica Gateway + FOR UPDATE SKIP LOCKED webhook queue)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: voiceplane-test-deps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_USER
+              value: voiceplane
+            - name: POSTGRES_PASSWORD
+              value: voiceplane
+            - name: POSTGRES_DB
+              value: voiceplane
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "voiceplane", "-d", "voiceplane"]
+            initialDelaySeconds: 2
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: voiceplane-test-deps
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+# 2. Dex OIDC IdP (PKCE S256 login + admin email mapping)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dex-config
+  namespace: voiceplane-test-deps
+data:
+  config.yaml: |
+    issuer: http://127.0.0.1:15556/dex
+    storage:
+      type: memory
+    web:
+      http: 0.0.0.0:5556
+    enablePasswordDB: true
+    staticPasswords:
+      - email: "alice@acme.example"
+        # bcrypt hash for "password"
+        hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+        username: "Alice Admin"
+        userID: "dex-user-alice"
+    staticClients:
+      - id: voiceplane-dex
+        redirectURIs:
+          - "http://localhost:8000/auth/oauth2/callback"
+        name: "Voiceplane"
+        secret: "dex-client-secret-123"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dex
+  namespace: voiceplane-test-deps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dex
+  template:
+    metadata:
+      labels:
+        app: dex
+    spec:
+      containers:
+        - name: dex
+          image: ghcr.io/dexidp/dex:v2.41.1
+          imagePullPolicy: IfNotPresent
+          args: ["dex", "serve", "/etc/dex/config.yaml"]
+          ports:
+            - containerPort: 5556
+          volumeMounts:
+            - name: config
+              mountPath: /etc/dex
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /dex/.well-known/openid-configuration
+              port: 5556
+            initialDelaySeconds: 2
+            periodSeconds: 3
+      volumes:
+        - name: config
+          configMap:
+            name: dex-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dex
+  namespace: voiceplane-test-deps
+spec:
+  selector:
+    app: dex
+  ports:
+    - port: 5556
+      targetPort: 5556
+---
+# 3. Keycloak 26 SAML 2.0 IdP (RSA-SHA256 XMLDSig + group-to-role/namespace mapping)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-realm
+  namespace: voiceplane-test-deps
+data:
+  voiceplane-realm.json: |
+    {
+      "realm": "voiceplane",
+      "enabled": true,
+      "sslRequired": "none",
+      "groups": [{"name": "voice-operators"}],
+      "users": [
+        {
+          "username": "saml-alice",
+          "email": "saml-alice@acme.example",
+          "firstName": "Alice",
+          "lastName": "Saml",
+          "enabled": true,
+          "emailVerified": true,
+          "credentials": [
+            {"type": "password", "value": "SamlPass123!", "temporary": false}
+          ],
+          "groups": ["/voice-operators"]
+        }
+      ],
+      "clients": [
+        {
+          "clientId": "http://localhost:8000/auth/saml/metadata",
+          "name": "Voiceplane SP",
+          "protocol": "saml",
+          "enabled": true,
+          "frontchannelLogout": false,
+          "redirectUris": ["http://localhost:8000/*"],
+          "adminUrl": "http://localhost:8000/auth/saml/acs",
+          "attributes": {
+            "saml.authnstatement": "true",
+            "saml.server.signature": "true",
+            "saml.assertion.signature": "true",
+            "saml.signature.algorithm": "RSA_SHA256",
+            "saml.client.signature": "false",
+            "saml.force.post.binding": "true",
+            "saml_force_name_id_format": "true",
+            "saml_name_id_format": "email",
+            "saml_assertion_consumer_url_post": "http://localhost:8000/auth/saml/acs"
+          },
+          "protocolMappers": [
+            {
+              "name": "email",
+              "protocol": "saml",
+              "protocolMapper": "saml-user-property-mapper",
+              "config": {
+                "user.attribute": "email",
+                "friendly.name": "email",
+                "attribute.name": "email",
+                "attribute.nameformat": "Basic"
+              }
+            },
+            {
+              "name": "groups",
+              "protocol": "saml",
+              "protocolMapper": "saml-group-membership-mapper",
+              "config": {
+                "attribute.name": "groups",
+                "attribute.nameformat": "Basic",
+                "single": "true",
+                "full.path": "false"
+              }
+            }
+          ]
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  namespace: voiceplane-test-deps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keycloak
+  template:
+    metadata:
+      labels:
+        app: keycloak
+    spec:
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:26.0
+          imagePullPolicy: IfNotPresent
+          args: ["start-dev", "--import-realm"]
+          env:
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              value: admin
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              value: admin
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: realm
+              mountPath: /opt/keycloak/data/import
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /realms/voiceplane/protocol/saml/descriptor
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 3
+      volumes:
+        - name: realm
+          configMap:
+            name: keycloak-realm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+  namespace: voiceplane-test-deps
+spec:
+  selector:
+    app: keycloak
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+# 4. Asterisk PJSIP PBX (401/407 Digest Auth, real RTP PCMU audio, RFC 4733 DTMF, 3-leg REFER)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: asterisk-config
+  namespace: voiceplane-test-deps
+data:
+  pjsip.conf: |
+    [transport-udp]
+    type=transport
+    protocol=udp
+    bind=0.0.0.0:5060
+
+    [livekit-in-auth]
+    type=auth
+    auth_type=userpass
+    username=vp-out-user
+    password=vp-out-secret
+
+    [livekit-out-auth]
+    type=auth
+    auth_type=userpass
+    username=vp-in-user
+    password=vp-in-secret
+
+    [livekit-trunk]
+    type=endpoint
+    transport=transport-udp
+    context=from-livekit
+    disallow=all
+    allow=ulaw
+    dtmf_mode=rfc4733
+    direct_media=no
+    allow_transfer=yes
+    from_user=+15559990000
+    auth=livekit-in-auth
+    outbound_auth=livekit-out-auth
+    aors=livekit-trunk
+
+    [livekit-trunk]
+    type=aor
+    contact=sip:voiceplane-livekit-sip.voiceplane-system.svc.cluster.local:5060
+
+    [livekit-trunk]
+    type=identify
+    endpoint=livekit-trunk
+    match=10.244.0.0/16
+    match=10.96.0.0/12
+    match=172.16.0.0/12
+    match=192.168.0.0/16
+  extensions.conf: |
+    [globals]
+
+    [from-livekit]
+    ; Outbound call from Voiceplane -> LiveKit SIP -> Asterisk (401 Digest Auth).
+    ; Bridged via Local/ so Asterisk chan_pjsip can execute a real 3-leg blind REFER transfer.
+    exten => +15559876543,1,NoOp(VOICEPLANE_OUTBOUND_ANSWERED)
+     same => n,Dial(Local/outbound-app@from-livekit)
+     same => n,Hangup()
+
+    exten => outbound-app,1,Answer()
+     same => n,Wait(2)
+     same => n,SendDTMF(79,250)
+     same => n,Read(GOT_DTMF,,2,,,20)
+     same => n,Verbose(0,VOICEPLANE_ASTERISK_GOT_DTMF=${GOT_DTMF})
+     same => n,Milliwatt()
+     same => n,Hangup()
+
+    ; 3rd-leg transfer target rung when LiveKit SIP sends REFER sip:2000@asterisk...
+    exten => 2000,1,NoOp(VOICEPLANE_TRANSFER_TARGET_ANSWERED=2000)
+     same => n,Verbose(0,VOICEPLANE_TRANSFER_TARGET_ANSWERED=2000)
+     same => n,Answer()
+     same => n,Milliwatt()
+     same => n,Wait(2)
+     same => n,Hangup()
+
+    [inbound-caller]
+    ; Originated by Asterisk -> LiveKit SIP (407 Digest Auth) -> plays 1004Hz Milliwatt RTP audio
+    exten => s,1,Verbose(0,VOICEPLANE_INBOUND_CALL_CONNECTED=1)
+     same => n,Milliwatt()
+     same => n,Hangup()
+  rtp.conf: |
+    [general]
+    rtpstart=10000
+    rtpend=10050
+  logger.conf: |
+    [general]
+
+    [logfiles]
+    console => notice,warning,error,verbose
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: asterisk
+  namespace: voiceplane-test-deps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: asterisk
+  template:
+    metadata:
+      labels:
+        app: asterisk
+    spec:
+      containers:
+        - name: asterisk
+          image: andrius/asterisk:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: sip-udp
+              containerPort: 5060
+              protocol: UDP
+            - name: sip-tcp
+              containerPort: 5060
+              protocol: TCP
+          volumeMounts:
+            - name: cfg
+              mountPath: /etc/asterisk/pjsip.conf
+              subPath: pjsip.conf
+              readOnly: true
+            - name: cfg
+              mountPath: /etc/asterisk/extensions.conf
+              subPath: extensions.conf
+              readOnly: true
+            - name: cfg
+              mountPath: /etc/asterisk/rtp.conf
+              subPath: rtp.conf
+              readOnly: true
+            - name: cfg
+              mountPath: /etc/asterisk/logger.conf
+              subPath: logger.conf
+              readOnly: true
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - "asterisk -rx 'pjsip show endpoints' | grep -q livekit-trunk && asterisk -rx 'pjsip show identifies' | grep -q livekit-trunk"
+            initialDelaySeconds: 3
+            periodSeconds: 3
+      volumes:
+        - name: cfg
+          configMap:
+            name: asterisk-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: asterisk
+  namespace: voiceplane-test-deps
+spec:
+  selector:
+    app: asterisk
+  ports:
+    - name: sip-udp
+      port: 5060
+      targetPort: 5060
+      protocol: UDP
+    - name: sip-tcp
+      port: 5060
+      targetPort: 5060
+      protocol: TCP
+---
+# 5. RustFS S3-compatible object store (for LiveKit Egress call recordings)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustfs
+  namespace: voiceplane-test-deps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rustfs
+  template:
+    metadata:
+      labels:
+        app: rustfs
+    spec:
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              value: rustfsadmin
+            - name: RUSTFS_SECRET_KEY
+              value: rustfsadmin
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            tcpSocket:
+              port: 9000
+            initialDelaySeconds: 2
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs
+  namespace: voiceplane-test-deps
+spec:
+  selector:
+    app: rustfs
+  ports:
+    - port: 9000
+      targetPort: 9000
+---
+# 6. In-cluster Webhook Sink (reuses voiceplane/gateway:dev image — zero extra image pull)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: webhook-sink-code
+  namespace: voiceplane-test-deps
+data:
+  sink.py: |
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    EVENTS = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/healthz":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            body = json.dumps(EVENTS).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            EVENTS.clear()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"cleared":true}')
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception:
+                parsed = None
+            EVENTS.append({
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "raw": raw.decode("utf-8", errors="replace"),
+                "body": parsed,
+            })
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webhook-sink
+  namespace: voiceplane-test-deps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: webhook-sink
+  template:
+    metadata:
+      labels:
+        app: webhook-sink
+    spec:
+      containers:
+        - name: sink
+          image: voiceplane/gateway:dev
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/etc/sink/sink.py"]
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: code
+              mountPath: /etc/sink
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 2
+      volumes:
+        - name: code
+          configMap:
+            name: webhook-sink-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webhook-sink
+  namespace: voiceplane-test-deps
+spec:
+  selector:
+    app: webhook-sink
+  ports:
+    - port: 8080
+      targetPort: 8080

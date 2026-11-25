@@ -93,9 +93,22 @@ def mint_livekit_egress_token(api_key: str, api_secret: str, ttl_seconds: int = 
     return _mint(api_key, api_secret, ttl_seconds, {"video": {"roomRecord": True}})
 
 
-def mint_livekit_sip_token(api_key: str, api_secret: str, ttl_seconds: int = 300) -> str:
-    """Mint a LiveKit HS256 JWT with ``sip.admin`` grant for LiveKit SIPService RPCs."""
-    return _mint(api_key, api_secret, ttl_seconds, {"sip": {"admin": True, "call": True}})
+def mint_livekit_sip_token(
+    api_key: str,
+    api_secret: str,
+    ttl_seconds: int = 300,
+    *,
+    room_name: str | None = None,
+) -> str:
+    """Mint a LiveKit HS256 JWT for LiveKit SIPService RPCs.
+
+    When ``room_name`` is supplied (required for ``TransferSIPParticipant``), includes
+    ``video.roomAdmin`` scoped to that room.
+    """
+    grants: dict[str, object] = {"sip": {"admin": True, "call": True}}
+    if room_name:
+        grants["video"] = {"roomAdmin": True, "room": room_name}
+    return _mint(api_key, api_secret, ttl_seconds, grants)
 
 
 def _mint_room_admin_token(
@@ -297,8 +310,10 @@ class LiveKitProvisioner:
 
     # ---------- LiveKit SIP Trunking & Dispatch Rules ----------
 
-    async def _sip_rpc(self, method: str, payload: dict[str, object]) -> dict[str, object]:
-        token = mint_livekit_sip_token(self.api_key, self.api_secret)
+    async def _sip_rpc(
+        self, method: str, payload: dict[str, object], *, room_name: str | None = None
+    ) -> dict[str, object]:
+        token = mint_livekit_sip_token(self.api_key, self.api_secret, room_name=room_name)
         return await self._twirp("livekit.SIP", method, token, payload, 10.0)
 
     async def list_sip_inbound_trunks(self) -> list[dict[str, object]]:
@@ -428,7 +443,7 @@ class LiveKitProvisioner:
             payload["dtmf"] = dtmf
         if headers:
             payload["headers"] = headers
-        return await self._sip_rpc("CreateSIPParticipant", payload)
+        return await self._sip_rpc("CreateSIPParticipant", payload, room_name=room_name)
 
     async def transfer_sip_participant(
         self,
@@ -450,7 +465,7 @@ class LiveKitProvisioner:
         }
         if headers:
             payload["headers"] = headers
-        return await self._sip_rpc("TransferSIPParticipant", payload)
+        return await self._sip_rpc("TransferSIPParticipant", payload, room_name=room_name)
 
 
 # ---------- Session start ----------

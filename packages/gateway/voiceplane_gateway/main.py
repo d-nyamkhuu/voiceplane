@@ -35,6 +35,7 @@ from voiceplane_gateway.routes import (
 )
 from voiceplane_gateway.transports.daily import DailyProvisioner
 from voiceplane_gateway.transports.livekit import LiveKitProvisioner
+from voiceplane_gateway.webhooks import run_webhook_worker
 
 logger = logging.getLogger("voiceplane_gateway")
 
@@ -135,11 +136,19 @@ def create_gateway_app(
             if cfg.session_event_retention_days > 0
             else None
         )
+        webhook_task = (
+            asyncio.create_task(
+                run_webhook_worker(app.state.ctx), name="voiceplane-webhook-worker"
+            )
+            if cfg.webhook_worker_enabled
+            else None
+        )
         yield
-        if retention_task is not None:
-            retention_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await retention_task
+        for bg_task in (webhook_task, retention_task):
+            if bg_task is not None:
+                bg_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bg_task
         if owns_redis:
             await redis.aclose()
         if owns_k8s:

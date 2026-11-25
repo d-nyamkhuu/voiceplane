@@ -1,0 +1,56 @@
+# Enterprise kind Helm values overlay (layered after deploy/kind/values-kind.yaml by
+# deploy/kind/scripts/kind-e2e-enterprise.sh). Enables multi-replica Gateway on PostgreSQL 16,
+# Dex OIDC, Keycloak SAML 2.0, LiveKit SIP, and LiveKit Egress -> RustFS S3.
+
+gateway:
+  replicas: 2
+  databaseUrl: "postgresql+asyncpg://voiceplane:voiceplane@postgres.voiceplane-test-deps.svc.cluster.local:5432/voiceplane"
+  allowedInternalHosts: "dex.voiceplane-test-deps.svc.cluster.local,webhook-sink.voiceplane-test-deps.svc.cluster.local"
+  auth:
+    cookieSecure: false
+    oauth2:
+      enabled: true
+      providerName: "Dex"
+      authorizeUrl: "http://127.0.0.1:15556/dex/auth"
+      tokenUrl: "http://dex.voiceplane-test-deps.svc.cluster.local:5556/dex/token"
+      userinfoUrl: "http://dex.voiceplane-test-deps.svc.cluster.local:5556/dex/userinfo"
+      clientId: "voiceplane-dex"
+      clientSecret: "dex-client-secret-123"
+      scopes: "openid email profile"
+      defaultRole: "viewer"
+      adminEmails: "alice@acme.example"
+    saml:
+      enabled: true
+      providerName: "Keycloak"
+      idpEntityId: "http://127.0.0.1:18080/realms/voiceplane"
+      idpSsoUrl: "http://127.0.0.1:18080/realms/voiceplane/protocol/saml"
+      defaultRole: "viewer"
+      groupRoleMapJson: '{"voice-operators":"operator"}'
+      groupNamespaceMapJson: '{"voice-operators":["voiceplane-agents"]}'
+
+livekitSip:
+  enabled: true
+  useExternalIp: false
+  service:
+    type: ClusterIP
+
+livekitEgress:
+  enabled: true
+  storage:
+    type: s3
+    bucket: "voiceplane-recordings"
+    region: "us-east-1"
+    endpoint: "http://rustfs.voiceplane-test-deps.svc.cluster.local:9000"
+    existingSecret: "voiceplane-egress-s3-creds"
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1500m
+      memory: 1536Mi
+
+networkPolicy:
+  gatewayAllowedEgressCidrs:
+    - "10.96.0.0/12"
+    - "10.244.0.0/16"

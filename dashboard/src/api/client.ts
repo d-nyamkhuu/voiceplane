@@ -462,6 +462,7 @@ export interface AuthConfig {
   samlAcsUrl?: string | null;
   scimEnabled?: boolean;
   scimBaseUrl?: string | null;
+  gatewayPublicUrl?: string | null;
 }
 
 export type UserRole = "system_admin" | "admin" | "operator" | "viewer";

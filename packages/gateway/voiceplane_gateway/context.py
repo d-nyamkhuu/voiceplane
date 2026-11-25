@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, field
 
 from redis.asyncio import Redis
 
@@ -23,3 +24,4 @@ class GatewayContext:
     sessions: SessionStore
     livekit: LiveKitProvisioner | None
     daily: DailyProvisioner
+    webhook_wakeup: asyncio.Event = field(default_factory=asyncio.Event)

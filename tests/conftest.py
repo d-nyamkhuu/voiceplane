@@ -505,9 +505,9 @@ def live_server(
     """
     servers: list[tuple[uvicorn.Server, threading.Thread]] = []
 
-    def start(app: FastAPI, port: int | None = None) -> int:
+    def start(app: FastAPI, port: int | None = None, *, host: str = "127.0.0.1") -> int:
         port = port or _free_port()
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="error"))
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
         servers.append((server, thread))

@@ -779,7 +779,9 @@ async def handle_livekit_webhook_request(
         raise HTTPException(status_code=400, detail="Invalid LiveKit webhook payload")
 
     event = str(payload.get("event") or "")
-    if event not in ("participant_joined", "room_started"):
+    # LiveKit emits room_started before the SIP participant joins (with no caller ID or
+    # sip.* attributes), followed milliseconds later by participant_joined with full SIP metadata.
+    if event != "participant_joined":
         return {"received": True, "dispatched": False, "reason": "ignored_event"}
 
     room = payload.get("room") if isinstance(payload.get("room"), dict) else {}

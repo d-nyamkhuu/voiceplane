@@ -27,6 +27,7 @@ import { useResource } from "../hooks/useResource";
 interface Props {
   organizations: OrgOption[];
   caps: RoleCapabilities;
+  gatewayPublicUrl?: string | null;
 }
 
 function renderExpiration(iso?: string | null) {
@@ -58,7 +59,7 @@ function renderExpiration(iso?: string | null) {
   );
 }
 
-export function ApiKeys({ organizations, caps }: Props) {
+export function ApiKeys({ organizations, caps, gatewayPublicUrl }: Props) {
   const toast = useToast();
   const { isSystemAdmin, canAdmin, canOperate } = caps;
   const activeNs = getActiveNamespace();
@@ -159,7 +160,9 @@ export function ApiKeys({ organizations, caps }: Props) {
   });
 
   const revokedCount = keys.filter((k) => k.isRevoked).length;
-  const origin = typeof window !== "undefined" ? window.location.origin : "https://voice.example.com";
+  const origin =
+    (gatewayPublicUrl || "").replace(/\/+$/, "") ||
+    (typeof window !== "undefined" ? window.location.origin : "https://voice.example.com");
 
   return (
     <div className="space-y-6">

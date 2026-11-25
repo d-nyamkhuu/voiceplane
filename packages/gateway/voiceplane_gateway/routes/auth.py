@@ -91,6 +91,7 @@ async def auth_config(request: Request) -> AuthConfigResponse:
         samlAcsUrl=cfg.resolved_saml_acs_url(),
         scimEnabled=cfg.scim_enabled,
         scimBaseUrl=cfg.resolved_scim_base_url() if cfg.scim_enabled else None,
+        gatewayPublicUrl=cfg.gateway_public_url.rstrip("/") if cfg.gateway_public_url else None,
     )
 
 

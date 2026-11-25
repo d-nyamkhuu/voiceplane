@@ -45,6 +45,9 @@ ignore = ["B008"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+  "e2e: Kubernetes kind enterprise end-to-end tests (opt-in via make kind-e2e-enterprise)",
+]
 pythonpath = [
   "packages/common",
   "packages/operator",
