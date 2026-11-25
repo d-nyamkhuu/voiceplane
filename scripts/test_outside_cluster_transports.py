@@ -472,6 +472,20 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
                 }
             }
         )
+        orig_smallwebrtc = subprocess.check_output(
+            [
+                "kubectl",
+                "get",
+                "voiceagent",
+                AGENT_NAME,
+                "-n",
+                NAMESPACE,
+                "-o",
+                "jsonpath={.spec.transports.smallwebrtc}",
+            ],
+            text=True,
+            timeout=30,
+        ).strip()
         subprocess.run(
             [
                 "kubectl",
@@ -486,18 +500,19 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
             ],
             check=True,
             capture_output=True,
+            timeout=30,
         )
         _wait_warm_pod()
 
         # Start SmallWebRTC session from OUTSIDE the cluster
-        resp = httpx.post(
-            f"{base_url}/v1/public/{AGENT_NAME}/start?namespace={NAMESPACE}",
-            headers=_headers(token),
-            json={"transport": "smallwebrtc", "body": {"holdSeconds": 45}},
-            timeout=20.0,
-        )
-        resp.raise_for_status()
-        start_data = resp.json()
+        async with httpx.AsyncClient(timeout=25.0) as http:
+            resp = await http.post(
+                f"{base_url}/v1/public/{AGENT_NAME}/start?namespace={NAMESPACE}",
+                headers=_headers(token),
+                json={"transport": "smallwebrtc", "body": {"holdSeconds": 45}},
+            )
+            resp.raise_for_status()
+            start_data = resp.json()
         session_id = start_data["sessionId"]
         offer_url = start_data["offerUrl"]
         assert offer_url and start_data.get("iceServers")
@@ -558,12 +573,12 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
 
-        ans_resp = httpx.post(
-            offer_url,
-            headers=_headers(token),
-            json={"sdp": pc.localDescription.sdp, "type": "offer"},
-            timeout=25.0,
-        )
+        async with httpx.AsyncClient(timeout=25.0) as http:
+            ans_resp = await http.post(
+                offer_url,
+                headers=_headers(token),
+                json={"sdp": pc.localDescription.sdp, "type": "offer"},
+            )
         ans_resp.raise_for_status()
         answer = ans_resp.json()
         await pc.setRemoteDescription(RTCSessionDescription(sdp=answer["sdp"], type=answer["type"]))
@@ -593,7 +608,12 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
     finally:
         if session_id:
             _stop_session(base_url, token, session_id)
-        # Reset agent ICE servers to default
+        # Restore prior agent ICE servers snapshot
+        restore_sw = (
+            json.loads(orig_smallwebrtc)
+            if orig_smallwebrtc
+            else {"enabled": True, "iceServers": [], "internalIceServers": []}
+        )
         subprocess.run(
             [
                 "kubectl",
@@ -604,11 +624,12 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
                 NAMESPACE,
                 "--type=merge",
                 "-p",
-                '{"spec":{"transports":{"smallwebrtc":{"enabled":true,"iceServers":[],"internalIceServers":[]}}}}',
+                json.dumps({"spec": {"transports": {"smallwebrtc": restore_sw}}}),
             ],
             capture_output=True,
+            timeout=30,
         )
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30)
 
 
 # ---------- 4. SIP Direct (in-cluster baresip -> external SIP UAS) ----------
@@ -901,7 +922,27 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
         capture_output=True,
     )
     session_id: str | None = None
+    orig_daily_url = ""
+    orig_daily_key: str | None = None
     try:
+        gw_env_raw = subprocess.check_output(
+            [
+                "kubectl",
+                "get",
+                "deployment/voiceplane-gateway",
+                "-n",
+                "voiceplane-system",
+                "-o",
+                "jsonpath={.spec.template.spec.containers[0].env}",
+            ],
+            text=True,
+            timeout=30,
+        ).strip()
+        for entry in json.loads(gw_env_raw or "[]"):
+            if entry.get("name") == "VOICEPLANE_DAILY_API_URL" and "value" in entry:
+                orig_daily_url = str(entry["value"])
+            elif entry.get("name") == "VOICEPLANE_DAILY_API_KEY" and "value" in entry:
+                orig_daily_key = str(entry["value"])
         daily_ip = subprocess.check_output(
             [
                 "docker",
@@ -911,8 +952,9 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                 "{{.NetworkSettings.Networks.kind.IPAddress}}",
             ],
             text=True,
+            timeout=30,
         ).strip()
-        time.sleep(1.2)
+        await asyncio.sleep(1.2)
         # Temporarily point gateway at our external mock Daily API server
         subprocess.run(
             [
@@ -927,6 +969,7 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
             ],
             check=True,
             capture_output=True,
+            timeout=30,
         )
         subprocess.run(
             [
@@ -940,6 +983,7 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
             ],
             check=True,
             capture_output=True,
+            timeout=100,
         )
         # Wait until only the new gateway pod remains so login & /start hit the same SQLite DB
         for _ in range(20):
@@ -956,19 +1000,20 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                     "name",
                 ],
                 text=True,
+                timeout=30,
             ).split()
             if len(pods) == 1:
                 break
-            time.sleep(1.0)
+            await asyncio.sleep(1.0)
         token = _login(base_url)
         _wait_warm_pod()
 
-        resp = httpx.post(
-            f"{base_url}/v1/public/{AGENT_NAME}/start?namespace={NAMESPACE}",
-            headers=_headers(token),
-            json={"createDailyRoom": True, "body": {"holdSeconds": 10}},
-            timeout=20.0,
-        )
+        async with httpx.AsyncClient(timeout=20.0) as http:
+            resp = await http.post(
+                f"{base_url}/v1/public/{AGENT_NAME}/start?namespace={NAMESPACE}",
+                headers=_headers(token),
+                json={"createDailyRoom": True, "body": {"holdSeconds": 10}},
+            )
         if resp.status_code >= 400:
             raise RuntimeError(f"Daily /start failed ({resp.status_code}): {resp.text}")
         data = resp.json()
@@ -977,16 +1022,23 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
         assert data["dailyRoom"] == "http://daily.local/ext-daily-room-1"
         assert data["dailyToken"] == "daily-user-tok"
 
-        time.sleep(1.0)
+        await asyncio.sleep(1.0)
         pod_logs = subprocess.check_output(
             ["kubectl", "logs", "-n", NAMESPACE, data["podName"], "--tail=20"],
             text=True,
+            timeout=30,
         )
         assert "Starting Daily session=" in pod_logs, f"Pod did not start Daily:\n{pod_logs}"
         return f"PASS (pod={data['podName']}, room={data['dailyRoom']})"
     finally:
         if session_id:
             _stop_session(base_url, token, session_id)
+        restore_env = [
+            f"VOICEPLANE_DAILY_API_URL={orig_daily_url or 'https://api.daily.co/v1'}",
+            f"VOICEPLANE_DAILY_API_KEY={orig_daily_key}"
+            if orig_daily_key is not None
+            else "VOICEPLANE_DAILY_API_KEY-",
+        ]
         subprocess.run(
             [
                 "kubectl",
@@ -995,10 +1047,10 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                 "deployment/voiceplane-gateway",
                 "-n",
                 "voiceplane-system",
-                "VOICEPLANE_DAILY_API_URL=https://api.daily.co/v1",
-                "VOICEPLANE_DAILY_API_KEY-",
+                *restore_env,
             ],
             capture_output=True,
+            timeout=30,
         )
         subprocess.run(
             [
@@ -1011,8 +1063,9 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                 "--timeout=90s",
             ],
             capture_output=True,
+            timeout=100,
         )
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30)
 
 
 async def main() -> None:

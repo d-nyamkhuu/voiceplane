@@ -44,7 +44,7 @@ spec:
           annotations:
             summary: "Voiceplane agent {{`{{ $labels.agent }}`}} has 0 warm pods standing by under active load"
         - alert: VoiceplaneHighSessionErrorRate
-          expr: sum by (agent) (rate(voiceplane_gateway_sessions_completed_total{status="error"}[5m])) / clamp_min(sum by (agent) (rate(voiceplane_gateway_sessions_completed_total[5m])), 1) > 0.1
+          expr: (sum by (agent) (increase(voiceplane_gateway_sessions_completed_total{status="error"}[5m])) / sum by (agent) (increase(voiceplane_gateway_sessions_completed_total[5m])) > 0.1) and (sum by (agent) (increase(voiceplane_gateway_sessions_completed_total[5m])) >= 5)
           for: 5m
           labels:
             severity: critical

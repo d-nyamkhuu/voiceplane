@@ -8,7 +8,9 @@ from typing import Any
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from voiceplane_common.auth import constant_time_compare
+from voiceplane_common.constants import RESERVED_SYSTEM_NAMESPACES
 from voiceplane_common.models import UserResponse
 
 from voiceplane_gateway.auth_service import Principal
@@ -191,11 +193,14 @@ def _extract_scim_role(body: dict[str, Any], default_role: str) -> str:
 def _extract_scim_namespaces(body: dict[str, Any], default_ns: str) -> list[str]:
     entitlements = body.get("entitlements")
     if isinstance(entitlements, list):
-        ns_list = [
-            str(e.get("value") or "").strip()
-            for e in entitlements
-            if isinstance(e, dict) and str(e.get("value") or "").strip() and e.get("value") != "*"
-        ]
+        ns_list: list[str] = []
+        for e in entitlements:
+            if not isinstance(e, dict):
+                continue
+            val = str(e.get("value") or "").strip()
+            if not val or val == "*" or val in RESERVED_SYSTEM_NAMESPACES:
+                continue
+            ns_list.append(val)
         if ns_list:
             return list(dict.fromkeys(ns_list))
     return [default_ns]
@@ -345,6 +350,18 @@ async def scim_schemas(
 # ---------- Users Provisioning & Deprovisioning ----------
 
 
+async def _read_scim_json(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    try:
+        body = await request.json()
+    except Exception:
+        return None, _scim_error(400, "Invalid SCIM JSON payload", scim_type="invalidSyntax")
+    if not isinstance(body, dict):
+        return None, _scim_error(
+            400, "SCIM request body must be a JSON object", scim_type="invalidSyntax"
+        )
+    return body, None
+
+
 @router.get("/Users")
 async def scim_list_users(
     request: Request,
@@ -358,7 +375,8 @@ async def scim_list_users(
     if err is not None:
         return err
 
-    users = await ctx.sessions.list_users()
+    email_filter: str | None = None
+    ext_filter: str | None = None
     if filter:
         m = _FILTER_EQ_RE.match(filter)
         if not m:
@@ -369,16 +387,20 @@ async def scim_list_users(
             )
         attr, val = m.group(1).lower(), m.group(2).strip().lower()
         if attr in ("username", "emails.value", "email"):
-            users = [u for u in users if u.email.lower() == val]
+            email_filter = val
         elif attr == "externalid":
-            users = [u for u in users if (u.externalId or "").lower() == val]
+            ext_filter = val
         else:
             return _scim_error(
                 400, f"Unsupported filter attribute '{attr}'", scim_type="invalidFilter"
             )
 
-    total = len(users)
-    page = users[startIndex - 1 : startIndex - 1 + count]
+    page, total = await ctx.sessions.list_users_paginated(
+        email=email_filter,
+        external_id=ext_filter,
+        offset=startIndex - 1,
+        limit=count,
+    )
     base_url = ctx.settings.resolved_scim_base_url()
     return _scim_response(
         {
@@ -417,7 +439,9 @@ async def scim_create_user(
     if err is not None or principal is None:
         return err or _scim_error(401, "Unauthorized")
 
-    body: dict[str, Any] = await request.json()
+    body, body_err = await _read_scim_json(request)
+    if body_err is not None or body is None:
+        return body_err or _scim_error(400, "Invalid SCIM payload", scim_type="invalidSyntax")
     email = _extract_scim_email(body)
     if not email:
         return _scim_error(
@@ -440,14 +464,17 @@ async def scim_create_user(
     except _ScimInvalidValue as exc:
         return _scim_error(400, str(exc), scim_type="invalidValue")
 
-    created = await ctx.sessions.create_scim_user(
-        email=email,
-        name=name,
-        role=role,
-        allowed_namespaces=namespaces,
-        external_id=external_id,
-        is_active=is_active,
-    )
+    try:
+        created = await ctx.sessions.create_scim_user(
+            email=email,
+            name=name,
+            role=role,
+            allowed_namespaces=namespaces,
+            external_id=external_id,
+            is_active=is_active,
+        )
+    except IntegrityError:
+        return _scim_error(409, f"User '{email}' already exists", scim_type="uniqueness")
     await record_audit(
         ctx,
         request,
@@ -484,7 +511,9 @@ async def scim_replace_user(
     if target.role == "system_admin":
         return _scim_error(403, "SCIM cannot modify cluster system_admin accounts")
 
-    body: dict[str, Any] = await request.json()
+    body, body_err = await _read_scim_json(request)
+    if body_err is not None or body is None:
+        return body_err or _scim_error(400, "Invalid SCIM payload", scim_type="invalidSyntax")
     email = _extract_scim_email(body) or target.email
     name = _extract_scim_name(body, email)
     role = _extract_scim_role(body, target.role)
@@ -510,10 +539,11 @@ async def scim_replace_user(
             external_id=external_id,
             allowed_namespaces=namespaces,
         )
-    except ValueError as exc:
+    except (ValueError, IntegrityError) as exc:
         return _scim_error(409, str(exc), scim_type="uniqueness")
 
-    assert updated is not None
+    if updated is None:
+        return _scim_error(404, f"User '{user_id}' not found")
     await record_audit(
         ctx,
         request,
@@ -544,7 +574,9 @@ async def scim_patch_user(
     if target.role == "system_admin":
         return _scim_error(403, "SCIM cannot modify cluster system_admin accounts")
 
-    body: dict[str, Any] = await request.json()
+    body, body_err = await _read_scim_json(request)
+    if body_err is not None or body is None:
+        return body_err or _scim_error(400, "Invalid SCIM payload", scim_type="invalidSyntax")
     ops = body.get("Operations") or body.get("operations")
     if not isinstance(ops, list):
         return _scim_error(
@@ -559,10 +591,11 @@ async def scim_patch_user(
 
     try:
         updated = await ctx.sessions.update_scim_user(user_id, **changes)
-    except ValueError as exc:
+    except (ValueError, IntegrityError) as exc:
         return _scim_error(409, str(exc), scim_type="uniqueness")
 
-    assert updated is not None
+    if updated is None:
+        return _scim_error(404, f"User '{user_id}' not found")
     await record_audit(
         ctx,
         request,

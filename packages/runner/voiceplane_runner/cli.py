@@ -80,10 +80,15 @@ async def serve_runner(
             )
         except TimeoutError:
             logger.warning(
-                "Pod %s drain grace (%.0fs) expired; shutting down Uvicorn",
+                "Pod %s drain grace (%.0fs) expired; force-stopping active call and shutting down",
                 runner.pod_name,
                 effective_grace,
             )
+            runner._force_stop = True
+            if runner._cancel_event is not None:
+                runner._cancel_event.set()
+            if runner._active_task is not None and not runner._active_task.done():
+                runner._active_task.cancel()
         except asyncio.CancelledError:
             pass
         finally:
@@ -114,6 +119,11 @@ async def serve_runner(
             runner.pod_name,
             sig_name,
         )
+        runner._force_stop = True
+        if runner._cancel_event is not None:
+            runner._cancel_event.set()
+        if runner._active_task is not None and not runner._active_task.done():
+            runner._active_task.cancel()
         if drain_wait_task is not None and not drain_wait_task.done():
             drain_wait_task.cancel()
         if server.should_exit:
@@ -161,7 +171,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.getenv("VOICEPLANE_BOT_TARGET", "bot:bot"),
         help="Python import path to async bot function, e.g. 'bot:bot'",
     )
-    parser.add_argument("--host", default=os.getenv("RUNNER_HOST", "0.0.0.0"))
+    parser.add_argument("--host", default=None)
     parser.add_argument(
         "--port",
         type=int,
@@ -190,6 +200,16 @@ def main() -> None:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
 
+    # Defense-in-depth: never allow --dev mode inside a cluster pod provisioned with command keys.
+    if args.dev and os.getenv("VOICEPLANE_RUNNER_COMMAND_KEY"):
+        logger.error(
+            "Ignoring --dev / VOICEPLANE_DEV because VOICEPLANE_RUNNER_COMMAND_KEY is configured"
+        )
+        args.dev = False
+
+    if args.host is None:
+        args.host = os.getenv("RUNNER_HOST") or ("127.0.0.1" if args.dev else "0.0.0.0")
+
     bot_fn, prewarm_fn, register_routes_fn = load_bot_entrypoint(args.bot)
     runner = AgentRunner(
         bot_fn=bot_fn,
@@ -204,10 +224,9 @@ def main() -> None:
     )
     if args.dev:
         configure_dev_runner(runner)
-        display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
         logger.info(
             "Starting Voiceplane Local Voice Playground (--dev) at http://%s:%d/dev",
-            display_host,
+            args.host,
             args.port,
         )
 

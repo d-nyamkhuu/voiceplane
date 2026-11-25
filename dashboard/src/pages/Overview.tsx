@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -78,24 +78,34 @@ export function Overview({
   const [analytics, setAnalytics] = useState<SessionAnalytics | null>(null);
   const [podFilter, setPodFilter] = useState<string>("all");
   const [podView, setPodView] = useState<"cards" | "table">("cards");
-  const [checklistDismissed, setChecklistDismissed] = useState(
-    () => localStorage.getItem("voiceplane_onboarding_dismissed") === "1"
-  );
+  const [checklistDismissed, setChecklistDismissed] = useState(() => {
+    try {
+      return window.localStorage.getItem("voiceplane_onboarding_dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     api
-      .getSessionAnalytics()
+      .getSessionAnalytics(controller.signal)
       .then((res) => {
-        if (!cancelled) setAnalytics(res);
+        if (!controller.signal.aborted) setAnalytics(res);
       })
-      .catch(() => {
-        if (!cancelled) setAnalytics(null);
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setAnalytics(null);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [activeNs, overview?.totalSessions]);
+  }, [activeNs, overview?.totalSessions, overview?.activeSessions]);
 
   const checklistSteps = useMemo(
     () => [

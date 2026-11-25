@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   api,
+  formatApiError,
   getActiveNamespace,
   setActiveNamespace,
   type AuthConfig,
@@ -20,6 +21,7 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
   const [showLogin, setShowLogin] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
 
   const syncAllowedNamespace = useCallback(
@@ -68,6 +70,7 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
   );
 
   const checkAuth = useCallback(async () => {
+    setAuthError(null);
     try {
       const cfg = await api.getAuthConfig();
       setAuthConfig(cfg);
@@ -85,8 +88,8 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
         setAuthMe(null);
         setShowLogin(true);
       }
-    } catch {
-      // Gateway temporarily unreachable
+    } catch (err) {
+      setAuthError(formatApiError(err) || "Unable to reach Voiceplane gateway");
     } finally {
       setAuthChecked(true);
     }
@@ -114,6 +117,7 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
     authConfig,
     authMe,
     authChecked,
+    authError,
     showLogin,
     setShowLogin,
     projects,

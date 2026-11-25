@@ -15,7 +15,9 @@ from voiceplane_common.constants import PodState, ReusePolicy
 from voiceplane_common.crd import VoiceAgentSpec, compute_revision
 from voiceplane_common.state import (
     CLAIM_WARM_POD_LUA,
+    DECR_DEMAND_FLOOR_LUA,
     DEMAND_CHANNEL,
+    REGISTER_WARM_POD_LUA,
     RELEASE_POD_LUA,
     active_session_key,
     agent_active_set_key,
@@ -70,6 +72,8 @@ class PoolManager:
         self.k8s = k8s
         self._claim_script = self.redis.register_script(CLAIM_WARM_POD_LUA)
         self._release_script = self.redis.register_script(RELEASE_POD_LUA)
+        self._register_script = self.redis.register_script(REGISTER_WARM_POD_LUA)
+        self._decr_demand_script = self.redis.register_script(DECR_DEMAND_FLOOR_LUA)
 
     async def _try_claim_once(
         self,
@@ -134,12 +138,25 @@ class PoolManager:
         POD_CLAIM_DURATION.labels(agent=agent, claim_type=claim_type).observe(
             time.perf_counter() - started
         )
-        await self.k8s.patch_pod_state(
-            pod_name=meta["podName"],
-            state=PodState.ACTIVE,
-            namespace=namespace,
-            session_id=session_id,
-        )
+        try:
+            await self.k8s.patch_pod_state(
+                pod_name=meta["podName"],
+                state=PodState.ACTIVE,
+                namespace=namespace,
+                session_id=session_id,
+            )
+        except BaseException:
+            # Roll back Redis ownership/active_set so a failed patch never leaks a maxAgents slot.
+            with contextlib.suppress(Exception):
+                await self._release_script(
+                    keys=[
+                        active_session_key(session_id),
+                        agent_active_set_key(namespace, agent),
+                        pod_owner_key(namespace, meta["podName"]),
+                    ],
+                    args=[meta["podName"], session_id, namespace],
+                )
+            raise
         return ClaimedPod(
             pod_name=meta["podName"],
             namespace=namespace,
@@ -181,27 +198,33 @@ class PoolManager:
         demand_key = demand_counter_key(namespace, agent)
         rev_demand_key = revision_demand_counter_key(namespace, agent, revision)
         demand_ttl = spec.scaling.coldStartTimeoutSeconds + 30
-        await self.redis.incr(demand_key)
-        await self.redis.expire(demand_key, demand_ttl)
-        await self.redis.incr(rev_demand_key)
-        await self.redis.expire(rev_demand_key, demand_ttl)
-        await self.redis.publish(
-            DEMAND_CHANNEL,
-            json.dumps(
-                {
-                    "namespace": namespace,
-                    "agent": agent,
-                    "sessionId": session_id,
-                    "revision": revision,
-                }
-            ),
-        )
-
+        demand_inc = False
+        rev_demand_inc = False
         pubsub = self.redis.pubsub()
         channel = pod_ready_channel(namespace, agent)
-        await pubsub.subscribe(channel)
-        deadline = time.monotonic() + spec.scaling.coldStartTimeoutSeconds
+        subscribed = False
         try:
+            await self.redis.incr(demand_key)
+            demand_inc = True
+            await self.redis.expire(demand_key, demand_ttl)
+            await self.redis.incr(rev_demand_key)
+            rev_demand_inc = True
+            await self.redis.expire(rev_demand_key, demand_ttl)
+            await self.redis.publish(
+                DEMAND_CHANNEL,
+                json.dumps(
+                    {
+                        "namespace": namespace,
+                        "agent": agent,
+                        "sessionId": session_id,
+                        "revision": revision,
+                    }
+                ),
+            )
+
+            await pubsub.subscribe(channel)
+            subscribed = True
+            deadline = time.monotonic() + spec.scaling.coldStartTimeoutSeconds
             while time.monotonic() < deadline:
                 # Re-check revision in case an update occurred during cold start (unless pinned)
                 current_rev = (
@@ -226,14 +249,17 @@ class PoolManager:
                 f"Timed out waiting {spec.scaling.coldStartTimeoutSeconds}s for agent '{agent}' pod"
             )
         finally:
-            await pubsub.unsubscribe(channel)
-            await pubsub.aclose()
-            new_val = await self.redis.decr(demand_key)
-            if new_val < 0:
-                await self.redis.set(demand_key, 0)
-            rev_val = await self.redis.decr(rev_demand_key)
-            if rev_val <= 0:
-                await self.redis.delete(rev_demand_key)
+            if subscribed:
+                with contextlib.suppress(Exception):
+                    await pubsub.unsubscribe(channel)
+            with contextlib.suppress(Exception):
+                await pubsub.aclose()
+            if demand_inc:
+                with contextlib.suppress(Exception):
+                    await self._decr_demand_script(keys=[demand_key])
+            if rev_demand_inc:
+                with contextlib.suppress(Exception):
+                    await self._decr_demand_script(keys=[rev_demand_key])
 
     async def get_session_pod(self, session_id: str) -> ClaimedPod | None:
         raw = await self.redis.get(active_session_key(session_id))
@@ -290,12 +316,22 @@ class PoolManager:
         ):
             meta_raw = await self.redis.get(pod_meta_key(namespace, pod_name))
             if meta_raw:
-                await self.redis.sadd(warm_pool_key(namespace, agent, revision), pod_name)
+                # Patch K8s state to WARM *before* exposing the pod in Redis so a concurrent
+                # claim on another replica can never have its ACTIVE label overwritten back to WARM.
                 await self.k8s.patch_pod_state(
                     pod_name=pod_name,
                     state=PodState.WARM,
                     namespace=namespace,
                     cooldown_until=time.time() + cooldown_seconds,
+                )
+                await self._register_script(
+                    keys=[
+                        warm_pool_key(namespace, agent, revision),
+                        pod_meta_key(namespace, pod_name),
+                        pod_owner_key(namespace, pod_name),
+                        agent_active_set_key(namespace, agent),
+                    ],
+                    args=[pod_name, meta_raw],
                 )
                 return True
 

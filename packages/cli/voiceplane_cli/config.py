@@ -8,6 +8,7 @@ import os
 import stat
 import tempfile
 import tomllib
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -440,13 +441,13 @@ def _clean_str(value: Any) -> str | None:
 def load_cli_config(path: Path | None = None) -> CLIConfig:
     """Load the persisted CLI context file if it exists."""
     cfg_path = cli_config_path(path)
-    if not cfg_path.is_file():
-        return CLIConfig()
     try:
         with cfg_path.open("rb") as f:
             raw = tomllib.load(f)
-    except Exception:
+    except FileNotFoundError:
         return CLIConfig()
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise RuntimeError(f"Failed to read CLI config file '{cfg_path}': {exc}") from exc
     return CLIConfig(
         gateway_url=_clean_str(raw.get("gateway_url")),
         token=_clean_str(raw.get("token")),
@@ -469,9 +470,13 @@ def _toml_quote(value: str) -> str:
 def save_cli_config(cfg: CLIConfig, path: Path | None = None) -> Path:
     """Persist the CLI context file atomically with strict 0600 permissions."""
     cfg_path = cli_config_path(path)
+    parent_existed = cfg_path.parent.exists()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(cfg_path.parent, stat.S_IRWXU)
+    # Only chmod newly created config directories so VOICEPLANE_CONFIG=/tmp/vp.toml or
+    # $HOME/vp.toml never alters permissions on /tmp or $HOME.
+    if not parent_existed:
+        with contextlib.suppress(OSError):
+            os.chmod(cfg_path.parent, stat.S_IRWXU)
 
     lines: list[str] = ["# Voiceplane CLI configuration (managed by `voiceplane`)"]
     for key, val in (
@@ -494,8 +499,14 @@ def save_cli_config(cfg: CLIConfig, path: Path | None = None) -> Path:
         with contextlib.suppress(OSError):
             os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
         os.replace(tmp_path, cfg_path)
-        with contextlib.suppress(OSError):
+        try:
             os.chmod(cfg_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError as exc:
+            if os.name == "posix":
+                warnings.warn(
+                    f"Could not set 0600 permissions on CLI config '{cfg_path}': {exc}",
+                    stacklevel=2,
+                )
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise

@@ -19,6 +19,7 @@ Security properties enforced on every SAMLResponse:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import secrets
 import xml.etree.ElementTree as ET
@@ -285,7 +286,7 @@ async def validate_saml_response(
         raise HTTPException(status_code=400, detail="Invalid base64 SAMLResponse") from exc
 
     # defusedxml gate first: nothing with a DTD or entity reaches the signature library.
-    root = safe_parse_xml(xml_bytes)
+    root = await asyncio.to_thread(safe_parse_xml, xml_bytes)
     if root.tag != f"{{{NS_SAMLP}}}Response":
         raise HTTPException(status_code=400, detail="Expected samlp:Response root element")
 
@@ -318,7 +319,7 @@ async def validate_saml_response(
 
     assertion_tag = f"{{{NS_SAML}}}Assertion"
     if root.find(f"{{{NS_DS}}}Signature") is not None:
-        signed_response = _verify_signed_element(xml_bytes, "./", cert_pem)
+        signed_response = await asyncio.to_thread(_verify_signed_element, xml_bytes, "./", cert_pem)
         if signed_response.tag != f"{{{NS_SAMLP}}}Response":
             raise HTTPException(status_code=401, detail="SAML signature does not cover Response")
         signed_assertions = signed_response.findall(assertion_tag)
@@ -330,7 +331,9 @@ async def validate_saml_response(
         # The Response is signed, so its own attributes are trustworthy too.
         response_attrs = signed_response
     elif root.find(f"{assertion_tag}/{{{NS_DS}}}Signature") is not None:
-        assertion = _verify_signed_element(xml_bytes, f"./{assertion_tag}/", cert_pem)
+        assertion = await asyncio.to_thread(
+            _verify_signed_element, xml_bytes, f"./{assertion_tag}/", cert_pem
+        )
         if assertion.tag != assertion_tag:
             raise HTTPException(status_code=401, detail="SAML signature does not cover Assertion")
         response_attrs = root

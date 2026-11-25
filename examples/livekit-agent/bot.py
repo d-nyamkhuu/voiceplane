@@ -17,6 +17,7 @@ import math
 import os
 import struct
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI
 from voiceplane_runner.types import (
@@ -32,6 +33,20 @@ from voiceplane_runner.types import (
 logger = logging.getLogger("example.livekit_agent")
 
 _PREWARMED_MODELS: dict[str, Any] = {}
+
+
+def _safe_hold_seconds(body: dict[str, Any], default: float) -> float:
+    try:
+        val = float(body.get("holdSeconds", default))
+    except (TypeError, ValueError):
+        return float(default)
+    return max(1.0, min(val, 14400.0))
+
+
+def _is_daily_room_url(room_url: str) -> bool:
+    parsed = urlparse(room_url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (host == "daily.co" or host.endswith(".daily.co"))
 
 
 async def prewarm() -> None:
@@ -634,6 +649,8 @@ async def _run_telephony_websocket(args: WebSocketRunnerArguments) -> None:
             data = json.loads(msg["text"])
         except json.JSONDecodeError:
             continue
+        if not isinstance(data, dict):
+            continue
         event = data.get("event")
         if event == "connected":
             continue
@@ -827,6 +844,8 @@ async def _run_pipecat_transport_pipeline(
                     )
                 )
 
+    with contextlib.suppress(Exception):
+
         @transport.event_handler("on_client_disconnected")
         async def _on_disconnected(_transport: Any, _client: Any = None) -> None:
             logger.info(
@@ -834,6 +853,8 @@ async def _run_pipecat_transport_pipeline(
             )
             session_ended.set()
             await task.cancel()
+
+    with contextlib.suppress(Exception):
 
         @transport.event_handler("on_app_message")
         async def _on_app_message(_transport: Any, message: Any, *_extra: Any) -> None:
@@ -867,7 +888,7 @@ async def _run_pipecat_transport_pipeline(
         on_ready_cb(transport, task, session_ended)
 
     async def _watch_stop() -> None:
-        hold = float(runner_args.body.get("holdSeconds", runner_args.idle_timeout_seconds or 300))
+        hold = _safe_hold_seconds(runner_args.body, runner_args.idle_timeout_seconds or 300)
         cancel_t = asyncio.create_task(runner_args.cancel_event.wait())
         ended_t = asyncio.create_task(session_ended.wait())
         try:
@@ -909,7 +930,7 @@ async def _run_smallwebrtc_agent(args: SmallWebRTCRunnerArguments) -> None:
 async def _run_daily_agent(args: DailyRunnerArguments) -> None:
     """Run Pipecat DailyTransport for Daily WebRTC rooms."""
     logger.info("Starting Daily session=%s room=%s", args.session_id, args.room_url)
-    if args.room_url.startswith("https://") and "daily.co" in args.room_url:
+    if _is_daily_room_url(args.room_url):
         try:
             from pipecat.transports.daily.transport import DailyParams, DailyTransport
 
@@ -927,7 +948,7 @@ async def _run_daily_agent(args: DailyRunnerArguments) -> None:
                 args.room_url,
             )
 
-    hold = float(args.body.get("holdSeconds", 60))
+    hold = _safe_hold_seconds(args.body, 60)
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(args.cancel_event.wait(), timeout=hold)
 

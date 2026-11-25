@@ -343,8 +343,8 @@ class AgentCodeResponse(BaseModel):
 
 
 class AgentScaleRequest(BaseModel):
-    minAgents: int = Field(..., ge=0)
-    maxAgents: int = Field(..., ge=1)
+    minAgents: int = Field(..., ge=0, le=100)
+    maxAgents: int = Field(..., ge=1, le=500)
 
 
 class PodSummary(BaseModel):

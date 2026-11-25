@@ -100,6 +100,7 @@ async def post_signed_callback(
     callback_token: str | None,
     callback_key: str,
     content_type: str = "application/json",
+    client: httpx.AsyncClient | None = None,
 ) -> httpx.Response:
     """POST a payload to a gateway callback URL with the session token and v2 HMAC signature.
 
@@ -111,8 +112,10 @@ async def post_signed_callback(
     if callback_key:
         path = urlparse(url).path
         headers.update(sign_internal_request(callback_key, raw_body, method="POST", path=path))
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+    if client is not None:
         return await client.post(url, content=raw_body, headers=headers)
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as temp_client:
+        return await temp_client.post(url, content=raw_body, headers=headers)
 
 
 class SessionTimelineCollector:
@@ -152,7 +155,9 @@ class SessionTimelineCollector:
         self._buffer: list[SessionEventInput] = []
         self._all_events: list[SessionEventInput] = []
         self._flush_lock = asyncio.Lock()
+        self._flush_needed = asyncio.Event()
         self._flush_task: asyncio.Task[Any] | None = None
+        self._http_client: httpx.AsyncClient | None = None
         self._closed = False
 
         # Aggregate session metrics returned on completion callback
@@ -222,15 +227,22 @@ class SessionTimelineCollector:
         if len(self._all_events) > MAX_BUFFERED_EVENTS:
             del self._all_events[: len(self._all_events) - MAX_BUFFERED_EVENTS]
         if len(self._buffer) >= self.max_batch_size and self.events_url:
-            with suppress(RuntimeError):
-                asyncio.get_running_loop().create_task(self.flush())
+            self._flush_needed.set()
         return ev
 
     async def _periodic_flush(self) -> None:
         try:
             while not self._closed:
-                await asyncio.sleep(self.flush_interval_seconds)
-                await self.flush()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._flush_needed.wait(), timeout=self.flush_interval_seconds
+                    )
+                self._flush_needed.clear()
+                while self._buffer and not self._closed:
+                    before = len(self._buffer)
+                    sent = await self.flush()
+                    if sent == 0 and len(self._buffer) >= before:
+                        break
         except asyncio.CancelledError:
             pass
 
@@ -252,12 +264,15 @@ class SessionTimelineCollector:
             batch = list(self._buffer[: self.max_batch_size])
             payload = SessionEventsBatchRequest(podName=self.pod_name, events=batch)
             raw_body = payload.model_dump_json().encode("utf-8")
+            if self._http_client is None:
+                self._http_client = httpx.AsyncClient(timeout=10.0, follow_redirects=False)
             try:
                 resp = await post_signed_callback(
                     self.events_url,
                     raw_body,
                     callback_token=self.callback_token,
                     callback_key=self.callback_key,
+                    client=self._http_client,
                 )
                 if 200 <= resp.status_code < 300:
                     self._drop_flushed_through(batch)
@@ -286,16 +301,22 @@ class SessionTimelineCollector:
 
     async def close(self) -> None:
         self._closed = True
+        self._flush_needed.set()
         if self._flush_task is not None:
             self._flush_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._flush_task
             self._flush_task = None
-        while self._buffer and self.events_url:
-            before_len = len(self._buffer)
-            sent = await self.flush()
-            if sent == 0 and len(self._buffer) >= before_len:
-                break
+        try:
+            while self._buffer and self.events_url:
+                before_len = len(self._buffer)
+                sent = await self.flush()
+                if sent == 0 and len(self._buffer) >= before_len:
+                    break
+        finally:
+            if self._http_client is not None:
+                await self._http_client.aclose()
+                self._http_client = None
 
 
 class SessionTimelineObserver(BaseObserver):
@@ -320,12 +341,13 @@ class SessionTimelineObserver(BaseObserver):
             else capture_tool_payloads
         )
 
-        self._seen_frame_ids: set[int] = set()
+        self._seen_frame_ids: dict[int, None] = {}
         self._turn_index = 0
         self._user_speaking_start_ms: int | None = None
         self._bot_speaking_start_ms: int | None = None
         self._llm_response_start_ms: int | None = None
         self._llm_chunks: list[str] = []
+        self._llm_chars = 0
         self._active_tools: dict[str, tuple[int, str, Any]] = {}
 
     async def on_push_frame(self, data: FramePushed) -> None:
@@ -336,9 +358,9 @@ class SessionTimelineObserver(BaseObserver):
         if isinstance(frame_id, int):
             if frame_id in self._seen_frame_ids:
                 return
+            self._seen_frame_ids[frame_id] = None
             if len(self._seen_frame_ids) > 10000:
-                self._seen_frame_ids.clear()
-            self._seen_frame_ids.add(frame_id)
+                self._seen_frame_ids.pop(next(iter(self._seen_frame_ids)))
 
         cls_name = type(frame).__name__
         now_ms = self.collector.offset_ms()
@@ -352,13 +374,24 @@ class SessionTimelineObserver(BaseObserver):
                     sr = int(getattr(frame, "sample_rate", 16000) or 16000)
                     ch = int(getattr(frame, "num_channels", 1) or 1)
                     track = "user" if cls_name == "InputAudioRawFrame" else "bot"
-                    recorder.append_frame(
-                        bytes(raw_audio),
-                        sample_rate=sr,
-                        num_channels=ch,
-                        track=track,
-                        offset_ms=now_ms,
-                    )
+                    raw_bytes = bytes(raw_audio)
+                    if sr != recorder.sample_rate or ch != 1:
+                        await asyncio.to_thread(
+                            recorder.append_frame,
+                            raw_bytes,
+                            sample_rate=sr,
+                            num_channels=ch,
+                            track=track,
+                            offset_ms=now_ms,
+                        )
+                    else:
+                        recorder.append_frame(
+                            raw_bytes,
+                            sample_rate=sr,
+                            num_channels=ch,
+                            track=track,
+                            offset_ms=now_ms,
+                        )
             return
 
         source_name = getattr(data.source, "name", None) or type(data.source).__name__
@@ -424,12 +457,16 @@ class SessionTimelineObserver(BaseObserver):
         if cls_name == "LLMFullResponseStartFrame":
             self._llm_response_start_ms = now_ms
             self._llm_chunks = []
+            self._llm_chars = 0
             return
 
         if cls_name == "LLMTextFrame":
             chunk = getattr(frame, "text", "") or ""
-            if chunk:
-                self._llm_chunks.append(chunk)
+            if chunk and self._llm_chars < 65536:
+                remaining = 65536 - self._llm_chars
+                piece = chunk[:remaining]
+                self._llm_chunks.append(piece)
+                self._llm_chars += len(piece)
             return
 
         if cls_name == "LLMFullResponseEndFrame":
@@ -437,6 +474,7 @@ class SessionTimelineObserver(BaseObserver):
             start = self._llm_response_start_ms
             self._llm_response_start_ms = None
             self._llm_chunks = []
+            self._llm_chars = 0
             if full_text:
                 dur = max(0, now_ms - start) if start is not None else None
                 self.collector.record(
@@ -490,6 +528,8 @@ class SessionTimelineObserver(BaseObserver):
             call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
             raw_args = getattr(frame, "arguments", None)
             safe_args = _safe_json_value(raw_args) if self.capture_tool_payloads else "[redacted]"
+            if len(self._active_tools) >= 512:
+                self._active_tools.pop(next(iter(self._active_tools)))
             self._active_tools[call_id] = (now_ms, fn_name, safe_args)
             self.collector.record(
                 category="tool",

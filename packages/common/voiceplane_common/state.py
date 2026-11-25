@@ -146,3 +146,33 @@ if ARGV[3] and ARGV[3] ~= '' then
 end
 return 1
 """
+
+# Atomically removes a pod from the warm pool and deletes its metadata ONLY if it has not been
+# concurrently claimed by the Gateway.
+# KEYS[1] = warm_pool_key(ns, agent, rev)
+# KEYS[2] = pod_meta_key(ns, pod_name)
+# KEYS[3] = pod_owner_key(ns, pod_name)
+# KEYS[4] = agent_active_set_key(ns, agent)
+# ARGV[1] = pod_name
+REMOVE_WARM_POD_LUA = """
+if KEYS[1] ~= '' then
+  redis.call('SREM', KEYS[1], ARGV[1])
+end
+if redis.call('EXISTS', KEYS[3]) == 0 and redis.call('SISMEMBER', KEYS[4], ARGV[1]) == 0 then
+  redis.call('DEL', KEYS[2])
+  return 1
+end
+return 0
+"""
+
+# Atomically decrements a demand counter, deleting it when <= 0 so TTL is never lost and
+# concurrent INCRs are never clobbered.
+# KEYS[1] = demand key
+DECR_DEMAND_FLOOR_LUA = """
+local val = redis.call('DECR', KEYS[1])
+if val <= 0 then
+  redis.call('DEL', KEYS[1])
+  return 0
+end
+return val
+"""

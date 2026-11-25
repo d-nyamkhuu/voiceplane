@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -378,10 +379,11 @@ async def list_org_quotas(
         if (principal.is_system_admin or "*" in principal.allowed_namespaces)
         else [ns for ns in ns_to_name if ns in principal.allowed_namespaces]
     )
-    results: list[OrgQuotaResponse] = []
-    for ns in allowed:
-        results.append(await _build_org_quota_response(ctx, ns, ns_to_name.get(ns)))
-    return results
+    return list(
+        await asyncio.gather(
+            *(_build_org_quota_response(ctx, ns, ns_to_name.get(ns)) for ns in allowed)
+        )
+    )
 
 
 @router.get("/quotas/{namespace}", response_model=OrgQuotaResponse)

@@ -342,15 +342,20 @@ def k8s() -> InMemoryK8s:
 
 @pytest.fixture
 def gateway_app(
-    redis: fakeredis.aioredis.FakeRedis, store: SessionStore, k8s: InMemoryK8s
+    tmp_path: Any,
+    redis: fakeredis.aioredis.FakeRedis,
+    store: SessionStore,
+    k8s: InMemoryK8s,
 ) -> Callable[..., FastAPI]:
     """``gateway_app(k8s_client=None, **settings) -> FastAPI`` (lifespan not started).
 
-    Settings kwargs go to ``GatewaySettings`` unchanged; there are no hidden defaults.
+    Settings kwargs go to ``GatewaySettings`` unchanged, except ``recording_storage_dir``
+    defaults to a temporary directory under ``tmp_path`` so test uploads stay isolated.
     ``k8s_client`` defaults to the ``k8s`` fixture.
     """
 
     def make(*, k8s_client: Any = None, **settings: Any) -> FastAPI:
+        settings.setdefault("recording_storage_dir", str(tmp_path / "recordings"))
         return create_gateway_app(
             settings=GatewaySettings(**settings),
             redis_client=redis,

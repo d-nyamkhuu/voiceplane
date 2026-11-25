@@ -1,4 +1,6 @@
 {{- if .Values.coturn.enabled }}
+{{- include "voiceplane.resolveSecrets" . -}}
+{{- $s := .Values.global.__voiceplaneSecrets -}}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -9,9 +11,10 @@ metadata:
 type: Opaque
 stringData:
   turnserver.conf: |
-    # TURN REST API (time-limited credentials minted by the gateway). The shared secret is passed
-    # as --static-auth-secret from the chart Secret; there is no static long-term user.
+    # TURN REST API (time-limited credentials minted by the gateway). The shared secret is
+    # mounted via this 0440 Secret file (never passed on process CLI argv); there is no static user.
     use-auth-secret
+    static-auth-secret={{ $s.turnSharedSecret }}
     realm={{ .Values.coturn.realm }}
     {{- if .Values.coturn.externalIp }}
     external-ip={{ .Values.coturn.externalIp }}
@@ -71,6 +74,7 @@ spec:
         {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 8 }}
       annotations:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+        checksum/config: {{ .Values.coturn | toJson | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- if .Values.coturn.hostNetwork }}
@@ -90,18 +94,11 @@ spec:
       containers:
         - name: coturn
           image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.coturn.image "digest" .Values.coturn.imageDigest) | quote }}
-          env:
-            - name: TURN_SHARED_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "voiceplane.chartSecretName" . }}
-                  key: turnSharedSecret
           # Note: no "-n" (that flag makes turnserver ignore the config file and its peer denies).
           args:
             - "-c"
             - "/etc/coturn/turnserver.conf"
             - "--turndb=/var/lib/coturn/turndb"
-            - "--static-auth-secret=$(TURN_SHARED_SECRET)"
             - "--log-file=stdout"
           ports:
             - name: turn-udp
@@ -143,7 +140,7 @@ spec:
             {{- end }}
           # The image's turnserver binary carries file capabilities; exec fails with EPERM
           # unless NET_BIND_SERVICE is in the bounding set.
-          {{- include "voiceplane.containerSecurityContext" (dict "add" (list "NET_BIND_SERVICE")) | nindent 10 }}
+          {{- include "voiceplane.containerSecurityContext" (dict "add" (list "NET_BIND_SERVICE") "readOnlyRootFilesystem" true) | nindent 10 }}
           resources:
             {{- toYaml .Values.coturn.resources | nindent 12 }}
       volumes:

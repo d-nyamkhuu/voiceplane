@@ -196,12 +196,13 @@ async def test_durable_webhook_stops_on_permanent_4xx_and_deleted_webhook(
         ids = await emit_event(ctx, "session.started", {"sessionId": "s-perm"}, namespace="*")
         assert len(ids) == 2
 
-        # Delete hook2 before the worker drains
+        # Delete hook2 before the worker drains — cascades deletion of its queued deliveries
         await ctx.sessions.delete_webhook(hook2.id)
+        assert await ctx.sessions.list_webhook_deliveries(hook2.id) == []
 
         processed = await process_due_webhook_deliveries(ctx, max_attempts=5)
-        assert processed == 2
-        assert calls == 1  # Only hook1 was POSTed; deleted hook2 was cancelled cleanly
+        assert processed == 1
+        assert calls == 1  # Only hook1 was POSTed; deleted hook2's delivery was removed cleanly
 
         d1 = (await ctx.sessions.list_webhook_deliveries(hook1.id))[0]
         assert d1.success is False

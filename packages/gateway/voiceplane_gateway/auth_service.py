@@ -419,7 +419,11 @@ async def authenticate_public(
 
     # 3. No credentials provided
     env_public = ctx.settings.parsed_public_keys()
-    if not _dev_mode(ctx) or env_public:
+    if (
+        not _dev_mode(ctx)
+        or env_public
+        or await ctx.sessions.has_active_keys("public")
+    ):
         raise HTTPException(status_code=401, detail="Missing public API key")
 
     return Principal(
@@ -515,6 +519,10 @@ def _oauth_state_key(state: str) -> str:
     return f"voiceplane:oauth_state:{state}"
 
 
+_OIDC_DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_OIDC_DISCOVERY_TTL_SECONDS = 300.0
+
+
 async def resolve_oauth2_endpoints(ctx: GatewayContext) -> tuple[str, str, str]:
     """Resolve (authorize_url, token_url, userinfo_url) via explicit config or OIDC discovery."""
     cfg = ctx.settings
@@ -526,10 +534,16 @@ async def resolve_oauth2_endpoints(ctx: GatewayContext) -> tuple[str, str, str]:
         discovery_url = (
             f"{cfg.oauth2_issuer_url.rstrip('/')}/.well-known/openid-configuration"
         )
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(discovery_url)
-            resp.raise_for_status()
-            doc = resp.json()
+        now = time.monotonic()
+        cached = _OIDC_DISCOVERY_CACHE.get(discovery_url)
+        if cached is not None and now < cached[0]:
+            doc = cached[1]
+        else:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(discovery_url)
+                resp.raise_for_status()
+                doc = resp.json()
+            _OIDC_DISCOVERY_CACHE[discovery_url] = (now + _OIDC_DISCOVERY_TTL_SECONDS, doc)
         auth_url = auth_url or doc["authorization_endpoint"]
         token_url = token_url or doc["token_endpoint"]
         userinfo_url = userinfo_url or doc.get("userinfo_endpoint", "")

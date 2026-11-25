@@ -230,6 +230,12 @@ def install_pipecat_hooks() -> None:
         orig_init = cls.__init__
         if getattr(orig_init, "_voiceplane_patched", False):
             return
+        import inspect
+
+        try:
+            sig = inspect.signature(orig_init)
+        except (TypeError, ValueError):
+            sig = None
 
         @functools.wraps(orig_init)
         def _wrapped_init(self: Any, pipeline: Any, *args: Any, **kwargs: Any) -> None:
@@ -237,6 +243,19 @@ def install_pipecat_hooks() -> None:
             if active_args is not None and hasattr(active_args, "create_timeline_observer"):
                 active_args._pipeline_task = self
                 from voiceplane_runner.timeline import SessionTimelineObserver
+
+                if sig is not None:
+                    try:
+                        bound = sig.bind_partial(self, pipeline, *args, **kwargs)
+                        raw_observers = bound.arguments.get("observers")
+                        obs_list = list(raw_observers) if raw_observers is not None else []
+                        if not any(isinstance(obs, SessionTimelineObserver) for obs in obs_list):
+                            obs_list.append(active_args.create_timeline_observer())
+                            bound.arguments["observers"] = obs_list
+                        orig_init(*bound.args, **bound.kwargs)
+                        return
+                    except TypeError:
+                        pass
 
                 raw_observers = kwargs.get("observers")
                 obs_list = list(raw_observers) if raw_observers is not None else []

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -39,6 +39,7 @@ export function PodLogDrawer({
   const { copied, copy } = useCopyFeedback();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const targetName = target?.name ?? null;
   const targetNamespace = target?.namespace ?? null;
   const matchedPod = useMemo(
@@ -54,14 +55,23 @@ export function PodLogDrawer({
   const fetchLogs = useCallback(
     async (silent = false) => {
       if (!targetName || !targetNamespace) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       const reqId = ++reqIdRef.current;
       if (!silent) setLoading(true);
       try {
-        const txt = await api.getPodLogs(targetName, tail, targetNamespace);
-        if (reqId !== reqIdRef.current) return;
+        const txt = await api.getPodLogs(targetName, tail, targetNamespace, controller.signal);
+        if (reqId !== reqIdRef.current || controller.signal.aborted) return;
         setRawText(txt || "(no log output yet)");
       } catch (err) {
-        if (reqId !== reqIdRef.current) return;
+        if (
+          reqId !== reqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         setRawText(`Error fetching logs: ${formatApiError(err)}`);
       } finally {
         if (!silent && reqId === reqIdRef.current) setLoading(false);
@@ -71,6 +81,7 @@ export function PodLogDrawer({
   );
 
   useEffect(() => {
+    abortRef.current?.abort();
     reqIdRef.current++;
     if (!targetName || !targetNamespace) {
       setFollow(false);
@@ -80,12 +91,31 @@ export function PodLogDrawer({
     }
     setRawText("");
     void fetchLogs();
+    return () => {
+      abortRef.current?.abort();
+      reqIdRef.current++;
+    };
   }, [targetName, targetNamespace, fetchLogs]);
 
   useEffect(() => {
     if (!targetName || !targetNamespace || !follow) return;
-    const id = setInterval(() => void fetchLogs(true), 3000);
-    return () => clearInterval(id);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        if (document.visibilityState === "visible") {
+          await fetchLogs(true);
+        }
+        schedule();
+      }, 3000);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
   }, [targetName, targetNamespace, follow, fetchLogs]);
 
   useEffect(() => {

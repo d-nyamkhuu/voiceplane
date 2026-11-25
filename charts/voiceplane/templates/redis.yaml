@@ -1,4 +1,25 @@
 {{- if .Values.redis.enabled }}
+{{- if and .Values.redis.persistence.enabled (not .Values.redis.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-redis-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "redis") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml .Values.redis.persistence.accessModes | nindent 4 }}
+  {{- if .Values.redis.persistence.storageClass }}
+  storageClassName: {{ .Values.redis.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.redis.persistence.size }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,6 +29,9 @@ metadata:
     {{- include "voiceplane.componentLabels" (list . "redis") | nindent 4 }}
 spec:
   replicas: 1
+  # Single-instance Redis: avoid running two independent instances concurrently during rollouts.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "voiceplane.selectorLabels" (list . "redis") | nindent 6 }}
@@ -24,18 +48,16 @@ spec:
       containers:
         - name: redis
           image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.redis.image "digest" .Values.redis.imageDigest) | quote }}
-          env:
-            - name: REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "voiceplane.chartSecretName" . }}
-                  key: redisPassword
           args:
             - "redis-server"
-            - "--requirepass"
-            - "$(REDIS_PASSWORD)"
+            - "--include"
+            - "/etc/redis-auth/auth.conf"
             - "--dir"
             - "/data"
+            {{- if .Values.redis.persistence.enabled }}
+            - "--appendonly"
+            - "yes"
+            {{- end }}
           ports:
             - containerPort: {{ .Values.redis.port }}
               name: redis
@@ -51,6 +73,9 @@ spec:
             periodSeconds: 10
           {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           volumeMounts:
+            - name: redis-auth
+              mountPath: /etc/redis-auth
+              readOnly: true
             - name: data
               mountPath: /data
             - name: tmp
@@ -58,9 +83,21 @@ spec:
           resources:
             {{- toYaml .Values.redis.resources | nindent 12 }}
       volumes:
+        - name: redis-auth
+          secret:
+            secretName: {{ include "voiceplane.chartSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: redisAuthConf
+                path: auth.conf
         - name: data
+          {{- if .Values.redis.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.redis.persistence.existingClaim | default (printf "%s-redis-data" (include "voiceplane.fullname" .)) }}
+          {{- else }}
           emptyDir:
             sizeLimit: 512Mi
+          {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

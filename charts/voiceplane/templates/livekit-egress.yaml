@@ -31,8 +31,24 @@ spec:
         - name: livekit-egress
           image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekitEgress.image "digest" .Values.livekitEgress.imageDigest) | quote }}
           env:
+            - name: HOME
+              value: "/tmp"
             {{- include "voiceplane.livekitKeyEnv" . | nindent 12 }}
             {{- include "voiceplane.redisPasswordEnv" . | nindent 12 }}
+            {{- if and (ne .Values.livekitEgress.storage.type "gcs") .Values.livekitEgress.storage.existingSecret }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.livekitEgress.storage.existingSecret }}
+                  key: AWS_ACCESS_KEY_ID
+                  optional: true
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.livekitEgress.storage.existingSecret }}
+                  key: AWS_SECRET_ACCESS_KEY
+                  optional: true
+            {{- end }}
             {{- if and $gcsSecretMount .Values.livekitEgress.storage.gcsCredentialsKey }}
             - name: GOOGLE_APPLICATION_CREDENTIALS
               value: {{ printf "/var/run/secrets/voiceplane-egress/%s" .Values.livekitEgress.storage.gcsCredentialsKey | quote }}
@@ -43,6 +59,7 @@ spec:
                 api_key: "$(LIVEKIT_API_KEY)"
                 api_secret: "$(LIVEKIT_API_SECRET)"
                 ws_url: "ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+                health_port: 8080
                 enable_chrome_sandbox: false
                 redis:
                   address: {{ include "voiceplane.redisHostPort" . | quote }}
@@ -65,20 +82,30 @@ spec:
                 {{- end }}
                 logging:
                   level: info
-          {{- if and (ne .Values.livekitEgress.storage.type "gcs") .Values.livekitEgress.storage.existingSecret }}
-          envFrom:
-            - secretRef:
-                name: {{ .Values.livekitEgress.storage.existingSecret }}
-          {{- end }}
+          ports:
+            - name: health
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
           volumeMounts:
             - name: dshm
               mountPath: /dev/shm
+            - name: tmp
+              mountPath: /tmp
             {{- if $gcsSecretMount }}
             - name: gcs-credentials
               mountPath: /var/run/secrets/voiceplane-egress
               readOnly: true
             {{- end }}
-          {{- include "voiceplane.containerSecurityContext" dict | nindent 10 }}
+          {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           resources:
             {{- toYaml .Values.livekitEgress.resources | nindent 12 }}
       volumes:
@@ -86,6 +113,9 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ .Values.livekitEgress.shmSize | default "512Mi" }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
         {{- if $gcsSecretMount }}
         - name: gcs-credentials
           secret:

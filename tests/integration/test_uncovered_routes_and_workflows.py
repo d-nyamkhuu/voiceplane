@@ -132,6 +132,18 @@ async def test_session_transfer_cold_warm_direct_sip_and_public_token(
         monkeypatch.setattr(ctx.livekit, "list_participants", fake_list_parts)
         monkeypatch.setattr(ctx.livekit, "transfer_sip_participant", fake_transfer)
         monkeypatch.setattr(ctx.livekit, "create_sip_participant", fake_create_part)
+        monkeypatch.setattr(
+            ctx.livekit,
+            "list_sip_outbound_trunks",
+            AsyncMock(
+                return_value=[
+                    {
+                        "sip_trunk_id": "ST_OUT_1",
+                        "metadata": json.dumps({"namespace": "voiceplane-agents"}),
+                    }
+                ]
+            ),
+        )
 
         # 1. Cold LiveKit SIP transfer resolves SIP participant automatically
         await ctx.sessions.create_session(
@@ -347,6 +359,18 @@ async def test_outbound_dialout_livekit_twilio_telnyx_and_public_route(
         ctx = app.state.ctx
         assert ctx.livekit is not None
 
+        monkeypatch.setattr(
+            ctx.livekit,
+            "list_sip_outbound_trunks",
+            AsyncMock(
+                return_value=[
+                    {
+                        "sip_trunk_id": "ST_OUT_99",
+                        "metadata": json.dumps({"namespace": "voiceplane-agents"}),
+                    }
+                ]
+            ),
+        )
         monkeypatch.setattr(
             ctx.livekit,
             "create_sip_participant",

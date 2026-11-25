@@ -90,6 +90,12 @@ class PodSnapshot:
             except ValueError:
                 return None
 
+        raw_port = annotations.get(ANNOTATION_POD_PORT, DEFAULT_RUNNER_PORT)
+        try:
+            runner_port = int(raw_port)
+        except (ValueError, TypeError):
+            runner_port = DEFAULT_RUNNER_PORT
+
         return cls(
             name=meta["name"],
             namespace=meta["namespace"],
@@ -98,7 +104,7 @@ class PodSnapshot:
             phase=status.get("phase", "Pending"),
             ready=ready,
             pod_ip=status.get("podIP") or status.get("pod_ip"),
-            runner_port=int(annotations.get(ANNOTATION_POD_PORT, DEFAULT_RUNNER_PORT)),
+            runner_port=runner_port,
             session_id=labels.get(LABEL_SESSION_ID),
             session_started_at=_parse_float(ANNOTATION_SESSION_STARTED_AT),
             drain_started_at=_parse_float(ANNOTATION_DRAIN_STARTED_AT),
@@ -329,7 +335,7 @@ def plan_reconciliation(
         warm=total_warm,
         active=active_count,
         draining=draining_count,
-        total=total_pending + total_warm + active_count + draining_count,
+        total=total_pending + total_to_create + total_warm + active_count + draining_count,
     )
 
     if total_to_create > 0 or total_pending > 0:

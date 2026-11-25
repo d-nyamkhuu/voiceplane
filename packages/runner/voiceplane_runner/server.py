@@ -321,41 +321,56 @@ class AgentRunner:
 
     async def handle_websocket(self, websocket: WebSocket, session_id: str) -> None:
         """Accept Gateway-proxied WebSocket and execute `bot(WebSocketRunnerArguments)`."""
-        req = self._active_request
-        if (
-            self.state not in (PodState.ACTIVE, PodState.DRAINING)
-            or req is None
-            or req.sessionId != session_id
-        ):
-            await websocket.close(code=1008, reason="Unknown or inactive session")
-            return
+        async with self._get_lock():
+            req = self._active_request
+            if (
+                self.state not in (PodState.ACTIVE, PodState.DRAINING)
+                or req is None
+                or req.sessionId != session_id
+            ):
+                await websocket.close(code=1008, reason="Unknown or inactive session")
+                return
+            if req.transport != TransportType.WEBSOCKET:
+                await websocket.close(code=1008, reason="Active session is not WebSocket")
+                return
+            if self._ws_connected.is_set() or (
+                self._active_task is not None and not self._active_task.done()
+            ):
+                await websocket.close(code=1008, reason="Session already has an active connection")
+                return
+            cancel_event = self._cancel_event
+            if cancel_event is None:
+                await websocket.close(code=1008, reason="Session is no longer active")
+                return
 
-        await websocket.accept()
-        self._ws_connected.set()
-        self._cancel_connect_watchdog()
-        assert self._cancel_event is not None
-        parsed_call_data = CallData.model_validate(req.callData) if req.callData else None
-        runner_args = WebSocketRunnerArguments(
-            websocket=websocket,
-            transport_type=req.telephonyProvider or "websocket",
-            session_id=req.sessionId,
-            body=req.body,
-            call_data=parsed_call_data,
-            idle_timeout_seconds=req.idleTimeoutSeconds,
-            cancel_event=self._cancel_event,
-        )
-        self._active_ws = websocket
-        bot_task = asyncio.create_task(
-            self._run_session_wrapper(req, runner_args),
-            name=f"session-{req.sessionId}",
-        )
-        self._active_task = bot_task
+            await websocket.accept()
+            self._ws_connected.set()
+            self._cancel_connect_watchdog()
+            parsed_call_data = CallData.model_validate(req.callData) if req.callData else None
+            runner_args = WebSocketRunnerArguments(
+                websocket=websocket,
+                transport_type=req.telephonyProvider or "websocket",
+                session_id=req.sessionId,
+                body=req.body,
+                call_data=parsed_call_data,
+                idle_timeout_seconds=req.idleTimeoutSeconds,
+                cancel_event=cancel_event,
+            )
+            self._active_ws = websocket
+            bot_task = asyncio.create_task(
+                self._run_session_wrapper(req, runner_args),
+                name=f"session-{req.sessionId}",
+            )
+            self._active_task = bot_task
+
         try:
             with suppress(asyncio.CancelledError):
                 await bot_task
         finally:
             if self._active_ws is websocket:
                 self._active_ws = None
+            with suppress(Exception):
+                await websocket.close()
 
     def _build_ice_servers(self, raw_servers: list[dict[str, Any]] | None) -> list[Any]:
         """Convert JSON ICE server dicts into aiortc/Pipecat IceServer instances."""
@@ -376,13 +391,6 @@ class AgentRunner:
 
     async def handle_smallwebrtc_offer(self, offer: dict[str, Any]) -> dict[str, Any]:
         """Accept SmallWebRTC SDP offer, open aiortc PeerConnection, and invoke bot."""
-        req = self._active_request
-        if self.state not in (PodState.ACTIVE, PodState.DRAINING) or req is None:
-            raise HTTPException(status_code=409, detail="No active SmallWebRTC session")
-        if req.transport != TransportType.SMALLWEBRTC:
-            raise HTTPException(status_code=400, detail="Active session is not SmallWebRTC")
-
-        assert self._cancel_event is not None
         sdp_str = str(offer.get("sdp", ""))
         if not sdp_str.strip().startswith("v="):
             raise HTTPException(status_code=400, detail="Invalid SDP offer")
@@ -397,31 +405,43 @@ class AgentRunner:
             SmallWebRTCRequestHandler,
         )
 
-        if self._smallwebrtc_handler is None:
-            ice_servers = self._build_ice_servers(req.iceServers)
-            self._smallwebrtc_handler = SmallWebRTCRequestHandler(
-                ice_servers=ice_servers or None,
-                connection_mode=ConnectionMode.SINGLE,
-            )
+        async with self._get_lock():
+            req = self._active_request
+            if self.state not in (PodState.ACTIVE, PodState.DRAINING) or req is None:
+                raise HTTPException(status_code=409, detail="No active SmallWebRTC session")
+            if req.transport != TransportType.SMALLWEBRTC:
+                raise HTTPException(status_code=400, detail="Active session is not SmallWebRTC")
+            cancel_event = self._cancel_event
+            if cancel_event is None:
+                raise HTTPException(status_code=409, detail="No active SmallWebRTC session")
+
+            if self._smallwebrtc_handler is None:
+                ice_servers = self._build_ice_servers(req.iceServers)
+                self._smallwebrtc_handler = SmallWebRTCRequestHandler(
+                    ice_servers=ice_servers or None,
+                    connection_mode=ConnectionMode.SINGLE,
+                )
+            handler = self._smallwebrtc_handler
 
         async def _on_connection(webrtc_connection: Any) -> None:
-            self._offer_received.set()
-            self._cancel_connect_watchdog()
-            # Guard against duplicate bot pipelines during WebRTC SDP renegotiations.
-            if self._active_task is None or self._active_task.done():
-                runner_args = SmallWebRTCRunnerArguments(
-                    session_id=req.sessionId,
-                    body=req.body,
-                    idle_timeout_seconds=req.idleTimeoutSeconds,
-                    cancel_event=self._cancel_event,
-                    webrtc_connection=webrtc_connection,
-                    offer_type=offer_type,
-                    ice_servers=req.iceServers or [],
-                )
-                self._active_task = asyncio.create_task(
-                    self._run_session_wrapper(req, runner_args),
-                    name=f"session-{req.sessionId}",
-                )
+            async with self._get_lock():
+                self._offer_received.set()
+                self._cancel_connect_watchdog()
+                # Guard against duplicate bot pipelines during WebRTC SDP renegotiations.
+                if self._active_task is None or self._active_task.done():
+                    runner_args = SmallWebRTCRunnerArguments(
+                        session_id=req.sessionId,
+                        body=req.body,
+                        idle_timeout_seconds=req.idleTimeoutSeconds,
+                        cancel_event=cancel_event,
+                        webrtc_connection=webrtc_connection,
+                        offer_type=offer_type,
+                        ice_servers=req.iceServers or [],
+                    )
+                    self._active_task = asyncio.create_task(
+                        self._run_session_wrapper(req, runner_args),
+                        name=f"session-{req.sessionId}",
+                    )
 
         sw_req = SmallWebRTCRequest(
             sdp=sdp_str,
@@ -430,7 +450,7 @@ class AgentRunner:
             restart_pc=bool(restart_pc) if restart_pc is not None else None,
             request_data=offer.get("request_data") or offer.get("requestData"),
         )
-        answer = await self._smallwebrtc_handler.handle_web_request(sw_req, _on_connection)
+        answer = await handler.handle_web_request(sw_req, _on_connection)
         if not answer:
             raise HTTPException(status_code=500, detail="SmallWebRTC produced no SDP answer")
         if isinstance(answer, dict) and answer.get("pc_id"):
@@ -575,6 +595,18 @@ class AgentRunner:
                             await self._smallwebrtc_handler.close()
                         self._smallwebrtc_handler = None
                     self._smallwebrtc_pc_id = None
+
+            if pending_req is not None:
+                await self._notify_gateway_complete(
+                    pending_req, "cancelled", reason, metrics={}
+                )
+
+            async with self._get_lock():
+                if (
+                    self._active_task is None
+                    and self._active_request is pending_req
+                    and self.state in (PodState.ACTIVE, PodState.DRAINING)
+                ):
                     self._active_request = None
                     self._active_runner_args = None
                     self._cancel_event = None
@@ -585,10 +617,6 @@ class AgentRunner:
                         self.state = PodState.WARM
                     self._active_session_done.set()
 
-            if pending_req is not None:
-                await self._notify_gateway_complete(
-                    pending_req, "cancelled", reason, metrics={}
-                )
             if should_exit:
                 asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
 
@@ -616,7 +644,21 @@ class AgentRunner:
                 logger.info(
                     "Pod %s entering DRAINING state, waiting for active call...", self.pod_name
                 )
-                await self._active_session_done.wait()
+                req = self._active_request
+                wait_cap = float(req.maxDurationSeconds) + 15.0 if req is not None else 60.0
+                try:
+                    await asyncio.wait_for(self._active_session_done.wait(), timeout=wait_cap)
+                except TimeoutError:
+                    logger.warning(
+                        "Pod %s begin_drain timed out after %.0fs; cancelling active task",
+                        self.pod_name,
+                        wait_cap,
+                    )
+                    task = self._active_task
+                    if task is not None and not task.done():
+                        task.cancel()
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._active_session_done.wait(), timeout=5.0)
         self.state = PodState.TERMINATED
 
     async def _run_session_wrapper(
@@ -636,8 +678,12 @@ class AgentRunner:
         )
         runner_args.timeline = collector
         self._active_runner_args = runner_args
-        self._last_timeline = collector
-        self._last_recording_wav = None
+        if self.dev_mode:
+            self._last_timeline = collector
+            self._last_recording_wav = None
+        else:
+            self._last_timeline = None
+            self._last_recording_wav = None
         collector.start()
         ctx_token = set_current_runner_args(runner_args)
         try:
@@ -688,8 +734,9 @@ class AgentRunner:
             recorder = collector.audio_recorder
             if req.recordAudio and recorder is not None and recorder.has_audio:
                 try:
-                    wav_bytes = recorder.to_wav_bytes()
-                    self._last_recording_wav = wav_bytes
+                    wav_bytes = await asyncio.to_thread(recorder.to_wav_bytes)
+                    if self.dev_mode:
+                        self._last_recording_wav = wav_bytes
                     recording_url = derive_recording_url(req.gatewayCallbackUrl)
                     if recording_url:
                         await self._upload_session_recording(req, recording_url, wav_bytes)
@@ -699,6 +746,9 @@ class AgentRunner:
                         req.sessionId,
                         exc_info=True,
                     )
+                finally:
+                    if not self.dev_mode:
+                        recorder._pcm.clear()
 
             await self._notify_gateway_complete(
                 req, status, exit_reason, metrics=collector.summary_metrics()
@@ -821,6 +871,10 @@ class AgentRunner:
                 return
 
 
+def _sanitize_header_token(value: str) -> str:
+    return "".join(ch for ch in value if 0x20 <= ord(ch) <= 0x7E and ch not in ("\r", "\n"))
+
+
 def _format_whip_ice_link_headers(ice_servers: list[dict[str, Any]] | None) -> list[str]:
     """Format ICE servers as RFC 9725 §4.4 Link headers for WHIP clients."""
     links: list[str] = []
@@ -830,15 +884,23 @@ def _format_whip_ice_link_headers(ice_servers: list[dict[str, Any]] | None) -> l
         username = entry.get("username")
         credential = entry.get("credential")
         for url in urls:
-            u = str(url).strip()
-            if not u:
+            u = _sanitize_header_token(str(url).strip()).replace("<", "").replace(">", "")
+            if not u or ";" in u:
                 continue
             parts = [f"<{u}>", 'rel="ice-server"']
             if username:
-                safe_u = str(username).replace('"', '\\"')
+                safe_u = (
+                    _sanitize_header_token(str(username))
+                    .replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                )
                 parts.append(f'username="{safe_u}"')
             if credential:
-                safe_c = str(credential).replace('"', '\\"')
+                safe_c = (
+                    _sanitize_header_token(str(credential))
+                    .replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                )
                 parts.append(f'credential="{safe_c}"')
                 parts.append('credential-type="password"')
             links.append("; ".join(parts))
@@ -1013,7 +1075,7 @@ def create_runner_app(
                     del seen_nonces[old_nonce]
             if nonce_hdr in seen_nonces:
                 raise HTTPException(status_code=401, detail="Replayed internal request nonce")
-            seen_nonces[nonce_hdr] = now + 90.0
+            seen_nonces[nonce_hdr] = now + 150.0
 
     @app.post("/activate")
     async def activate(request: Request) -> dict[str, Any]:
@@ -1044,14 +1106,17 @@ def create_runner_app(
         await runner.handle_websocket(websocket, session_id)
 
     def _build_whip_sdp_response(answer: dict[str, Any]) -> Response:
-        pc_id = str(answer.get("pc_id") or runner._smallwebrtc_pc_id or "default")
+        raw_pc_id = str(answer.get("pc_id") or runner._smallwebrtc_pc_id or "default")
+        safe_pc_id = (
+            _sanitize_header_token(raw_pc_id).replace("\\", "").replace('"', "") or "default"
+        )
         resp = Response(
             content=str(answer.get("sdp", "")),
             status_code=201,
             media_type="application/sdp",
             headers={
-                "Location": f"/api/whip/{quote(pc_id, safe='')}",
-                "ETag": f'"{pc_id}"',
+                "Location": f"/api/whip/{quote(safe_pc_id, safe='')}",
+                "ETag": f'"{safe_pc_id}"',
                 "Accept-Patch": "application/trickle-ice-sdpfrag",
             },
         )

@@ -59,6 +59,7 @@ export default function App() {
     authConfig,
     authMe,
     authChecked,
+    authError,
     showLogin,
     setShowLogin,
     projects,
@@ -68,6 +69,15 @@ export default function App() {
 
   const caps = getRoleCapabilities(authMe?.user.role);
   const { isSystemAdmin, canAdmin: isAdmin, canOperate } = caps;
+
+  const handleUnauthorized = useCallback(() => setShowLogin(true), [setShowLogin]);
+  const handleConsumeOpenDeploy = useCallback(() => setOpenDeployFlag(false), []);
+  const handleConsumeStatusFilter = useCallback(() => setSessionsStatusFilter(null), []);
+  const handleConsumeInitialAgent = useCallback(() => setPlaygroundAgent(null), []);
+  const handleInspectPodLogs = useCallback(
+    (name: string, namespace: string) => setLogTarget({ name, namespace }),
+    []
+  );
 
   const {
     overview,
@@ -87,8 +97,12 @@ export default function App() {
     showLogin,
     canOperate,
     activeNs,
-    onUnauthorized: () => setShowLogin(true)
+    onUnauthorized: handleUnauthorized
   });
+
+  const handleRefresh = useCallback(() => {
+    void refresh();
+  }, [refresh]);
 
   const guardActiveCall = useCallback(
     (label: string, run: () => void) => {
@@ -148,21 +162,42 @@ export default function App() {
     [activeNs, tab, guardActiveCall, toast]
   );
 
-  // Sync browser back/forward buttons
+  const handleOpenPlayground = useCallback(
+    (agentName: string) => navigateTab("playground", { agentName }),
+    [navigateTab]
+  );
+
+  // Sync browser back/forward buttons (respecting active-call and tenant namespace guards)
   useEffect(() => {
     writeRouteToUrl(tab, activeNs, true);
     const onPop = () => {
       const route = readRouteFromUrl();
-      setTabState(route.tab);
-      if (route.org && route.org !== getActiveNamespace()) {
-        setActiveNamespace(route.org);
-        setActiveNs(route.org);
+      const applyPop = () => {
+        setTabState(route.tab);
+        if (route.org && route.org !== getActiveNamespace()) {
+          const allowed = authMe?.user.allowedNamespaces || ["*"];
+          const canAccess =
+            isSystemAdmin ||
+            allowed.includes("*") ||
+            (route.org !== "*" && allowed.includes(route.org));
+          if (canAccess) {
+            setActiveNamespace(route.org);
+            setActiveNs(route.org);
+          } else {
+            writeRouteToUrl(route.tab, getActiveNamespace(), true);
+          }
+        }
+      };
+      if (tab === "playground" && playgroundCallActive) {
+        writeRouteToUrl(tab, activeNs, true);
+        setPendingNavAction({ label: "Leave Voice Playground", run: applyPop });
+        return;
       }
+      applyPop();
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [tab, activeNs, authMe, isSystemAdmin, playgroundCallActive]);
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
@@ -178,9 +213,14 @@ export default function App() {
   }, [showLogin]);
 
   async function handleLogout() {
-    await api.logout();
-    setCmdOpen(false);
-    markSignedOut();
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session state even if remote logout fails or session already expired.
+    } finally {
+      setCmdOpen(false);
+      markSignedOut();
+    }
   }
 
   const navGroups = useMemo(
@@ -256,6 +296,24 @@ export default function App() {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 text-xs text-slate-500">
         Loading Voiceplane…
+      </div>
+    );
+  }
+
+  if (authError && !authConfig) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+        <div className="w-full max-w-md rounded-2xl border border-rose-200 bg-white p-6 text-center shadow-sm">
+          <h1 className="text-base font-semibold text-slate-900">Gateway Unreachable</h1>
+          <p className="mt-2 text-xs text-slate-600">{authError}</p>
+          <button
+            type="button"
+            onClick={() => void checkAuth()}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Retry Connection
+          </button>
+        </div>
       </div>
     );
   }
@@ -435,12 +493,12 @@ export default function App() {
                     overview?.defaultRunnerImage || "voiceplane/runner-base:dev"
                   }
                   initialOpenDeploy={openDeployFlag}
-                  onConsumeOpenDeploy={() => setOpenDeployFlag(false)}
+                  onConsumeOpenDeploy={handleConsumeOpenDeploy}
                   onSwitchOrg={handleNamespaceChange}
                   onNavigate={navigateTab}
-                  onOpenPlayground={(agentName) => navigateTab("playground", { agentName })}
-                  onInspectPodLogs={(name, namespace) => setLogTarget({ name, namespace })}
-                  onRefresh={() => void refresh()}
+                  onOpenPlayground={handleOpenPlayground}
+                  onInspectPodLogs={handleInspectPodLogs}
+                  onRefresh={handleRefresh}
                 />
               )}
               {tab === "sessions" && (
@@ -449,9 +507,9 @@ export default function App() {
                   canOperate={canOperate}
                   initialLoading={initialLoading}
                   initialStatusFilter={sessionsStatusFilter}
-                  onConsumeStatusFilter={() => setSessionsStatusFilter(null)}
-                  onInspectPodLogs={(name, namespace) => setLogTarget({ name, namespace })}
-                  onRefresh={() => void refresh()}
+                  onConsumeStatusFilter={handleConsumeStatusFilter}
+                  onInspectPodLogs={handleInspectPodLogs}
+                  onRefresh={handleRefresh}
                 />
               )}
               {tab === "secrets" && canOperate && (
@@ -461,7 +519,7 @@ export default function App() {
                   organizations={concreteOrgs}
                   canOperate={canOperate}
                   onSwitchOrg={handleNamespaceChange}
-                  onRefresh={() => void refresh()}
+                  onRefresh={handleRefresh}
                 />
               )}
               {tab === "webhooks" && (
@@ -481,7 +539,7 @@ export default function App() {
                   organizations={concreteOrgs}
                   gatewayPublicUrl={authConfig?.gatewayPublicUrl}
                   onSwitchOrg={handleNamespaceChange}
-                  onRefresh={() => void refresh()}
+                  onRefresh={handleRefresh}
                 />
               )}
               {tab === "organizations" && (
@@ -513,13 +571,13 @@ export default function App() {
                   agents={agents}
                   organizations={concreteOrgs}
                   initialAgent={playgroundAgent}
-                  onConsumeInitialAgent={() => setPlaygroundAgent(null)}
+                  onConsumeInitialAgent={handleConsumeInitialAgent}
                   onSelectedAgentChange={setCurrentPlaygroundAgent}
                   onActiveCallChange={setPlaygroundCallActive}
                   onSwitchOrg={handleNamespaceChange}
                   onNavigate={navigateTab}
-                  onInspectPodLogs={(name, namespace) => setLogTarget({ name, namespace })}
-                  onRefresh={() => void refresh()}
+                  onInspectPodLogs={handleInspectPodLogs}
+                  onRefresh={handleRefresh}
                 />
               )}
             </div>

@@ -113,11 +113,18 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
     [isSystemAdmin]
   );
 
-  function copyValue(key: string, value: string) {
-    void navigator.clipboard?.writeText(value);
-    setCopiedKey(key);
-    toast.success("Copied to clipboard");
-    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+  async function copyValue(key: string, value: string) {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      toast.success("Copied to clipboard");
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+    } catch {
+      toast.error("Copy failed", "Browser blocked clipboard access.");
+    }
   }
 
   async function handleCreateScimToken(e: React.FormEvent) {
@@ -211,11 +218,11 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
       await api.updateUser(editUser.id, {
         name: editName.trim() || undefined,
         password:
-          (editUser.authProvider ?? "local") === "local" ? editPassword.trim() || undefined : undefined
+          (editUser.authProvider ?? "local") === "local" ? editPassword || undefined : undefined
       });
       toast.success(
         `Updated '${editUser.email}'`,
-        editPassword.trim() ? "Profile and password updated." : "Profile updated."
+        editPassword ? "Profile and password updated." : "Profile updated."
       );
       setEditUser(null);
       await load();

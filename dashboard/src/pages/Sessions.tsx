@@ -109,27 +109,38 @@ export function Sessions({
     });
   }, [sessions, stoppedRecordingIds]);
 
-  useEffect(() => {
-    const hasActive = sessions.some((s) => s.status === "active");
-    if (!hasActive) return;
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [sessions]);
+  const hasActiveSessions = sessions.some((s) => s.status === "active");
+  const sessionsFingerprint = sessions
+    .slice(0, 20)
+    .map((s) => `${s.sessionId}:${s.status}`)
+    .join("|");
 
   useEffect(() => {
-    let cancelled = false;
+    if (!hasActiveSessions) return;
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [hasActiveSessions]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     api
-      .getSessionAnalytics()
+      .getSessionAnalytics(controller.signal)
       .then((res) => {
-        if (!cancelled) setAnalytics(res);
+        if (!controller.signal.aborted) setAnalytics(res);
       })
-      .catch(() => {
-        if (!cancelled) setAnalytics(null);
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setAnalytics(null);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [activeNs, sessions.length]);
+  }, [activeNs, sessionsFingerprint]);
 
   async function confirmStop() {
     if (!stopTarget) return;
@@ -299,7 +310,7 @@ export function Sessions({
           />
         </div>
         <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-white p-1 text-xs shadow-2xs">
-          {["all", "active", "completed", "cancelled", "error"].map((st) => (
+          {["all", "active", "completed", "cancelled", "timeout", "error"].map((st) => (
             <button
               key={st}
               type="button"

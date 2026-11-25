@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, Eye, FileText, RefreshCw, Search } from "lucide-react";
 import { api, formatApiError, type AuditLogEntry } from "../api/client";
 import { StatusBadge } from "../components/Badges";
@@ -81,7 +81,10 @@ export function AuditLogs() {
   async function handleExport(format: "csv" | "json") {
     setExporting(format);
     try {
-      const blob = await api.exportAuditLogs(format);
+      const blob = await api.exportAuditLogs(format, {
+        action: debouncedAction || undefined,
+        actor: debouncedActor || undefined
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;

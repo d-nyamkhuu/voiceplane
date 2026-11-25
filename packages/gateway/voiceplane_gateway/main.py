@@ -8,6 +8,7 @@ import secrets
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,6 +24,7 @@ from voiceplane_gateway.csrf import CookieOriginCheckMiddleware
 from voiceplane_gateway.db import SessionStore
 from voiceplane_gateway.k8s_client import K8sControlPlane
 from voiceplane_gateway.pool_manager import PoolManager
+from voiceplane_gateway.recording_storage import RecordingStorage, build_recording_storage
 from voiceplane_gateway.routes import (
     audit,
     auth,
@@ -33,6 +35,7 @@ from voiceplane_gateway.routes import (
     public,
     scim,
 )
+from voiceplane_gateway.session_lifecycle import finish_session
 from voiceplane_gateway.transports.daily import DailyProvisioner
 from voiceplane_gateway.transports.livekit import LiveKitProvisioner
 from voiceplane_gateway.webhooks import run_webhook_worker
@@ -40,29 +43,160 @@ from voiceplane_gateway.webhooks import run_webhook_worker
 logger = logging.getLogger("voiceplane_gateway")
 
 _RETENTION_SWEEP_SECONDS = 3600
+_RETENTION_LOCK_KEY = "voiceplane:lock:retention-sweep"
+_REAPER_LOCK_KEY = "voiceplane:lock:session-reaper"
+_MAX_SESSION_HARD_CAP_SECONDS = 14400
+
+
+def _aware_utc(ts: datetime) -> datetime:
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+
+
+async def run_retention_sweep_once(ctx: GatewayContext) -> dict[str, int]:
+    """Run one retention pass across timelines, external recordings, and operational tables."""
+    cfg = ctx.settings
+    db = ctx.sessions
+    now = datetime.now(UTC)
+    stats: dict[str, int] = {}
+
+    if cfg.session_event_retention_days > 0:
+        cutoff = now - timedelta(days=cfg.session_event_retention_days)
+        stats["session_events"] = await db.purge_session_events(cutoff)
+        rec_count, uris = await db.purge_session_recordings_with_uris(cutoff)
+        stats["session_recordings"] = rec_count
+        if ctx.recordings is not None:
+            for uri in uris:
+                try:
+                    await ctx.recordings.delete(uri)
+                except Exception:
+                    logger.warning("Failed to delete expired recording object %s", uri)
+
+    if cfg.webhook_delivery_retention_days > 0:
+        wh_cutoff = now - timedelta(days=cfg.webhook_delivery_retention_days)
+        stats["webhook_deliveries"] = await db.purge_webhook_deliveries(wh_cutoff)
+
+    if cfg.session_retention_days > 0:
+        sess_cutoff = now - timedelta(days=cfg.session_retention_days)
+        stats["sessions"] = await db.purge_old_sessions(sess_cutoff)
+
+    if cfg.audit_log_retention_days > 0:
+        audit_cutoff = now - timedelta(days=cfg.audit_log_retention_days)
+        stats["audit_logs"] = await db.purge_audit_logs(audit_cutoff)
+
+    if cfg.agent_revision_retention_count > 0:
+        stats["agent_revisions"] = await db.prune_agent_revisions(
+            keep_latest=cfg.agent_revision_retention_count
+        )
+
+    if any(stats.values()):
+        await db.incremental_vacuum()
+        logger.info("Retention sweep pruned records: %s", stats)
+    return stats
 
 
 async def _purge_expired_timelines(
-    db: SessionStore, retention_days: int, *, startup_jitter: bool = True
+    ctx: GatewayContext, *, startup_jitter: bool = True
 ) -> None:
-    """C1: delete call timeline events & recordings past retention period, once an hour."""
+    """Periodic retention sweep across call timelines, recordings, and operational tables."""
     if startup_jitter:
         await asyncio.sleep(secrets.SystemRandom().uniform(0.1, 15.0))
     while True:
         try:
-            cutoff = datetime.now(UTC) - timedelta(days=retention_days)
-            purged = await db.purge_session_events(cutoff)
-            purged_recs = await db.purge_session_recordings(cutoff)
-            if purged or purged_recs:
-                logger.info(
-                    "Purged %d call timeline events and %d recordings older than %s",
-                    purged,
-                    purged_recs,
-                    cutoff,
+            acquired = await ctx.redis.set(
+                _RETENTION_LOCK_KEY, "1", nx=True, ex=max(60, _RETENTION_SWEEP_SECONDS - 60)
+            )
+            if acquired:
+                await run_retention_sweep_once(ctx)
+        except Exception:
+            logger.warning("Retention sweep failed", exc_info=True)
+        await asyncio.sleep(_RETENTION_SWEEP_SECONDS)
+
+
+async def reap_orphaned_sessions_once(ctx: GatewayContext) -> int:
+    """Close active DB sessions whose backing pod died, disappeared, or exceeded max duration."""
+    now = datetime.now(UTC)
+    grace = max(10, ctx.settings.session_reaper_grace_seconds)
+    cutoff = now - timedelta(seconds=grace)
+    active_sessions = await ctx.sessions.list_active_sessions(older_than=cutoff, limit=500)
+    if not active_sessions:
+        return 0
+
+    pods_by_ns: dict[str, dict[str, Any]] = {}
+    if ctx.k8s.connected:
+        for ns in {s.namespace for s in active_sessions}:
+            try:
+                pod_list = await ctx.k8s.list_pods(namespace=ns)
+                pods_by_ns[ns] = {p.name: p for p in pod_list}
+            except Exception:
+                logger.warning("Session reaper could not list pods in %s", ns, exc_info=True)
+
+    reaped = 0
+    for session in active_sessions:
+        age_s = (now - _aware_utc(session.startedAt)).total_seconds()
+        meta = session.metadata or {}
+        raw_max_dur = meta.get("maxDurationSeconds")
+        max_dur = (
+            int(raw_max_dur)
+            if isinstance(raw_max_dur, (int, float)) and raw_max_dur > 0
+            else _MAX_SESSION_HARD_CAP_SECONDS
+        )
+        reason: str | None = None
+        if age_s > max_dur + 120:
+            reason = "session_max_duration_exceeded"
+        elif session.namespace in pods_by_ns:
+            pod = pods_by_ns[session.namespace].get(session.podName)
+            if pod is None:
+                reason = "orphaned_pod_missing"
+            elif pod.phase in ("Failed", "Succeeded"):
+                reason = f"orphaned_pod_{pod.phase.lower()}"
+            elif pod.state in ("terminated", "warm"):
+                reason = f"orphaned_pod_state_{pod.state}"
+            elif pod.sessionId and pod.sessionId != session.sessionId:
+                reason = "orphaned_pod_reassigned"
+
+        if reason is None:
+            continue
+
+        try:
+            closed = await finish_session(
+                ctx,
+                session,
+                status="timeout" if reason == "session_max_duration_exceeded" else "error",
+                exit_reason=reason,
+                delete_livekit_room=True,
+            )
+            if closed is not None:
+                reaped += 1
+                logger.warning(
+                    "Reaped orphaned active session %s (%s/%s, pod=%s, reason=%s)",
+                    session.sessionId,
+                    session.namespace,
+                    session.agentName,
+                    session.podName,
+                    reason,
                 )
         except Exception:
-            logger.warning("Call timeline retention sweep failed", exc_info=True)
-        await asyncio.sleep(_RETENTION_SWEEP_SECONDS)
+            logger.warning("Failed to reap orphaned session %s", session.sessionId, exc_info=True)
+    return reaped
+
+
+async def _reap_orphaned_sessions_loop(
+    ctx: GatewayContext, *, startup_jitter: bool = True
+) -> None:
+    """Periodically reconcile orphaned active DB sessions across HA replicas."""
+    interval = max(10, ctx.settings.session_reaper_interval_seconds)
+    if startup_jitter:
+        await asyncio.sleep(secrets.SystemRandom().uniform(0.5, 10.0))
+    while True:
+        try:
+            acquired = await ctx.redis.set(
+                _REAPER_LOCK_KEY, "1", nx=True, ex=max(10, interval - 5)
+            )
+            if acquired:
+                await reap_orphaned_sessions_once(ctx)
+        except Exception:
+            logger.warning("Orphaned session reaper pass failed", exc_info=True)
+        await asyncio.sleep(interval)
 
 
 def create_gateway_app(
@@ -70,6 +204,7 @@ def create_gateway_app(
     redis_client: Redis | None = None,
     k8s_client: K8sControlPlane | None = None,
     session_store: SessionStore | None = None,
+    recording_storage: RecordingStorage | None = None,
     enforce_security: bool | None = None,
 ) -> FastAPI:
     """Build the gateway app.
@@ -83,6 +218,7 @@ def create_gateway_app(
     owns_redis = redis_client is None
     owns_k8s = k8s_client is None
     owns_db = session_store is None
+    owns_recordings = recording_storage is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -97,6 +233,7 @@ def create_gateway_app(
             await k8s.connect()
         db = session_store or SessionStore(cfg.database_url)
         await db.init_db()
+        recordings = recording_storage or build_recording_storage(cfg)
         if cfg.local_auth_enabled:
             bootstrap_password = cfg.admin_password
             generated = not bootstrap_password
@@ -119,6 +256,7 @@ def create_gateway_app(
             k8s=k8s,
             pool=PoolManager(redis=redis, k8s=k8s),
             sessions=db,
+            recordings=recordings,
             livekit=(
                 LiveKitProvisioner(
                     client_url=cfg.livekit_url,
@@ -131,9 +269,27 @@ def create_gateway_app(
             ),
             daily=DailyProvisioner(api_key=cfg.daily_api_key, api_url=cfg.daily_api_url),
         )
+        has_retention = any(
+            (
+                cfg.session_event_retention_days > 0,
+                cfg.webhook_delivery_retention_days > 0,
+                cfg.session_retention_days > 0,
+                cfg.audit_log_retention_days > 0,
+                cfg.agent_revision_retention_count > 0,
+            )
+        )
         retention_task = (
-            asyncio.create_task(_purge_expired_timelines(db, cfg.session_event_retention_days))
-            if cfg.session_event_retention_days > 0
+            asyncio.create_task(
+                _purge_expired_timelines(app.state.ctx), name="voiceplane-retention-sweep"
+            )
+            if has_retention
+            else None
+        )
+        reaper_task = (
+            asyncio.create_task(
+                _reap_orphaned_sessions_loop(app.state.ctx), name="voiceplane-session-reaper"
+            )
+            if cfg.session_reaper_interval_seconds > 0
             else None
         )
         webhook_task = (
@@ -144,11 +300,13 @@ def create_gateway_app(
             else None
         )
         yield
-        for bg_task in (webhook_task, retention_task):
+        for bg_task in (webhook_task, reaper_task, retention_task):
             if bg_task is not None:
                 bg_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await bg_task
+        if owns_recordings:
+            await recordings.close()
         if owns_redis:
             await redis.aclose()
         if owns_k8s:

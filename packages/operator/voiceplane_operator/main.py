@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import secrets
 import time
 from typing import Annotated, Any
 
@@ -55,6 +57,24 @@ _demand_task: asyncio.Task[Any] | None = None
 _leader_elector: LeaseLeaderElector | None = None
 _networking_v1: client.NetworkingV1Api | None = None
 
+# Per-(namespace, agent) serialization locks to prevent concurrent reconciles from overshooting
+# maxAgents, plus last-patched status cache to skip no-op K8s API status PATCHes.
+_reconcile_locks: dict[tuple[str, str], asyncio.Lock] = {}
+_last_patched_status: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _is_active_leader() -> bool:
+    return _leader_elector is None or _leader_elector.is_leader
+
+
+def _agent_lock(namespace: str, name: str) -> asyncio.Lock:
+    key = (namespace, name)
+    lock = _reconcile_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _reconcile_locks[key] = lock
+    return lock
+
 
 def _env_true(value: Any) -> Any:
     if isinstance(value, bool):
@@ -68,14 +88,21 @@ def _split_csv(value: Any) -> Any:
     return value
 
 
+_INVALID_POLICY_JSON = object()
+
+
 def _json_or_none(value: Any) -> Any:
-    # Unset, empty or invalid JSON all mean "no expected policy".
+    # Unset/empty means "no expected policy"; non-empty invalid JSON fails closed at startup.
     if not isinstance(value, str):
         return value
-    try:
-        return json.loads(value) if value else None
-    except ValueError:
+    stripped = value.strip()
+    if not stripped:
         return None
+    try:
+        parsed = json.loads(stripped)
+        return parsed if isinstance(parsed, dict) else _INVALID_POLICY_JSON
+    except ValueError:
+        return _INVALID_POLICY_JSON
 
 
 _EnvBool = Annotated[bool, BeforeValidator(_env_true)]
@@ -132,24 +159,34 @@ operator_config = OperatorConfig()
 
 # Rule lists whose absence means "nothing allowed": the live policy may not add any.
 _POLICY_ALLOW_LISTS = frozenset({"ingress", "egress", "from", "to"})
+# Selector dicts whose extra keys (e.g. matchExpressions) can narrow a NetworkPolicy to 0 pods.
+_STRICT_SELECTOR_KEYS = frozenset(
+    {"podSelector", "namespaceSelector", "matchLabels", "matchExpressions"}
+)
 
 
 def policy_spec_enforces(expected: Any, actual: Any, key: str | None = None) -> bool:
     """True if the live NetworkPolicy spec ``actual`` is at least as strict as ``expected``.
 
     Every expected field must be present with the same value (the API server may add defaults
-    such as ``protocol: TCP``, which are tolerated as extra keys). Allow-lists must match
-    element for element, and the live policy may not add an allow-list the platform omitted,
-    so a rewritten or widened policy is detected.
+    such as ``protocol: TCP``, which are tolerated as extra keys). Selector objects are matched
+    strictly so extra ``matchExpressions``/``matchLabels`` cannot narrow a policy to zero pods.
+    Allow-lists must match element-for-element (order-independent), and the live policy may not
+    add an allow-list the platform omitted.
     """
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
             return False
+        strict_dict = key in _STRICT_SELECTOR_KEYS
+        if strict_dict:
+            for k, v in actual.items():
+                if v not in (None, [], {}) and k not in expected:
+                    return False
         for k, v in expected.items():
             if v is None or v == [] or v == {}:
-                # The API server drops empty lists/maps; an empty expected allow-list still
-                # forbids a non-empty live one.
-                if k in _POLICY_ALLOW_LISTS and actual.get(k):
+                # The API server drops empty lists/maps; an empty expected allow-list or selector
+                # still forbids a non-empty live one.
+                if (k in _POLICY_ALLOW_LISTS or k in _STRICT_SELECTOR_KEYS) and actual.get(k):
                     return False
                 continue
             if k not in actual or not policy_spec_enforces(v, actual[k], k):
@@ -160,7 +197,18 @@ def policy_spec_enforces(expected: Any, actual: Any, key: str | None = None) -> 
     if isinstance(expected, list):
         if not isinstance(actual, list) or len(expected) != len(actual):
             return False
-        return all(policy_spec_enforces(e, a, key) for e, a in zip(expected, actual, strict=True))
+        # Order-independent 1-to-1 matching so API server/webhook reordering does not false-fail.
+        used: set[int] = set()
+        for e in expected:
+            matched = False
+            for idx, a in enumerate(actual):
+                if idx not in used and policy_spec_enforces(e, a, key):
+                    used.add(idx)
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
     return expected == actual
 
 
@@ -357,6 +405,8 @@ async def reconcile_agent(
         agent=name,
         live_active_or_draining_pods=live_active_or_draining,
         now=now,
+        live_pod_snapshots=snapshots,
+        session_ttl_seconds=spec.session.maxDurationSeconds + 120,
     )
     if evicted_active:
         logger.info(
@@ -450,6 +500,7 @@ async def reconcile_agent(
     if create_error is not None and uid:
         uncreated = max(0, total_planned_creates - created_count)
         plan.counts.pending = max(0, plan.counts.pending - uncreated)
+        plan.counts.total = max(0, plan.counts.total - uncreated)
 
     # Update Prometheus gauges
     for state_name in ("pending", "warm", "active", "draining"):
@@ -500,6 +551,11 @@ async def _namespace_isolated(namespace: str) -> bool:
         policy = await _networking_v1.read_namespaced_network_policy(
             name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
         )
+        if operator_config.expected_policy_spec is _INVALID_POLICY_JSON:
+            logger.error(
+                "VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON is invalid JSON; failing closed"
+            )
+            return False
         if operator_config.expected_policy_spec is None:
             return True
         actual = _networking_v1.api_client.sanitize_for_serialization(policy.spec)
@@ -518,35 +574,61 @@ async def _namespace_isolated(namespace: str) -> bool:
 
 
 async def _demand_listener_loop() -> None:
-    """Listen to Redis cold-start demand notifications for instant scale-from-zero reaction."""
+    """Listen to Redis cold-start demand notifications with reconnect backoff on disconnects."""
     assert _redis is not None and _custom_api is not None
-    pubsub = _redis.pubsub()
-    await pubsub.subscribe(DEMAND_CHANNEL)
-    logger.info("Subscribed to Redis cold-start demand channel")
-    try:
-        async for message in pubsub.listen():
-            if message.get("type") != "message":
-                continue
-            try:
-                payload = json.loads(message["data"])
-                await _reconcile_by_name(payload["agent"], payload["namespace"])
-            except Exception:
-                logger.exception("Error processing cold-start demand wakeup")
-    except asyncio.CancelledError:
-        await pubsub.unsubscribe(DEMAND_CHANNEL)
-        await pubsub.aclose()
+    backoff = 0.5
+    while True:
+        pubsub = _redis.pubsub()
+        try:
+            await pubsub.subscribe(DEMAND_CHANNEL)
+            logger.info("Subscribed to Redis cold-start demand channel")
+            backoff = 0.5
+            async for message in pubsub.listen():
+                if message.get("type") != "message":
+                    continue
+                if not _is_active_leader():
+                    continue
+                try:
+                    payload = json.loads(message["data"])
+                    await _reconcile_by_name(payload["agent"], payload["namespace"])
+                except Exception:
+                    logger.exception("Error processing cold-start demand wakeup")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Redis cold-start demand listener disconnected; retrying in %.1fs",
+                backoff,
+                exc_info=True,
+            )
+            jitter = secrets.SystemRandom().uniform(0.0, backoff * 0.25)
+            await asyncio.sleep(backoff + jitter)
+            backoff = min(backoff * 2.0, 30.0)
+        finally:
+            with contextlib.suppress(Exception):
+                await pubsub.unsubscribe(DEMAND_CHANNEL)
+            with contextlib.suppress(Exception):
+                await pubsub.aclose()
 
 
 async def _reconcile_and_patch(
     name: str, namespace: str, spec: dict[str, Any], uid: str | None
 ) -> None:
-    status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
-    if status is not None:
-        await _patch_crd_status(namespace, name, status)
+    if not _is_active_leader():
+        return
+    async with _agent_lock(namespace, name):
+        status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
+        if status is not None:
+            key = (namespace, name)
+            if _last_patched_status.get(key) != status:
+                await _patch_crd_status(namespace, name, status)
+                _last_patched_status[key] = status
 
 
 async def _reconcile_by_name(name: str, namespace: str) -> None:
     """Fetch the VoiceAgent and reconcile it (for triggers that only carry its name)."""
+    if not _is_active_leader():
+        return
     assert _custom_api is not None
     crd = await _custom_api.get_namespaced_custom_object(
         group=CRD_GROUP, version=CRD_VERSION, namespace=namespace, plural=CRD_PLURAL, name=name
@@ -582,6 +664,8 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
         # M3/C1: without the master secret pods would get no command keys and every runner
         # would refuse activation; fail loudly instead of running half-configured.
         raise kopf.PermanentError("VOICEPLANE_INTERNAL_AUTH_SECRET is required")
+    if operator_config.expected_policy_spec is _INVALID_POLICY_JSON:
+        raise kopf.PermanentError("VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON is invalid JSON")
 
     start_http_server(operator_config.metrics_port)
     logger.info("Operator Prometheus metrics listening on :%d", operator_config.metrics_port)
@@ -600,10 +684,16 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
 async def on_cleanup(**_kwargs: Any) -> None:
     if _demand_task is not None:
         _demand_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _demand_task
     if _leader_elector is not None:
         await _leader_elector.stop()
     if _redis is not None:
         await _redis.aclose()
+    for api_obj in (_core_v1, _custom_api, _networking_v1):
+        if api_obj is not None and hasattr(api_obj, "api_client"):
+            with contextlib.suppress(Exception):
+                await api_obj.api_client.close()
 
 
 @kopf.on.create(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
@@ -615,7 +705,7 @@ async def on_agent_change(
     await _reconcile_and_patch(name, namespace, spec, uid)
 
 
-@kopf.timer(CRD_GROUP, CRD_VERSION, CRD_PLURAL, interval=5.0)
+@kopf.timer(CRD_GROUP, CRD_VERSION, CRD_PLURAL, interval=15.0)
 async def on_agent_timer(
     name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
 ) -> None:
@@ -626,6 +716,14 @@ async def on_agent_timer(
 async def on_agent_delete(
     name: str, namespace: str, status: dict[str, Any], **_kwargs: Any
 ) -> None:
+    key = (namespace, name)
+    _last_patched_status.pop(key, None)
+    _reconcile_locks.pop(key, None)
+    for state_name in ("pending", "warm", "active", "draining"):
+        with contextlib.suppress(KeyError):
+            POOL_GAUGE.remove(namespace, name, state_name)
+    if not _is_active_leader():
+        return
     if _redis_sync is not None:
         st = status or {}
         await _redis_sync.cleanup_agent(
@@ -641,6 +739,8 @@ async def on_pod_event(
     meta: dict[str, Any], namespace: str, **_kwargs: Any
 ) -> None:
     """Immediately reconcile the owning VoiceAgent whenever a managed pod changes state."""
+    if not _is_active_leader():
+        return
     agent_name = (meta.get("labels") or {}).get(LABEL_AGENT)
     if not agent_name or _custom_api is None:
         return

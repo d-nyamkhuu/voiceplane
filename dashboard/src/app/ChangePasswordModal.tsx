@@ -8,16 +8,21 @@ export function ChangePasswordModal({ open, onClose }: { open: boolean; onClose:
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [pwMsg, setPwMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-  // A stale error is cleared whenever the modal is dismissed, so it never
-  // shows on the next open (the typed fields are kept, as before).
+  // Clear both plaintext passwords and any stale error whenever the modal closes.
   function close() {
+    if (submitting) return;
+    setCurPw("");
+    setNewPw("");
     setPwMsg(null);
     onClose();
   }
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     setPwMsg(null);
     try {
       await api.changePassword(curPw, newPw);
@@ -27,6 +32,8 @@ export function ChangePasswordModal({ open, onClose }: { open: boolean; onClose:
       toast.success("Password updated", "Your account password has been changed.");
     } catch (err) {
       setPwMsg(formatApiError(err));
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -41,16 +48,18 @@ export function ChangePasswordModal({ open, onClose }: { open: boolean; onClose:
           <button
             type="button"
             onClick={close}
-            className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            disabled={submitting}
+            className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="submit"
             form="change-pw-form"
-            className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+            disabled={submitting}
+            className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
           >
-            Update Password
+            {submitting ? "Updating..." : "Update Password"}
           </button>
         </>
       }

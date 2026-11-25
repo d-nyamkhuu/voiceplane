@@ -3,6 +3,8 @@ global:
   # Create (and label) the Helm agents namespace. If false, label it yourself with
   #   voiceplane.io/tenant=true and pod-security.kubernetes.io/enforce=restricted
   createAgentsNamespace: true
+  # Pinned Kubernetes Pod Security Standard version for tenant namespaces (avoiding "latest" drift).
+  podSecurityStandardVersion: "v1.30"
   # Fail Helm install/upgrade if any credential is a known development default, too short,
   # or (with gateway.existingSecret) missing from the referenced Secret; if a first-party image
   # has no registry host or a dev/latest tag without a digest; if gateway.auth.mode=optional,
@@ -241,6 +243,17 @@ gateway:
     existingClaim: ""
     accessModes:
       - ReadWriteOnce
+  # External call recording storage (audio files are never stored as BLOBs in the OLTP DB).
+  # Use "s3" when running gateway.replicas > 1 so all replicas read/write the same object store.
+  recordingStorage:
+    backend: "filesystem" # "filesystem" or "s3"
+    dir: "/data/recordings"
+    s3:
+      bucket: ""
+      region: "us-east-1"
+      endpoint: ""
+      prefix: "recordings"
+      existingSecret: "" # Secret with RECORDING_S3_ACCESS_KEY / RECORDING_S3_SECRET_KEY (or AWS_*)
   dailyApiKey: ""
   dailyApiUrl: "https://api.daily.co/v1"
   # Image the gateway uses for agents deployed with uploaded bot code and no image
@@ -351,6 +364,15 @@ redis:
   imageDigest: ""
   port: 6379
   password: "" # Empty = generated
+  persistence:
+    # Enable a PVC + AOF persistence so live session routing, maxAgents tracking, and replay caches
+    # survive Redis pod restarts. For multi-node HA, configure redis.externalUrl instead.
+    enabled: false
+    size: 1Gi
+    storageClass: ""
+    existingClaim: ""
+    accessModes:
+      - ReadWriteOnce
   resources:
     requests:
       cpu: 50m
@@ -563,7 +585,15 @@ networkPolicy:
   gatewayAllowedEgressCidrs: []
   # Extra CIDRs the operator may reach (e.g. an external Redis).
   operatorAllowedEgressCidrs: []
+  # Extra NetworkPolicyPeer entries allowed to reach gateway :8000 (e.g. ingress controller namespace).
+  gatewayIngressPeers: []
+  # NetworkPolicyPeer entries allowed to scrape :9090 metrics on gateway and operator.
+  # Empty allows any namespace on :9090; restrict to your Prometheus namespace in production.
+  metricsIngressPeers: []
 
 pdb:
   enabled: true
   gatewayMinAvailable: 1
+  # Set activeAgents.enabled=false if long-lived calls should not block node drains/upgrades.
+  activeAgents:
+    enabled: true

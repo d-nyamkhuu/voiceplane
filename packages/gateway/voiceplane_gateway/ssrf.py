@@ -74,7 +74,8 @@ def _is_forbidden_ip(ip_str: str) -> bool:
 
 def _resolve_host_ips(hostname: str, port: int) -> list[str]:
     infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    return list({info[4][0] for info in infos})
+    # Preserve OS / RFC 6724 address order while deduplicating.
+    return list(dict.fromkeys(info[4][0] for info in infos))
 
 
 async def _checked_target_ips(
@@ -183,11 +184,29 @@ class _SafeNetworkBackend(httpcore.AsyncNetworkBackend):
             raise httpcore.ConnectError(str(exc)) from exc
         except SSRFBlockedError as exc:
             raise httpcore.ConnectError(f"Blocked by SSRF policy: {exc}") from exc
-        # Connect to the address that was checked, never re-resolve (allowlisted: as given).
-        return await self._inner.connect_tcp(
-            host if ips is None else ips[0], port, timeout=timeout,
-            local_address=local_address, socket_options=socket_options,
-        )
+        # Connect to the vetted address(es) in OS preference order, never re-resolving DNS.
+        if ips is None:
+            return await self._inner.connect_tcp(
+                host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+        last_exc: Exception | None = None
+        for ip_addr in ips:
+            try:
+                return await self._inner.connect_tcp(
+                    ip_addr,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, OSError) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     async def sleep(self, seconds: float) -> None:
         await self._inner.sleep(seconds)
@@ -199,9 +218,16 @@ class SafeAsyncHTTPTransport(httpx.AsyncHTTPTransport):
     def __init__(self, allow_internal_hosts: list[str] | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         ssl_context = httpx.create_ssl_context(verify=kwargs.get("verify", True))
+        limits = kwargs.get("limits")
+        max_connections = getattr(limits, "max_connections", None) or 100
+        max_keepalive = getattr(limits, "max_keepalive_connections", None)
+        keepalive_expiry = getattr(limits, "keepalive_expiry", 5.0)
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
-            max_connections=100,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+            keepalive_expiry=keepalive_expiry,
+            retries=int(kwargs.get("retries", 0) or 0),
             http1=True,
             http2=False,
             network_backend=_SafeNetworkBackend(allow_internal_hosts),

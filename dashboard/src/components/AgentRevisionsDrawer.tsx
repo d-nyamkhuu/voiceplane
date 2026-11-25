@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Code2,
@@ -50,6 +50,7 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
   const [newImage, setNewImage] = useState("");
   const [newBotCode, setNewBotCode] = useState(BOT_TEMPLATES[0].code);
   const [newCodeLoading, setNewCodeLoading] = useState(false);
+  const [newCodeError, setNewCodeError] = useState<string | null>(null);
 
   // Confirmations
   const [rollbackTarget, setRollbackTarget] = useState<AgentRevisionRecord | null>(null);
@@ -58,16 +59,23 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
 
   const agentName = agent?.name ?? null;
   const agentNamespace = agent?.namespace ?? null;
+  const loadReqIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
     if (!agentName || !agentNamespace) return;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const [revs, canaryStatus] = await Promise.all([
-        api.listAgentRevisions(agentName, agentNamespace),
-        api.getAgentCanary(agentName, agentNamespace)
+        api.listAgentRevisions(agentName, agentNamespace, controller.signal),
+        api.getAgentCanary(agentName, agentNamespace, controller.signal)
       ]);
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
       setRevisions(revs);
       setCanary(canaryStatus);
       const firstOther = revs.find((r) => !r.isCurrent);
@@ -83,34 +91,69 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
         if (!firstOther) setCanaryMode("new");
       }
     } catch (err) {
+      if (
+        reqId !== loadReqIdRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setError(formatApiError(err));
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) setLoading(false);
     }
   }, [agentName, agentNamespace]);
 
   useEffect(() => {
     if (!agent || !agentName || !agentNamespace) {
+      loadAbortRef.current?.abort();
+      loadReqIdRef.current += 1;
       setRevisions([]);
       setCanary(null);
       setError(null);
+      setNewCodeError(null);
       return;
     }
+    const codeController = new AbortController();
     const isCode = Boolean(agent.spec.codeConfigMap);
     setNewSource(isCode ? "code" : "image");
     setNewImage(agent.spec.image);
+    setNewCodeError(null);
     if (isCode) {
       setNewCodeLoading(true);
       api
-        .getAgentCode(agentName, agentNamespace)
-        .then((res) => setNewBotCode(res.code))
-        .catch(() => setNewBotCode(BOT_TEMPLATES[0].code))
-        .finally(() => setNewCodeLoading(false));
+        .getAgentCode(agentName, agentNamespace, codeController.signal)
+        .then((res) => {
+          if (!codeController.signal.aborted) {
+            setNewBotCode(res.code);
+            setNewCodeError(null);
+          }
+        })
+        .catch((err) => {
+          if (
+            codeController.signal.aborted ||
+            (err instanceof DOMException && err.name === "AbortError")
+          ) {
+            return;
+          }
+          setNewBotCode("");
+          setNewCodeError(
+            `Failed to load current bot.py (${formatApiError(err)}). Reload before staging a code canary.`
+          );
+        })
+        .finally(() => {
+          if (!codeController.signal.aborted) setNewCodeLoading(false);
+        });
     } else {
       setNewBotCode(BOT_TEMPLATES[0].code);
       setNewCodeLoading(false);
     }
     void load();
+    return () => {
+      codeController.abort();
+      loadAbortRef.current?.abort();
+      loadReqIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentName, agentNamespace, load]);
 
@@ -153,6 +196,10 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
     const effectiveWeight = weight > 0 ? weight : 10;
     if (newSource === "image" && !newImage.trim()) {
       setError("Container Image is required to stage a new canary.");
+      return;
+    }
+    if (newSource === "code" && newCodeError) {
+      setError(newCodeError);
       return;
     }
     if (newSource === "code" && !newBotCode.trim()) {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -248,18 +249,39 @@ class K8sControlPlane:
             ),
             data={"bot.py": code},
         )
-        with ignore_404():
-            existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
-            labels = (existing.metadata.labels or {}) if existing.metadata else {}
-            if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
-                raise PermissionError(
-                    f"Refusing to overwrite unmanaged ConfigMap '{cm_name}' in '{ns}'"
+        for attempt in range(3):
+            with ignore_404():
+                existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
+                labels = (existing.metadata.labels or {}) if existing.metadata else {}
+                if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
+                    raise PermissionError(
+                        f"Refusing to overwrite unmanaged ConfigMap '{cm_name}' in '{ns}'"
+                    )
+                merged_labels = {**labels, **(body.metadata.labels or {})}
+                merged_annotations = (
+                    dict(existing.metadata.annotations or {}) if existing.metadata else None
                 )
-            if not owner_refs and existing.metadata and existing.metadata.owner_references:
-                body.metadata.owner_references = existing.metadata.owner_references
-            await core.replace_namespaced_config_map(name=cm_name, namespace=ns, body=body)
-            return cm_name
-        await core.create_namespaced_config_map(namespace=ns, body=body)
+                body.metadata.labels = merged_labels
+                if merged_annotations:
+                    body.metadata.annotations = merged_annotations
+                if existing.metadata and existing.metadata.resource_version:
+                    body.metadata.resource_version = existing.metadata.resource_version
+                if not owner_refs and existing.metadata and existing.metadata.owner_references:
+                    body.metadata.owner_references = existing.metadata.owner_references
+                try:
+                    await core.replace_namespaced_config_map(name=cm_name, namespace=ns, body=body)
+                    return cm_name
+                except ApiException as exc:
+                    if exc.status == 409 and attempt < 2:
+                        continue
+                    raise
+            try:
+                await core.create_namespaced_config_map(namespace=ns, body=body)
+                return cm_name
+            except ApiException as exc:
+                if exc.status == 409 and attempt < 2:
+                    continue
+                raise
         return cm_name
 
     async def attach_code_configmap_owner(
@@ -322,8 +344,11 @@ class K8sControlPlane:
         ns = namespace or self.default_namespace
         with ignore_404():
             await custom.delete_namespaced_custom_object(**_crd(ns, name=name))
-            # Explicitly clean up managed bot.py ConfigMap in addition to K8s ownerReferences GC
+            # Explicitly clean up managed bot.py & canary ConfigMaps in addition to K8s GC
             await self.delete_agent_code_configmap(name, namespace=ns)
+            await self.delete_agent_code_configmap(
+                name, namespace=ns, cm_name_override=self.canary_code_configmap_name(name)
+            )
             return True
         return False
 
@@ -337,10 +362,14 @@ class K8sControlPlane:
         selector = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
         if agent_name:
             selector = f"{LABEL_AGENT}={agent_name},{selector}"
-        pods: list[Any] = []
-        for target in await self._expand_namespaces(ns):
-            pod_list = await core.list_namespaced_pod(namespace=target, label_selector=selector)
-            pods.extend(pod_list.items)
+        targets = await self._expand_namespaces(ns)
+        pod_lists = await asyncio.gather(
+            *(
+                core.list_namespaced_pod(namespace=target, label_selector=selector)
+                for target in targets
+            )
+        )
+        pods: list[Any] = [pod for pod_list in pod_lists for pod in pod_list.items]
         summaries: list[PodSummary] = []
         for pod in pods:
             d = pod.to_dict()
@@ -499,10 +528,14 @@ class K8sControlPlane:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         selector = None if include_external else f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
-        found: list[Any] = []
-        for target in await self._expand_namespaces(ns):
-            res = await core.list_namespaced_secret(namespace=target, label_selector=selector)
-            found.extend(res.items)
+        targets = await self._expand_namespaces(ns)
+        secret_lists = await asyncio.gather(
+            *(
+                core.list_namespaced_secret(namespace=target, label_selector=selector)
+                for target in targets
+            )
+        )
+        found: list[Any] = [s for res in secret_lists for s in res.items]
         from voiceplane_gateway.auth_service import is_reserved_system_namespace
 
         attachable_types = {"Opaque", "kubernetes.io/dockerconfigjson"}
@@ -538,21 +571,42 @@ class K8sControlPlane:
             type="Opaque",
             data=encoded,
         )
-        with ignore_404():
-            existing = await core.read_namespaced_secret(name=name, namespace=ns)
-            if not self._is_managed_secret(existing):
-                raise PermissionError(
-                    f"Secret '{name}' in '{ns}' is not managed by voiceplane-operator"
-                )
-            merged = dict(existing.data or {})
-            merged.update(encoded)
-            secret_body.data = merged
-            updated = await core.replace_namespaced_secret(
-                name=name, namespace=ns, body=secret_body
-            )
-            return _secret_summary(updated)
-        created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
-        return _secret_summary(created)
+        for attempt in range(3):
+            with ignore_404():
+                existing = await core.read_namespaced_secret(name=name, namespace=ns)
+                if not self._is_managed_secret(existing):
+                    raise PermissionError(
+                        f"Secret '{name}' in '{ns}' is not managed by voiceplane-operator"
+                    )
+                merged = dict(existing.data or {})
+                merged.update(encoded)
+                secret_body.data = merged
+                if existing.metadata:
+                    secret_body.metadata.labels = {
+                        **(existing.metadata.labels or {}),
+                        **(secret_body.metadata.labels or {}),
+                    }
+                    if existing.metadata.annotations:
+                        secret_body.metadata.annotations = dict(existing.metadata.annotations)
+                    if existing.metadata.resource_version:
+                        secret_body.metadata.resource_version = existing.metadata.resource_version
+                try:
+                    updated = await core.replace_namespaced_secret(
+                        name=name, namespace=ns, body=secret_body
+                    )
+                    return _secret_summary(updated)
+                except ApiException as exc:
+                    if exc.status == 409 and attempt < 2:
+                        continue
+                    raise
+            try:
+                created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
+                return _secret_summary(created)
+            except ApiException as exc:
+                if exc.status == 409 and attempt < 2:
+                    continue
+                raise
+        raise RuntimeError(f"Failed to upsert secret '{name}' in '{ns}' after conflict retries")
 
     async def upsert_image_pull_secret(
         self,
@@ -590,18 +644,41 @@ class K8sControlPlane:
             data={".dockerconfigjson": cfg_b64},
         )
         summary = {"default_type": "kubernetes.io/dockerconfigjson", "keys": [".dockerconfigjson"]}
-        with ignore_404():
-            existing = await core.read_namespaced_secret(name=name, namespace=ns)
-            if not self._is_managed_secret(existing):
-                raise PermissionError(
-                    f"Secret '{name}' in '{ns}' is not managed by voiceplane-operator"
-                )
-            updated = await core.replace_namespaced_secret(
-                name=name, namespace=ns, body=secret_body
-            )
-            return _secret_summary(updated, **summary)
-        created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
-        return _secret_summary(created, **summary)
+        for attempt in range(3):
+            with ignore_404():
+                existing = await core.read_namespaced_secret(name=name, namespace=ns)
+                if not self._is_managed_secret(existing):
+                    raise PermissionError(
+                        f"Secret '{name}' in '{ns}' is not managed by voiceplane-operator"
+                    )
+                if existing.metadata:
+                    secret_body.metadata.labels = {
+                        **(existing.metadata.labels or {}),
+                        **(secret_body.metadata.labels or {}),
+                    }
+                    if existing.metadata.annotations:
+                        secret_body.metadata.annotations = dict(existing.metadata.annotations)
+                    if existing.metadata.resource_version:
+                        secret_body.metadata.resource_version = existing.metadata.resource_version
+                try:
+                    updated = await core.replace_namespaced_secret(
+                        name=name, namespace=ns, body=secret_body
+                    )
+                    return _secret_summary(updated, **summary)
+                except ApiException as exc:
+                    if exc.status == 409 and attempt < 2:
+                        continue
+                    raise
+            try:
+                created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
+                return _secret_summary(created, **summary)
+            except ApiException as exc:
+                if exc.status == 409 and attempt < 2:
+                    continue
+                raise
+        raise RuntimeError(
+            f"Failed to upsert image-pull secret '{name}' in '{ns}' after conflict retries"
+        )
 
     async def delete_secret(self, name: str, namespace: str | None = None) -> bool:
         core, _ = self._require_connected()

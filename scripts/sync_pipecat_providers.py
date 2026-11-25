@@ -16,6 +16,8 @@ import argparse
 import ast
 import importlib.util
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -115,7 +117,8 @@ def introspect_pipecat_services(
             dpath = pkg_dir / dname
             if dpath.is_dir():
                 init_py = dpath / "__init__.py"
-                sample_py = next(dpath.glob("*.py"), init_py)
+                py_files = sorted(dpath.glob("*.py"))
+                sample_py = py_files[0] if py_files else init_py
                 candidates.append((cat, sample_py))
 
         seen_cats: set[str] = set()
@@ -245,7 +248,18 @@ def main() -> int:
 
     if args.write and discovered:
         merged = [*existing, *discovered]
-        CATALOG_FILE.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+        payload = json.dumps(merged, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".providers_catalog-", suffix=".json", dir=CATALOG_FILE.parent
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp_path, CATALOG_FILE)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         print(f"Updated {CATALOG_FILE} ({len(merged)} total providers).")
     return 0
 

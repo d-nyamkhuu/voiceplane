@@ -165,7 +165,9 @@ def test_all_consumers_read_credentials_from_secret_refs() -> None:
     egress = env_of(container(docs, "voiceplane-livekit-egress"))
     assert "$(LIVEKIT_API_SECRET)" in egress["EGRESS_CONFIG_BODY"]["value"]
     redis = container(docs, "voiceplane-redis")
-    assert "--requirepass" in redis["args"]
+    assert "--requirepass" not in redis["args"]
+    assert "--include" in redis["args"]
+    assert "/etc/redis-auth/auth.conf" in redis["args"]
 
 
 def test_auth_mode_and_sso_default_roles_are_validated() -> None:
@@ -491,7 +493,8 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
     assert "user-quota=" in conf and "total-quota=" in conf and "no-tcp-relay" in conf
     coturn = container(docs, "voiceplane-coturn")
     assert "-n" not in coturn["args"]  # -n would make turnserver ignore the config file
-    assert "--static-auth-secret=$(TURN_SHARED_SECRET)" in coturn["args"]
+    assert not any("--static-auth-secret" in arg for arg in coturn["args"])
+    assert "static-auth-secret=" in conf
     env = env_of(container(docs, "voiceplane-gateway"))
     assert env["VOICEPLANE_TURN_SHARED_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == (
         "turnSharedSecret"

@@ -58,6 +58,7 @@ spec:
         {{- include "voiceplane.componentLabels" (list . "livekit") | nindent 8 }}
       annotations:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+        checksum/config: {{ .Values.livekit | toJson | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- if .Values.livekit.hostNetwork }}

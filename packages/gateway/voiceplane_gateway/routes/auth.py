@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
-from voiceplane_common.auth import verify_password
+from voiceplane_common.auth import hash_password, verify_password
 from voiceplane_common.models import (
     ApiKeyCreatedResponse,
     ApiKeyCreateRequest,
@@ -51,6 +52,7 @@ from voiceplane_gateway.saml import (
 )
 
 router = APIRouter(tags=["auth"])
+_DUMMY_PASSWORD_HASH = hash_password("voiceplane-dummy-timing-equalizer")
 
 
 def _is_local_account(auth_provider: str | None) -> bool:
@@ -115,13 +117,12 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
     )
 
     user = await ctx.sessions.get_user_by_email(req.email)
-    # D1: only local accounts sign in with a password. An SSO account never does, even if a
-    # password hash was set on it, so the IdP's MFA and offboarding cannot be bypassed.
-    if (
-        user is None
-        or not _is_local_account(user.auth_provider)
-        or not verify_password(req.password, user.password_hash)
-    ):
+    # D1: only local accounts sign in with a password. Always run scrypt off the event loop
+    # (using a dummy hash for missing/non-local accounts) to avoid blocking & timing leaks.
+    is_local = user is not None and _is_local_account(user.auth_provider)
+    candidate_hash = (user.password_hash if is_local else None) or _DUMMY_PASSWORD_HASH
+    password_ok = await asyncio.to_thread(verify_password, req.password, candidate_hash)
+    if not is_local or user is None or not password_ok:
         await record_audit(
             ctx,
             request,
@@ -215,7 +216,7 @@ async def change_own_password(
             status_code=400,
             detail="Password rotation is only available for local accounts",
         )
-    if not verify_password(req.currentPassword, user.password_hash):
+    if not await asyncio.to_thread(verify_password, req.currentPassword, user.password_hash):
         await record_audit(
             ctx,
             request,
@@ -373,16 +374,26 @@ async def saml_metadata(request: Request) -> Response:
     return Response(content=xml, media_type="application/samlmetadata+xml")
 
 
+def _safe_relay_state(relay_state: str | None) -> str | None:
+    """Allow only same-origin relative paths (rejecting //, /\\, schemes, and control chars)."""
+    if not relay_state:
+        return None
+    if not relay_state.startswith("/") or relay_state.startswith("//") or "\\" in relay_state:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in relay_state):
+        return None
+    parsed = urlparse(relay_state)
+    if parsed.scheme or parsed.netloc:
+        return None
+    return relay_state
+
+
 @router.get("/auth/saml/login")
 async def saml_login(request: Request, relay_state: str | None = None) -> RedirectResponse:
     ctx = get_ctx(request)
     if not ctx.settings.saml_enabled:
         raise HTTPException(status_code=400, detail="SAML 2.0 authentication is not enabled")
-    safe_relay = (
-        relay_state
-        if relay_state and relay_state.startswith("/") and not relay_state.startswith("//")
-        else None
-    )
+    safe_relay = _safe_relay_state(relay_state)
     redirect_url, req_id = await build_authn_request_redirect(ctx, relay_state=safe_relay)
     resp = RedirectResponse(url=redirect_url, status_code=302)
     # A3: bind the AuthnRequest to this browser. The IdP returns the user with a cross-site
@@ -441,11 +452,7 @@ async def saml_acs(request: Request) -> RedirectResponse:
         group_ns_map=cfg.parsed_saml_group_namespace_map(),
         default_role=cfg.saml_default_role,
         admin_emails=cfg.parsed_saml_admin_emails(),
-        redirect_to=(
-            RelayState
-            if RelayState and RelayState.startswith("/") and not RelayState.startswith("//")
-            else "/"
-        ),
+        redirect_to=_safe_relay_state(RelayState) or "/",
         audit_details={"assertionId": assertion.assertion_id},
     )
     resp.delete_cookie(

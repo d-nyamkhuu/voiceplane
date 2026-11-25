@@ -222,20 +222,35 @@ export function Agents({
 
   const [deleteTarget, setDeleteTarget] = useState<AgentResponse | null>(null);
   const [revisionsAgent, setRevisionsAgent] = useState<AgentResponse | null>(null);
+  const secretsReqIdRef = useRef(0);
+  const secretsAbortRef = useRef<AbortController | null>(null);
 
   async function fetchClusterSecrets(ns: string) {
+    secretsAbortRef.current?.abort();
+    const reqId = ++secretsReqIdRef.current;
     if (!canOperate || !ns || ns === "*") {
       setClusterSecrets([]);
+      setSecretsLoading(false);
       return;
     }
+    const controller = new AbortController();
+    secretsAbortRef.current = controller;
     setSecretsLoading(true);
     try {
-      const items = await api.listSecrets(ns, true);
+      const items = await api.listSecrets(ns, true, controller.signal);
+      if (reqId !== secretsReqIdRef.current || controller.signal.aborted) return;
       setClusterSecrets(items);
-    } catch {
+    } catch (err) {
+      if (
+        reqId !== secretsReqIdRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setClusterSecrets(secrets.filter((s) => s.namespace === ns));
     } finally {
-      setSecretsLoading(false);
+      if (reqId === secretsReqIdRef.current) setSecretsLoading(false);
     }
   }
 
