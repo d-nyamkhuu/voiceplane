@@ -50,16 +50,18 @@ spec:
                   password: "$(REDIS_PASSWORD)"
                   {{- end }}
                 {{- if and (eq .Values.livekitEgress.storage.type "s3") .Values.livekitEgress.storage.bucket }}
-                s3:
-                  bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
-                  region: {{ .Values.livekitEgress.storage.region | quote }}
-                  {{- if .Values.livekitEgress.storage.endpoint }}
-                  endpoint: {{ .Values.livekitEgress.storage.endpoint | quote }}
-                  force_path_style: true
-                  {{- end }}
+                storage:
+                  s3:
+                    bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
+                    region: {{ .Values.livekitEgress.storage.region | quote }}
+                    {{- if .Values.livekitEgress.storage.endpoint }}
+                    endpoint: {{ .Values.livekitEgress.storage.endpoint | quote }}
+                    force_path_style: true
+                    {{- end }}
                 {{- else if and (eq .Values.livekitEgress.storage.type "gcs") .Values.livekitEgress.storage.bucket }}
-                gcp:
-                  bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
+                storage:
+                  gcp:
+                    bucket: {{ .Values.livekitEgress.storage.bucket | quote }}
                 {{- end }}
                 logging:
                   level: info
