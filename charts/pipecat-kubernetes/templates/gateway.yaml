@@ -13,8 +13,7 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-gateway-data
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
   annotations:
     # Keep identity/audit state if the release is uninstalled by mistake.
     helm.sh/resource-policy: keep
@@ -35,8 +34,7 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-gateway
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 spec:
   replicas: {{ if $sqlite }}1{{ else }}{{ .Values.gateway.replicas }}{{ end }}
   {{- if $sqlite }}
@@ -46,25 +44,17 @@ spec:
   {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: gateway
+      {{- include "pipecat-k8s.selectorLabels" (list . "gateway") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "pipecat-k8s.labels" . | nindent 8 }}
-        app.kubernetes.io/component: gateway
+        {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 8 }}
       annotations:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ include "pipecat-k8s.gatewaySaName" . }}
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+      {{- include "pipecat-k8s.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
       containers:
         - name: gateway
           image: {{ include "pipecat-k8s.firstPartyImage" (dict "ctx" . "image" .Values.gateway.image) | quote }}
@@ -79,24 +69,20 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: PIPECAT_CONTROL_PLANE_NAMESPACE
-              value: {{ .Release.Namespace | quote }}
-            - name: PIPECAT_GATEWAY_SERVICE_ACCOUNT
-              value: {{ include "pipecat-k8s.gatewaySaName" . | quote }}
-            - name: PIPECAT_OPERATOR_SERVICE_ACCOUNT
-              value: {{ include "pipecat-k8s.operatorSaName" . | quote }}
-            - name: PIPECAT_GATEWAY_TENANT_CLUSTERROLE
-              value: {{ include "pipecat-k8s.gatewayTenantRole" . | quote }}
-            - name: PIPECAT_OPERATOR_TENANT_CLUSTERROLE
-              value: {{ include "pipecat-k8s.operatorTenantRole" . | quote }}
-            - name: PIPECAT_TENANT_RESOURCE_QUOTA_JSON
-              value: {{ .Values.tenantDefaults.resourceQuota.hard | toJson | quote }}
-            - name: PIPECAT_TENANT_LIMIT_RANGE_JSON
-              value: {{ .Values.tenantDefaults.limitRange.limits | toJson | quote }}
-            - name: PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON
-              value: {{ include "pipecat-k8s.agentNetworkPolicySpec" . | fromYaml | toJson | quote }}
-            - name: PIPECAT_ALLOW_INSECURE_DEFAULTS
-              value: {{ .Values.global.allowInsecureDefaults | quote }}
+            {{- range $e := list
+                (list "PIPECAT_CONTROL_PLANE_NAMESPACE" .Release.Namespace)
+                (list "PIPECAT_GATEWAY_SERVICE_ACCOUNT" (include "pipecat-k8s.gatewaySaName" .))
+                (list "PIPECAT_OPERATOR_SERVICE_ACCOUNT" (include "pipecat-k8s.operatorSaName" .))
+                (list "PIPECAT_GATEWAY_TENANT_CLUSTERROLE" (include "pipecat-k8s.gatewayTenantRole" .))
+                (list "PIPECAT_OPERATOR_TENANT_CLUSTERROLE" (include "pipecat-k8s.operatorTenantRole" .))
+                (list "PIPECAT_TENANT_RESOURCE_QUOTA_JSON" (.Values.tenantDefaults.resourceQuota.hard | toJson))
+                (list "PIPECAT_TENANT_LIMIT_RANGE_JSON" (.Values.tenantDefaults.limitRange.limits | toJson))
+                (list "PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON" (include "pipecat-k8s.agentNetworkPolicySpec" . | fromYaml | toJson))
+                (list "PIPECAT_ALLOW_INSECURE_DEFAULTS" .Values.global.allowInsecureDefaults)
+            }}
+            - name: {{ index $e 0 }}
+              value: {{ index $e 1 | quote }}
+            {{- end }}
             - name: PIPECAT_DATABASE_URL
               {{- if .Values.gateway.databaseFromSecret }}
               valueFrom:
@@ -182,82 +168,57 @@ spec:
                   name: {{ $appSecret }}
                   key: adminPassword
             {{- end }}
-            - name: PIPECAT_ADMIN_NAME
-              value: {{ .Values.gateway.auth.adminName | quote }}
-            - name: PIPECAT_OAUTH2_ENABLED
-              value: {{ .Values.gateway.auth.oauth2.enabled | quote }}
-            - name: PIPECAT_OAUTH2_PROVIDER_NAME
-              value: {{ .Values.gateway.auth.oauth2.providerName | quote }}
-            - name: PIPECAT_OAUTH2_ISSUER_URL
-              value: {{ .Values.gateway.auth.oauth2.issuerUrl | quote }}
-            - name: PIPECAT_OAUTH2_AUTHORIZE_URL
-              value: {{ .Values.gateway.auth.oauth2.authorizeUrl | quote }}
-            - name: PIPECAT_OAUTH2_TOKEN_URL
-              value: {{ .Values.gateway.auth.oauth2.tokenUrl | quote }}
-            - name: PIPECAT_OAUTH2_USERINFO_URL
-              value: {{ .Values.gateway.auth.oauth2.userinfoUrl | quote }}
-            - name: PIPECAT_OAUTH2_CLIENT_ID
-              value: {{ .Values.gateway.auth.oauth2.clientId | quote }}
+            {{- range $e := list
+                (list "PIPECAT_ADMIN_NAME" .Values.gateway.auth.adminName)
+                (list "PIPECAT_OAUTH2_ENABLED" .Values.gateway.auth.oauth2.enabled)
+                (list "PIPECAT_OAUTH2_PROVIDER_NAME" .Values.gateway.auth.oauth2.providerName)
+                (list "PIPECAT_OAUTH2_ISSUER_URL" .Values.gateway.auth.oauth2.issuerUrl)
+                (list "PIPECAT_OAUTH2_AUTHORIZE_URL" .Values.gateway.auth.oauth2.authorizeUrl)
+                (list "PIPECAT_OAUTH2_TOKEN_URL" .Values.gateway.auth.oauth2.tokenUrl)
+                (list "PIPECAT_OAUTH2_USERINFO_URL" .Values.gateway.auth.oauth2.userinfoUrl)
+                (list "PIPECAT_OAUTH2_CLIENT_ID" .Values.gateway.auth.oauth2.clientId)
+            }}
+            - name: {{ index $e 0 }}
+              value: {{ index $e 1 | quote }}
+            {{- end }}
             - name: PIPECAT_OAUTH2_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ $appSecret }}
                   key: oauth2ClientSecret
                   optional: true
-            - name: PIPECAT_OAUTH2_REDIRECT_URI
-              value: {{ .Values.gateway.auth.oauth2.redirectUri | quote }}
-            - name: PIPECAT_OAUTH2_SCOPES
-              value: {{ .Values.gateway.auth.oauth2.scopes | quote }}
-            - name: PIPECAT_OAUTH2_ALLOWED_DOMAINS
-              value: {{ .Values.gateway.auth.oauth2.allowedDomains | quote }}
-            - name: PIPECAT_OAUTH2_DEFAULT_ROLE
-              value: {{ .Values.gateway.auth.oauth2.defaultRole | quote }}
-            - name: PIPECAT_OAUTH2_ADMIN_EMAILS
-              value: {{ .Values.gateway.auth.oauth2.adminEmails | quote }}
-            - name: PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION
-              value: {{ .Values.gateway.auth.oauth2.allowOpenRegistration | quote }}
-            - name: PIPECAT_OAUTH2_GROUPS_CLAIM
-              value: {{ .Values.gateway.auth.oauth2.groupsClaim | quote }}
-            - name: PIPECAT_OAUTH2_GROUP_ROLE_MAP_JSON
-              value: {{ .Values.gateway.auth.oauth2.groupRoleMapJson | quote }}
-            - name: PIPECAT_OAUTH2_GROUP_NAMESPACE_MAP_JSON
-              value: {{ .Values.gateway.auth.oauth2.groupNamespaceMapJson | quote }}
-            - name: PIPECAT_SAML_ENABLED
-              value: {{ .Values.gateway.auth.saml.enabled | quote }}
-            - name: PIPECAT_SAML_PROVIDER_NAME
-              value: {{ .Values.gateway.auth.saml.providerName | quote }}
-            - name: PIPECAT_SAML_SP_ENTITY_ID
-              value: {{ .Values.gateway.auth.saml.spEntityId | quote }}
-            - name: PIPECAT_SAML_ACS_URL
-              value: {{ .Values.gateway.auth.saml.acsUrl | quote }}
-            - name: PIPECAT_SAML_IDP_ENTITY_ID
-              value: {{ .Values.gateway.auth.saml.idpEntityId | quote }}
-            - name: PIPECAT_SAML_IDP_SSO_URL
-              value: {{ .Values.gateway.auth.saml.idpSsoUrl | quote }}
-            - name: PIPECAT_SAML_IDP_X509_CERT
-              value: {{ .Values.gateway.auth.saml.idpX509Cert | quote }}
-            - name: PIPECAT_SAML_ATTRIBUTE_EMAIL
-              value: {{ .Values.gateway.auth.saml.attributeEmail | quote }}
-            - name: PIPECAT_SAML_ATTRIBUTE_NAME
-              value: {{ .Values.gateway.auth.saml.attributeName | quote }}
-            - name: PIPECAT_SAML_ATTRIBUTE_GROUPS
-              value: {{ .Values.gateway.auth.saml.attributeGroups | quote }}
-            - name: PIPECAT_SAML_ALLOWED_DOMAINS
-              value: {{ .Values.gateway.auth.saml.allowedDomains | quote }}
-            - name: PIPECAT_SAML_DEFAULT_ROLE
-              value: {{ .Values.gateway.auth.saml.defaultRole | quote }}
-            - name: PIPECAT_SAML_ADMIN_EMAILS
-              value: {{ .Values.gateway.auth.saml.adminEmails | quote }}
-            - name: PIPECAT_SAML_ALLOW_OPEN_REGISTRATION
-              value: {{ .Values.gateway.auth.saml.allowOpenRegistration | quote }}
-            - name: PIPECAT_SAML_GROUP_ROLE_MAP_JSON
-              value: {{ .Values.gateway.auth.saml.groupRoleMapJson | quote }}
-            - name: PIPECAT_SAML_GROUP_NAMESPACE_MAP_JSON
-              value: {{ .Values.gateway.auth.saml.groupNamespaceMapJson | quote }}
-            - name: PIPECAT_SAML_CLOCK_SKEW_SECONDS
-              value: {{ .Values.gateway.auth.saml.clockSkewSeconds | quote }}
-            - name: PIPECAT_SCIM_ENABLED
-              value: {{ .Values.gateway.auth.scim.enabled | quote }}
+            {{- range $e := list
+                (list "PIPECAT_OAUTH2_REDIRECT_URI" .Values.gateway.auth.oauth2.redirectUri)
+                (list "PIPECAT_OAUTH2_SCOPES" .Values.gateway.auth.oauth2.scopes)
+                (list "PIPECAT_OAUTH2_ALLOWED_DOMAINS" .Values.gateway.auth.oauth2.allowedDomains)
+                (list "PIPECAT_OAUTH2_DEFAULT_ROLE" .Values.gateway.auth.oauth2.defaultRole)
+                (list "PIPECAT_OAUTH2_ADMIN_EMAILS" .Values.gateway.auth.oauth2.adminEmails)
+                (list "PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION" .Values.gateway.auth.oauth2.allowOpenRegistration)
+                (list "PIPECAT_OAUTH2_GROUPS_CLAIM" .Values.gateway.auth.oauth2.groupsClaim)
+                (list "PIPECAT_OAUTH2_GROUP_ROLE_MAP_JSON" .Values.gateway.auth.oauth2.groupRoleMapJson)
+                (list "PIPECAT_OAUTH2_GROUP_NAMESPACE_MAP_JSON" .Values.gateway.auth.oauth2.groupNamespaceMapJson)
+                (list "PIPECAT_SAML_ENABLED" .Values.gateway.auth.saml.enabled)
+                (list "PIPECAT_SAML_PROVIDER_NAME" .Values.gateway.auth.saml.providerName)
+                (list "PIPECAT_SAML_SP_ENTITY_ID" .Values.gateway.auth.saml.spEntityId)
+                (list "PIPECAT_SAML_ACS_URL" .Values.gateway.auth.saml.acsUrl)
+                (list "PIPECAT_SAML_IDP_ENTITY_ID" .Values.gateway.auth.saml.idpEntityId)
+                (list "PIPECAT_SAML_IDP_SSO_URL" .Values.gateway.auth.saml.idpSsoUrl)
+                (list "PIPECAT_SAML_IDP_X509_CERT" .Values.gateway.auth.saml.idpX509Cert)
+                (list "PIPECAT_SAML_ATTRIBUTE_EMAIL" .Values.gateway.auth.saml.attributeEmail)
+                (list "PIPECAT_SAML_ATTRIBUTE_NAME" .Values.gateway.auth.saml.attributeName)
+                (list "PIPECAT_SAML_ATTRIBUTE_GROUPS" .Values.gateway.auth.saml.attributeGroups)
+                (list "PIPECAT_SAML_ALLOWED_DOMAINS" .Values.gateway.auth.saml.allowedDomains)
+                (list "PIPECAT_SAML_DEFAULT_ROLE" .Values.gateway.auth.saml.defaultRole)
+                (list "PIPECAT_SAML_ADMIN_EMAILS" .Values.gateway.auth.saml.adminEmails)
+                (list "PIPECAT_SAML_ALLOW_OPEN_REGISTRATION" .Values.gateway.auth.saml.allowOpenRegistration)
+                (list "PIPECAT_SAML_GROUP_ROLE_MAP_JSON" .Values.gateway.auth.saml.groupRoleMapJson)
+                (list "PIPECAT_SAML_GROUP_NAMESPACE_MAP_JSON" .Values.gateway.auth.saml.groupNamespaceMapJson)
+                (list "PIPECAT_SAML_CLOCK_SKEW_SECONDS" .Values.gateway.auth.saml.clockSkewSeconds)
+                (list "PIPECAT_SCIM_ENABLED" .Values.gateway.auth.scim.enabled)
+            }}
+            - name: {{ index $e 0 }}
+              value: {{ index $e 1 | quote }}
+            {{- end }}
             - name: PIPECAT_SCIM_BEARER_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -364,11 +325,7 @@ spec:
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 10
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+          {{- include "pipecat-k8s.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
@@ -394,16 +351,14 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-gateway
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 spec:
   type: {{ .Values.gateway.service.type }}
   {{- if and .Values.gateway.service.externalTrafficPolicy (or (eq .Values.gateway.service.type "NodePort") (eq .Values.gateway.service.type "LoadBalancer")) }}
   externalTrafficPolicy: {{ .Values.gateway.service.externalTrafficPolicy }}
   {{- end }}
   selector:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.selectorLabels" (list . "gateway") | nindent 4 }}
   ports:
     - name: http
       port: {{ .Values.gateway.service.port }}
@@ -419,14 +374,12 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-gateway-metrics
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
     pipecat.ai/metrics: "true"
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.selectorLabels" (list . "gateway") | nindent 4 }}
   ports:
     - name: metrics
       port: {{ .Values.gateway.metricsPort }}
@@ -439,8 +392,7 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-gateway
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
   {{- with .Values.gateway.ingress.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -458,7 +410,7 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
-          {{- range $p := list (list "/v1" "Prefix") (list "/auth" "Prefix") (list "/scim" "Prefix") (list "/ws" "Prefix") (list "/healthz" "Exact") }}
+          {{- range $p := include "pipecat-k8s.gatewayPublicPaths" $ | fromJsonArray }}
           - path: {{ index $p 0 }}
             pathType: {{ index $p 1 }}
             backend:

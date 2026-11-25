@@ -3,6 +3,34 @@ name = "pipecat-kubernetes-workspace"
 version = "0.1.0"
 description = "Open-source self-hosted Kubernetes platform for Pipecat real-time voice and multimodal AI agents"
 requires-python = ">=3.11"
+# Virtual workspace root (no build-system): `uv sync` installs every package below, editable.
+dependencies = [
+  "pipecat-k8s-common",
+  "pipecat-k8s-runner",
+  "pipecat-k8s-operator",
+  "pipecat-k8s-gateway",
+  "pipecat-k8s-cli",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "httpx>=0.27.0",
+  "fakeredis[lua]>=2.26",
+  "ruff>=0.8",
+]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+# Applies to every member: inter-package dependencies resolve to the workspace, never PyPI.
+[tool.uv.sources]
+pipecat-k8s-common = { workspace = true }
+pipecat-k8s-runner = { workspace = true }
+pipecat-k8s-operator = { workspace = true }
+pipecat-k8s-gateway = { workspace = true }
+pipecat-k8s-cli = { workspace = true }
 
 [tool.ruff]
 target-version = "py312"

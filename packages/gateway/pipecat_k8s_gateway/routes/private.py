@@ -8,8 +8,9 @@ import logging
 import re
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from pipecat_k8s_common.constants import canary_code_configmap_name, code_configmap_name
 from pipecat_k8s_common.crd import (
     CanarySpec,
     PipecatAgentSpec,
@@ -37,31 +38,29 @@ from pipecat_k8s_common.models import (
     SipTrunkCreateRequest,
 )
 
-from pipecat_k8s_gateway.agent_spec_guard import (
-    canary_code_configmap as _canary_code_cm,
-)
-from pipecat_k8s_gateway.agent_spec_guard import (
-    enforce_agent_spec_write,
-)
-from pipecat_k8s_gateway.agent_spec_guard import (
-    managed_code_configmap as _managed_code_cm,
-)
-from pipecat_k8s_gateway.auth_service import (
-    Principal,
-    authenticate_private,
-    enforce_concrete_namespace,
-    enforce_namespace_access,
-    enforce_registered_namespace,
-    enforce_workload_namespace,
-    resolve_target_namespace,
-)
+from pipecat_k8s_gateway.agent_spec_guard import enforce_agent_spec_write
+from pipecat_k8s_gateway.auth_service import Principal, enforce_namespace_access
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.deps import (
+    Ctx,
+    ScopedAgent,
+    ScopedSession,
+    TenantScope,
+    enforce_tenant_namespace,
+    explicit_concrete_namespace,
+    get_agent_or_404,
+    get_session_scoped,
+    require_livekit,
+    require_role,
+    resolved_namespace_or_all,
+)
 from pipecat_k8s_gateway.routes.audit import record_audit
 from pipecat_k8s_gateway.session_lifecycle import finish_session
 from pipecat_k8s_gateway.timeline_privacy import (
     can_read_call_content,
     redact_timeline_for_viewer,
 )
+from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner
 from pipecat_k8s_gateway.webhooks import emit_event
 
 logger = logging.getLogger("pipecat_k8s_gateway.routes.private")
@@ -69,34 +68,11 @@ logger = logging.getLogger("pipecat_k8s_gateway.routes.private")
 router = APIRouter(prefix="/v1")
 
 
-def _get_ctx(request: Request) -> GatewayContext:
-    return request.app.state.ctx
-
-
-async def _require_private_auth(
-    ctx: GatewayContext,
-    request: Request,
-    authorization: str | None,
-    min_role: str = "viewer",
-) -> Principal:
-    return await authenticate_private(ctx, request, authorization, min_role=min_role)
-
-
 @router.get("/overview", response_model=ClusterOverviewResponse)
 async def cluster_overview(
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx, scope: TenantScope = Depends(resolved_namespace_or_all("viewer"))
 ) -> ClusterOverviewResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="access this organization"
-    )
-    if target_ns != "*":
-        enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
     agents = await ctx.k8s.list_agents(namespace=target_ns) if ctx.k8s.connected else []
     pods = await ctx.k8s.list_pods(namespace=target_ns) if ctx.k8s.connected else []
     active_sessions, total_sessions = await ctx.sessions.count_sessions(namespace=target_ns)
@@ -121,42 +97,17 @@ async def cluster_overview(
 
 @router.get("/agents", response_model=list[AgentResponse])
 async def list_agents(
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx, scope: TenantScope = Depends(resolved_namespace_or_all("viewer"))
 ) -> list[AgentResponse]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="access this organization"
-    )
-    if target_ns != "*":
-        enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-    return await ctx.k8s.list_agents(namespace=target_ns)
+    return await ctx.k8s.list_agents(namespace=scope.namespace)
 
 
 @router.get("/agents/{name}", response_model=AgentResponse)
 async def get_agent(
     name: str,
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    scoped: ScopedAgent = Depends(get_agent_or_404("viewer", "inspect a specific agent")),
 ) -> AgentResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="inspect a specific agent"
-    )
-    enforce_concrete_namespace(target_ns, "inspect a specific agent")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-    agent = await ctx.k8s.get_agent(name, namespace=target_ns)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
-    return agent
+    return scoped.agent
 
 
 _SAFE_RECORDING_PATH_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,180}$")
@@ -207,15 +158,11 @@ def _validate_bot_code(code: str) -> str:
 async def upsert_agent(
     req: AgentUpsertRequest,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(require_role("operator")),
 ) -> AgentResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
     target_ns = req.namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "deploy an agent")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    await enforce_tenant_namespace(ctx, principal, target_ns, "deploy an agent")
     spec = req.spec.model_copy(deep=True)
     uploaded_code = False
 
@@ -224,7 +171,7 @@ async def upsert_agent(
     # side effect. Uploaded code always lands in the managed ConfigMap.
     prospective = spec.model_copy(deep=True)
     if req.botCode is not None:
-        prospective.codeConfigMap = _managed_code_cm(req.name)
+        prospective.codeConfigMap = code_configmap_name(req.name)
     elif req.clearBotCode:
         prospective.codeConfigMap = None
     await enforce_agent_spec_write(ctx, principal, req.name, target_ns, prospective)
@@ -233,15 +180,12 @@ async def upsert_agent(
         sha256 = _validate_bot_code(req.botCode)
         if not spec.image or not spec.image.strip():
             spec.image = ctx.settings.default_runner_image
-        if hasattr(ctx.k8s, "upsert_agent_code_configmap"):
-            try:
-                cm_name = await ctx.k8s.upsert_agent_code_configmap(
-                    req.name, req.botCode, namespace=target_ns
-                )
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from exc
-        else:
-            cm_name = f"pipecat-code-{req.name}"[:63].rstrip("-")
+        try:
+            cm_name = await ctx.k8s.upsert_agent_code_configmap(
+                req.name, req.botCode, namespace=target_ns
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         spec.codeConfigMap = cm_name
         spec.codeSha256 = sha256
         uploaded_code = True
@@ -251,27 +195,18 @@ async def upsert_agent(
 
     res = await ctx.k8s.upsert_agent(name=req.name, spec=spec, namespace=target_ns)
 
-    if (
-        uploaded_code
-        and hasattr(ctx.k8s, "get_agent_uid")
-        and hasattr(ctx.k8s, "attach_code_configmap_owner")
-    ):
+    if uploaded_code:
         owner_uid = await ctx.k8s.get_agent_uid(req.name, namespace=target_ns)
         if owner_uid:
             await ctx.k8s.attach_code_configmap_owner(
                 req.name, owner_uid=owner_uid, namespace=target_ns
             )
-    elif req.clearBotCode and hasattr(ctx.k8s, "delete_agent_code_configmap"):
+    elif req.clearBotCode:
         await ctx.k8s.delete_agent_code_configmap(req.name, namespace=target_ns)
 
     # Record immutable revision snapshot (including bot.py source when present)
     stored_bot_code: str | None = req.botCode
-    if (
-        stored_bot_code is None
-        and not req.clearBotCode
-        and spec.codeConfigMap
-        and hasattr(ctx.k8s, "get_agent_code")
-    ):
+    if stored_bot_code is None and not req.clearBotCode and spec.codeConfigMap:
         found_code = await ctx.k8s.get_agent_code(req.name, namespace=target_ns)
         if found_code is not None:
             stored_bot_code = found_code[1]
@@ -321,77 +256,98 @@ async def _upsert_code_cm(
     *,
     canary: bool = False,
 ) -> str:
-    cm_name = _canary_code_cm(agent_name) if canary else _managed_code_cm(agent_name)
-    if hasattr(ctx.k8s, "upsert_agent_code_configmap"):
-        try:
-            if canary:
-                await ctx.k8s.upsert_agent_code_configmap(
-                    agent_name, code, namespace=namespace, cm_name_override=cm_name
-                )
-            else:
-                await ctx.k8s.upsert_agent_code_configmap(agent_name, code, namespace=namespace)
-        except TypeError:
-            await ctx.k8s.upsert_agent_code_configmap(agent_name, code, namespace=namespace)
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if hasattr(ctx.k8s, "get_agent_uid") and hasattr(ctx.k8s, "attach_code_configmap_owner"):
-            owner_uid = await ctx.k8s.get_agent_uid(agent_name, namespace=namespace)
-            if owner_uid:
-                try:
-                    await ctx.k8s.attach_code_configmap_owner(
-                        agent_name,
-                        owner_uid=owner_uid,
-                        namespace=namespace,
-                        cm_name_override=cm_name if canary else None,
-                    )
-                except TypeError:
-                    if not canary:
-                        await ctx.k8s.attach_code_configmap_owner(
-                            agent_name, owner_uid=owner_uid, namespace=namespace
-                        )
+    cm_name = (
+        canary_code_configmap_name(agent_name) if canary else code_configmap_name(agent_name)
+    )
+    override = cm_name if canary else None
+    try:
+        await ctx.k8s.upsert_agent_code_configmap(
+            agent_name, code, namespace=namespace, cm_name_override=override
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    owner_uid = await ctx.k8s.get_agent_uid(agent_name, namespace=namespace)
+    if owner_uid:
+        await ctx.k8s.attach_code_configmap_owner(
+            agent_name, owner_uid=owner_uid, namespace=namespace, cm_name_override=override
+        )
     return cm_name
 
 
 async def _delete_code_cm(
     ctx: GatewayContext, agent_name: str, namespace: str, *, canary: bool = False
 ) -> None:
-    if not hasattr(ctx.k8s, "delete_agent_code_configmap"):
-        return
-    cm_name = _canary_code_cm(agent_name) if canary else _managed_code_cm(agent_name)
-    try:
-        if canary:
-            await ctx.k8s.delete_agent_code_configmap(
-                agent_name, namespace=namespace, cm_name_override=cm_name
-            )
-        else:
-            await ctx.k8s.delete_agent_code_configmap(agent_name, namespace=namespace)
-    except TypeError:
-        if not canary:
-            await ctx.k8s.delete_agent_code_configmap(agent_name, namespace=namespace)
+    await ctx.k8s.delete_agent_code_configmap(
+        agent_name,
+        namespace=namespace,
+        cm_name_override=canary_code_configmap_name(agent_name) if canary else None,
+    )
+
+
+async def _write_stable_code(
+    ctx: GatewayContext,
+    principal: Principal,
+    name: str,
+    namespace: str,
+    spec: PipecatAgentSpec,
+    code: str | None,
+) -> None:
+    """Make ``spec`` the stable track with ``code`` (or none) as its bot.py, before upsert.
+
+    B1: the spec is validated as it will be written, then the managed ConfigMap is written (or
+    removed when there is no code) and ``codeConfigMap``/``codeSha256`` set to match. Any canary
+    ConfigMap is removed: rollback and promotion both end the canary.
+    """
+    spec.codeConfigMap = code_configmap_name(name) if code is not None else None
+    await enforce_agent_spec_write(ctx, principal, name, namespace, spec)
+    if code is not None:
+        sha256 = _validate_bot_code(code)
+        spec.codeConfigMap = await _upsert_code_cm(ctx, name, code, namespace, canary=False)
+        spec.codeSha256 = sha256
+    else:
+        spec.codeConfigMap = None
+        spec.codeSha256 = None
+        await _delete_code_cm(ctx, name, namespace, canary=False)
+    await _delete_code_cm(ctx, name, namespace, canary=True)
+
+
+def _canary_from(
+    source: PipecatAgentSpec,
+    *,
+    revision: str,
+    weight: int,
+    code_configmap: str | None,
+    code_sha256: str | None,
+    note: str,
+) -> CanarySpec:
+    """A canary track running ``source``'s pod template at ``weight`` percent."""
+    return CanarySpec(
+        revision=revision,
+        weight=weight,
+        image=source.image,
+        imagePullPolicy=source.imagePullPolicy,
+        imagePullSecrets=list(source.imagePullSecrets),
+        command=source.command,
+        args=source.args,
+        runnerPort=source.runnerPort,
+        agentProfile=source.agentProfile,
+        resources=source.resources,
+        secretRefs=list(source.secretRefs),
+        env=list(source.env),
+        codeConfigMap=code_configmap,
+        codeSha256=code_sha256,
+        note=note,
+    )
 
 
 @router.get("/agents/{name}/revisions", response_model=list[AgentRevisionResponse])
 async def list_agent_revisions(
     name: str,
-    request: Request,
-    namespace: str | None = Query(default=None),
+    ctx: Ctx,
     limit: int = Query(default=50, ge=1, le=200),
-    authorization: str | None = Header(default=None),
+    scoped: ScopedAgent = Depends(get_agent_or_404("viewer", "view agent revisions")),
 ) -> list[AgentRevisionResponse]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="view agent revisions"
-    )
-    enforce_concrete_namespace(target_ns, "view agent revisions")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-
-    agent = await ctx.k8s.get_agent(name, namespace=target_ns)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
-
+    target_ns, agent = scoped.namespace, scoped.agent
     rows = await ctx.sessions.list_agent_revisions(target_ns, name, limit=limit)
     current_rev = compute_revision(agent.spec)
     canary_rev = (
@@ -399,18 +355,6 @@ async def list_agent_revisions(
         if agent.spec.canary and agent.spec.canary.weight > 0
         else None
     )
-    # Seed an implicit baseline revision entry if the agent pre-dated revision tracking
-    if not rows:
-        seeded = await ctx.sessions.record_agent_revision(
-            namespace=target_ns,
-            agent_name=name,
-            revision=current_rev,
-            spec_dict=agent.spec.model_dump(mode="json", exclude_none=True),
-            created_by=None,
-            note="Initial revision snapshot",
-        )
-        rows = [seeded]
-
     revs = list({r.revision for r in rows})
     metrics_map = await ctx.sessions.compute_revision_metrics(target_ns, name, revisions=revs)
     return [
@@ -428,23 +372,10 @@ async def rollback_agent(
     name: str,
     req: AgentRollbackRequest,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scoped: ScopedAgent = Depends(get_agent_or_404("operator", "rollback an agent")),
 ) -> AgentResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="rollback an agent"
-    )
-    enforce_concrete_namespace(target_ns, "rollback an agent")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-
-    agent = await ctx.k8s.get_agent(name, namespace=target_ns)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
-
+    principal, target_ns = scoped.principal, scoped.namespace
     rev_row = await ctx.sessions.get_agent_revision(target_ns, name, req.revision)
     if rev_row is None:
         raise HTTPException(
@@ -455,22 +386,7 @@ async def rollback_agent(
     restored_spec = PipecatAgentSpec.model_validate(rev_row.parsed_spec())
     restored_spec.canary = None
     # B1: a stored revision is re-validated against today's rules before it is replayed.
-    restored_spec.codeConfigMap = (
-        _managed_code_cm(name) if rev_row.bot_code is not None else None
-    )
-    await enforce_agent_spec_write(ctx, principal, name, target_ns, restored_spec)
-
-    if rev_row.bot_code is not None:
-        sha256 = _validate_bot_code(rev_row.bot_code)
-        cm_name = await _upsert_code_cm(ctx, name, rev_row.bot_code, target_ns, canary=False)
-        restored_spec.codeConfigMap = cm_name
-        restored_spec.codeSha256 = sha256
-    else:
-        restored_spec.codeConfigMap = None
-        restored_spec.codeSha256 = None
-        await _delete_code_cm(ctx, name, target_ns, canary=False)
-
-    await _delete_code_cm(ctx, name, target_ns, canary=True)
+    await _write_stable_code(ctx, principal, name, target_ns, restored_spec, rev_row.bot_code)
     res = await ctx.k8s.upsert_agent(name=name, spec=restored_spec, namespace=target_ns)
 
     rollback_note = (
@@ -519,24 +435,10 @@ async def rollback_agent(
 @router.get("/agents/{name}/canary", response_model=CanaryStatusResponse)
 async def get_agent_canary(
     name: str,
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scoped: ScopedAgent = Depends(get_agent_or_404("viewer", "inspect canary status")),
 ) -> CanaryStatusResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="inspect canary status"
-    )
-    enforce_concrete_namespace(target_ns, "inspect canary status")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-
-    agent = await ctx.k8s.get_agent(name, namespace=target_ns)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
-
+    target_ns, agent = scoped.namespace, scoped.agent
     stable_rev = compute_revision(agent.spec)
     canary = agent.spec.canary
     active = canary is not None and canary.weight > 0 and canary.revision != stable_rev
@@ -566,24 +468,11 @@ async def update_agent_canary(
     name: str,
     req: AgentCanaryRequest,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scoped: ScopedAgent = Depends(get_agent_or_404("operator", "configure canary rollout")),
 ) -> AgentResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="configure canary rollout"
-    )
-    enforce_concrete_namespace(target_ns, "configure canary rollout")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-
-    agent = await ctx.k8s.get_agent(name, namespace=target_ns)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
-
-    spec = agent.spec.model_copy(deep=True)
+    principal, target_ns = scoped.principal, scoped.namespace
+    spec = scoped.agent.spec.model_copy(deep=True)
     stable_rev = compute_revision(spec)
 
     # weight == 0 aborts/clears active canary
@@ -616,28 +505,19 @@ async def update_agent_canary(
             candidate.codeSha256 = _validate_bot_code(req.botCode)
             if not candidate.image or not candidate.image.strip():
                 candidate.image = ctx.settings.default_runner_image
-            candidate.codeConfigMap = _canary_code_cm(name)
+            candidate.codeConfigMap = canary_code_configmap_name(name)
         canary_rev = compute_revision(candidate)
         if canary_rev == stable_rev:
             raise HTTPException(
                 status_code=400,
                 detail="Canary spec is identical to the current stable revision",
             )
-        canary_spec = CanarySpec(
+        canary_spec = _canary_from(
+            candidate,
             revision=canary_rev,
             weight=req.weight,
-            image=candidate.image,
-            imagePullPolicy=candidate.imagePullPolicy,
-            imagePullSecrets=list(candidate.imagePullSecrets),
-            command=candidate.command,
-            args=candidate.args,
-            runnerPort=candidate.runnerPort,
-            agentProfile=candidate.agentProfile,
-            resources=candidate.resources,
-            secretRefs=list(candidate.secretRefs),
-            env=list(candidate.env),
-            codeConfigMap=candidate.codeConfigMap,
-            codeSha256=candidate.codeSha256,
+            code_configmap=candidate.codeConfigMap,
+            code_sha256=candidate.codeSha256,
             note=req.note,
         )
         await enforce_agent_spec_write(
@@ -673,26 +553,15 @@ async def update_agent_canary(
                 status_code=403,
                 detail="Specifying a custom serviceAccountName requires 'system_admin' role",
             )
-        canary_cm: str | None = None
-        canary_sha: str | None = rev_spec.codeSha256
-        if rev_row.bot_code is not None:
-            canary_sha = _validate_bot_code(rev_row.bot_code)
-            canary_cm = _canary_code_cm(name)
-        canary_spec = CanarySpec(
+        has_code = rev_row.bot_code is not None
+        canary_spec = _canary_from(
+            rev_spec,
             revision=rev_row.revision,
             weight=req.weight,
-            image=rev_spec.image,
-            imagePullPolicy=rev_spec.imagePullPolicy,
-            imagePullSecrets=list(rev_spec.imagePullSecrets),
-            command=rev_spec.command,
-            args=rev_spec.args,
-            runnerPort=rev_spec.runnerPort,
-            agentProfile=rev_spec.agentProfile,
-            resources=rev_spec.resources,
-            secretRefs=list(rev_spec.secretRefs),
-            env=list(rev_spec.env),
-            codeConfigMap=canary_cm,
-            codeSha256=canary_sha,
+            code_configmap=canary_code_configmap_name(name) if has_code else None,
+            code_sha256=(
+                _validate_bot_code(rev_row.bot_code) if has_code else rev_spec.codeSha256
+            ),
             note=req.note or rev_row.note,
         )
         # B1: the stored revision is re-validated before it is replayed as the canary.
@@ -749,22 +618,10 @@ async def update_agent_canary(
 async def promote_agent_canary(
     name: str,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scoped: ScopedAgent = Depends(get_agent_or_404("operator", "promote canary release")),
 ) -> AgentResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="promote canary release"
-    )
-    enforce_concrete_namespace(target_ns, "promote canary release")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-
-    agent = await ctx.k8s.get_agent(name, namespace=target_ns)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    principal, target_ns, agent = scoped.principal, scoped.namespace, scoped.agent
     if agent.spec.canary is None or agent.spec.canary.weight <= 0:
         raise HTTPException(status_code=400, detail=f"No active canary rollout for '{name}'")
 
@@ -775,29 +632,14 @@ async def promote_agent_canary(
     rev_row = await ctx.sessions.get_agent_revision(target_ns, name, canary_rev)
     if rev_row is not None and rev_row.bot_code is not None:
         promoted_code = rev_row.bot_code
-    elif agent.spec.canary.codeConfigMap and hasattr(ctx.k8s, "get_agent_code"):
-        try:
-            found = await ctx.k8s.get_agent_code(
-                name, namespace=target_ns, cm_name_override=_canary_code_cm(name)
-            )
-            if found is not None:
-                promoted_code = found[1]
-        except TypeError:
-            pass
+    elif agent.spec.canary.codeConfigMap:
+        found = await ctx.k8s.get_agent_code(
+            name, namespace=target_ns, cm_name_override=canary_code_configmap_name(name)
+        )
+        if found is not None:
+            promoted_code = found[1]
 
-    promoted_spec.codeConfigMap = _managed_code_cm(name) if promoted_code is not None else None
-    await enforce_agent_spec_write(ctx, principal, name, target_ns, promoted_spec)
-    if promoted_code is not None:
-        sha256 = _validate_bot_code(promoted_code)
-        cm_name = await _upsert_code_cm(ctx, name, promoted_code, target_ns, canary=False)
-        promoted_spec.codeConfigMap = cm_name
-        promoted_spec.codeSha256 = sha256
-    else:
-        promoted_spec.codeConfigMap = None
-        promoted_spec.codeSha256 = None
-        await _delete_code_cm(ctx, name, target_ns, canary=False)
-
-    await _delete_code_cm(ctx, name, target_ns, canary=True)
+    await _write_stable_code(ctx, principal, name, target_ns, promoted_spec, promoted_code)
     res = await ctx.k8s.upsert_agent(name=name, spec=promoted_spec, namespace=target_ns)
     new_rev = compute_revision(promoted_spec)
 
@@ -840,19 +682,10 @@ async def promote_agent_canary(
 @router.get("/agents/{name}/code", response_model=AgentCodeResponse)
 async def get_agent_code(
     name: str,
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(explicit_concrete_namespace("operator", "read agent source code")),
 ) -> AgentCodeResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "read agent source code")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-    if not hasattr(ctx.k8s, "get_agent_code"):
-        raise HTTPException(status_code=404, detail=f"No inline bot.py stored for '{name}'")
+    target_ns = scope.namespace
     found = await ctx.k8s.get_agent_code(name, namespace=target_ns)
     if found is None:
         raise HTTPException(status_code=404, detail=f"No inline bot.py stored for '{name}'")
@@ -871,16 +704,10 @@ async def scale_agent(
     name: str,
     req: AgentScaleRequest,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(explicit_concrete_namespace("operator", "scale an agent")),
 ) -> AgentResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "scale an agent")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
     if req.minAgents > req.maxAgents:
         raise HTTPException(status_code=400, detail="minAgents cannot exceed maxAgents")
     agent = await ctx.k8s.scale_agent(name, req.minAgents, req.maxAgents, namespace=target_ns)
@@ -889,7 +716,7 @@ async def scale_agent(
     await record_audit(
         ctx,
         request,
-        principal,
+        scope.principal,
         action="agent.scale",
         resource_type="agent",
         resource_id=name,
@@ -906,16 +733,10 @@ async def scale_agent(
 async def delete_agent(
     name: str,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(explicit_concrete_namespace("operator", "delete an agent")),
 ) -> dict[str, bool]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "delete an agent")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
     deleted = await ctx.k8s.delete_agent(name, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
@@ -926,7 +747,7 @@ async def delete_agent(
     await record_audit(
         ctx,
         request,
-        principal,
+        scope.principal,
         action="agent.delete",
         resource_type="agent",
         resource_id=name,
@@ -937,61 +758,29 @@ async def delete_agent(
 
 @router.get("/agents/{name}/pods", response_model=list[PodSummary])
 async def list_agent_pods(
-    name: str,
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    name: str, ctx: Ctx, scope: TenantScope = Depends(resolved_namespace_or_all("viewer"))
 ) -> list[PodSummary]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="access this organization"
-    )
-    if target_ns != "*":
-        enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-    return await ctx.k8s.list_pods(agent_name=name, namespace=target_ns)
+    return await ctx.k8s.list_pods(agent_name=name, namespace=scope.namespace)
 
 
 @router.get("/pods", response_model=list[PodSummary])
 async def list_all_pods(
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx, scope: TenantScope = Depends(resolved_namespace_or_all("viewer"))
 ) -> list[PodSummary]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="access this organization"
-    )
-    if target_ns != "*":
-        enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-    return await ctx.k8s.list_pods(namespace=target_ns)
+    return await ctx.k8s.list_pods(namespace=scope.namespace)
 
 
 @router.get("/pods/{pod_name}/logs")
 async def stream_pod_logs(
     pod_name: str,
-    request: Request,
-    namespace: str | None = Query(default=None),
+    ctx: Ctx,
     tail: int = Query(default=200, ge=1, le=5000),
     follow: bool = Query(default=False),
-    authorization: str | None = Header(default=None),
+    scope: TenantScope = Depends(explicit_concrete_namespace("viewer", "view pod logs")),
 ) -> StreamingResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "view pod logs")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
-
     # L6: refuse before streaming starts (errors inside a stream can't change the status)
     log_lines = ctx.k8s.stream_pod_logs(
-        pod_name, namespace=target_ns, tail_lines=tail, follow=follow
+        pod_name, namespace=scope.namespace, tail_lines=tail, follow=follow
     )
     try:
         first = await log_lines.__anext__()
@@ -1014,15 +803,13 @@ async def stream_pod_logs(
 
 @router.get("/sessions", response_model=list[SessionRecordResponse])
 async def list_sessions(
-    request: Request,
+    ctx: Ctx,
     agent: str | None = Query(default=None),
     status: str | None = Query(default=None),
     namespace: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
-    authorization: str | None = Header(default=None),
+    principal: Principal = Depends(require_role("viewer")),
 ) -> list[SessionRecordResponse]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
     if namespace:
         enforce_namespace_access(principal, namespace)
         sessions = await ctx.sessions.list_sessions(
@@ -1044,23 +831,15 @@ async def list_sessions(
 
 @router.get("/sessions/{session_id}", response_model=SessionRecordResponse)
 async def get_session(
-    session_id: str, request: Request, authorization: str | None = Header(default=None)
+    session_id: str, scoped: ScopedSession = Depends(get_session_scoped("viewer"))
 ) -> SessionRecordResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
-    session = await ctx.sessions.get_session(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    enforce_namespace_access(principal, session.namespace)
-    return session
+    return scoped.session
 
 
 @router.get("/sessions/{session_id}/timeline", response_model=SessionTimelineResponse)
 async def get_session_timeline(
-    session_id: str, request: Request, authorization: str | None = Header(default=None)
+    session_id: str, ctx: Ctx, principal: Principal = Depends(require_role("viewer"))
 ) -> SessionTimelineResponse:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="viewer")
     timeline = await ctx.sessions.get_session_timeline(session_id)
     if timeline is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -1073,15 +852,12 @@ async def get_session_timeline(
 
 @router.post("/sessions/{session_id}/stop")
 async def stop_session(
-    session_id: str, request: Request, authorization: str | None = Header(default=None)
+    session_id: str,
+    request: Request,
+    ctx: Ctx,
+    scoped: ScopedSession = Depends(get_session_scoped("operator")),
 ) -> dict[str, bool]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    session = await ctx.sessions.get_session(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    enforce_namespace_access(principal, session.namespace)
-
+    session = scoped.session
     if session.status == "active":
         await finish_session(
             ctx,
@@ -1095,7 +871,7 @@ async def stop_session(
     await record_audit(
         ctx,
         request,
-        principal,
+        scoped.principal,
         action="session.stop",
         resource_type="session",
         resource_id=session_id,
@@ -1104,23 +880,23 @@ async def stop_session(
     return {"stopped": True}
 
 
+_RECORDING_LIVEKIT = "LiveKit is not enabled on this cluster"
+
+
 @router.post("/sessions/{session_id}/recording/start")
 async def start_session_recording(
     session_id: str,
     request: Request,
+    ctx: Ctx,
     audio_only: bool = Query(default=True),
     filepath: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    # Declaration order is check order: role (401/403), LiveKit (400), session (404/403).
+    _principal: Principal = Depends(require_role("operator")),
+    livekit: LiveKitProvisioner = Depends(require_livekit(_RECORDING_LIVEKIT)),
+    scoped: ScopedSession = Depends(get_session_scoped("operator")),
 ) -> dict[str, object]:
     """Opt-in LiveKit Egress recording trigger for an active LiveKit session."""
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    if ctx.livekit is None:
-        raise HTTPException(status_code=400, detail="LiveKit is not enabled on this cluster")
-    session = await ctx.sessions.get_session(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    enforce_namespace_access(principal, session.namespace)
+    session = scoped.session
     room_name = (session.metadata or {}).get("roomName")
     if not room_name or not isinstance(room_name, str):
         raise HTTPException(
@@ -1130,7 +906,7 @@ async def start_session_recording(
         session.namespace, session_id, room_name, audio_only, filepath
     )
     try:
-        egress_info = await ctx.livekit.start_room_recording(
+        egress_info = await livekit.start_room_recording(
             room_name=room_name,
             filepath=safe_filepath,
             audio_only=audio_only,
@@ -1151,7 +927,7 @@ async def start_session_recording(
     await record_audit(
         ctx,
         request,
-        principal,
+        scoped.principal,
         action="session.recording_start",
         resource_type="session",
         resource_id=session_id,
@@ -1170,17 +946,13 @@ async def stop_session_recording(
     session_id: str,
     egress_id: str,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    _principal: Principal = Depends(require_role("operator")),
+    livekit: LiveKitProvisioner = Depends(require_livekit(_RECORDING_LIVEKIT)),
+    scoped: ScopedSession = Depends(get_session_scoped("operator")),
 ) -> dict[str, object]:
     """Stop an in-progress LiveKit Egress recording for a session."""
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    if ctx.livekit is None:
-        raise HTTPException(status_code=400, detail="LiveKit is not enabled on this cluster")
-    session = await ctx.sessions.get_session(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    enforce_namespace_access(principal, session.namespace)
+    session = scoped.session
     known_ids = (session.metadata or {}).get("egressIds") or []
     if not isinstance(known_ids, list) or egress_id not in known_ids:
         raise HTTPException(
@@ -1188,7 +960,7 @@ async def stop_session_recording(
             detail="Recording egress_id does not belong to this session",
         )
     try:
-        egress_info = await ctx.livekit.stop_room_recording(egress_id)
+        egress_info = await livekit.stop_room_recording(egress_id)
     except Exception as exc:
         raise HTTPException(
             status_code=502,
@@ -1198,7 +970,7 @@ async def stop_session_recording(
     await record_audit(
         ctx,
         request,
-        principal,
+        scoped.principal,
         action="session.recording_stop",
         resource_type="session",
         resource_id=session_id,
@@ -1212,44 +984,28 @@ async def stop_session_recording(
 
 @router.get("/secrets", response_model=list[SecretSetSummary])
 async def list_secrets(
-    request: Request,
-    namespace: str | None = Query(default=None),
+    ctx: Ctx,
     include_external: bool = Query(default=False, alias="includeExternal"),
-    authorization: str | None = Header(default=None),
+    scope: TenantScope = Depends(resolved_namespace_or_all("operator", "list secrets")),
 ) -> list[SecretSetSummary]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="list secrets"
-    )
-    if target_ns != "*":
-        enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
     if include_external:
-        return await ctx.k8s.list_secrets(namespace=target_ns, include_external=True)
-    return await ctx.k8s.list_secrets(namespace=target_ns)
+        return await ctx.k8s.list_secrets(namespace=scope.namespace, include_external=True)
+    return await ctx.k8s.list_secrets(namespace=scope.namespace)
 
 
 @router.post("/secrets", response_model=SecretSetSummary)
 async def upsert_secret(
     req: SecretSetUpsertRequest,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(explicit_concrete_namespace("operator", "write secrets")),
 ) -> SecretSetSummary:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "write secrets")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
     res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
     await record_audit(
         ctx,
         request,
-        principal,
+        scope.principal,
         action="secret.upsert",
         resource_type="secret",
         resource_id=req.name,
@@ -1262,16 +1018,12 @@ async def upsert_secret(
 async def upsert_image_pull_secret(
     req: ImagePullSecretRequest,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(
+        explicit_concrete_namespace("operator", "write image pull secrets")
+    ),
 ) -> SecretSetSummary:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "write image pull secrets")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
     res = await ctx.k8s.upsert_image_pull_secret(
         name=req.name,
         server=req.server,
@@ -1283,7 +1035,7 @@ async def upsert_image_pull_secret(
     await record_audit(
         ctx,
         request,
-        principal,
+        scope.principal,
         action="secret.image_pull_upsert",
         resource_type="secret",
         resource_id=req.name,
@@ -1296,23 +1048,17 @@ async def upsert_image_pull_secret(
 async def delete_secret(
     name: str,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(explicit_concrete_namespace("operator", "delete a secret")),
 ) -> dict[str, bool]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "delete a secret")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
     deleted = await ctx.k8s.delete_secret(name, namespace=target_ns)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Secret '{name}' not found")
     await record_audit(
         ctx,
         request,
-        principal,
+        scope.principal,
         action="secret.delete",
         resource_type="secret",
         resource_id=name,
@@ -1323,13 +1069,14 @@ async def delete_secret(
 
 # ---------- LiveKit SIP Trunking & Dispatch Rules (Cluster-Global: system_admin) ----------
 
+_system_admin = require_role("system_admin")
+_sip_livekit = require_livekit("LiveKit is not enabled")
+
 
 @router.get("/sip/trunks")
 async def list_sip_trunks(
-    request: Request, authorization: str | None = Header(default=None)
+    ctx: Ctx, _principal: Principal = Depends(_system_admin)
 ) -> list[dict[str, object]]:
-    ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         return []
     try:
@@ -1342,14 +1089,12 @@ async def list_sip_trunks(
 async def create_sip_trunk(
     req: SipTrunkCreateRequest,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_system_admin),
+    livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
-    if ctx.livekit is None:
-        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:
-        trunk = await ctx.livekit.create_sip_inbound_trunk(
+        trunk = await livekit.create_sip_inbound_trunk(
             name=req.name,
             numbers=req.numbers,
             allowed_addresses=req.allowedAddresses,
@@ -1374,14 +1119,12 @@ async def create_sip_trunk(
 async def delete_sip_trunk(
     trunk_id: str,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_system_admin),
+    livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
-    if ctx.livekit is None:
-        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:
-        res = await ctx.livekit.delete_sip_trunk(trunk_id)
+        res = await livekit.delete_sip_trunk(trunk_id)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"LiveKit SIP delete failed: {exc}") from exc
     await record_audit(
@@ -1397,10 +1140,8 @@ async def delete_sip_trunk(
 
 @router.get("/sip/dispatch-rules")
 async def list_sip_dispatch_rules(
-    request: Request, authorization: str | None = Header(default=None)
+    ctx: Ctx, _principal: Principal = Depends(_system_admin)
 ) -> list[dict[str, object]]:
-    ctx = _get_ctx(request)
-    await _require_private_auth(ctx, request, authorization, min_role="system_admin")
     if ctx.livekit is None:
         return []
     try:
@@ -1413,14 +1154,12 @@ async def list_sip_dispatch_rules(
 async def create_sip_dispatch_rule(
     req: SipDispatchRuleCreateRequest,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_system_admin),
+    livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
-    if ctx.livekit is None:
-        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:
-        rule = await ctx.livekit.create_sip_dispatch_rule(
+        rule = await livekit.create_sip_dispatch_rule(
             name=req.name,
             room_prefix=req.roomPrefix,
             trunk_ids=req.trunkIds,
@@ -1447,14 +1186,12 @@ async def create_sip_dispatch_rule(
 async def delete_sip_dispatch_rule(
     rule_id: str,
     request: Request,
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    principal: Principal = Depends(_system_admin),
+    livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
-    ctx = _get_ctx(request)
-    principal = await _require_private_auth(ctx, request, authorization, min_role="system_admin")
-    if ctx.livekit is None:
-        raise HTTPException(status_code=400, detail="LiveKit is not enabled")
     try:
-        res = await ctx.livekit.delete_sip_dispatch_rule(rule_id)
+        res = await livekit.delete_sip_dispatch_rule(rule_id)
     except Exception as exc:
         raise HTTPException(
             status_code=502, detail=f"LiveKit SIP dispatch rule delete failed: {exc}"

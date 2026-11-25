@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pipecat_k8s_common.auth import generate_api_key, hash_api_key, hash_password
-from pipecat_k8s_common.constants import ROLE_LEVEL
+from pipecat_k8s_common.constants import DEFAULT_AGENTS_NAMESPACE, ROLE_LEVEL
 from pipecat_k8s_common.models import (
     AgentRevisionResponse,
     ApiKeyCreatedResponse,
@@ -58,12 +58,36 @@ class Base(DeclarativeBase):
     pass
 
 
+def _json_field(raw: str | None, default: Any, expected: type | None = None) -> Any:
+    """Lenient read of a ``*_json`` text column: ``default`` when it is empty, invalid JSON
+    or (with ``expected``) of the wrong type."""
+    if not raw:
+        return default
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return default
+    if expected is not None and not isinstance(data, expected):
+        return default
+    return data
+
+
+def _parse_namespaces(raw: str | None) -> list[str]:
+    vals = _json_field(raw, ["*"], list)
+    return [str(v) for v in vals]
+
+
+def _as_utc(value: datetime) -> datetime:
+    """SQLite hands back naive datetimes; every stored timestamp is UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
 class SessionRow(Base):
     __tablename__ = "sessions"
 
     session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     agent_name: Mapped[str] = mapped_column(String(128), index=True)
-    namespace: Mapped[str] = mapped_column(String(128), default="pipecat-agents")
+    namespace: Mapped[str] = mapped_column(String(128), default=DEFAULT_AGENTS_NAMESPACE)
     pod_name: Mapped[str] = mapped_column(String(256))
     revision: Mapped[str] = mapped_column(String(32))
     transport: Mapped[str] = mapped_column(String(32))
@@ -77,10 +101,7 @@ class SessionRow(Base):
     metadata_json: Mapped[str] = mapped_column(Text, default="{}")
 
     def to_response(self) -> SessionRecordResponse:
-        try:
-            meta = json.loads(self.metadata_json or "{}")
-        except Exception:
-            meta = {}
+        meta = _json_field(self.metadata_json, {})
         return SessionRecordResponse(
             sessionId=self.session_id,
             agentName=self.agent_name,
@@ -129,6 +150,24 @@ async def _revoke_owner_keys(db: Any, owner_id: str, owner: UserRow | None) -> i
     return revoked
 
 
+async def _live_credential(db: Any, hash_column: Any, digest: str, now: datetime) -> Any:
+    """The API key / SCIM token row with this hash, unless it is revoked or expired."""
+    res = await db.execute(select(hash_column.class_).where(hash_column == digest))
+    row = res.scalar_one_or_none()
+    if row is None or row.revoked_at is not None:
+        return None
+    if row.expires_at is not None and _as_utc(row.expires_at) < now:
+        return None
+    return row
+
+
+async def _touch_credential(db: Any, row: Any, now: datetime) -> Any:
+    row.last_used_at = now
+    await db.commit()
+    await db.refresh(row)
+    return row.to_response()
+
+
 class SessionStore:
     """Async repository for session lifecycle metadata."""
 
@@ -156,6 +195,14 @@ class SessionStore:
 
     async def close(self) -> None:
         await self.engine.dispose()
+
+    async def _insert(self, row: Any) -> Any:
+        """Add ``row`` in its own transaction and return it refreshed."""
+        async with self.session_factory() as db:
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+        return row
 
     async def create_session(
         self,
@@ -234,9 +281,7 @@ class SessionStore:
             if row is None or row.status != "active":
                 return None
             now = datetime.now(UTC)
-            started = row.started_at
-            if started.tzinfo is None:
-                started = started.replace(tzinfo=UTC)
+            started = _as_utc(row.started_at)
             metadata = json.loads(row.metadata_json or "{}")
             if runner_metrics:
                 metadata["runnerMetrics"] = runner_metrics
@@ -413,45 +458,56 @@ class SessionStore:
             is_active=True,
             created_at=datetime.now(UTC),
         )
-        async with self.session_factory() as db:
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+        return (await self._insert(row)).to_response()
 
-    async def upsert_oauth_user(
+    async def upsert_federated_user(
         self,
+        *,
+        provider: str,
         email: str,
         name: str,
         subject: str,
+        link_scim: bool = False,
         default_role: str = "viewer",
         synced_role: str | None = None,
         allowed_namespaces: list[str] | None = None,
-        default_namespace: str = "pipecat-agents",
+        default_namespace: str = DEFAULT_AGENTS_NAMESPACE,
         sync_role: bool = False,
         sync_namespaces: bool = False,
         admin_emails: list[str] | None = None,
     ) -> UserResponse:
+        """Create or update an SSO user (``provider`` is ``oauth2`` or ``saml``).
+
+        Returning users are matched ONLY by their immutable subject within ``provider`` (L5).
+        An email already used by another account is never linked or taken over, except that
+        with ``link_scim`` a pre-provisioned SCIM user without a subject is bound on first login.
+        """
         norm_email = email.strip().lower()
         if not subject:
-            raise ValueError("OAuth2 identity has no subject")
+            label = "OAuth2" if provider == "oauth2" else "SAML"
+            raise ValueError(f"{label} identity has no subject")
+        providers = (provider, "scim") if link_scim else (provider,)
         async with self.session_factory() as db:
-            # 1. Returning OAuth2 users are matched ONLY by their immutable subject (L5).
             res = await db.execute(
                 select(UserRow).where(
-                    (UserRow.auth_provider == "oauth2") & (UserRow.oauth_subject == subject)
+                    UserRow.auth_provider.in_(providers), UserRow.oauth_subject == subject
                 )
             )
             row = res.scalar_one_or_none()
             if row is None:
-                # 2. An email already used by any other account (local, or an OAuth2 account
-                #    with a different subject) is never linked or taken over.
                 em_res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
-                if em_res.scalar_one_or_none() is not None:
-                    raise ValueError(
-                        "An account already exists with this email; it cannot be linked to a "
-                        "different identity automatically"
-                    )
+                existing = em_res.scalar_one_or_none()
+                if existing is not None:
+                    # Never hijack a local account or one bound to another identity.
+                    scim_unbound = existing.auth_provider == "scim" and not existing.oauth_subject
+                    if link_scim and scim_unbound:
+                        row = existing
+                        row.oauth_subject = subject
+                    else:
+                        raise ValueError(
+                            "An account already exists with this email; it cannot be linked to a "
+                            "different identity automatically"
+                        )
 
             now = datetime.now(UTC)
             if row is None:
@@ -468,7 +524,7 @@ class SessionStore:
                     email=norm_email,
                     name=name.strip() or norm_email.split("@", 1)[0],
                     role=role,
-                    auth_provider="oauth2",
+                    auth_provider=provider,
                     oauth_subject=subject,
                     allowed_namespaces_json=json.dumps(resolved_ns),
                     is_active=True,
@@ -602,21 +658,13 @@ class SessionStore:
     async def verify_api_key(
         self, plaintext_key: str, allowed_types: tuple[str, ...]
     ) -> ApiKeyResponse | None:
-        digest = hash_api_key(plaintext_key)
+        now = datetime.now(UTC)
         async with self.session_factory() as db:
-            res = await db.execute(select(ApiKeyRow).where(ApiKeyRow.key_hash == digest))
-            row = res.scalar_one_or_none()
-            if row is None or row.revoked_at is not None:
+            row = await _live_credential(
+                db, ApiKeyRow.key_hash, hash_api_key(plaintext_key), now
+            )
+            if row is None or row.key_type not in allowed_types:
                 return None
-            if row.key_type not in allowed_types:
-                return None
-            now = datetime.now(UTC)
-            if row.expires_at is not None:
-                exp = row.expires_at
-                if exp.tzinfo is None:
-                    exp = exp.replace(tzinfo=UTC)
-                if exp < now:
-                    return None
             if row.owner_user_id is not None:
                 # A2: a key never outlives, or out-ranks, the user it was issued to. This also
                 # covers role/scope changes made by paths that bypass update_user (OAuth/SAML).
@@ -625,10 +673,7 @@ class SessionStore:
                     row.revoked_at = now
                     await db.commit()
                     return None
-            row.last_used_at = now
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+            return await _touch_credential(db, row, now)
 
     async def has_active_keys(self, key_type: str | None = None) -> bool:
         stmt = select(func.count(ApiKeyRow.id)).where(ApiKeyRow.revoked_at.is_(None))
@@ -680,11 +725,7 @@ class SessionStore:
             outcome=outcome,
             details_json=json.dumps(details or {}),
         )
-        async with self.session_factory() as db:
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+        return (await self._insert(row)).to_response()
 
     async def list_audit_logs(
         self,
@@ -716,11 +757,7 @@ class SessionStore:
             description=description,
             created_at=datetime.now(UTC),
         )
-        async with self.session_factory() as db:
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+        return (await self._insert(row)).to_response()
 
     async def list_projects(self) -> list[ProjectResponse]:
         async with self.session_factory() as db:
@@ -799,12 +836,8 @@ class SessionStore:
             is_active=True,
             created_at=datetime.now(UTC),
         )
-        async with self.session_factory() as db:
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
-            base = row.to_response()
-            return WebhookCreatedResponse(**base.model_dump(), secret=signing_secret)
+        base = (await self._insert(row)).to_response()
+        return WebhookCreatedResponse(**base.model_dump(), secret=signing_secret)
 
     async def list_webhooks(self) -> list[WebhookResponse]:
         async with self.session_factory() as db:
@@ -856,11 +889,7 @@ class SessionStore:
             error=error,
             created_at=datetime.now(UTC),
         )
-        async with self.session_factory() as db:
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+        return (await self._insert(row)).to_response()
 
     async def list_webhook_deliveries(
         self, webhook_id: str, limit: int = 50
@@ -896,13 +925,10 @@ class SessionStore:
         llm_tokens = 0
         tts_chars = 0
         for r in rows:
-            try:
-                meta = json.loads(r.metadata_json or "{}")
-            except Exception:
-                meta = {}
-            # Runner metrics live under runnerMetrics (H5); older rows had them top-level.
+            meta = _json_field(r.metadata_json, {})
+            # Runner metrics live under runnerMetrics (H5).
             nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
-            m = nested if isinstance(nested, dict) else meta
+            m = nested if isinstance(nested, dict) else {}
             try:
                 int(m.get("llmTokens", 0) or 0)
                 int(m.get("ttsChars", 0) or 0)
@@ -1048,12 +1074,9 @@ class SessionStore:
             durations = [r.duration_ms for r in rev_rows if r.duration_ms is not None]
             ttfbs: list[float] = []
             for r in rev_rows:
-                try:
-                    meta = json.loads(r.metadata_json or "{}")
-                except Exception:
-                    meta = {}
+                meta = _json_field(r.metadata_json, {})
                 nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
-                m = nested if isinstance(nested, dict) else meta
+                m = nested if isinstance(nested, dict) else {}
                 if isinstance(m.get("ttfbMs"), (int, float)):
                     ttfbs.append(float(m["ttfbMs"]))
             finished = completed + errors
@@ -1074,11 +1097,6 @@ class SessionStore:
     async def get_org_quota(self, namespace: str) -> OrgQuotaRow | None:
         async with self.session_factory() as db:
             return await db.get(OrgQuotaRow, namespace)
-
-    async def list_org_quotas(self) -> list[OrgQuotaRow]:
-        async with self.session_factory() as db:
-            res = await db.execute(select(OrgQuotaRow).order_by(OrgQuotaRow.namespace.asc()))
-            return list(res.scalars().all())
 
     async def upsert_org_quota(
         self,
@@ -1139,10 +1157,7 @@ class SessionStore:
             if r.duration_ms is not None:
                 total_ms += max(0, r.duration_ms)
             elif r.status == "active":
-                started = r.started_at
-                if started.tzinfo is None:
-                    started = started.replace(tzinfo=UTC)
-                total_ms += max(0, int((now - started).total_seconds() * 1000))
+                total_ms += max(0, int((now - _as_utc(r.started_at)).total_seconds() * 1000))
 
         return OrgUsageSummary(
             month=month_str,
@@ -1153,107 +1168,6 @@ class SessionStore:
         )
 
     # ---------- SAML 2.0 & SCIM 2.0 Users + SCIM Tokens ----------
-
-    async def upsert_saml_user(
-        self,
-        email: str,
-        name: str,
-        subject: str,
-        default_role: str = "viewer",
-        synced_role: str | None = None,
-        allowed_namespaces: list[str] | None = None,
-        default_namespace: str = "pipecat-agents",
-        sync_role: bool = False,
-        sync_namespaces: bool = False,
-        admin_emails: list[str] | None = None,
-    ) -> UserResponse:
-        """Upsert a SAML 2.0 user keyed by immutable NameID (or linking an unbound SCIM user)."""
-        norm_email = email.strip().lower()
-        async with self.session_factory() as db:
-            res = await db.execute(
-                select(UserRow).where(
-                    UserRow.auth_provider.in_(("saml", "scim")),
-                    UserRow.oauth_subject == subject,
-                )
-            )
-            row = res.scalar_one_or_none()
-            if row is None:
-                em_res = await db.execute(select(UserRow).where(UserRow.email == norm_email))
-                existing = em_res.scalar_one_or_none()
-                if existing is not None:
-                    # Allow binding a pre-provisioned SCIM user on first SAML login;
-                    # never hijack a local or oauth2 account.
-                    if existing.auth_provider == "scim" and not existing.oauth_subject:
-                        row = existing
-                        row.oauth_subject = subject
-                    else:
-                        raise ValueError(
-                            "An account already exists with this email; it cannot be linked to a "
-                            "different identity automatically"
-                        )
-
-            now = datetime.now(UTC)
-            if row is None:
-                is_admin = norm_email in {e.lower() for e in (admin_emails or [])}
-                role = "system_admin" if is_admin else (synced_role or default_role)
-                resolved_ns = (
-                    ["*"]
-                    if role == "system_admin"
-                    else (allowed_namespaces if allowed_namespaces else [default_namespace])
-                )
-                row = UserRow(
-                    id=str(uuid.uuid4()),
-                    email=norm_email,
-                    name=name.strip() or norm_email.split("@", 1)[0],
-                    role=role,
-                    auth_provider="saml",
-                    oauth_subject=subject,
-                    allowed_namespaces_json=json.dumps(resolved_ns),
-                    is_active=True,
-                    created_at=now,
-                    last_login_at=now,
-                )
-                db.add(row)
-            else:
-                if row.email != norm_email:
-                    clash = await db.execute(
-                        select(UserRow).where(
-                            (UserRow.email == norm_email) & (UserRow.id != row.id)
-                        )
-                    )
-                    if clash.scalar_one_or_none() is not None:
-                        raise ValueError("Another account already uses this email")
-                    row.email = norm_email
-                if name.strip():
-                    row.name = name.strip()
-                if sync_role:
-                    row.role = synced_role or default_role
-                elif synced_role:
-                    row.role = synced_role
-                if sync_namespaces:
-                    resolved_ns = (
-                        ["*"]
-                        if row.role == "system_admin"
-                        else (allowed_namespaces if allowed_namespaces else [default_namespace])
-                    )
-                    row.allowed_namespaces_json = json.dumps(resolved_ns)
-                elif allowed_namespaces:
-                    row.allowed_namespaces_json = json.dumps(allowed_namespaces)
-                row.last_login_at = now
-                await _revoke_owner_keys(db, row.id, row)
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
-
-    async def list_user_rows(self) -> list[UserRow]:
-        async with self.session_factory() as db:
-            res = await db.execute(select(UserRow).order_by(UserRow.created_at.asc()))
-            return list(res.scalars().all())
-
-    async def get_user_by_external_id(self, external_id: str) -> UserRow | None:
-        async with self.session_factory() as db:
-            res = await db.execute(select(UserRow).where(UserRow.external_id == external_id))
-            return res.scalar_one_or_none()
 
     async def create_scim_user(
         self,
@@ -1273,15 +1187,11 @@ class SessionStore:
             role=role,
             auth_provider="scim",
             external_id=external_id,
-            allowed_namespaces_json=json.dumps(allowed_namespaces or ["pipecat-agents"]),
+            allowed_namespaces_json=json.dumps(allowed_namespaces or [DEFAULT_AGENTS_NAMESPACE]),
             is_active=is_active,
             created_at=now,
         )
-        async with self.session_factory() as db:
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+        return (await self._insert(row)).to_response()
 
     async def update_scim_user(
         self,
@@ -1341,11 +1251,8 @@ class SessionStore:
             created_at=now,
             expires_at=expires_at,
         )
-        async with self.session_factory() as db:
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
-            return ScimTokenCreatedResponse(**row.to_response().model_dump(), token=plaintext)
+        await self._insert(row)
+        return ScimTokenCreatedResponse(**row.to_response().model_dump(), token=plaintext)
 
     async def list_scim_tokens(self) -> list[ScimTokenResponse]:
         async with self.session_factory() as db:
@@ -1364,25 +1271,10 @@ class SessionStore:
             return row.to_response()
 
     async def verify_scim_token(self, plaintext: str) -> ScimTokenResponse | None:
-        token_hash = hash_api_key(plaintext)
+        now = datetime.now(UTC)
         async with self.session_factory() as db:
-            res = await db.execute(
-                select(ScimTokenRow).where(ScimTokenRow.token_hash == token_hash)
-            )
-            row = res.scalar_one_or_none()
-            if row is None or row.revoked_at is not None:
-                return None
-            now = datetime.now(UTC)
-            if row.expires_at is not None:
-                exp = row.expires_at
-                if exp.tzinfo is None:
-                    exp = exp.replace(tzinfo=UTC)
-                if exp < now:
-                    return None
-            row.last_used_at = now
-            await db.commit()
-            await db.refresh(row)
-            return row.to_response()
+            row = await _live_credential(db, ScimTokenRow.token_hash, hash_api_key(plaintext), now)
+            return None if row is None else await _touch_credential(db, row, now)
 
     # ---------- Call Session Timeline Events ----------
 
@@ -1641,11 +1533,7 @@ class UserRow(Base):
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     def parsed_namespaces(self) -> list[str]:
-        try:
-            vals = json.loads(self.allowed_namespaces_json or '["*"]')
-            return [str(v) for v in vals] if isinstance(vals, list) else ["*"]
-        except Exception:
-            return ["*"]
+        return _parse_namespaces(self.allowed_namespaces_json)
 
     def to_response(self) -> UserResponse:
         return UserResponse(
@@ -1682,11 +1570,7 @@ class ApiKeyRow(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     def parsed_namespaces(self) -> list[str]:
-        try:
-            vals = json.loads(self.allowed_namespaces_json or '["*"]')
-            return [str(v) for v in vals] if isinstance(vals, list) else ["*"]
-        except Exception:
-            return ["*"]
+        return _parse_namespaces(self.allowed_namespaces_json)
 
     def to_response(self) -> ApiKeyResponse:
         return ApiKeyResponse(
@@ -1724,10 +1608,7 @@ class AuditLogRow(Base):
     details_json: Mapped[str] = mapped_column(Text, default="{}")
 
     def to_response(self) -> AuditLogResponse:
-        try:
-            details = json.loads(self.details_json or "{}")
-        except Exception:
-            details = {}
+        details = _json_field(self.details_json, {})
         return AuditLogResponse(
             id=self.id,
             timestamp=self.timestamp,
@@ -1837,11 +1718,7 @@ class AgentRevisionRow(Base):
     )
 
     def parsed_spec(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.spec_json or "{}")
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        return _json_field(self.spec_json, {}, dict)
 
     def to_response(
         self,
@@ -1938,12 +1815,7 @@ class SessionEventRow(Base):
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
 
     def to_response(self) -> SessionEventResponse:
-        try:
-            payload = json.loads(self.payload_json or "{}")
-            if not isinstance(payload, dict):
-                payload = {}
-        except Exception:
-            payload = {}
+        payload = _json_field(self.payload_json, {}, dict)
         return SessionEventResponse(
             id=self.id,
             sessionId=self.session_id,

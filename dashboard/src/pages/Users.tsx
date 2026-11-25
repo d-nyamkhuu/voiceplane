@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   Check,
   Copy,
@@ -37,6 +37,7 @@ import {
   formatShortDateTime,
   type OrgOption
 } from "../components/ui";
+import { useResource } from "../hooks/useResource";
 
 interface Props {
   organizations: OrgOption[];
@@ -55,15 +56,11 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
   const toast = useToast();
   const { isSystemAdmin } = caps;
   const activeNs = getActiveNamespace();
-  const [users, setUsers] = useState<UserRecord[]>([]);
-  const [loading, setLoading] = useState(true);
   const [sectionTab, setSectionTab] = useState<"members" | "sso">("members");
   const [query, setQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState<string>("all");
 
   // SAML / SCIM Provisioning state (system_admin)
-  const [authCfg, setAuthCfg] = useState<AuthConfig | null>(null);
-  const [scimTokens, setScimTokens] = useState<ScimTokenRecord[]>([]);
   const [scimModalOpen, setScimModalOpen] = useState(false);
   const [scimTokenName, setScimTokenName] = useState("Okta SCIM Provisioner");
   const [scimExpiryDays, setScimExpiryDays] = useState("365");
@@ -91,26 +88,30 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
   // Confirmations
   const [toggleTarget, setToggleTarget] = useState<UserRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<UserRecord | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
-    try {
+  const {
+    data: { users, authCfg, scimTokens },
+    loading,
+    error,
+    setError,
+    reload: load
+  } = useResource(
+    async () => {
       const [userList, cfg, tokens] = await Promise.all([
         api.listUsers(),
         api.getAuthConfig().catch(() => null),
         isSystemAdmin ? api.listScimTokens().catch(() => [] as ScimTokenRecord[]) : Promise.resolve([])
       ]);
-      setUsers(userList);
-      setAuthCfg(cfg);
-      setScimTokens(tokens);
-      setError(null);
-    } catch (err) {
-      setError(formatApiError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [isSystemAdmin]);
+      return { users: userList, authCfg: cfg, scimTokens: tokens };
+    },
+    {
+      users: [] as UserRecord[],
+      authCfg: null as AuthConfig | null,
+      scimTokens: [] as ScimTokenRecord[]
+    },
+    [isSystemAdmin]
+  );
 
   function copyValue(key: string, value: string) {
     void navigator.clipboard?.writeText(value);
@@ -153,10 +154,6 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
       setBusy(false);
     }
   }
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   function openAddModal() {
     setError(null);

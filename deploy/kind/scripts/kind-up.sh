@@ -13,10 +13,12 @@ else
 fi
 
 echo "==> [2/4] Building Docker images (tag=${IMAGE_TAG})..."
-docker build -t "pipecat-k8s/operator:${IMAGE_TAG}" -f "${ROOT_DIR}/packages/operator/Dockerfile" "${ROOT_DIR}"
-docker build -t "pipecat-k8s/gateway:${IMAGE_TAG}" -f "${ROOT_DIR}/packages/gateway/Dockerfile" "${ROOT_DIR}"
+# runner-base is built because the example agent image builds on it.
+for target in operator gateway runner-base; do
+  docker build --target "${target}" -t "pipecat-k8s/${target}:${IMAGE_TAG}" -f "${ROOT_DIR}/deploy/docker/python.Dockerfile" "${ROOT_DIR}"
+done
 docker build -t "pipecat-k8s/dashboard:${IMAGE_TAG}" -f "${ROOT_DIR}/dashboard/Dockerfile" "${ROOT_DIR}"
-docker build -t "pipecat-k8s/example-livekit-agent:${IMAGE_TAG}" -f "${ROOT_DIR}/examples/livekit-agent/Dockerfile" "${ROOT_DIR}"
+docker build --build-arg "RUNNER_BASE=pipecat-k8s/runner-base:${IMAGE_TAG}" -t "pipecat-k8s/example-livekit-agent:${IMAGE_TAG}" -f "${ROOT_DIR}/examples/livekit-agent/Dockerfile" "${ROOT_DIR}"
 
 echo "==> [3/4] Loading images into kind cluster '${CLUSTER_NAME}'..."
 kind load docker-image "pipecat-k8s/operator:${IMAGE_TAG}" --name "${CLUSTER_NAME}"

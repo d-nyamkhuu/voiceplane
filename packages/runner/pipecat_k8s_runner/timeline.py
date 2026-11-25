@@ -63,6 +63,23 @@ def derive_events_url(gateway_callback_url: str | None) -> str | None:
     return gateway_callback_url.rstrip("/") + "/events"
 
 
+async def post_signed_callback(
+    url: str, raw_body: bytes, *, callback_token: str | None, callback_key: str
+) -> httpx.Response:
+    """POST a JSON body to a gateway callback URL with the session token and HMAC signature.
+
+    The signature covers ``raw_body`` and the URL path. Exceptions propagate to the caller.
+    """
+    headers = {"Content-Type": "application/json"}
+    if callback_token:
+        headers["X-Pipecat-Callback-Token"] = callback_token
+    if callback_key:
+        path = urlparse(url).path
+        headers.update(sign_internal_request(callback_key, raw_body, method="POST", path=path))
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+        return await client.post(url, content=raw_body, headers=headers)
+
+
 class SessionTimelineCollector:
     """Buffers timeline events for one session and ships signed batches to the gateway."""
 
@@ -179,24 +196,20 @@ class SessionTimelineCollector:
         del self._buffer[: len(batch)]
         payload = SessionEventsBatchRequest(podName=self.pod_name, events=batch)
         raw_body = payload.model_dump_json().encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if self.callback_token:
-            headers["X-Pipecat-Callback-Token"] = self.callback_token
-        if self.callback_key:
-            path = urlparse(self.events_url).path
-            headers.update(
-                sign_internal_request(self.callback_key, raw_body, method="POST", path=path)
-            )
         try:
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
-                resp = await client.post(self.events_url, content=raw_body, headers=headers)
-                if resp.status_code >= 400:
-                    logger.debug(
-                        "Gateway rejected timeline batch for %s (%s)",
-                        self.session_id,
-                        resp.status_code,
-                    )
-                    return 0
+            resp = await post_signed_callback(
+                self.events_url,
+                raw_body,
+                callback_token=self.callback_token,
+                callback_key=self.callback_key,
+            )
+            if resp.status_code >= 400:
+                logger.debug(
+                    "Gateway rejected timeline batch for %s (%s)",
+                    self.session_id,
+                    resp.status_code,
+                )
+                return 0
             return len(batch)
         except Exception:
             logger.debug("Failed flushing timeline batch for %s", self.session_id, exc_info=True)

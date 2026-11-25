@@ -19,13 +19,11 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-gateway-egress
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: gateway
+    {{- include "pipecat-k8s.componentLabels" (list . "gateway") | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: gateway
+      {{- include "pipecat-k8s.selectorLabels" (list . "gateway") | nindent 6 }}
   policyTypes:
     - Egress
   egress:
@@ -35,8 +33,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: redis
+              {{- include "pipecat-k8s.selectorLabels" (list . "redis") | nindent 14 }}
       ports:
         - protocol: TCP
           port: {{ .Values.redis.port }}
@@ -55,8 +52,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: gateway
+              {{- include "pipecat-k8s.selectorLabels" (list . "gateway") | nindent 14 }}
       ports:
         - protocol: TCP
           port: 8000
@@ -64,8 +60,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: livekit
+              {{- include "pipecat-k8s.selectorLabels" (list . "livekit") | nindent 14 }}
       ports:
         - protocol: TCP
           port: {{ .Values.livekit.service.wsPort }}
@@ -74,8 +69,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: coturn
+              {{- include "pipecat-k8s.selectorLabels" (list . "coturn") | nindent 14 }}
       ports:
         - protocol: UDP
           port: 3478
@@ -86,8 +80,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: livekit-sip
+              {{- include "pipecat-k8s.selectorLabels" (list . "livekit-sip") | nindent 14 }}
       ports:
         - protocol: UDP
           port: {{ .Values.livekitSip.sipPort }}
@@ -113,13 +106,11 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-operator-egress
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: operator
+      {{- include "pipecat-k8s.selectorLabels" (list . "operator") | nindent 6 }}
   policyTypes:
     - Egress
   egress:
@@ -129,8 +120,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: redis
+              {{- include "pipecat-k8s.selectorLabels" (list . "redis") | nindent 14 }}
       ports:
         - protocol: TCP
           port: {{ .Values.redis.port }}
@@ -149,13 +139,11 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-redis-isolation
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: redis
+    {{- include "pipecat-k8s.componentLabels" (list . "redis") | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: redis
+      {{- include "pipecat-k8s.selectorLabels" (list . "redis") | nindent 6 }}
   policyTypes:
     - Ingress
   ingress:

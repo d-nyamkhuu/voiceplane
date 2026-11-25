@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -31,6 +31,7 @@ import {
   formatShortDateTime,
   type OrgOption
 } from "../components/ui";
+import { useResource } from "../hooks/useResource";
 
 const ALL_EVENTS = [
   "session.started",
@@ -53,8 +54,13 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
   const activeNs = getActiveNamespace();
   const isAllOrgs = activeNs === "*";
 
-  const [webhooks, setWebhooks] = useState<WebhookRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const {
+    data: webhooks,
+    loading,
+    error,
+    setError,
+    reload: load
+  } = useResource(() => api.listWebhooks(), [] as WebhookRecord[]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [whName, setWhName] = useState("");
   const [whUrl, setWhUrl] = useState("");
@@ -70,23 +76,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
   const deliveriesReqIdRef = useRef(0);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WebhookRecord | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const load = useCallback(async () => {
-    try {
-      setWebhooks(await api.listWebhooks());
-      setError(null);
-    } catch (err) {
-      setError(formatApiError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   function toggleEvent(ev: string) {
     setWhEvents((prev) => (prev.includes(ev) ? prev.filter((x) => x !== ev) : [...prev, ev]));

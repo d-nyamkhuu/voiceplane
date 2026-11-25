@@ -8,13 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from pipecat_k8s_common.constants import (
-    CRD_API_VERSION,
-    CRD_KIND,
-    TELEPHONY_PROVIDERS,
-    ReusePolicy,
-    TransportType,
-)
+from pipecat_k8s_common.constants import TELEPHONY_PROVIDERS, ReusePolicy, TransportType
 
 
 class EnvVarSpec(BaseModel):
@@ -148,7 +142,6 @@ class TransportsSpec(BaseModel):
 class ObservabilitySpec(BaseModel):
     enableOtel: bool = True
     otlpEndpoint: str | None = None
-    enableMetrics: bool = True
     # Call Session Viewer content capture is opt-in (C1): without these, user/bot transcript text
     # and tool-call arguments/results are redacted before the gateway stores them.
     captureTranscripts: bool = False
@@ -217,32 +210,36 @@ class PipecatAgentSpec(BaseModel):
     )
 
 
+# Canary fields that replace the stable value when set (not None; an empty list still overrides).
+_CANARY_OVERRIDE_IF_SET = (
+    "imagePullSecrets",
+    "command",
+    "args",
+    "runnerPort",
+    "resources",
+    "secretRefs",
+    "env",
+)
+# Canary fields that fall back to the stable value when None or empty.
+_CANARY_OVERRIDE_IF_TRUTHY = ("imagePullPolicy", "agentProfile")
+
+
 def build_canary_pod_spec(spec: PipecatAgentSpec) -> PipecatAgentSpec:
     """Materialize a standalone PipecatAgentSpec for spawning canary pods."""
-    if spec.canary is None:
-        return spec
     c = spec.canary
-    return spec.model_copy(
-        update={
-            "image": c.image,
-            "imagePullPolicy": c.imagePullPolicy or spec.imagePullPolicy,
-            "imagePullSecrets": (
-                list(c.imagePullSecrets)
-                if c.imagePullSecrets is not None
-                else spec.imagePullSecrets
-            ),
-            "command": c.command if c.command is not None else spec.command,
-            "args": c.args if c.args is not None else spec.args,
-            "runnerPort": c.runnerPort if c.runnerPort is not None else spec.runnerPort,
-            "agentProfile": c.agentProfile or spec.agentProfile,
-            "resources": c.resources if c.resources is not None else spec.resources,
-            "secretRefs": list(c.secretRefs) if c.secretRefs is not None else spec.secretRefs,
-            "env": list(c.env) if c.env is not None else spec.env,
-            "codeConfigMap": c.codeConfigMap,
-            "codeSha256": c.codeSha256,
-            "canary": None,
-        }
+    if c is None:
+        return spec
+    update: dict[str, Any] = {
+        f: list(v) if isinstance(v, list) else v
+        for f in _CANARY_OVERRIDE_IF_SET
+        if (v := getattr(c, f)) is not None
+    }
+    update.update({f: v for f in _CANARY_OVERRIDE_IF_TRUTHY if (v := getattr(c, f))})
+    # The canary never inherits the stable bot code: no canary code means no mounted bot.py.
+    update.update(
+        image=c.image, codeConfigMap=c.codeConfigMap, codeSha256=c.codeSha256, canary=None
     )
+    return spec.model_copy(update=update)
 
 
 class PoolCounts(BaseModel):
@@ -251,23 +248,6 @@ class PoolCounts(BaseModel):
     active: int = 0
     draining: int = 0
     total: int = 0
-
-
-class PipecatAgentStatus(BaseModel):
-    observedGeneration: int = 0
-    currentRevision: str = ""
-    canaryRevision: str | None = None
-    phase: str = "Pending"
-    counts: PoolCounts = Field(default_factory=PoolCounts)
-    message: str = ""
-
-
-class PipecatAgent(BaseModel):
-    apiVersion: str = CRD_API_VERSION
-    kind: str = CRD_KIND
-    metadata: dict[str, Any]
-    spec: PipecatAgentSpec
-    status: PipecatAgentStatus = Field(default_factory=PipecatAgentStatus)
 
 
 def compute_revision(spec: PipecatAgentSpec) -> str:
@@ -291,7 +271,9 @@ def compute_revision(spec: PipecatAgentSpec) -> str:
         "nodeSelector": sorted(spec.nodeSelector.items()),
         "tolerations": spec.tolerations,
         "serviceAccountName": spec.serviceAccountName,
-        "observability": spec.observability.model_dump(),
+        # "enableMetrics" was a dead field (removed); it stays in the fingerprint with its old
+        # default so existing agents keep their revision and are not rolled on upgrade.
+        "observability": {"enableMetrics": True, **spec.observability.model_dump()},
         "session_idle": spec.session.idleTimeoutSeconds,
     }
     if spec.codeConfigMap:

@@ -8,6 +8,51 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/part-of: pipecat-kubernetes
 {{- end -}}
 
+{{/* Labels for a component's resources. Usage: include "pipecat-k8s.componentLabels" (list . "gateway") */}}
+{{- define "pipecat-k8s.componentLabels" -}}
+{{ include "pipecat-k8s.labels" (index . 0) }}
+app.kubernetes.io/component: {{ index . 1 }}
+{{- end -}}
+
+{{/* Pod selector for a component. Usage: include "pipecat-k8s.selectorLabels" (list . "gateway") */}}
+{{- define "pipecat-k8s.selectorLabels" -}}
+app.kubernetes.io/instance: {{ (index . 0).Release.Name }}
+app.kubernetes.io/component: {{ index . 1 }}
+{{- end -}}
+
+{{/*
+Restricted pod securityContext. Usage: include "pipecat-k8s.podSecurityContext" (dict "user" 10001 "group" 10001);
+pass an empty dict to keep the image's own non-root user.
+*/}}
+{{- define "pipecat-k8s.podSecurityContext" -}}
+securityContext:
+  runAsNonRoot: true
+  {{- if .user }}
+  runAsUser: {{ .user }}
+  runAsGroup: {{ .group }}
+  fsGroup: {{ .group }}
+  {{- end }}
+  seccompProfile:
+    type: RuntimeDefault
+{{- end -}}
+
+{{/*
+Container securityContext: no privilege escalation, every capability dropped. Options:
+"readOnlyRootFilesystem" true, "add" (list of capabilities to keep in the bounding set).
+*/}}
+{{- define "pipecat-k8s.containerSecurityContext" -}}
+securityContext:
+  allowPrivilegeEscalation: false
+  {{- if .readOnlyRootFilesystem }}
+  readOnlyRootFilesystem: true
+  {{- end }}
+  capabilities:
+    drop: ["ALL"]
+    {{- with .add }}
+    add: {{ toJson . }}
+    {{- end }}
+{{- end -}}
+
 {{/* Secret holding the gateway application keys (existingSecret or the chart-managed Secret). */}}
 {{- define "pipecat-k8s.secretName" -}}
 {{- if .Values.gateway.existingSecret -}}
@@ -110,12 +155,6 @@ stable across upgrades unless it is a known default or too short) > randAlphaNum
 {{- $_ := set .Values.global "__pipecatSecrets" $out -}}
 {{- $_ := set .Values.global "__pipecatGenerated" $generated -}}
 {{- end -}}
-{{- end -}}
-
-{{/* Usage: include "pipecat-k8s.secretValue" (dict "ctx" $ "key" "jwtSecret") */}}
-{{- define "pipecat-k8s.secretValue" -}}
-{{- include "pipecat-k8s.resolveSecrets" .ctx -}}
-{{- index .ctx.Values.global.__pipecatSecrets .key -}}
 {{- end -}}
 
 {{/* True when the bundled Redis is used (always password-protected). */}}
@@ -274,6 +313,15 @@ imagePullSecrets:
 {{- end }}
 {{- end -}}
 
+{{/*
+Gateway paths routed publicly, as a JSON list of [path, "Prefix"|"Exact"]. Shared by the Ingress
+(gateway.yaml) and the HTTPRoute (/ws gets its own rule there); dashboard/nginx.conf.template proxies
+the same set. Never /internal or /metrics.
+*/}}
+{{- define "pipecat-k8s.gatewayPublicPaths" -}}
+[["/v1", "Prefix"], ["/auth", "Prefix"], ["/scim", "Prefix"], ["/ws", "Prefix"], ["/healthz", "Exact"]]
+{{- end -}}
+
 {{/* SQLite is used unless an external database URL is configured. */}}
 {{- define "pipecat-k8s.gatewayUsesSqlite" -}}
 {{- if or .Values.gateway.databaseFromSecret .Values.gateway.databaseUrl -}}
@@ -285,19 +333,18 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/*
+Private, loopback, link-local, CGNAT, "this network", IETF-reserved, benchmark, multicast and
+reserved IPv4 ranges. Single source for the NetworkPolicy excepts (deniedCidrs) and coturn's
+denied-peer-ip list. Space-separated; split with splitList " ".
+*/}}
+{{- define "pipecat-k8s.baseDeniedCidrs" -}}
+10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 127.0.0.0/8 100.64.0.0/10 0.0.0.0/8 192.0.0.0/24 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4
+{{- end -}}
+
 {{/* Ranges never reachable from agents/gateway via the public-internet egress rule. */}}
 {{- define "pipecat-k8s.deniedCidrs" -}}
-- 10.0.0.0/8
-- 172.16.0.0/12
-- 192.168.0.0/16
-- 169.254.0.0/16
-- 127.0.0.0/8
-- 100.64.0.0/10
-- 0.0.0.0/8
-- 192.0.0.0/24
-- 198.18.0.0/15
-- 224.0.0.0/4
-- 240.0.0.0/4
+- {{ splitList " " (include "pipecat-k8s.baseDeniedCidrs" .) | join "\n- " }}
 {{- range .Values.networkPolicy.extraDeniedCidrs }}
 - {{ . | quote }}
 {{- end }}
@@ -386,6 +433,21 @@ gateway/operator then cannot reach the API server), and productionGuard fails th
 {{- end -}}
 
 {{/*
+NetworkPolicy peer: pods of one release component in the release namespace (usable from policies in
+other namespaces). Usage: include "pipecat-k8s.releasePeer" (list . "gateway")
+*/}}
+{{- define "pipecat-k8s.releasePeer" -}}
+{{- $ctx := index . 0 -}}
+- namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ $ctx.Release.Namespace | quote }}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $ctx.Release.Name | quote }}
+      app.kubernetes.io/component: {{ index . 1 | quote }}
+{{- end -}}
+
+{{/*
 Single source of truth for the agent isolation NetworkPolicy spec. Rendered as the
 pipecat-agents-isolation NetworkPolicy in the agents namespace and passed verbatim (JSON) to the
 gateway, which applies and verifies the same spec in every tenant namespace.
@@ -400,13 +462,7 @@ policyTypes:
 ingress:
   # Only the gateway may reach agent pods, and only on the runner port.
   - from:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
-        podSelector:
-          matchLabels:
-            app.kubernetes.io/instance: {{ .Release.Name | quote }}
-            app.kubernetes.io/component: "gateway"
+      {{- include "pipecat-k8s.releasePeer" (list . "gateway") | nindent 6 }}
     ports:
       {{- include "pipecat-k8s.runnerPorts" . | nindent 6 }}
 egress:
@@ -414,26 +470,14 @@ egress:
   {{- include "pipecat-k8s.dnsEgressRule" . | nindent 2 }}
   # Gateway HTTP API (session callbacks).
   - to:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
-        podSelector:
-          matchLabels:
-            app.kubernetes.io/instance: {{ .Release.Name | quote }}
-            app.kubernetes.io/component: "gateway"
+      {{- include "pipecat-k8s.releasePeer" (list . "gateway") | nindent 6 }}
     ports:
       - protocol: TCP
         port: 8000
   {{- if .Values.livekit.enabled }}
   # LiveKit signaling + RTC media.
   - to:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
-        podSelector:
-          matchLabels:
-            app.kubernetes.io/instance: {{ .Release.Name | quote }}
-            app.kubernetes.io/component: "livekit"
+      {{- include "pipecat-k8s.releasePeer" (list . "livekit") | nindent 6 }}
     ports:
       - protocol: TCP
         port: {{ .Values.livekit.service.wsPort }}
@@ -446,13 +490,7 @@ egress:
   {{- if .Values.coturn.enabled }}
   # coturn listener + relay ports.
   - to:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
-        podSelector:
-          matchLabels:
-            app.kubernetes.io/instance: {{ .Release.Name | quote }}
-            app.kubernetes.io/component: "coturn"
+      {{- include "pipecat-k8s.releasePeer" (list . "coturn") | nindent 6 }}
     ports:
       - protocol: UDP
         port: 3478
@@ -470,13 +508,7 @@ egress:
   {{- if .Values.livekitSip.enabled }}
   # LiveKit SIP signaling + RTP.
   - to:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
-        podSelector:
-          matchLabels:
-            app.kubernetes.io/instance: {{ .Release.Name | quote }}
-            app.kubernetes.io/component: "livekit-sip"
+      {{- include "pipecat-k8s.releasePeer" (list . "livekit-sip") | nindent 6 }}
     ports:
       - protocol: UDP
         port: {{ .Values.livekitSip.sipPort }}

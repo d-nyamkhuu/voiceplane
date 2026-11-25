@@ -11,6 +11,7 @@ from typing import Any
 
 from kubernetes_asyncio import client, config
 from kubernetes_asyncio.client.exceptions import ApiException
+from pipecat_k8s_common import constants
 from pipecat_k8s_common.constants import (
     AGENT_NETWORK_POLICY_NAME,
     ANNOTATION_COOLDOWN_UNTIL,
@@ -20,6 +21,7 @@ from pipecat_k8s_common.constants import (
     CRD_KIND,
     CRD_PLURAL,
     CRD_VERSION,
+    DEFAULT_AGENTS_NAMESPACE,
     LABEL_AGENT,
     LABEL_MANAGED_BY,
     LABEL_REVISION,
@@ -31,15 +33,48 @@ from pipecat_k8s_common.constants import (
     PodState,
 )
 from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts, compute_revision
+from pipecat_k8s_common.k8s import ignore_404
 from pipecat_k8s_common.models import AgentResponse, PodSummary, SecretSetSummary
 
 logger = logging.getLogger("pipecat_k8s_gateway.k8s")
 
 
+def _crd(namespace: str, **kwargs: Any) -> dict[str, Any]:
+    """Keyword arguments addressing PipecatAgent objects in ``namespace``."""
+    return {
+        "group": CRD_GROUP,
+        "version": CRD_VERSION,
+        "namespace": namespace,
+        "plural": CRD_PLURAL,
+        **kwargs,
+    }
+
+
+def _secret_summary(
+    secret: Any,
+    *,
+    default_type: str = "Opaque",
+    keys: list[str] | None = None,
+    with_created: bool = False,
+    **extra: Any,
+) -> SecretSetSummary:
+    meta = secret.metadata
+    if with_created:
+        created = meta.creation_timestamp
+        extra["createdAt"] = created.isoformat() if created else None
+    return SecretSetSummary(
+        name=meta.name,
+        namespace=meta.namespace or "",
+        type=secret.type or default_type,
+        keys=sorted((secret.data or {}).keys()) if keys is None else keys,
+        **extra,
+    )
+
+
 class K8sControlPlane:
     """Async Kubernetes control-plane client for PipecatAgent CRDs, Pods, and Secrets."""
 
-    def __init__(self, default_namespace: str = "pipecat-agents") -> None:
+    def __init__(self, default_namespace: str = DEFAULT_AGENTS_NAMESPACE) -> None:
         self.default_namespace = default_namespace
         self._core: client.CoreV1Api | None = None
         self._custom: client.CustomObjectsApi | None = None
@@ -98,27 +133,16 @@ class K8sControlPlane:
                 group=CRD_GROUP, version=CRD_VERSION, plural=CRD_PLURAL
             )
         else:
-            res = await custom.list_namespaced_custom_object(
-                group=CRD_GROUP, version=CRD_VERSION, namespace=ns, plural=CRD_PLURAL
-            )
+            res = await custom.list_namespaced_custom_object(**_crd(ns))
         return [self._crd_to_agent_response(item) for item in res.get("items", [])]
 
     async def get_agent(self, name: str, namespace: str | None = None) -> AgentResponse | None:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
-        try:
-            obj = await custom.get_namespaced_custom_object(
-                group=CRD_GROUP,
-                version=CRD_VERSION,
-                namespace=ns,
-                plural=CRD_PLURAL,
-                name=name,
-            )
+        with ignore_404():
+            obj = await custom.get_namespaced_custom_object(**_crd(ns, name=name))
             return self._crd_to_agent_response(obj)
-        except ApiException as exc:
-            if exc.status == 404:
-                return None
-            raise
+        return None
 
     async def upsert_agent(
         self, name: str, spec: PipecatAgentSpec, namespace: str | None = None
@@ -131,82 +155,44 @@ class K8sControlPlane:
             "metadata": {"name": name, "namespace": ns},
             "spec": spec.model_dump(mode="json", exclude_none=True),
         }
-        try:
-            existing = await custom.get_namespaced_custom_object(
-                group=CRD_GROUP,
-                version=CRD_VERSION,
-                namespace=ns,
-                plural=CRD_PLURAL,
-                name=name,
-            )
+        with ignore_404():
+            existing = await custom.get_namespaced_custom_object(**_crd(ns, name=name))
             body["metadata"]["resourceVersion"] = existing["metadata"]["resourceVersion"]
             updated = await custom.replace_namespaced_custom_object(
-                group=CRD_GROUP,
-                version=CRD_VERSION,
-                namespace=ns,
-                plural=CRD_PLURAL,
-                name=name,
-                body=body,
+                **_crd(ns, name=name, body=body)
             )
             return self._crd_to_agent_response(updated)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-            created = await custom.create_namespaced_custom_object(
-                group=CRD_GROUP,
-                version=CRD_VERSION,
-                namespace=ns,
-                plural=CRD_PLURAL,
-                body=body,
-            )
-            return self._crd_to_agent_response(created)
+        created = await custom.create_namespaced_custom_object(**_crd(ns, body=body))
+        return self._crd_to_agent_response(created)
 
     async def scale_agent(
         self, name: str, min_agents: int, max_agents: int, namespace: str | None = None
     ) -> AgentResponse | None:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
-        try:
+        with ignore_404():
             patched = await custom.patch_namespaced_custom_object(
-                group=CRD_GROUP,
-                version=CRD_VERSION,
-                namespace=ns,
-                plural=CRD_PLURAL,
-                name=name,
-                body={"spec": {"scaling": {"minAgents": min_agents, "maxAgents": max_agents}}},
-                _content_type="application/merge-patch+json",
+                **_crd(
+                    ns,
+                    name=name,
+                    body={"spec": {"scaling": {"minAgents": min_agents, "maxAgents": max_agents}}},
+                    _content_type="application/merge-patch+json",
+                )
             )
             return self._crd_to_agent_response(patched)
-        except ApiException as exc:
-            if exc.status == 404:
-                return None
-            raise
+        return None
 
-    @staticmethod
-    def code_configmap_name(agent_name: str) -> str:
-        return f"pipecat-code-{agent_name}"[:63].rstrip("-")
-
-    @staticmethod
-    def canary_code_configmap_name(agent_name: str) -> str:
-        base = f"pipecat-code-{agent_name}"[:56].rstrip("-")
-        return f"{base}-canary"
+    # Methods (not just module functions) so callers and test fakes can use self.<name>.
+    code_configmap_name = staticmethod(constants.code_configmap_name)
+    canary_code_configmap_name = staticmethod(constants.canary_code_configmap_name)
 
     async def get_agent_uid(self, name: str, namespace: str | None = None) -> str | None:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
-        try:
-            obj = await custom.get_namespaced_custom_object(
-                group=CRD_GROUP,
-                version=CRD_VERSION,
-                namespace=ns,
-                plural=CRD_PLURAL,
-                name=name,
-            )
+        with ignore_404():
+            obj = await custom.get_namespaced_custom_object(**_crd(ns, name=name))
             return str((obj.get("metadata") or {}).get("uid") or "") or None
-        except ApiException as exc:
-            if exc.status == 404:
-                return None
-            raise
+        return None
 
     async def upsert_agent_code_configmap(
         self,
@@ -246,7 +232,7 @@ class K8sControlPlane:
             ),
             data={"bot.py": code},
         )
-        try:
+        with ignore_404():
             existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
             labels = (existing.metadata.labels or {}) if existing.metadata else {}
             if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
@@ -256,10 +242,8 @@ class K8sControlPlane:
             if not owner_refs and existing.metadata and existing.metadata.owner_references:
                 body.metadata.owner_references = existing.metadata.owner_references
             await core.replace_namespaced_config_map(name=cm_name, namespace=ns, body=body)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-            await core.create_namespaced_config_map(namespace=ns, body=body)
+            return cm_name
+        await core.create_namespaced_config_map(namespace=ns, body=body)
         return cm_name
 
     async def attach_code_configmap_owner(
@@ -286,11 +270,8 @@ class K8sControlPlane:
                 ]
             }
         }
-        try:
+        with ignore_404():
             await core.patch_namespaced_config_map(name=cm_name, namespace=ns, body=patch)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
 
     async def get_agent_code(
         self, agent_name: str, namespace: str | None = None, cm_name_override: str | None = None
@@ -298,16 +279,12 @@ class K8sControlPlane:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         cm_name = cm_name_override or self.code_configmap_name(agent_name)
-        try:
+        with ignore_404():
             cm = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
             code = (cm.data or {}).get("bot.py")
-            if code is None:
-                return None
-            return cm_name, code
-        except ApiException as exc:
-            if exc.status == 404:
-                return None
-            raise
+            if code is not None:
+                return cm_name, code
+        return None
 
     async def delete_agent_code_configmap(
         self, agent_name: str, namespace: str | None = None, cm_name_override: str | None = None
@@ -315,36 +292,24 @@ class K8sControlPlane:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         cm_name = cm_name_override or self.code_configmap_name(agent_name)
-        try:
+        with ignore_404():
             existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
             labels = (existing.metadata.labels or {}) if existing.metadata else {}
             if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
                 return False
             await core.delete_namespaced_config_map(name=cm_name, namespace=ns)
             return True
-        except ApiException as exc:
-            if exc.status == 404:
-                return False
-            raise
+        return False
 
     async def delete_agent(self, name: str, namespace: str | None = None) -> bool:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
-        try:
-            await custom.delete_namespaced_custom_object(
-                group=CRD_GROUP,
-                version=CRD_VERSION,
-                namespace=ns,
-                plural=CRD_PLURAL,
-                name=name,
-            )
+        with ignore_404():
+            await custom.delete_namespaced_custom_object(**_crd(ns, name=name))
             # Explicitly clean up managed bot.py ConfigMap in addition to K8s ownerReferences GC
             await self.delete_agent_code_configmap(name, namespace=ns)
             return True
-        except ApiException as exc:
-            if exc.status == 404:
-                return False
-            raise
+        return False
 
     # ---------- Pods & Logs ----------
 
@@ -490,24 +455,12 @@ class K8sControlPlane:
         attachable_types = {"Opaque", "kubernetes.io/dockerconfigjson"}
         items: list[SecretSetSummary] = []
         for s in found:
-            secret_ns = s.metadata.namespace or ""
-            if is_reserved_system_namespace(secret_ns):
+            if is_reserved_system_namespace(s.metadata.namespace or ""):
                 continue
-            secret_type = s.type or "Opaque"
             managed = self._is_managed_secret(s)
-            if include_external and not managed and secret_type not in attachable_types:
+            if include_external and not managed and (s.type or "Opaque") not in attachable_types:
                 continue
-            created = s.metadata.creation_timestamp
-            items.append(
-                SecretSetSummary(
-                    name=s.metadata.name,
-                    namespace=secret_ns,
-                    type=secret_type,
-                    keys=sorted((s.data or {}).keys()),
-                    createdAt=created.isoformat() if created else None,
-                    managed=managed,
-                )
-            )
+            items.append(_secret_summary(s, with_created=True, managed=managed))
         items.sort(key=lambda item: (not item.managed, item.namespace, item.name))
         return items
 
@@ -532,7 +485,7 @@ class K8sControlPlane:
             type="Opaque",
             data=encoded,
         )
-        try:
+        with ignore_404():
             existing = await core.read_namespaced_secret(name=name, namespace=ns)
             if not self._is_managed_secret(existing):
                 raise PermissionError(
@@ -544,22 +497,9 @@ class K8sControlPlane:
             updated = await core.replace_namespaced_secret(
                 name=name, namespace=ns, body=secret_body
             )
-            return SecretSetSummary(
-                name=updated.metadata.name,
-                namespace=updated.metadata.namespace,
-                type=updated.type or "Opaque",
-                keys=sorted((updated.data or {}).keys()),
-            )
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-            created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
-            return SecretSetSummary(
-                name=created.metadata.name,
-                namespace=created.metadata.namespace,
-                type=created.type or "Opaque",
-                keys=sorted((created.data or {}).keys()),
-            )
+            return _secret_summary(updated)
+        created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
+        return _secret_summary(created)
 
     async def upsert_image_pull_secret(
         self,
@@ -596,7 +536,8 @@ class K8sControlPlane:
             type="kubernetes.io/dockerconfigjson",
             data={".dockerconfigjson": cfg_b64},
         )
-        try:
+        summary = {"default_type": "kubernetes.io/dockerconfigjson", "keys": [".dockerconfigjson"]}
+        with ignore_404():
             existing = await core.read_namespaced_secret(name=name, namespace=ns)
             if not self._is_managed_secret(existing):
                 raise PermissionError(
@@ -605,36 +546,20 @@ class K8sControlPlane:
             updated = await core.replace_namespaced_secret(
                 name=name, namespace=ns, body=secret_body
             )
-            return SecretSetSummary(
-                name=updated.metadata.name,
-                namespace=updated.metadata.namespace,
-                type=updated.type or "kubernetes.io/dockerconfigjson",
-                keys=[".dockerconfigjson"],
-            )
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-            created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
-            return SecretSetSummary(
-                name=created.metadata.name,
-                namespace=created.metadata.namespace,
-                type=created.type or "kubernetes.io/dockerconfigjson",
-                keys=[".dockerconfigjson"],
-            )
+            return _secret_summary(updated, **summary)
+        created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
+        return _secret_summary(created, **summary)
 
     async def delete_secret(self, name: str, namespace: str | None = None) -> bool:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        try:
+        with ignore_404():
             existing = await core.read_namespaced_secret(name=name, namespace=ns)
             if not self._is_managed_secret(existing):
                 return False
             await core.delete_namespaced_secret(name=name, namespace=ns)
             return True
-        except ApiException as exc:
-            if exc.status == 404:
-                return False
-            raise
+        return False
 
     async def get_secret_value(
         self,
@@ -701,22 +626,11 @@ class K8sControlPlane:
     ) -> SecretSetSummary | None:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        try:
+        with ignore_404():
             s = await core.read_namespaced_secret(name=name, namespace=ns)
-            if not self._is_managed_secret(s):
-                return None
-            created = s.metadata.creation_timestamp
-            return SecretSetSummary(
-                name=s.metadata.name,
-                namespace=s.metadata.namespace,
-                type=s.type or "Opaque",
-                keys=sorted((s.data or {}).keys()),
-                createdAt=created.isoformat() if created else None,
-            )
-        except ApiException as exc:
-            if exc.status == 404:
-                return None
-            raise
+            if self._is_managed_secret(s):
+                return _secret_summary(s, with_created=True)
+        return None
 
     # ---------- Tenant namespace provisioning (H2, H7, M1, M2) ----------
 
@@ -732,13 +646,10 @@ class K8sControlPlane:
     async def get_secret_type(self, name: str, namespace: str) -> str | None:
         if not self.connected or self._core is None:
             return None
-        try:
+        with ignore_404():
             sec = await self._core.read_namespaced_secret(name=name, namespace=namespace)
-        except ApiException as exc:
-            if exc.status == 404:
-                return None
-            raise
-        return sec.type or "Opaque"
+            return sec.type or "Opaque"
+        return None
 
     async def ensure_namespace(self, name: str) -> None:
         """Create a tenant namespace, or accept an existing one only if it is a tenant (M1).
@@ -748,11 +659,10 @@ class K8sControlPlane:
         """
         if not self.connected or self._core is None:
             return
-        try:
+        existing = None
+        with ignore_404():
             existing = await self._core.read_namespace(name=name)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
+        if existing is None:
             body = {
                 "apiVersion": "v1",
                 "kind": "Namespace",
@@ -827,11 +737,10 @@ class K8sControlPlane:
         read = getattr(self._core, f"read_namespaced_{kind}")
         create = getattr(self._core, f"create_namespaced_{kind}")
         replace = getattr(self._core, f"replace_namespaced_{kind}")
-        try:
+        current = None
+        with ignore_404():
             current = await read(name=name, namespace=namespace)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
+        if current is None:
             await create(namespace=namespace, body=body)
             return
         body["metadata"]["resourceVersion"] = current.metadata.resource_version
@@ -869,11 +778,12 @@ class K8sControlPlane:
                     }
                 ],
             }
-            try:
-                await self._rbac.read_namespaced_role_binding(name=role, namespace=namespace)
-            except ApiException as exc:
-                if exc.status != 404:
-                    raise
+            existing = None
+            with ignore_404():
+                existing = await self._rbac.read_namespaced_role_binding(
+                    name=role, namespace=namespace
+                )
+            if existing is None:
                 await self._rbac.create_namespaced_role_binding(namespace=namespace, body=body)
 
     @staticmethod
@@ -990,13 +900,12 @@ class K8sControlPlane:
             },
             "spec": desired_spec,
         }
-        try:
+        current = None
+        with ignore_404():
             current = await self._networking.read_namespaced_network_policy(
                 name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
             )
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
+        if current is None:
             await self._networking.create_namespaced_network_policy(
                 namespace=namespace, body=body
             )
@@ -1018,7 +927,7 @@ class K8sControlPlane:
     ) -> bool:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        try:
+        with ignore_404():
             existing = await core.read_namespaced_secret(name=name, namespace=ns)
             if not self._is_managed_secret(existing):
                 return False
@@ -1029,7 +938,4 @@ class K8sControlPlane:
             existing.data = data
             await core.replace_namespaced_secret(name=name, namespace=ns, body=existing)
             return True
-        except ApiException as exc:
-            if exc.status == 404:
-                return False
-            raise
+        return False

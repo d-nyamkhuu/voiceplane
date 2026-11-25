@@ -648,32 +648,45 @@ async def exchange_oauth2_callback(
     groups = [str(g) for g in raw_groups] if isinstance(raw_groups, list) else []
 
     norm_email = str(email).lower()
-    allowed_domains = ctx.settings.parsed_oauth2_allowed_domains()
-    domain = norm_email.split("@")[-1]
-    if allowed_domains and domain not in allowed_domains:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Email domain '{domain}' is not permitted for this cluster",
-        )
-    if not oauth2_identity_admitted(ctx, norm_email, groups):
-        raise HTTPException(
-            status_code=403,
-            detail="This identity is not authorized for this cluster",
-        )
+    cfg = ctx.settings
+    enforce_sso_admission(
+        norm_email,
+        groups,
+        allowed_domains=cfg.parsed_oauth2_allowed_domains(),
+        admin_emails=cfg.parsed_oauth2_admin_emails(),
+        group_role_map=cfg.parsed_group_role_map(),
+        open_registration=cfg.oauth2_allow_open_registration,
+    )
     return norm_email, name, subject, groups
 
 
-def oauth2_identity_admitted(ctx: GatewayContext, email: str, groups: list[str]) -> bool:
-    """Only admit identities matched by an allowed domain, a mapped group or an admin email.
+def enforce_sso_admission(
+    email: str,
+    groups: list[str],
+    *,
+    allowed_domains: list[str],
+    admin_emails: list[str],
+    group_role_map: dict[str, str],
+    open_registration: bool,
+    saml: bool = False,
+) -> None:
+    """Admit an OAuth2/SAML identity only by allowed domain, mapped group or admin email (403).
 
-    Open registration (any IdP account) requires PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION.
+    With allowed domains configured, an email outside them is refused outright. Admitting any
+    account the IdP authenticates requires the provider's ALLOW_OPEN_REGISTRATION setting.
     """
-    cfg = ctx.settings
-    if cfg.oauth2_allow_open_registration:
-        return True
-    if email in cfg.parsed_oauth2_admin_emails():
-        return True
-    if cfg.parsed_oauth2_allowed_domains():
-        return True  # domain already checked by the caller
-    group_map = cfg.parsed_group_role_map()
-    return bool(group_map) and any(g in group_map for g in groups)
+    domain = email.split("@")[-1]
+    if allowed_domains and domain not in allowed_domains:
+        where = "SAML SSO on this cluster" if saml else "this cluster"
+        raise HTTPException(
+            status_code=403, detail=f"Email domain '{domain}' is not permitted for {where}"
+        )
+    admitted = (
+        open_registration
+        or email in admin_emails
+        or bool(allowed_domains)
+        or any(g in group_role_map for g in groups)
+    )
+    if not admitted:
+        who = "This SAML identity" if saml else "This identity"
+        raise HTTPException(status_code=403, detail=f"{who} is not authorized for this cluster")

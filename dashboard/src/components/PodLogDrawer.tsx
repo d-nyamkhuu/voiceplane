@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Download, Pause, Play, RefreshCw, Search, WrapText } from "lucide-react";
 import { api, formatApiError } from "../api/client";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { SlideOverDrawer } from "./ui";
 
 export interface LogTarget {
@@ -21,7 +22,7 @@ export function PodLogDrawer({
   const [search, setSearch] = useState("");
   const [wrapLines, setWrapLines] = useState(true);
   const [follow, setFollow] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const reqIdRef = useRef(0);
   const targetName = target?.name ?? null;
@@ -77,16 +78,6 @@ export function PodLogDrawer({
     return all.filter((line) => line.toLowerCase().includes(q));
   }, [rawText, search]);
 
-  async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(lines.join("\n"));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // clipboard unavailable
-    }
-  }
-
   function handleDownload() {
     if (!target) return;
     const blob = new Blob([rawText], { type: "text/plain;charset=utf-8" });
@@ -117,7 +108,7 @@ export function PodLogDrawer({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleCopy()}
+                onClick={() => void copy(lines.join("\n"))}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
                 {copied ? (

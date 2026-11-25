@@ -20,31 +20,22 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-dashboard
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: dashboard
+    {{- include "pipecat-k8s.componentLabels" (list . "dashboard") | nindent 4 }}
 spec:
   replicas: {{ .Values.dashboard.replicas }}
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: dashboard
+      {{- include "pipecat-k8s.selectorLabels" (list . "dashboard") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "pipecat-k8s.labels" . | nindent 8 }}
-        app.kubernetes.io/component: dashboard
+        {{- include "pipecat-k8s.componentLabels" (list . "dashboard") | nindent 8 }}
       annotations:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 101
-        runAsGroup: 101
-        fsGroup: 101
-        seccompProfile:
-          type: RuntimeDefault
+      {{- include "pipecat-k8s.podSecurityContext" (dict "user" 101 "group" 101) | nindent 6 }}
       containers:
         - name: dashboard
           image: {{ include "pipecat-k8s.firstPartyImage" (dict "ctx" . "image" .Values.dashboard.image) | quote }}
@@ -76,10 +67,7 @@ spec:
               port: 8080
             initialDelaySeconds: 5
             periodSeconds: 10
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+          {{- include "pipecat-k8s.containerSecurityContext" dict | nindent 10 }}
           resources:
             {{- toYaml .Values.dashboard.resources | nindent 12 }}
 ---
@@ -89,16 +77,14 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-dashboard
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: dashboard
+    {{- include "pipecat-k8s.componentLabels" (list . "dashboard") | nindent 4 }}
 spec:
   type: {{ .Values.dashboard.service.type }}
   {{- if and .Values.dashboard.service.externalTrafficPolicy (or (eq .Values.dashboard.service.type "NodePort") (eq .Values.dashboard.service.type "LoadBalancer")) }}
   externalTrafficPolicy: {{ .Values.dashboard.service.externalTrafficPolicy }}
   {{- end }}
   selector:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: dashboard
+    {{- include "pipecat-k8s.selectorLabels" (list . "dashboard") | nindent 4 }}
   ports:
     - name: http
       port: {{ .Values.dashboard.service.port }}

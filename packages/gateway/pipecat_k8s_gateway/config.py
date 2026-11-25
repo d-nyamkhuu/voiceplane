@@ -33,6 +33,32 @@ MIN_SECRET_LENGTH = 32
 _KNOWN_DEV_API_KEYS = frozenset({"dev-token", "pk_dev_test", "sk_dev_test", "changeme"})
 
 
+def _split_csv(raw: str, *, lower: bool = False) -> list[str]:
+    """Comma-separated setting -> stripped, non-empty items (optionally lower-cased)."""
+    items = [item.strip() for item in raw.split(",") if item.strip()]
+    return [item.lower() for item in items] if lower else items
+
+
+def _parsed_json(raw: str, expected: type) -> Any:
+    """JSON setting -> value of type ``expected``, or None if blank, invalid or another type."""
+    if not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    return data if isinstance(data, expected) else None
+
+
+def _str_map(raw: str) -> dict[str, str]:
+    return {str(k): str(v) for k, v in (_parsed_json(raw, dict) or {}).items()}
+
+
+def _list_map(raw: str) -> dict[str, list[str]]:
+    data = _parsed_json(raw, dict) or {}
+    return {str(k): [str(ns) for ns in v] for k, v in data.items() if isinstance(v, list)}
+
+
 class GatewaySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PIPECAT_", extra="ignore")
 
@@ -194,36 +220,25 @@ class GatewaySettings(BaseSettings):
     cors_origins: str = ""  # Defaults to gateway_public_url (never wildcard with credentials)
 
     def parsed_static_key_namespaces(self) -> list[str]:
-        explicit = [n.strip() for n in self.static_key_namespaces.split(",") if n.strip()]
-        return explicit or [self.agents_namespace]
+        return _split_csv(self.static_key_namespaces) or [self.agents_namespace]
 
     def parsed_oauth2_admin_emails(self) -> list[str]:
-        return [e.strip().lower() for e in self.oauth2_admin_emails.split(",") if e.strip()]
+        return _split_csv(self.oauth2_admin_emails, lower=True)
 
     def parsed_turn_urls(self) -> list[str]:
-        return [u.strip() for u in self.turn_urls.split(",") if u.strip()]
+        return _split_csv(self.turn_urls)
 
     def parsed_internal_turn_urls(self) -> list[str]:
-        explicit = [u.strip() for u in self.internal_turn_urls.split(",") if u.strip()]
-        return explicit or self.parsed_turn_urls()
-
-    def _parsed_json(self, raw: str, expected: type) -> Any:
-        if not raw.strip():
-            return None
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return None
-        return data if isinstance(data, expected) else None
+        return _split_csv(self.internal_turn_urls) or self.parsed_turn_urls()
 
     def parsed_tenant_resource_quota(self) -> dict[str, Any] | None:
-        return self._parsed_json(self.tenant_resource_quota_json, dict)
+        return _parsed_json(self.tenant_resource_quota_json, dict)
 
     def parsed_tenant_limit_range(self) -> list[Any] | None:
-        return self._parsed_json(self.tenant_limit_range_json, list)
+        return _parsed_json(self.tenant_limit_range_json, list)
 
     def parsed_agent_network_policy_spec(self) -> dict[str, Any] | None:
-        return self._parsed_json(self.agent_network_policy_spec_json, dict)
+        return _parsed_json(self.agent_network_policy_spec_json, dict)
 
     def security_problems(self) -> list[str]:
         """Configuration that must not reach a running gateway (C2, H3, H4)."""
@@ -322,42 +337,29 @@ class GatewaySettings(BaseSettings):
         )
 
     def parsed_public_keys(self) -> list[str]:
-        return [k.strip() for k in self.public_api_keys.split(",") if k.strip()]
+        return _split_csv(self.public_api_keys)
 
     def parsed_private_keys(self) -> list[str]:
-        return [k.strip() for k in self.private_api_keys.split(",") if k.strip()]
+        return _split_csv(self.private_api_keys)
 
     def parsed_trusted_proxies(self) -> list[str]:
-        return [p.strip() for p in self.trusted_proxies.split(",") if p.strip()]
+        return _split_csv(self.trusted_proxies)
 
     def parsed_allowed_internal_hosts(self) -> list[str]:
-        return [h.strip() for h in self.allowed_internal_hosts.split(",") if h.strip()]
+        return _split_csv(self.allowed_internal_hosts)
 
     def parsed_cors_origins(self) -> list[str]:
-        explicit = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
-        if explicit:
-            return explicit
-        return [self.gateway_public_url.rstrip("/")]
+        return _split_csv(self.cors_origins) or [self.gateway_public_url.rstrip("/")]
 
     def parsed_ice_servers(self) -> list[dict[str, Any]]:
-        try:
-            data = json.loads(self.ice_servers_json)
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        return _parsed_json(self.ice_servers_json, list) or []
 
     def parsed_internal_ice_servers(self) -> list[dict[str, Any]]:
-        if self.internal_ice_servers_json.strip():
-            try:
-                data = json.loads(self.internal_ice_servers_json)
-                if isinstance(data, list):
-                    return data
-            except Exception:
-                pass
-        return self.parsed_ice_servers()
+        internal = _parsed_json(self.internal_ice_servers_json, list)
+        return internal if internal is not None else self.parsed_ice_servers()
 
     def parsed_oauth2_allowed_domains(self) -> list[str]:
-        return [d.strip().lower() for d in self.oauth2_allowed_domains.split(",") if d.strip()]
+        return _split_csv(self.oauth2_allowed_domains, lower=True)
 
     def resolved_oauth2_redirect_uri(self) -> str:
         if self.oauth2_redirect_uri:
@@ -365,24 +367,10 @@ class GatewaySettings(BaseSettings):
         return f"{self.gateway_public_url.rstrip('/')}/auth/oauth2/callback"
 
     def parsed_group_role_map(self) -> dict[str, str]:
-        try:
-            data = json.loads(self.oauth2_group_role_map_json)
-            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        return _str_map(self.oauth2_group_role_map_json)
 
     def parsed_group_namespace_map(self) -> dict[str, list[str]]:
-        try:
-            data = json.loads(self.oauth2_group_namespace_map_json)
-            if not isinstance(data, dict):
-                return {}
-            return {
-                str(k): [str(ns) for ns in v]
-                for k, v in data.items()
-                if isinstance(v, list)
-            }
-        except Exception:
-            return {}
+        return _list_map(self.oauth2_group_namespace_map_json)
 
     def resolved_saml_sp_entity_id(self) -> str:
         if self.saml_sp_entity_id.strip():
@@ -398,27 +386,13 @@ class GatewaySettings(BaseSettings):
         return f"{self.gateway_public_url.rstrip('/')}/scim/v2"
 
     def parsed_saml_allowed_domains(self) -> list[str]:
-        return [d.strip().lower() for d in self.saml_allowed_domains.split(",") if d.strip()]
+        return _split_csv(self.saml_allowed_domains, lower=True)
 
     def parsed_saml_admin_emails(self) -> list[str]:
-        return [e.strip().lower() for e in self.saml_admin_emails.split(",") if e.strip()]
+        return _split_csv(self.saml_admin_emails, lower=True)
 
     def parsed_saml_group_role_map(self) -> dict[str, str]:
-        try:
-            data = json.loads(self.saml_group_role_map_json)
-            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        return _str_map(self.saml_group_role_map_json)
 
     def parsed_saml_group_namespace_map(self) -> dict[str, list[str]]:
-        try:
-            data = json.loads(self.saml_group_namespace_map_json)
-            if not isinstance(data, dict):
-                return {}
-            return {
-                str(k): [str(ns) for ns in v]
-                for k, v in data.items()
-                if isinstance(v, list)
-            }
-        except Exception:
-            return {}
+        return _list_map(self.saml_group_namespace_map_json)

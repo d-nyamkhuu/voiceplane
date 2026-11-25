@@ -15,9 +15,7 @@ from pipecat_k8s_common.constants import (
     TransportType,
 )
 from pipecat_k8s_common.crd import (
-    PipecatAgent,
     PipecatAgentSpec,
-    PipecatAgentStatus,
     PoolCounts,
     ScalingSpec,
     SessionSpec,
@@ -37,9 +35,7 @@ __all__ = [
     "PodState",
     "ReusePolicy",
     "TransportType",
-    "PipecatAgent",
     "PipecatAgentSpec",
-    "PipecatAgentStatus",
     "PoolCounts",
     "ScalingSpec",
     "SessionSpec",

@@ -12,8 +12,7 @@ spec:
   unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: gateway
+      {{- include "pipecat-k8s.selectorLabels" (list . "gateway") | nindent 6 }}
 ---
 {{- end }}
 apiVersion: policy/v1

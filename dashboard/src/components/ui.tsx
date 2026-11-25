@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { SecretSetSummary, UserRole } from "../api/client";
 import { ROLE_LEVEL } from "../auth/permissions";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 
 export interface OrgOption {
   label: string;
@@ -363,32 +364,21 @@ export function OneTimeSecretModal({
   snippets?: Array<{ label: string; code: string }>;
   onClose: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
-  const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const { copied, copy: copySecret, reset: resetCopied } = useCopyFeedback(1800);
+  const {
+    copied: copiedSnippet,
+    copy: copySnippet,
+    reset: resetCopiedSnippet
+  } = useCopyFeedback(1800);
   const [activeTab, setActiveTab] = useState(0);
 
   useEffect(() => {
     if (open) {
-      setCopied(false);
-      setCopiedSnippet(false);
+      resetCopied();
+      resetCopiedSnippet();
       setActiveTab(0);
     }
-  }, [open, secretValue]);
-
-  async function copyVal(text: string, isSnippet = false) {
-    try {
-      await navigator.clipboard.writeText(text);
-      if (isSnippet) {
-        setCopiedSnippet(true);
-        setTimeout(() => setCopiedSnippet(false), 1800);
-      } else {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1800);
-      }
-    } catch {
-      // clipboard unavailable
-    }
-  }
+  }, [open, secretValue, resetCopied, resetCopiedSnippet]);
 
   return (
     <Modal
@@ -424,7 +414,7 @@ export function OneTimeSecretModal({
             </code>
             <button
               type="button"
-              onClick={() => void copyVal(secretValue, false)}
+              onClick={() => void copySecret(secretValue)}
               className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700"
             >
               {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -454,7 +444,7 @@ export function OneTimeSecretModal({
               </div>
               <button
                 type="button"
-                onClick={() => void copyVal(snippets[activeTab]?.code || "", true)}
+                onClick={() => void copySnippet(snippets[activeTab]?.code || "")}
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50"
               >
                 {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -753,17 +743,7 @@ export function CopyChip({
   display?: string;
   maxWidthClass?: string;
 }) {
-  const [copied, setCopied] = useState(false);
-
-  async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // clipboard unavailable
-    }
-  }
+  const { copied, copy } = useCopyFeedback();
 
   return (
     <span
@@ -773,7 +753,7 @@ export function CopyChip({
       <span className="truncate">{display ?? value}</span>
       <button
         type="button"
-        onClick={handleCopy}
+        onClick={() => void copy(value)}
         className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 transition hover:bg-white hover:text-indigo-600"
         title="Copy to clipboard"
         aria-label={`Copy ${display ?? value}`}

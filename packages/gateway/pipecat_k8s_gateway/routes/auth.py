@@ -39,6 +39,7 @@ from pipecat_k8s_gateway.auth_service import (
     session_cookie_name,
 )
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.deps import get_ctx
 from pipecat_k8s_gateway.rate_limit import client_ip, enforce_rate_limit
 from pipecat_k8s_gateway.routes.audit import record_audit
 from pipecat_k8s_gateway.saml import (
@@ -55,10 +56,6 @@ router = APIRouter(tags=["auth"])
 def _is_local_account(auth_provider: str | None) -> bool:
     """Rows written before ``auth_provider`` existed (NULL/empty) are local accounts."""
     return (auth_provider or "local") == "local"
-
-
-def _get_ctx(request: Request) -> GatewayContext:
-    return request.app.state.ctx
 
 
 def _set_session_cookie(response: Response, ctx: GatewayContext, token: str) -> None:
@@ -78,7 +75,7 @@ def _set_session_cookie(response: Response, ctx: GatewayContext, token: str) -> 
 
 @router.get("/auth/config", response_model=AuthConfigResponse)
 async def auth_config(request: Request) -> AuthConfigResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     cfg = ctx.settings
     return AuthConfigResponse(
         authMode=cfg.auth_mode,
@@ -99,7 +96,7 @@ async def auth_config(request: Request) -> AuthConfigResponse:
 
 @router.post("/auth/login")
 async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     if not ctx.settings.local_auth_enabled:
         raise HTTPException(status_code=403, detail="Local password login is disabled")
 
@@ -164,7 +161,7 @@ async def logout(
     request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse:
     """Revoke the presented session server-side, then clear the cookie."""
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     cookie_name = session_cookie_name(ctx)
     await revoke_user_jwt(ctx, request.cookies.get(cookie_name))
     if authorization and authorization.lower().startswith("bearer "):
@@ -178,7 +175,7 @@ async def logout(
 async def auth_me(
     request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     return {
         "authenticated": principal.auth_type != "dev_open",
@@ -202,7 +199,7 @@ async def change_own_password(
     authorization: str | None = Header(default=None),
 ) -> dict[str, bool]:
     """Allow an authenticated local user to rotate their own password."""
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     user = await ctx.sessions.get_user_by_id(principal.subject)
     if user is None or not _is_local_account(user.auth_provider):
@@ -235,7 +232,7 @@ async def change_own_password(
 
 @router.get("/auth/oauth2/login")
 async def oauth2_login(request: Request) -> RedirectResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     if not ctx.settings.oauth2_enabled:
         raise HTTPException(status_code=400, detail="OAuth2 authentication is not enabled")
     redirect_url, state = await build_oauth2_authorize_redirect(ctx)
@@ -254,7 +251,7 @@ async def oauth2_login(request: Request) -> RedirectResponse:
 
 @router.get("/auth/oauth2/callback")
 async def oauth2_callback(code: str, state: str, request: Request) -> RedirectResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     if not ctx.settings.oauth2_enabled:
         raise HTTPException(status_code=400, detail="OAuth2 authentication is not enabled")
 
@@ -262,25 +259,65 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
     email, name, subject, groups = await exchange_oauth2_callback(
         ctx, code=code, state=state, state_cookie=state_cookie
     )
-    group_role_map = ctx.settings.parsed_group_role_map()
-    group_ns_map = ctx.settings.parsed_group_namespace_map()
+    cfg = ctx.settings
+    resp = await _complete_sso_login(
+        ctx,
+        request,
+        provider="oauth2",
+        email=email,
+        name=name,
+        subject=subject,
+        groups=groups,
+        group_role_map=cfg.parsed_group_role_map(),
+        group_ns_map=cfg.parsed_group_namespace_map(),
+        default_role=cfg.oauth2_default_role,
+        admin_emails=cfg.parsed_oauth2_admin_emails(),
+        redirect_to="/",
+    )
+    resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/auth/oauth2/callback")
+    return resp
+
+
+async def _complete_sso_login(
+    ctx: GatewayContext,
+    request: Request,
+    *,
+    provider: str,
+    link_scim: bool = False,
+    email: str,
+    name: str,
+    subject: str,
+    groups: list[str],
+    group_role_map: dict[str, str],
+    group_ns_map: dict[str, list[str]],
+    default_role: str,
+    admin_emails: list[str],
+    redirect_to: str,
+    audit_details: dict[str, Any] | None = None,
+) -> RedirectResponse:
+    """Upsert a verified OAuth2/SAML identity, audit the login and set the session cookie.
+
+    An email collision with another account is 409; a disabled account is 403.
+    """
     synced_role, synced_ns = map_oidc_groups(
         groups=groups,
         group_role_map=group_role_map,
         group_ns_map=group_ns_map,
     )
     try:
-        user = await ctx.sessions.upsert_oauth_user(
+        user = await ctx.sessions.upsert_federated_user(
+            provider=provider,
+            link_scim=link_scim,
             email=email,
             name=name,
             subject=subject,
-            default_role=ctx.settings.oauth2_default_role,
+            default_role=default_role,
             synced_role=synced_role,
             allowed_namespaces=synced_ns,
             default_namespace=ctx.settings.agents_namespace,
             sync_role=bool(group_role_map),
             sync_namespaces=bool(group_ns_map),
-            admin_emails=ctx.settings.parsed_oauth2_admin_emails(),
+            admin_emails=admin_emails,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -289,16 +326,20 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
         raise HTTPException(status_code=403, detail="User account is disabled")
 
     principal = Principal(
-        user.id, user.email, user.name, user.role, "oauth2", user.allowedNamespaces
+        user.id, user.email, user.name, user.role, provider, user.allowedNamespaces
     )
     await record_audit(
         ctx,
         request,
         principal,
-        action="auth.oauth2_login",
+        action=f"auth.{provider}_login",
         resource_type="user",
         resource_id=user.id,
-        details={"role": user.role, "allowedNamespaces": user.allowedNamespaces},
+        details={
+            "role": user.role,
+            "allowedNamespaces": user.allowedNamespaces,
+            **(audit_details or {}),
+        },
     )
     token = mint_user_jwt(
         secret=ctx.settings.jwt_secret,
@@ -309,8 +350,7 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
         ttl=ctx.settings.jwt_ttl_seconds,
         password_hash=None,
     )
-    resp = RedirectResponse(url="/", status_code=302)
-    resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/auth/oauth2/callback")
+    resp = RedirectResponse(url=redirect_to, status_code=302)
     _set_session_cookie(resp, ctx, token)
     return resp
 
@@ -320,14 +360,14 @@ async def oauth2_callback(code: str, state: str, request: Request) -> RedirectRe
 
 @router.get("/auth/saml/metadata")
 async def saml_metadata(request: Request) -> Response:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     xml = build_sp_metadata_xml(ctx.settings)
     return Response(content=xml, media_type="application/samlmetadata+xml")
 
 
 @router.get("/auth/saml/login")
 async def saml_login(request: Request, relay_state: str | None = None) -> RedirectResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     if not ctx.settings.saml_enabled:
         raise HTTPException(status_code=400, detail="SAML 2.0 authentication is not enabled")
     safe_relay = (
@@ -354,7 +394,7 @@ async def saml_login(request: Request, relay_state: str | None = None) -> Redire
 
 @router.post("/auth/saml/acs")
 async def saml_acs(request: Request) -> RedirectResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     if not ctx.settings.saml_enabled:
         raise HTTPException(status_code=400, detail="SAML 2.0 authentication is not enabled")
 
@@ -379,64 +419,27 @@ async def saml_acs(request: Request) -> RedirectResponse:
     assertion = await validate_saml_response(
         ctx, saml_response_b64, bound_request_id=request.cookies.get(SAML_REQUEST_COOKIE_NAME)
     )
-    group_role_map = ctx.settings.parsed_saml_group_role_map()
-    group_ns_map = ctx.settings.parsed_saml_group_namespace_map()
-    synced_role, synced_ns = map_oidc_groups(
-        groups=assertion.groups,
-        group_role_map=group_role_map,
-        group_ns_map=group_ns_map,
-    )
-    try:
-        user = await ctx.sessions.upsert_saml_user(
-            email=assertion.email,
-            name=assertion.name,
-            subject=assertion.subject,
-            default_role=ctx.settings.saml_default_role,
-            synced_role=synced_role,
-            allowed_namespaces=synced_ns,
-            default_namespace=ctx.settings.agents_namespace,
-            sync_role=bool(group_role_map),
-            sync_namespaces=bool(group_ns_map),
-            admin_emails=ctx.settings.parsed_saml_admin_emails(),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    if not user.isActive:
-        raise HTTPException(status_code=403, detail="User account is disabled")
-
-    principal = Principal(
-        user.id, user.email, user.name, user.role, "saml", user.allowedNamespaces
-    )
-    await record_audit(
+    cfg = ctx.settings
+    resp = await _complete_sso_login(
         ctx,
         request,
-        principal,
-        action="auth.saml_login",
-        resource_type="user",
-        resource_id=user.id,
-        details={
-            "role": user.role,
-            "allowedNamespaces": user.allowedNamespaces,
-            "assertionId": assertion.assertion_id,
-        },
+        provider="saml",
+        link_scim=True,  # first SAML login may bind a pre-provisioned SCIM user
+        email=assertion.email,
+        name=assertion.name,
+        subject=assertion.subject,
+        groups=assertion.groups,
+        group_role_map=cfg.parsed_saml_group_role_map(),
+        group_ns_map=cfg.parsed_saml_group_namespace_map(),
+        default_role=cfg.saml_default_role,
+        admin_emails=cfg.parsed_saml_admin_emails(),
+        redirect_to=(
+            RelayState
+            if RelayState and RelayState.startswith("/") and not RelayState.startswith("//")
+            else "/"
+        ),
+        audit_details={"assertionId": assertion.assertion_id},
     )
-    token = mint_user_jwt(
-        secret=ctx.settings.jwt_secret,
-        user_id=user.id,
-        email=user.email,
-        name=user.name,
-        role=user.role,
-        ttl=ctx.settings.jwt_ttl_seconds,
-        password_hash=None,
-    )
-    redirect_to = (
-        RelayState
-        if RelayState and RelayState.startswith("/") and not RelayState.startswith("//")
-        else "/"
-    )
-    resp = RedirectResponse(url=redirect_to, status_code=302)
-    _set_session_cookie(resp, ctx, token)
     resp.delete_cookie(
         SAML_REQUEST_COOKIE_NAME, path="/auth/saml/acs", secure=ctx.settings.cookie_secure
     )
@@ -450,7 +453,7 @@ async def saml_acs(request: Request) -> RedirectResponse:
 async def list_scim_tokens(
     request: Request, authorization: str | None = Header(default=None)
 ) -> list[ScimTokenResponse]:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     await authenticate_private(ctx, request, authorization, min_role="system_admin")
     return await ctx.sessions.list_scim_tokens()
 
@@ -461,7 +464,7 @@ async def create_scim_token(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> ScimTokenCreatedResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
     created = await ctx.sessions.create_scim_token(
         name=req.name,
@@ -486,7 +489,7 @@ async def revoke_scim_token(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> ScimTokenResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
     revoked = await ctx.sessions.revoke_scim_token(token_id)
     if revoked is None:
@@ -510,7 +513,7 @@ async def revoke_scim_token(
 async def list_users(
     request: Request, authorization: str | None = Header(default=None)
 ) -> list[UserResponse]:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
     users = await ctx.sessions.list_users()
     if principal.is_system_admin:
@@ -528,7 +531,7 @@ async def create_user(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> UserResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
     enforce_role_ceiling(principal, req.role)
     allowed_ns = resolve_and_validate_namespaces(
@@ -567,7 +570,7 @@ async def update_user(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> UserResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
     target = await ctx.sessions.get_user_by_id(user_id)
     if target is None:
@@ -620,7 +623,7 @@ async def delete_user(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, bool]:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
     if principal.subject == user_id:
         raise HTTPException(status_code=400, detail="Cannot delete your own active admin account")
@@ -653,7 +656,7 @@ async def delete_user(
 async def list_api_keys(
     request: Request, authorization: str | None = Header(default=None)
 ) -> list[ApiKeyResponse]:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
     keys = await ctx.sessions.list_api_keys()
     if principal.is_system_admin:
@@ -678,7 +681,7 @@ async def create_api_key(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> ApiKeyCreatedResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     if req.role == "system_admin":
         required_role = "system_admin"
     elif req.keyType == "private" or req.role == "admin":
@@ -728,7 +731,7 @@ async def revoke_api_key(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> ApiKeyResponse:
-    ctx = _get_ctx(request)
+    ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="operator")
     target_key = await ctx.sessions.get_api_key(key_id)
     if target_key is None:

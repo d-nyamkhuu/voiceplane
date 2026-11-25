@@ -17,7 +17,7 @@ An open-source, 100% self-hosted Kubernetes platform for deploying, scaling, and
 - **Immutable Audit Logs & SIEM Export:** Append-only audit trail for auth, API keys, secrets, agents, and recordings with structured JSON stdout logging and `/v1/audit-logs/export?format=csv|json` (plus Dashboard viewer).
 - **Internal Gateway↔Runner HMAC-SHA256 Signing:** Replay-protected (60s window) `X-Pipecat-Timestamp` + `X-Pipecat-Signature` headers authenticating `/claim`, `/stop`, and `/internal/sessions/{id}/complete`.
 - **Redis Sliding-Window Rate Limiting:** Per-IP/key rate limits on `/v1/auth/login` and `/v1/public/{agent}/start` returning HTTP `429` with `Retry-After`.
-- **PostgreSQL + Alembic Migrations:** Production `postgresql+asyncpg://` support with versioned Alembic migrations (`packages/gateway/migrations/`).
+- **PostgreSQL + Alembic Migrations:** Production `postgresql+asyncpg://` support with versioned Alembic migrations (`packages/gateway/pipecat_k8s_gateway/migrations/`).
 - **Operator HA Leader Election & Call Eviction Protection:** Kubernetes `coordination.k8s.io/v1` `Lease` leader election (`operator.leaderElection: true`), `PodDisruptionBudget`, and `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` on active/draining call pods.
 - **Helm `existingSecret` Hardening:** Supports External Secrets Operator / Vault via `gateway.existingSecret` with zero plaintext secrets in Deployment manifests.
 

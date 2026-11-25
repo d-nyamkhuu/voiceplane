@@ -1,5 +1,6 @@
 agent_name = "example-livekit-agent"
 image = "pipecat-k8s/example-livekit-agent:dev"
+image_pull_policy = "IfNotPresent"  # :dev images are loaded into kind, not pulled
 agent_profile = "agent-1x"
 
 [scaling]

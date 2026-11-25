@@ -5,18 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
-from typing import Any
+from typing import Annotated, Any
 
 import kopf
 from kubernetes_asyncio import client, config
 from kubernetes_asyncio.client.exceptions import ApiException
 from pipecat_k8s_common.constants import (
+    AGENT_NETWORK_POLICY_NAME,
     ANNOTATION_DRAIN_STARTED_AT,
     CRD_GROUP,
+    CRD_KIND,
     CRD_PLURAL,
     CRD_VERSION,
+    DEFAULT_SYSTEM_NAMESPACE,
     LABEL_AGENT,
     LABEL_MANAGED_BY,
     LABEL_STATE,
@@ -25,7 +27,11 @@ from pipecat_k8s_common.constants import (
     PodState,
 )
 from pipecat_k8s_common.crd import PipecatAgentSpec, build_canary_pod_spec
+from pipecat_k8s_common.k8s import ignore_404
+from pipecat_k8s_common.state import DEMAND_CHANNEL
 from prometheus_client import Gauge, start_http_server
+from pydantic import BeforeValidator, Field
+from pydantic_settings import BaseSettings, NoDecode
 from redis.asyncio import Redis
 
 from pipecat_k8s_operator.leader import LeaseLeaderElector
@@ -47,41 +53,80 @@ _redis: Redis | None = None
 _redis_sync: OperatorRedisSync | None = None
 _demand_task: asyncio.Task[Any] | None = None
 _leader_elector: LeaseLeaderElector | None = None
-_default_otlp_endpoint: str | None = os.getenv("DEFAULT_OTLP_ENDPOINT")
-_internal_auth_secret: str | None = os.getenv("PIPECAT_INTERNAL_AUTH_SECRET")
-_leader_election_enabled: bool = os.getenv("ENABLE_LEADER_ELECTION", "false").lower() == "true"
-_default_image_registry: str | None = os.getenv("PIPECAT_DEFAULT_IMAGE_REGISTRY") or None
-_default_image_pull_secrets: list[str] = [
-    s.strip() for s in os.getenv("PIPECAT_DEFAULT_IMAGE_PULL_SECRETS", "").split(",") if s.strip()
-]
+_networking_v1: client.NetworkingV1Api | None = None
 
 
-def _csv_env(name: str) -> frozenset[str]:
-    return frozenset(v.strip() for v in os.getenv(name, "").split(",") if v.strip())
+def _env_true(value: Any) -> Any:
+    # Only the string "true" (any case) is true; anything else, including "1" or "", is false.
+    return value if isinstance(value, bool) else str(value).lower() == "true"
 
 
-# Platform-admin allowlists for tenant-controlled pod fields (M2, L13). Empty = none allowed.
-_allowed_service_accounts = _csv_env("PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS")
-_allowed_toleration_keys = _csv_env("PIPECAT_ALLOWED_TOLERATION_KEYS")
-_allowed_node_selector_keys = _csv_env("PIPECAT_ALLOWED_NODE_SELECTOR_KEYS")
-_force_image_pull_always: bool = (
-    os.getenv("PIPECAT_FORCE_IMAGE_PULL_ALWAYS", "true").lower() == "true"
-)
-# H7: never start tenant pods in a namespace without the isolation NetworkPolicy.
-_require_network_policy: bool = (
-    os.getenv("PIPECAT_REQUIRE_NETWORK_POLICY", "true").lower() == "true"
-)
-AGENT_NETWORK_POLICY_NAME = "pipecat-agents-isolation"
-# E4: the isolation policy the platform applies (same JSON the gateway gets). When set, the
-# operator checks the live policy still enforces it, not only that a policy of that name exists.
-try:
-    _expected_policy_spec: dict[str, Any] | None = (
-        json.loads(os.environ["PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"])
-        if os.getenv("PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON")
-        else None
+def _split_csv(value: Any) -> Any:
+    if isinstance(value, str):
+        return [v.strip() for v in value.split(",") if v.strip()]
+    return value
+
+
+def _json_or_none(value: Any) -> Any:
+    # Unset, empty or invalid JSON all mean "no expected policy".
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value) if value else None
+    except ValueError:
+        return None
+
+
+_EnvBool = Annotated[bool, BeforeValidator(_env_true)]
+_CsvList = Annotated[list[str], NoDecode, BeforeValidator(_split_csv)]
+_CsvSet = Annotated[frozenset[str], NoDecode, BeforeValidator(_split_csv)]
+
+
+class OperatorConfig(BaseSettings):
+    """Operator configuration, read from the environment variables set by the Helm chart."""
+
+    redis_url: str = Field("redis://localhost:6379/0", validation_alias="REDIS_URL")
+    metrics_port: int = Field(9090, validation_alias="OPERATOR_METRICS_PORT")
+    operator_namespace: str = Field(DEFAULT_SYSTEM_NAMESPACE, validation_alias="POD_NAMESPACE")
+    leader_election: _EnvBool = Field(False, validation_alias="ENABLE_LEADER_ELECTION")
+    leader_lease_name: str = Field(
+        "pipecat-k8s-operator-leader", validation_alias="LEADER_LEASE_NAME"
     )
-except ValueError:
-    _expected_policy_spec = None
+    internal_auth_secret: str | None = Field(None, validation_alias="PIPECAT_INTERNAL_AUTH_SECRET")
+    default_otlp_endpoint: str | None = Field(None, validation_alias="DEFAULT_OTLP_ENDPOINT")
+    default_image_registry: Annotated[str | None, BeforeValidator(lambda v: v or None)] = Field(
+        None, validation_alias="PIPECAT_DEFAULT_IMAGE_REGISTRY"
+    )
+    default_image_pull_secrets: _CsvList = Field(
+        default_factory=list, validation_alias="PIPECAT_DEFAULT_IMAGE_PULL_SECRETS"
+    )
+    # Platform-admin allowlists for tenant-controlled pod fields (M2, L13). Empty = none allowed.
+    allowed_service_accounts: _CsvSet = Field(
+        frozenset(), validation_alias="PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS"
+    )
+    allowed_toleration_keys: _CsvSet = Field(
+        frozenset(), validation_alias="PIPECAT_ALLOWED_TOLERATION_KEYS"
+    )
+    allowed_node_selector_keys: _CsvSet = Field(
+        frozenset(), validation_alias="PIPECAT_ALLOWED_NODE_SELECTOR_KEYS"
+    )
+    force_image_pull_always: _EnvBool = Field(
+        True, validation_alias="PIPECAT_FORCE_IMAGE_PULL_ALWAYS"
+    )
+    # H7: never start tenant pods in a namespace without the isolation NetworkPolicy.
+    require_network_policy: _EnvBool = Field(
+        True, validation_alias="PIPECAT_REQUIRE_NETWORK_POLICY"
+    )
+    # E4: the isolation policy the platform applies (same JSON the gateway gets). When set, the
+    # operator checks the live policy still enforces it, not only that a policy of that name
+    # exists.
+    expected_policy_spec: Annotated[Any, NoDecode, BeforeValidator(_json_or_none)] = Field(
+        None, validation_alias="PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"
+    )
+
+
+operator_config = OperatorConfig()
+
 # Rule lists whose absence means "nothing allowed": the live policy may not add any.
 _POLICY_ALLOW_LISTS = frozenset({"ingress", "egress", "from", "to"})
 
@@ -114,8 +159,6 @@ def policy_spec_enforces(expected: Any, actual: Any, key: str | None = None) -> 
             return False
         return all(policy_spec_enforces(e, a, key) for e, a in zip(expected, actual, strict=True))
     return expected == actual
-_operator_namespace: str = os.getenv("POD_NAMESPACE", "pipecat-system")
-_networking_v1: client.NetworkingV1Api | None = None
 
 
 async def _init_clients() -> None:
@@ -129,8 +172,7 @@ async def _init_clients() -> None:
     _custom_api = client.CustomObjectsApi()
     _networking_v1 = client.NetworkingV1Api()
 
-    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-    _redis = Redis.from_url(redis_url, decode_responses=True)
+    _redis = Redis.from_url(operator_config.redis_url, decode_responses=True)
     _redis_sync = OperatorRedisSync(_redis)
 
 
@@ -143,7 +185,7 @@ async def reconcile_agent(
     """Execute one full reconciliation cycle for a PipecatAgent."""
     if _leader_elector is not None and not _leader_elector.is_leader:
         return None
-    if namespace in RESERVED_SYSTEM_NAMESPACES or namespace == _operator_namespace:
+    if namespace in RESERVED_SYSTEM_NAMESPACES or namespace == operator_config.operator_namespace:
         logger.error(
             "Refusing to reconcile PipecatAgent '%s' in reserved control-plane namespace '%s'",
             name,
@@ -175,7 +217,7 @@ async def reconcile_agent(
 
     # Mark old-revision active pods as DRAINING (never kill active calls!)
     for pod_name in plan.pods_to_mark_draining:
-        try:
+        with ignore_404():
             await _core_v1.patch_namespaced_pod(
                 name=pod_name,
                 namespace=namespace,
@@ -190,13 +232,10 @@ async def reconcile_agent(
                 },
             )
             logger.info("Marked old-revision active pod %s/%s as DRAINING", namespace, pod_name)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
 
     # Promote newly ready pending pods to WARM and publish cold-start wakeup
     for pod in plan.pods_to_mark_warm:
-        try:
+        with ignore_404():
             await _core_v1.patch_namespaced_pod(
                 name=pod.name,
                 namespace=namespace,
@@ -213,9 +252,6 @@ async def reconcile_agent(
                     publish_ready=True,
                 )
             logger.info("Promoted pod %s/%s to WARM (ip=%s)", namespace, pod.name, pod.pod_ip)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
 
     # Keep existing warm pods synchronized in Redis (self-healing)
     for pod in plan.pods_to_sync_warm_redis:
@@ -232,12 +268,9 @@ async def reconcile_agent(
 
     # Delete terminated / failed / old-warm / excess pods
     for pod_name in plan.pods_to_delete:
-        try:
+        with ignore_404():
             await _core_v1.delete_namespaced_pod(name=pod_name, namespace=namespace)
             logger.info("Deleted pod %s/%s", namespace, pod_name)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
 
     # Spawn new pre-warmed pods to satisfy minAgents + demand (stable + canary tracks)
     if (plan.pods_to_create or plan.canary_pods_to_create) and not await _namespace_isolated(
@@ -279,14 +312,14 @@ async def reconcile_agent(
                     revision=rev,
                     spec=pod_spec,
                     owner_uid=uid,
-                    default_otlp_endpoint=_default_otlp_endpoint,
-                    internal_auth_secret=_internal_auth_secret,
-                    default_image_registry=_default_image_registry,
-                    default_image_pull_secrets=_default_image_pull_secrets,
-                    allowed_service_accounts=_allowed_service_accounts,
-                    allowed_toleration_keys=_allowed_toleration_keys,
-                    allowed_node_selector_keys=_allowed_node_selector_keys,
-                    force_image_pull_always=_force_image_pull_always,
+                    default_otlp_endpoint=operator_config.default_otlp_endpoint,
+                    internal_auth_secret=operator_config.internal_auth_secret,
+                    default_image_registry=operator_config.default_image_registry,
+                    default_image_pull_secrets=operator_config.default_image_pull_secrets,
+                    allowed_service_accounts=operator_config.allowed_service_accounts,
+                    allowed_toleration_keys=operator_config.allowed_toleration_keys,
+                    allowed_node_selector_keys=operator_config.allowed_node_selector_keys,
+                    force_image_pull_always=operator_config.force_image_pull_always,
                 )
             except PodSpecRejected as exc:
                 logger.error("Rejected PipecatAgent %s/%s: %s", namespace, name, exc)
@@ -326,13 +359,13 @@ def _is_owned_by(pod: Any, uid: str | None) -> bool:
         return False
     refs = getattr(pod.metadata, "owner_references", None) or []
     return any(
-        getattr(ref, "uid", None) == uid and getattr(ref, "kind", None) == "PipecatAgent"
+        getattr(ref, "uid", None) == uid and getattr(ref, "kind", None) == CRD_KIND
         for ref in refs
     )
 
 
 async def _namespace_isolated(namespace: str) -> bool:
-    if not _require_network_policy:
+    if not operator_config.require_network_policy:
         return True
     if _networking_v1 is None:
         return False
@@ -340,10 +373,10 @@ async def _namespace_isolated(namespace: str) -> bool:
         policy = await _networking_v1.read_namespaced_network_policy(
             name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
         )
-        if _expected_policy_spec is None:
+        if operator_config.expected_policy_spec is None:
             return True
         actual = _networking_v1.api_client.sanitize_for_serialization(policy.spec)
-        if not policy_spec_enforces(_expected_policy_spec, actual):
+        if not policy_spec_enforces(operator_config.expected_policy_spec, actual):
             logger.warning(
                 "NetworkPolicy %s in %s no longer matches the platform isolation policy",
                 AGENT_NETWORK_POLICY_NAME,
@@ -361,7 +394,7 @@ async def _demand_listener_loop() -> None:
     """Listen to Redis cold-start demand notifications for instant scale-from-zero reaction."""
     assert _redis is not None and _custom_api is not None
     pubsub = _redis.pubsub()
-    await pubsub.subscribe("pipecat:demand")
+    await pubsub.subscribe(DEMAND_CHANNEL)
     logger.info("Subscribed to Redis cold-start demand channel")
     try:
         async for message in pubsub.listen():
@@ -369,28 +402,29 @@ async def _demand_listener_loop() -> None:
                 continue
             try:
                 payload = json.loads(message["data"])
-                ns = payload["namespace"]
-                agent_name = payload["agent"]
-                crd = await _custom_api.get_namespaced_custom_object(
-                    group=CRD_GROUP,
-                    version=CRD_VERSION,
-                    namespace=ns,
-                    plural=CRD_PLURAL,
-                    name=agent_name,
-                )
-                status = await reconcile_agent(
-                    name=agent_name,
-                    namespace=ns,
-                    spec_dict=crd["spec"],
-                    uid=crd["metadata"].get("uid"),
-                )
-                if status is not None:
-                    await _patch_crd_status(ns, agent_name, status)
+                await _reconcile_by_name(payload["agent"], payload["namespace"])
             except Exception:
                 logger.exception("Error processing cold-start demand wakeup")
     except asyncio.CancelledError:
-        await pubsub.unsubscribe("pipecat:demand")
+        await pubsub.unsubscribe(DEMAND_CHANNEL)
         await pubsub.aclose()
+
+
+async def _reconcile_and_patch(
+    name: str, namespace: str, spec: dict[str, Any], uid: str | None
+) -> None:
+    status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
+    if status is not None:
+        await _patch_crd_status(namespace, name, status)
+
+
+async def _reconcile_by_name(name: str, namespace: str) -> None:
+    """Fetch the PipecatAgent and reconcile it (for triggers that only carry its name)."""
+    assert _custom_api is not None
+    crd = await _custom_api.get_namespaced_custom_object(
+        group=CRD_GROUP, version=CRD_VERSION, namespace=namespace, plural=CRD_PLURAL, name=name
+    )
+    await _reconcile_and_patch(name, namespace, crd["spec"], crd["metadata"].get("uid"))
 
 
 async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -> None:
@@ -417,20 +451,19 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
     settings.watching.connect_timeout = 30
     settings.watching.server_timeout = 60
 
-    if not _internal_auth_secret:
+    if not operator_config.internal_auth_secret:
         # M3/C1: without the master secret pods would get no command keys and every runner
         # would refuse activation; fail loudly instead of running half-configured.
         raise kopf.PermanentError("PIPECAT_INTERNAL_AUTH_SECRET is required")
 
-    metrics_port = int(os.getenv("OPERATOR_METRICS_PORT", "9090"))
-    start_http_server(metrics_port)
-    logger.info("Operator Prometheus metrics listening on :%d", metrics_port)
+    start_http_server(operator_config.metrics_port)
+    logger.info("Operator Prometheus metrics listening on :%d", operator_config.metrics_port)
 
     await _init_clients()
-    if _leader_election_enabled:
+    if operator_config.leader_election:
         _leader_elector = LeaseLeaderElector(
-            namespace=os.getenv("POD_NAMESPACE", "pipecat-system"),
-            lease_name=os.getenv("LEADER_LEASE_NAME", "pipecat-k8s-operator-leader"),
+            namespace=operator_config.operator_namespace,
+            lease_name=operator_config.leader_lease_name,
         )
         await _leader_elector.start()
     _demand_task = asyncio.create_task(_demand_listener_loop(), name="redis-demand-listener")
@@ -452,18 +485,14 @@ async def on_cleanup(**_kwargs: Any) -> None:
 async def on_agent_change(
     name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
 ) -> None:
-    status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
-    if status is not None:
-        await _patch_crd_status(namespace, name, status)
+    await _reconcile_and_patch(name, namespace, spec, uid)
 
 
 @kopf.timer(CRD_GROUP, CRD_VERSION, CRD_PLURAL, interval=5.0)
 async def on_agent_timer(
     name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
 ) -> None:
-    status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
-    if status is not None:
-        await _patch_crd_status(namespace, name, status)
+    await _reconcile_and_patch(name, namespace, spec, uid)
 
 
 @kopf.on.delete(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
@@ -483,21 +512,7 @@ async def on_pod_event(
     if not agent_name or _custom_api is None:
         return
     try:
-        crd = await _custom_api.get_namespaced_custom_object(
-            group=CRD_GROUP,
-            version=CRD_VERSION,
-            namespace=namespace,
-            plural=CRD_PLURAL,
-            name=agent_name,
-        )
-        status = await reconcile_agent(
-            name=agent_name,
-            namespace=namespace,
-            spec_dict=crd["spec"],
-            uid=crd["metadata"].get("uid"),
-        )
-        if status is not None:
-            await _patch_crd_status(namespace, agent_name, status)
+        await _reconcile_by_name(agent_name, namespace)
     except ApiException as exc:
         if exc.status != 404:
             logger.warning("Pod event reconcile failed for %s/%s: %s", namespace, agent_name, exc)

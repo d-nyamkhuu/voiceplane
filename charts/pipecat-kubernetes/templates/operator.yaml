@@ -4,29 +4,20 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-operator
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 spec:
   replicas: {{ .Values.operator.replicas }}
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: operator
+      {{- include "pipecat-k8s.selectorLabels" (list . "operator") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "pipecat-k8s.labels" . | nindent 8 }}
-        app.kubernetes.io/component: operator
+        {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 8 }}
     spec:
       serviceAccountName: {{ include "pipecat-k8s.fullname" . }}-operator
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+      {{- include "pipecat-k8s.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
       containers:
         - name: operator
           image: {{ include "pipecat-k8s.firstPartyImage" (dict "ctx" . "image" .Values.operator.image) | quote }}
@@ -102,11 +93,7 @@ spec:
               port: 8081
             initialDelaySeconds: 5
             periodSeconds: 10
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+          {{- include "pipecat-k8s.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
@@ -123,12 +110,10 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-operator
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 spec:
   selector:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: operator
+    {{- include "pipecat-k8s.selectorLabels" (list . "operator") | nindent 4 }}
   ports:
     - name: metrics
       port: {{ .Values.operator.metricsPort }}

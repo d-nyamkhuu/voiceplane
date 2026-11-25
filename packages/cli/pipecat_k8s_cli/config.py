@@ -6,7 +6,13 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from pipecat_k8s_common.constants import CRD_API_VERSION, CRD_KIND, ReusePolicy, TransportType
+from pipecat_k8s_common.constants import (
+    CRD_API_VERSION,
+    CRD_KIND,
+    DEFAULT_AGENTS_NAMESPACE,
+    ReusePolicy,
+    TransportType,
+)
 from pipecat_k8s_common.crd import (
     EnvVarSpec,
     PipecatAgentSpec,
@@ -53,9 +59,13 @@ def load_pcc_deploy_toml(path: Path) -> tuple[str, PipecatAgentSpec]:
     default_transport = TransportType(transports_raw.get("default", TransportType.LIVEKIT.value))
     reuse_policy = ReusePolicy(scaling_raw.get("reuse_policy", ReusePolicy.NEVER.value))
 
+    # Optional fields absent from the TOML are left to the PipecatAgentSpec defaults.
+    optional: dict[str, Any] = {}
+    if "image_pull_policy" in raw:
+        optional["imagePullPolicy"] = str(raw["image_pull_policy"])
+
     spec = PipecatAgentSpec(
         image=str(image),
-        imagePullPolicy=str(raw.get("image_pull_policy", "IfNotPresent")),
         imagePullSecrets=pull_secrets,
         agentProfile=str(raw.get("agent_profile", "agent-1x")),
         resources=raw.get("resources"),
@@ -74,12 +84,13 @@ def load_pcc_deploy_toml(path: Path) -> tuple[str, PipecatAgentSpec]:
         transports=TransportsSpec(default=default_transport),
         secretRefs=secret_refs,
         env=env_list,
+        **optional,
     )
     return str(agent_name), spec
 
 
 def to_crd_manifest(
-    agent_name: str, spec: PipecatAgentSpec, namespace: str = "pipecat-agents"
+    agent_name: str, spec: PipecatAgentSpec, namespace: str = DEFAULT_AGENTS_NAMESPACE
 ) -> dict[str, Any]:
     return {
         "apiVersion": CRD_API_VERSION,

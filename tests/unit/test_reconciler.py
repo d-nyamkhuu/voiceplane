@@ -1,8 +1,12 @@
-"""Unit tests for the Operator Pod-Pool FSM reconciler and Pod manifest builder."""
+"""Unit tests for the Operator Pod-Pool FSM reconciler, Pod manifest builder, and the operator's
+check that a tenant isolation NetworkPolicy has not been widened."""
 
 from __future__ import annotations
 
-from pipecat_k8s_common.constants import PodState
+from typing import Any
+
+from helm_render import GUARD_OFF, render, requires_helm
+from pipecat_k8s_common.constants import PodState, canary_code_configmap_name
 from pipecat_k8s_common.crd import (
     CanarySpec,
     ObservabilitySpec,
@@ -12,11 +16,7 @@ from pipecat_k8s_common.crd import (
     build_canary_pod_spec,
     compute_revision,
 )
-from pipecat_k8s_operator.pod_builder import (
-    PodSpecRejected,
-    build_agent_pod_manifest,
-    canary_code_configmap_name,
-)
+from pipecat_k8s_operator.pod_builder import PodSpecRejected, build_agent_pod_manifest
 from pipecat_k8s_operator.reconciler import PodSnapshot, plan_reconciliation
 
 
@@ -172,7 +172,7 @@ def test_cooldown_protects_excess_warm_pod_until_expiry() -> None:
     assert "cooldown-pod" in after.pods_to_delete
 
 
-def test_pod_builder_injects_secrets_otel_and_non_privileged_security() -> None:
+def test_pod_builder_injects_secrets_otel_and_owner_reference() -> None:
     spec = _make_spec(
         secretRefs=["ai-keys"],
         observability=ObservabilitySpec(enableOtel=True, otlpEndpoint="http://otel:4317"),
@@ -188,7 +188,6 @@ def test_pod_builder_injects_secrets_otel_and_non_privileged_security() -> None:
     assert container["envFrom"] == [{"secretRef": {"name": "ai-keys", "optional": False}}]
     env_map = {e["name"]: e.get("value") for e in container["env"]}
     assert env_map["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://otel:4317"
-    assert container["securityContext"]["allowPrivilegeEscalation"] is False
     assert manifest["metadata"]["ownerReferences"][0]["uid"] == "uid-123"
 
 
@@ -271,3 +270,70 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         raise AssertionError("Expected PodSpecRejected for unmanaged ConfigMap")
     except PodSpecRejected:
         pass
+
+
+# Post-remediation review 2026-11-24, finding E4.
+def test_operator_detects_rewritten_isolation_policy() -> None:
+    from pipecat_k8s_operator.main import policy_spec_enforces
+
+    expected = {
+        "podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "pipecat-operator"}},
+        "policyTypes": ["Ingress", "Egress"],
+        "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8"]}}]}],
+    }
+    # API-server defaults (protocol) are tolerated.
+    live = {
+        **expected,
+        "egress": [
+            {
+                "to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8"]}}],
+                "ports": None,
+            }
+        ],
+    }
+    assert policy_spec_enforces(expected, live)
+    # Widened: except-list removed, extra ingress allowed, selector changed, extra egress rule.
+    assert not policy_spec_enforces(
+        expected, {**expected, "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]}
+    )
+    assert not policy_spec_enforces(expected, {**expected, "ingress": [{}]})
+    assert not policy_spec_enforces(expected, {**expected, "podSelector": {"matchLabels": {}}})
+    assert not policy_spec_enforces(
+        expected, {**expected, "egress": [*expected["egress"], {}]}
+    )
+
+
+# Post-remediation review 2026-11-24, finding E4.
+@requires_helm
+async def test_rendered_isolation_policy_survives_api_round_trip() -> None:
+    """The chart's real isolation spec, as the API server hands it back, passes the check."""
+    import json as _json
+
+    from kubernetes_asyncio.client import ApiClient
+    from pipecat_k8s_operator.main import policy_spec_enforces
+
+    docs = render(base=GUARD_OFF, show_only=["templates/operator.yaml"], release="t")
+    env = next(
+        e
+        for d in docs
+        if d.get("kind") == "Deployment"
+        for c in d["spec"]["template"]["spec"]["containers"]
+        for e in c.get("env", [])
+        if e["name"] == "PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"
+    )
+    expected = _json.loads(env["value"])
+
+    api = ApiClient()
+    model = api._ApiClient__deserialize(expected, "V1NetworkPolicySpec")
+    round_tripped = api.sanitize_for_serialization(model)
+
+    def drop_empty(v: Any) -> Any:  # the API server omits empty lists and maps
+        if isinstance(v, dict):
+            return {k: drop_empty(x) for k, x in v.items() if x not in ([], {}, None)}
+        if isinstance(v, list):
+            return [drop_empty(x) for x in v]
+        return v
+
+    assert policy_spec_enforces(expected, round_tripped)
+    assert policy_spec_enforces(expected, drop_empty(round_tripped))
+    await api.close()

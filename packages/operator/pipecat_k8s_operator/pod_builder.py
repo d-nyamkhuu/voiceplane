@@ -8,12 +8,16 @@ from typing import Any
 from pipecat_k8s_common.auth import runner_callback_key, runner_command_key
 from pipecat_k8s_common.constants import (
     ANNOTATION_POD_PORT,
+    CRD_API_VERSION,
+    CRD_KIND,
     LABEL_AGENT,
     LABEL_MANAGED_BY,
     LABEL_REVISION,
     LABEL_STATE,
     MANAGED_BY_VALUE,
     PodState,
+    canary_code_configmap_name,
+    code_configmap_name,
 )
 from pipecat_k8s_common.crd import PipecatAgentSpec
 from pipecat_k8s_common.profiles import resolve_resources
@@ -38,15 +42,6 @@ _RESERVED_ENV_VARS: frozenset[str] = frozenset(
 
 class PodSpecRejected(ValueError):
     """The tenant-supplied agent spec asks for something the platform does not allow."""
-
-
-def code_configmap_name(agent_name: str) -> str:
-    return f"pipecat-code-{agent_name}"[:63].rstrip("-")
-
-
-def canary_code_configmap_name(agent_name: str) -> str:
-    base = f"pipecat-code-{agent_name}"[:56].rstrip("-")
-    return f"{base}-canary"
 
 
 def validate_tenant_pod_spec(
@@ -139,7 +134,6 @@ def build_agent_pod_manifest(
         {"name": "PIPECAT_REVISION", "value": revision},
         {"name": "RUNNER_PORT", "value": str(spec.runnerPort)},
         {"name": "PIPECAT_REUSE_POLICY", "value": spec.scaling.reusePolicy.value},
-        {"name": "PIPECAT_IDLE_TIMEOUT_SECONDS", "value": str(spec.session.idleTimeoutSeconds)},
         {
             "name": "PIPECAT_DRAIN_GRACE_SECONDS",
             "value": str(spec.session.drainGracePeriodSeconds),
@@ -167,7 +161,6 @@ def build_agent_pod_manifest(
         if otlp:
             env_list.append({"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": otlp})
             env_list.append({"name": "OTEL_SERVICE_NAME", "value": f"pipecat-{agent_name}"})
-            env_list.append({"name": "PIPECAT_ENABLE_TRACING", "value": "true"})
 
     for env_var in spec.env:
         if env_var.name in _RESERVED_ENV_VARS:
@@ -278,8 +271,8 @@ def build_agent_pod_manifest(
     if owner_uid:
         metadata["ownerReferences"] = [
             {
-                "apiVersion": "pipecat.ai/v1alpha1",
-                "kind": "PipecatAgent",
+                "apiVersion": CRD_API_VERSION,
+                "kind": CRD_KIND,
                 "name": agent_name,
                 "uid": owner_uid,
                 "controller": True,

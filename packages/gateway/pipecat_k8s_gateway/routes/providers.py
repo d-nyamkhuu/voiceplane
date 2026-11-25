@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pipecat_k8s_common.crd import EnvVarSpec
 from pipecat_k8s_common.models import (
     ProviderConfigField,
@@ -19,15 +19,13 @@ from pipecat_k8s_common.models import (
     ProviderSecretField,
 )
 
-from pipecat_k8s_gateway.auth_service import (
-    authenticate_private,
-    enforce_concrete_namespace,
-    enforce_namespace_access,
-    enforce_registered_namespace,
-    enforce_workload_namespace,
-    resolve_target_namespace,
-)
 from pipecat_k8s_gateway.context import GatewayContext
+from pipecat_k8s_gateway.deps import (
+    Ctx,
+    TenantScope,
+    explicit_concrete_namespace,
+    resolved_namespace_or_all,
+)
 from pipecat_k8s_gateway.provider_registry import load_provider_catalog
 from pipecat_k8s_gateway.routes.audit import record_audit
 from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
@@ -280,20 +278,11 @@ async def discover_upstream_models(
 
 @router.get("/providers", response_model=list[ProviderPresetResponse])
 async def list_providers(
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(resolved_namespace_or_all("operator", "list providers")),
 ) -> list[ProviderPresetResponse]:
     """Return Pipecat AI provider presets annotated with namespace K8s Secret status."""
-    ctx: GatewayContext = request.app.state.ctx
-    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
-    target_ns = resolve_target_namespace(
-        principal, namespace, ctx.settings.agents_namespace, action="list providers"
-    )
-    if target_ns != "*":
-        enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
 
     configured_keys: set[str] = set()
     if ctx.k8s.connected:
@@ -349,18 +338,13 @@ async def list_providers(
 async def discover_provider_models(
     provider_id: str,
     req: ProviderDiscoverModelsRequest,
-    request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(
+        explicit_concrete_namespace("operator", "discover provider models")
+    ),
 ) -> ProviderDiscoverModelsResponse:
     """Dynamically fetch live models/voices from a cloud or on-prem provider endpoint."""
-    ctx: GatewayContext = request.app.state.ctx
-    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "discover provider models")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
 
     by_id = {p["id"]: p for p in _get_catalog(ctx)}
     preset = by_id.get(provider_id)
@@ -413,17 +397,13 @@ async def discover_provider_models(
 async def configure_provider(
     req: ProviderConfigureRequest,
     request: Request,
-    namespace: str | None = Query(default=None),
-    authorization: str | None = Header(default=None),
+    ctx: Ctx,
+    scope: TenantScope = Depends(
+        explicit_concrete_namespace("operator", "save provider credentials")
+    ),
 ) -> dict[str, Any]:
     """Save LLM/STT/TTS/On-Prem tokens & endpoints to namespace K8s Secret & optional Agent."""
-    ctx: GatewayContext = request.app.state.ctx
-    principal = await authenticate_private(ctx, request, authorization, min_role="operator")
-    target_ns = namespace or ctx.settings.agents_namespace
-    enforce_concrete_namespace(target_ns, "save provider credentials")
-    enforce_workload_namespace(target_ns)
-    enforce_namespace_access(principal, target_ns)
-    await enforce_registered_namespace(ctx, target_ns)
+    target_ns = scope.namespace
 
     cleaned_secrets = {k.strip(): v.strip() for k, v in req.secrets.items() if k.strip() and v}
     cleaned_env = {k.strip(): v.strip() for k, v in req.agentEnv.items() if k.strip() and v}
@@ -454,7 +434,7 @@ async def configure_provider(
     await record_audit(
         ctx,
         request,
-        principal,
+        scope.principal,
         action="provider.configure",
         resource_type="secret",
         resource_id=req.secretSetName,

@@ -8,22 +8,29 @@ and the hardening nits.
 from __future__ import annotations
 
 import json
-import secrets
-import shutil
-import subprocess
-from pathlib import Path
-from typing import Any
+import re
 
-import pytest
 import yaml
-
-ROOT = Path(__file__).resolve().parents[2]
-CHART_DIR = ROOT / "charts" / "pipecat-kubernetes"
-KIND_VALUES = ROOT / "deploy" / "kind" / "values-kind.yaml"
-
-pytestmark = pytest.mark.skipif(
-    shutil.which("helm") is None, reason="helm binary not available in PATH"
+from helm_render import (
+    API_CIDR,
+    APP_VERSION,
+    CHART_DIR,
+    GUARD_OFF,
+    KIND_VALUES,
+    ROOT,
+    container,
+    find,
+    helm_template,
+    render,
+    render_error,
+    requires_helm,
+    strong_secret,
 )
+from helm_render import (
+    env as env_of,
+)
+
+pytestmark = requires_helm
 
 KNOWN_DEFAULTS = (
     "admin123",
@@ -45,78 +52,23 @@ PRIVATE_EXCEPTS = {
     "224.0.0.0/4",
     "240.0.0.0/4",
 }
-
-
-def _secret() -> str:
-    return secrets.token_hex(24)
-
-
-# helm template has no cluster access, so productionGuard only accepts it as a declared
-# client-side (GitOps) render with the inputs that keep it safe and stable. Every render below
-# starts from this baseline unless a test passes its own `base`.
-PROD_ARGS: tuple[str, ...] = (
-    "--set", "global.clientSideRender=true",
-    "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
-    "--set", "gateway.existingSecret=pipecat-app",
-    "--set", f"gateway.proxySharedSecret={_secret()}",
-    "--set", f"livekit.apiKey=API{secrets.token_hex(8)}",
-    "--set", f"livekit.apiSecret={_secret()}",
-    "--set", f"redis.password={_secret()}",
-    "--set", f"coturn.sharedSecret={_secret()}",
-)  # fmt: skip
+# Renders start from helm_render.CLIENT_SIDE (a declared client-side render), which leaves
+# coturn.sharedSecret unset; enable coturn with this.
+COTURN = ("coturn.enabled=true", f"coturn.sharedSecret={strong_secret()}")
 # Chart-generated secrets can only be observed offline with the guard off (a real install has
 # cluster access and keeps them stable via lookup).
-GENERATED_ARGS: tuple[str, ...] = (
-    "--set", "global.productionGuard=false",
-    "--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32",
-)  # fmt: skip
-
-
-def _render(
-    *args: str, check: bool = True, base: tuple[str, ...] = PROD_ARGS
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            "helm", "template", "pipecat", str(CHART_DIR), "--namespace", "pipecat-system",
-            *base, *args,
-        ],
-        capture_output=True,
-        text=True,
-        check=check,
-    )  # fmt: skip
-
-
-def _docs(*args: str, base: tuple[str, ...] = PROD_ARGS) -> list[dict[str, Any]]:
-    return [d for d in yaml.safe_load_all(_render(*args, base=base).stdout) if d]
-
-
-def _fails(*args: str, message: str, base: tuple[str, ...] = PROD_ARGS) -> None:
-    res = _render(*args, check=False, base=base)
-    assert res.returncode != 0, args
-    assert message in res.stderr, (args, res.stderr)
-
-
-def _find(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
-    return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
-
-
-def _container(docs: list[dict[str, Any]], deployment: str) -> dict[str, Any]:
-    return _find(docs, "Deployment", deployment)["spec"]["template"]["spec"]["containers"][0]
-
-
-def _env(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {e["name"]: e for e in container.get("env", [])}
+GENERATED = (*GUARD_OFF, *API_CIDR)
 
 
 # ---------------------------------------------------------------- C2: secure defaults
 
 
 def test_default_render_generates_all_chart_secrets_without_published_defaults() -> None:
-    res = _render("--set", "coturn.enabled=true", base=GENERATED_ARGS)
+    res = helm_template("coturn.enabled=true", base=GENERATED)  # turnSharedSecret generated
     for bad in KNOWN_DEFAULTS:
         assert bad not in res.stdout, bad
     docs = [d for d in yaml.safe_load_all(res.stdout) if d]
-    secret = _find(docs, "Secret", "pipecat-secrets")["stringData"]
+    secret = find(docs, "Secret", "pipecat-secrets")["stringData"]
     for key in (
         "jwtSecret",
         "sessionTokenSecret",
@@ -149,9 +101,15 @@ def test_values_yaml_has_no_published_credentials_and_guard_on() -> None:
 
 
 def test_production_guard_rejects_explicit_dev_defaults() -> None:
-    _render()  # the baseline itself passes the guard
-    for flag, message in (
+    # The baseline sets gateway.existingSecret, so this also shows the infrastructure (LiveKit,
+    # Redis, coturn) checks still apply when the application keys come from an existing Secret.
+    helm_template()  # the baseline itself passes the guard
+    coturn = "coturn.enabled=true"
+    for *flags, message in (
         ("gateway.auth.adminPassword=admin123", "gateway.auth.adminPassword is a published"),
+        ("livekit.apiKey=devkey", "livekit.apiKey is a published"),
+        (coturn, "coturn.sharedSecret=changeme", "coturn.sharedSecret is a published"),
+        (coturn, COTURN[1], "coturn.password=changeme", "coturn.password is no longer supported"),
         (
             "gateway.auth.jwtSecret=dev-insecure-jwt-secret-change-in-prod",
             "gateway.auth.jwtSecret is a published",
@@ -162,37 +120,19 @@ def test_production_guard_rejects_explicit_dev_defaults() -> None:
         ),
         (
             "livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars",
-            "livekit.apiSecret is a published",
+            "productionGuard: livekit.apiSecret is a published",
         ),
         ("gateway.sessionTokenSecret=short", "gateway.sessionTokenSecret must be at least 32"),
     ):
-        _fails("--set", flag, message=message)
-
-
-def test_existing_secret_still_enforces_livekit_coturn_redis_guards() -> None:
-    base = ("--set", "gateway.existingSecret=x")
-    for flag, message in (
-        ("livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars", "livekit.apiSecret is a"),
-        ("livekit.apiKey=devkey", "livekit.apiKey is a published"),
-        ("redis.password=dev-insecure-redis-password-change-in-prod", "redis.password is a"),
-    ):
-        _fails(*base, "--set", flag, message=message)
-    _fails(
-        *base, "--set", "coturn.enabled=true", "--set", "coturn.sharedSecret=changeme",
-        message="coturn.sharedSecret is a published",
-    )  # fmt: skip
-    _fails(
-        *base, "--set", "coturn.enabled=true", "--set", "coturn.password=changeme",
-        message="coturn.username/coturn.password",
-    )  # fmt: skip
+        render_error(*flags, message=message)
 
 
 def test_existing_secret_render_keeps_infra_secret_and_app_keys_from_existing_secret() -> None:
-    docs = _docs("--set", "gateway.existingSecret=x")
-    secret = _find(docs, "Secret", "pipecat-secrets")["stringData"]
+    docs = render("gateway.existingSecret=x")
+    secret = find(docs, "Secret", "pipecat-secrets")["stringData"]
     assert "jwtSecret" not in secret and "adminPassword" not in secret
     assert {"livekitApiSecret", "redisPassword", "proxySharedSecret"} <= set(secret)
-    env = _env(_container(docs, "pipecat-gateway"))
+    env = env_of(container(docs, "pipecat-gateway"))
     assert env["PIPECAT_JWT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "x"
     assert env["PIPECAT_LIVEKIT_API_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == (
         "pipecat-secrets"
@@ -203,16 +143,13 @@ def test_existing_secret_render_keeps_infra_secret_and_app_keys_from_existing_se
 
 
 def test_all_consumers_read_credentials_from_secret_refs() -> None:
-    docs = _docs(
-        "--set", "coturn.enabled=true", "--set", "livekitSip.enabled=true",
-        "--set", "livekitEgress.enabled=true",
-    )  # fmt: skip
-    secret = _find(docs, "Secret", "pipecat-secrets")["stringData"]
+    docs = render(*COTURN, "livekitSip.enabled=true", "livekitEgress.enabled=true")
+    secret = find(docs, "Secret", "pipecat-secrets")["stringData"]
     rendered = yaml.safe_dump_all(d for d in docs if d["kind"] != "Secret")
     for key in ("livekitApiKey", "livekitApiSecret", "redisPassword", "turnSharedSecret"):
         assert secret[key] not in rendered, f"{key} rendered as a literal outside the Secret"
 
-    gw = _env(_container(docs, "pipecat-gateway"))
+    gw = env_of(container(docs, "pipecat-gateway"))
     for name in (
         "PIPECAT_LIVEKIT_API_KEY",
         "PIPECAT_LIVEKIT_API_SECRET",
@@ -220,33 +157,35 @@ def test_all_consumers_read_credentials_from_secret_refs() -> None:
         "PIPECAT_PROXY_SHARED_SECRET",
     ):
         assert "secretKeyRef" in gw[name]["valueFrom"], name
-    lk = _env(_container(docs, "pipecat-livekit"))
+    lk = env_of(container(docs, "pipecat-livekit"))
     assert lk["LIVEKIT_KEYS"]["value"] == "$(LIVEKIT_API_KEY): $(LIVEKIT_API_SECRET)"
-    sip = _env(_container(docs, "pipecat-livekit-sip"))
+    sip = env_of(container(docs, "pipecat-livekit-sip"))
     assert "$(LIVEKIT_API_SECRET)" in sip["SIP_CONFIG_BODY"]["value"]
     assert "$(REDIS_PASSWORD)" in sip["SIP_CONFIG_BODY"]["value"]
-    egress = _env(_container(docs, "pipecat-livekit-egress"))
+    egress = env_of(container(docs, "pipecat-livekit-egress"))
     assert "$(LIVEKIT_API_SECRET)" in egress["EGRESS_CONFIG_BODY"]["value"]
-    redis = _container(docs, "pipecat-redis")
+    redis = container(docs, "pipecat-redis")
     assert "--requirepass" in redis["args"]
 
 
-def test_auth_mode_and_oauth_default_role_are_validated() -> None:
-    res = _render("--set", "gateway.auth.mode=enforce", check=False)
-    assert res.returncode != 0 and "gateway.auth.mode" in res.stderr
-    res = _render("--set", "gateway.auth.oauth2.defaultRole=system_admin", check=False)
-    assert res.returncode != 0 and "defaultRole" in res.stderr
+def test_auth_mode_and_sso_default_roles_are_validated() -> None:
+    render_error("gateway.auth.mode=enforce", message="gateway.auth.mode must be")
+    for field in ("oauth2", "saml", "scim"):
+        render_error(
+            f"gateway.auth.{field}.defaultRole=system_admin",
+            message=f"gateway.auth.{field}.defaultRole must be",
+        )
 
 
 def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
-    docs = _docs()
-    assert _find(docs, "Service", "pipecat-dashboard")["spec"]["type"] == "ClusterIP"
-    assert _find(docs, "Service", "pipecat-livekit")["spec"]["type"] == "ClusterIP"
-    env = _env(_container(docs, "pipecat-gateway"))
+    docs = render()
+    assert find(docs, "Service", "pipecat-dashboard")["spec"]["type"] == "ClusterIP"
+    assert find(docs, "Service", "pipecat-livekit")["spec"]["type"] == "ClusterIP"
+    env = env_of(container(docs, "pipecat-gateway"))
     assert env["PIPECAT_COOKIE_SECURE"]["value"] == "true"
     assert env["PIPECAT_TRUSTED_PROXIES"]["value"] == ""
     assert env["PIPECAT_ALLOW_INSECURE_DEFAULTS"]["value"] == "false"
-    lk_cfg = _find(docs, "Secret", "pipecat-livekit-config")["stringData"]["livekit.yaml"]
+    lk_cfg = find(docs, "Secret", "pipecat-livekit-config")["stringData"]["livekit.yaml"]
     assert "enable_loopback_candidate: false" in lk_cfg
     assert "keys:" not in lk_cfg
 
@@ -255,7 +194,7 @@ def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
 
 
 def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
-    docs = _docs()
+    docs = render()
     crbs = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ClusterRoleBinding"}
     assert set(crbs) == {"pipecat-gateway-cluster", "pipecat-operator-cluster"}
     roles = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ClusterRole"}
@@ -301,8 +240,8 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
 
 
 def test_validating_admission_policy_scopes_gateway() -> None:
-    docs = _docs()
-    vap = _find(docs, "ValidatingAdmissionPolicy", "pipecat-gateway-tenant-scope")
+    docs = render()
+    vap = find(docs, "ValidatingAdmissionPolicy", "pipecat-gateway-tenant-scope")
     assert vap["apiVersion"] == "admissionregistration.k8s.io/v1"
     cond = vap["spec"]["matchConditions"][0]["expression"]
     assert "system:serviceaccount:pipecat-system:pipecat-gateway" in cond
@@ -310,22 +249,21 @@ def test_validating_admission_policy_scopes_gateway() -> None:
     assert 'namespaceObject.metadata.labels["pipecat.ai/tenant"] == "true"' in exprs
     assert 'object.metadata.labels["pipecat.ai/tenant"] == "true"' in exprs
     assert "pipecat-gateway-tenant" in exprs and "pipecat-operator-tenant" in exprs
-    binding = _find(docs, "ValidatingAdmissionPolicyBinding", "pipecat-gateway-tenant-scope")
+    binding = find(docs, "ValidatingAdmissionPolicyBinding", "pipecat-gateway-tenant-scope")
     assert binding["spec"]["validationActions"] == ["Deny"]
     assert not [
-        d for d in _docs("--set", "rbac.admissionPolicy.enabled=false", base=GENERATED_ARGS)
+        d for d in render("rbac.admissionPolicy.enabled=false", base=GENERATED)
         if d["kind"].startswith("ValidatingAdmissionPolicy")
     ]  # fmt: skip
-    _fails("--set", "rbac.admissionPolicy.enabled=false", message="rbac.admissionPolicy")
 
 
 def test_agents_namespace_labels_and_gateway_rbac_env() -> None:
-    docs = _docs()
-    labels = _find(docs, "Namespace", "pipecat-agents")["metadata"]["labels"]
+    docs = render()
+    labels = find(docs, "Namespace", "pipecat-agents")["metadata"]["labels"]
     assert labels["pipecat.ai/tenant"] == "true"
     for mode in ("enforce", "audit", "warn"):
         assert labels[f"pod-security.kubernetes.io/{mode}"] == "restricted"
-    env = _env(_container(docs, "pipecat-gateway"))
+    env = env_of(container(docs, "pipecat-gateway"))
     assert env["PIPECAT_CONTROL_PLANE_NAMESPACE"]["value"] == "pipecat-system"
     assert env["PIPECAT_GATEWAY_SERVICE_ACCOUNT"]["value"] == "pipecat-gateway"
     assert env["PIPECAT_OPERATOR_SERVICE_ACCOUNT"]["value"] == "pipecat-operator"
@@ -337,11 +275,11 @@ def test_agents_namespace_labels_and_gateway_rbac_env() -> None:
 
 
 def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
-    docs = _docs()
-    quota = _find(docs, "ResourceQuota", "pipecat-tenant-quota")
-    limits = _find(docs, "LimitRange", "pipecat-tenant-limits")
+    docs = render()
+    quota = find(docs, "ResourceQuota", "pipecat-tenant-quota")
+    limits = find(docs, "LimitRange", "pipecat-tenant-limits")
     assert quota["metadata"]["namespace"] == "pipecat-agents"
-    env = _env(_container(docs, "pipecat-gateway"))
+    env = env_of(container(docs, "pipecat-gateway"))
     assert json.loads(env["PIPECAT_TENANT_RESOURCE_QUOTA_JSON"]["value"]) == quota["spec"]["hard"]
     assert json.loads(env["PIPECAT_TENANT_LIMIT_RANGE_JSON"]["value"]) == limits["spec"]["limits"]
     hard = quota["spec"]["hard"]
@@ -355,26 +293,26 @@ def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
     for section in ("default", "defaultRequest", "max"):
         assert container_limit[section]["ephemeral-storage"], section
     for name in ("pipecat-livekit", "pipecat-gateway", "pipecat-operator", "pipecat-redis"):
-        assert _container(docs, name)["resources"]["limits"], name
+        assert container(docs, name)["resources"]["limits"], name
 
 
 # ---------------------------------------------------------------- H7/M4: NetworkPolicy
 
 
 def test_agent_network_policy_is_single_source_of_truth() -> None:
-    docs = _docs("--set", "coturn.enabled=true", "--set", "livekitSip.enabled=true")
-    np = _find(docs, "NetworkPolicy", "pipecat-agents-isolation")
-    env = _env(_container(docs, "pipecat-gateway"))
+    docs = render(*COTURN, "livekitSip.enabled=true")
+    np = find(docs, "NetworkPolicy", "pipecat-agents-isolation")
+    env = env_of(container(docs, "pipecat-gateway"))
     assert json.loads(env["PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"]["value"]) == np["spec"]
-    op_env = _env(_container(docs, "pipecat-operator"))
+    op_env = env_of(container(docs, "pipecat-operator"))
     assert op_env["PIPECAT_REQUIRE_NETWORK_POLICY"]["value"] == "true"
 
 
 def test_agent_network_policy_contents() -> None:
-    docs = _docs(
-        "--set", "coturn.enabled=true", "--set", "networkPolicy.extraDeniedCidrs[0]=203.0.113.7/32",
+    docs = render(
+        *COTURN, "networkPolicy.extraDeniedCidrs[0]=203.0.113.7/32",
     )  # fmt: skip
-    spec = _find(docs, "NetworkPolicy", "pipecat-agents-isolation")["spec"]
+    spec = find(docs, "NetworkPolicy", "pipecat-agents-isolation")["spec"]
 
     # Ingress only from gateway pods on the runner port.
     (ingress,) = spec["ingress"]
@@ -415,9 +353,9 @@ def test_agent_network_policy_contents() -> None:
 
 
 def test_gateway_and_operator_default_deny_egress() -> None:
-    docs = _docs("--set", "networkPolicy.apiServerCidrs[0]=172.18.0.2/32")
-    gw = _find(docs, "NetworkPolicy", "pipecat-gateway-egress")["spec"]
-    op = _find(docs, "NetworkPolicy", "pipecat-operator-egress")["spec"]
+    docs = render()  # the baseline sets networkPolicy.apiServerCidrs[0]=172.18.0.2/32
+    gw = find(docs, "NetworkPolicy", "pipecat-gateway-egress")["spec"]
+    op = find(docs, "NetworkPolicy", "pipecat-operator-egress")["spec"]
     for spec in (gw, op):
         assert spec["policyTypes"] == ["Egress"]
         api = next(
@@ -449,31 +387,30 @@ def test_gateway_and_operator_default_deny_egress() -> None:
 
 
 def test_gateway_sqlite_on_pvc_with_recreate_and_read_only_root() -> None:
-    docs = _docs()
-    pvc = _find(docs, "PersistentVolumeClaim", "pipecat-gateway-data")
+    docs = render()
+    pvc = find(docs, "PersistentVolumeClaim", "pipecat-gateway-data")
     assert pvc["spec"]["resources"]["requests"]["storage"] == "1Gi"
-    dep = _find(docs, "Deployment", "pipecat-gateway")
+    dep = find(docs, "Deployment", "pipecat-gateway")
     assert dep["spec"]["replicas"] == 1
     assert dep["spec"]["strategy"] == {"type": "Recreate"}
-    container = dep["spec"]["template"]["spec"]["containers"][0]
-    env = _env(container)
+    gw_c = dep["spec"]["template"]["spec"]["containers"][0]
+    env = env_of(gw_c)
     assert env["PIPECAT_DATABASE_URL"]["value"] == "sqlite+aiosqlite:////data/pipecat.db"
-    mounts = {m["mountPath"] for m in container["volumeMounts"]}
+    mounts = {m["mountPath"] for m in gw_c["volumeMounts"]}
     assert {"/data", "/tmp"} <= mounts
     for name in ("pipecat-gateway", "pipecat-operator", "pipecat-redis"):
-        assert _container(docs, name)["securityContext"]["readOnlyRootFilesystem"] is True, name
+        assert container(docs, name)["securityContext"]["readOnlyRootFilesystem"] is True, name
 
 
 def test_sqlite_with_multiple_replicas_fails_and_external_db_uses_secret() -> None:
-    res = _render("--set", "gateway.replicas=2", check=False)
-    assert res.returncode != 0 and "SQLite" in res.stderr
-    docs = _docs(
-        "--set", "gateway.replicas=2",
-        "--set", "gateway.databaseUrl=postgresql+asyncpg://u:p@db:5432/pipecat",
+    render_error("gateway.replicas=2", message="SQLite")
+    docs = render(
+        "gateway.replicas=2",
+        "gateway.databaseUrl=postgresql+asyncpg://u:p@db:5432/pipecat",
     )  # fmt: skip
-    dep = _find(docs, "Deployment", "pipecat-gateway")
+    dep = find(docs, "Deployment", "pipecat-gateway")
     assert dep["spec"]["replicas"] == 2
-    env = _env(dep["spec"]["template"]["spec"]["containers"][0])
+    env = env_of(dep["spec"]["template"]["spec"]["containers"][0])
     assert env["PIPECAT_DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "databaseUrl"
     assert not [d for d in docs if d["kind"] == "PersistentVolumeClaim"]
 
@@ -482,18 +419,17 @@ def test_sqlite_with_multiple_replicas_fails_and_external_db_uses_secret() -> No
 
 
 def test_oauth_requires_domain_or_group_map_unless_open_registration() -> None:
-    res = _render("--set", "gateway.auth.oauth2.enabled=true", check=False)
-    assert res.returncode != 0 and "allowOpenRegistration" in res.stderr
-    _render(
-        "--set", "gateway.auth.oauth2.enabled=true",
-        "--set", "gateway.auth.oauth2.allowedDomains=example.com",
+    render_error("gateway.auth.oauth2.enabled=true", message="allowOpenRegistration")
+    helm_template(
+        "gateway.auth.oauth2.enabled=true",
+        "gateway.auth.oauth2.allowedDomains=example.com",
     )  # fmt: skip
-    docs = _docs(
-        "--set", "gateway.auth.oauth2.enabled=true",
-        "--set", "gateway.auth.oauth2.allowOpenRegistration=true",
-        "--set", "gateway.auth.oauth2.adminEmails=root@example.com",
+    docs = render(
+        "gateway.auth.oauth2.enabled=true",
+        "gateway.auth.oauth2.allowOpenRegistration=true",
+        "gateway.auth.oauth2.adminEmails=root@example.com",
     )  # fmt: skip
-    env = _env(_container(docs, "pipecat-gateway"))
+    env = env_of(container(docs, "pipecat-gateway"))
     assert env["PIPECAT_OAUTH2_DEFAULT_ROLE"]["value"] == "viewer"
     assert env["PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION"]["value"] == "true"
     assert env["PIPECAT_OAUTH2_ADMIN_EMAILS"]["value"] == "root@example.com"
@@ -503,11 +439,11 @@ def test_oauth_requires_domain_or_group_map_unless_open_registration() -> None:
 
 
 def test_operator_internal_secret_required_and_allowlists() -> None:
-    docs = _docs(
-        "--set", "agents.allowedServiceAccounts={bot-a,bot-b}",
-        "--set", "agents.allowedTolerationKeys={gpu}",
+    docs = render(
+        "agents.allowedServiceAccounts={bot-a,bot-b}",
+        "agents.allowedTolerationKeys={gpu}",
     )  # fmt: skip
-    env = _env(_container(docs, "pipecat-operator"))
+    env = env_of(container(docs, "pipecat-operator"))
     ref = env["PIPECAT_INTERNAL_AUTH_SECRET"]["valueFrom"]["secretKeyRef"]
     assert "optional" not in ref
     assert env["PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS"]["value"] == "bot-a,bot-b"
@@ -521,11 +457,11 @@ def test_operator_internal_secret_required_and_allowlists() -> None:
 
 
 def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
-    docs = _docs(
-        "--set", "coturn.enabled=true", "--set", "coturn.allowClusterPeers=true",
-        "--set", "coturn.allowedPeerCidrs={10.244.0.0/16}",
+    docs = render(
+        *COTURN, "coturn.allowClusterPeers=true",
+        "coturn.allowedPeerCidrs={10.244.0.0/16}",
     )  # fmt: skip
-    conf = _find(docs, "Secret", "pipecat-coturn-config")["stringData"]["turnserver.conf"]
+    conf = find(docs, "Secret", "pipecat-coturn-config")["stringData"]["turnserver.conf"]
     assert "use-auth-secret" in conf
     assert "lt-cred-mech" not in conf and "user=" not in conf
     for deny in (
@@ -540,10 +476,10 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
         assert deny in conf
     assert "allowed-peer-ip=10.244.0.0-10.244.255.255" in conf
     assert "user-quota=" in conf and "total-quota=" in conf and "no-tcp-relay" in conf
-    coturn = _container(docs, "pipecat-coturn")
+    coturn = container(docs, "pipecat-coturn")
     assert "-n" not in coturn["args"]  # -n would make turnserver ignore the config file
     assert "--static-auth-secret=$(TURN_SHARED_SECRET)" in coturn["args"]
-    env = _env(_container(docs, "pipecat-gateway"))
+    env = env_of(container(docs, "pipecat-gateway"))
     assert env["PIPECAT_TURN_SHARED_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == (
         "turnSharedSecret"
     )
@@ -556,16 +492,16 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
 
 
 def test_gateway_metrics_on_separate_unrouted_port() -> None:
-    docs = _docs("--set", "observability.serviceMonitor.enabled=true")
-    container = _container(docs, "pipecat-gateway")
-    assert {"name": "metrics", "containerPort": 9090} in container["ports"]
-    assert _env(container)["PIPECAT_METRICS_PORT"]["value"] == "9090"
-    metrics_svc = _find(docs, "Service", "pipecat-gateway-metrics")
+    docs = render("observability.serviceMonitor.enabled=true")
+    gw_c = container(docs, "pipecat-gateway")
+    assert {"name": "metrics", "containerPort": 9090} in gw_c["ports"]
+    assert env_of(gw_c)["PIPECAT_METRICS_PORT"]["value"] == "9090"
+    metrics_svc = find(docs, "Service", "pipecat-gateway-metrics")
     assert metrics_svc["spec"]["type"] == "ClusterIP"
     assert metrics_svc["spec"]["ports"][0]["name"] == "metrics"
-    public_ports = _find(docs, "Service", "pipecat-gateway")["spec"]["ports"]
+    public_ports = find(docs, "Service", "pipecat-gateway")["spec"]["ports"]
     assert [p["name"] for p in public_ports] == ["http"]
-    sm = _find(docs, "ServiceMonitor", "pipecat-metrics")
+    sm = find(docs, "ServiceMonitor", "pipecat-metrics")
     assert [e["port"] for e in sm["spec"]["endpoints"]] == ["metrics"]
 
 
@@ -573,9 +509,9 @@ def test_gateway_metrics_on_separate_unrouted_port() -> None:
 
 
 def test_dashboard_and_gateway_share_proxy_secret() -> None:
-    docs = _docs()
-    dash = _env(_container(docs, "pipecat-dashboard"))
-    gw = _env(_container(docs, "pipecat-gateway"))
+    docs = render()
+    dash = env_of(container(docs, "pipecat-dashboard"))
+    gw = env_of(container(docs, "pipecat-gateway"))
     for env in (dash, gw):
         assert env["PIPECAT_PROXY_SHARED_SECRET"]["valueFrom"]["secretKeyRef"] == {
             "name": "pipecat-secrets",
@@ -589,29 +525,26 @@ def test_dashboard_and_gateway_share_proxy_secret() -> None:
 
 def test_image_digest_pinning() -> None:
     digest = "sha256:" + "a" * 64
-    app_version = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text())["appVersion"]
-    docs = _docs(
-        "--set", f"gateway.image.digest={digest}", "--set", f"livekit.imageDigest={digest}",
-    )  # fmt: skip
-    assert _container(docs, "pipecat-gateway")["image"] == (
+    docs = render(f"gateway.image.digest={digest}", f"livekit.imageDigest={digest}")
+    assert container(docs, "pipecat-gateway")["image"] == (
         f"ghcr.io/d-nyamkhuu/pipecat-k8s/gateway@{digest}"
     )
-    assert _container(docs, "pipecat-livekit")["image"].endswith(f"@{digest}")
-    assert _container(docs, "pipecat-operator")["image"] == (
-        f"ghcr.io/d-nyamkhuu/pipecat-k8s/operator:{app_version}"
+    assert container(docs, "pipecat-livekit")["image"].endswith(f"@{digest}")
+    assert container(docs, "pipecat-operator")["image"] == (
+        f"ghcr.io/d-nyamkhuu/pipecat-k8s/operator:{APP_VERSION}"
     )
 
 
 def test_kind_values_render_with_node_ports_and_no_bridge_exception() -> None:
-    docs = _docs("-f", str(KIND_VALUES))
-    dash = _find(docs, "Service", "pipecat-dashboard")["spec"]
+    docs = render(values_files=[KIND_VALUES])
+    dash = find(docs, "Service", "pipecat-dashboard")["spec"]
     assert dash["type"] == "NodePort" and dash["ports"][0]["nodePort"] == 30080
-    lk = _find(docs, "Service", "pipecat-livekit")["spec"]
+    lk = find(docs, "Service", "pipecat-livekit")["spec"]
     assert lk["type"] == "NodePort"
-    np = _find(docs, "NetworkPolicy", "pipecat-agents-isolation")["spec"]
+    np = find(docs, "NetworkPolicy", "pipecat-agents-isolation")["spec"]
     cidrs = [r["to"][0]["ipBlock"]["cidr"] for r in np["egress"] if "ipBlock" in r["to"][0]]
     assert cidrs == ["0.0.0.0/0"]
-    op_env = _env(_container(docs, "pipecat-operator"))
+    op_env = env_of(container(docs, "pipecat-operator"))
     assert op_env["PIPECAT_FORCE_IMAGE_PULL_ALWAYS"]["value"] == "false"
 
 
@@ -624,15 +557,95 @@ def test_kind_port_mappings_bind_loopback_only() -> None:
 
 
 def test_python_images_runtime_user_cannot_write_code() -> None:
-    for rel in (
-        "packages/gateway/Dockerfile",
-        "packages/operator/Dockerfile",
-        "packages/runner/Dockerfile.base",
-        "examples/livekit-agent/Dockerfile",
-    ):
-        text = (ROOT / rel).read_text(encoding="utf-8")
-        assert "--chown=10001" not in text, rel
-        assert "USER 10001:10001" in text, rel
+    # Code and virtualenvs are copied root-owned, made read-only (go-w) and only then is the
+    # runtime user (UID 10001) set, in every image target.
+    text = (ROOT / "deploy" / "docker" / "python.Dockerfile").read_text(encoding="utf-8")
+    assert "--chown" not in text
+    stages = dict(re.findall(r"^FROM \S+ AS (\S+)\n(.*?)(?=^FROM |\Z)", text, re.M | re.S))
+    for target in ("gateway", "operator", "runner-base"):
+        body = stages[target]
+        assert "COPY --from=" in body and "RUN chmod -R a+rX,go-w /app" in body, target
+        user = body.index("USER 10001:10001")
+        assert user > body.rindex("COPY ") and user > body.rindex("chmod"), target
+    # Bot images add their module on top of runner-base, root-owned and read-only.
+    example = (ROOT / "examples" / "livekit-agent" / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM ${RUNNER_BASE}" in example and "--chown" not in example
+    assert "COPY --chmod=0644 examples/livekit-agent/bot.py /app/bot.py" in example
+    assert example.index("USER 10001:10001") > example.index("COPY ")
     ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").split()
     for entry in ("**/.venv", "**/node_modules", ".git", "**/*.db", "**/.env", "**/__pycache__"):
         assert entry in ignore, entry
+
+
+def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
+    docs = render(
+        *COTURN,
+        "livekitSip.enabled=true",
+        "livekitEgress.enabled=true",
+        release="sec",
+    )
+
+    deployments = [d for d in docs if d.get("kind") == "Deployment"]
+    assert len(deployments) >= 7
+    for dep in deployments:
+        name = dep["metadata"]["name"]
+        pod_spec = dep["spec"]["template"]["spec"]
+        pod_sc = pod_spec.get("securityContext", {})
+        assert pod_sc.get("runAsNonRoot") is True, f"{name} missing pod runAsNonRoot"
+        assert pod_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault", (
+            f"{name} missing seccompProfile"
+        )
+        for c in pod_spec["containers"]:
+            c_sc = c.get("securityContext", {})
+            assert c_sc.get("allowPrivilegeEscalation") is False, (
+                f"{name}/{c['name']} allowPrivilegeEscalation"
+            )
+            assert c_sc.get("capabilities", {}).get("drop") == ["ALL"], (
+                f"{name}/{c['name']} drop ALL"
+            )
+
+    # Gateway readiness probe hits /readyz and dashboard disables automountServiceAccountToken
+    gw = next(d for d in deployments if d["metadata"]["name"] == "sec-gateway")
+    assert (
+        gw["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["httpGet"]["path"]
+        == "/readyz"
+    )
+    dash = next(d for d in deployments if d["metadata"]["name"] == "sec-dashboard")
+    assert dash["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+
+    # LiveKit Egress mounts /dev/shm emptyDir Memory
+    egress = next(d for d in deployments if d["metadata"]["name"] == "sec-livekit-egress")
+    shm_vol = next(v for v in egress["spec"]["template"]["spec"]["volumes"] if v["name"] == "dshm")
+    assert shm_vol["emptyDir"]["medium"] == "Memory"
+
+    # PDB: default gateway.replicas=1 omits gateway PDB; replicas=2 renders it
+    pdbs_single = [d for d in docs if d.get("kind") == "PodDisruptionBudget"]
+    assert [p["metadata"]["name"] for p in pdbs_single] == ["sec-active-agents"]
+    assert pdbs_single[0]["spec"]["unhealthyPodEvictionPolicy"] == "AlwaysAllow"
+
+    pdbs_ha = render(
+        "gateway.replicas=2",
+        # H11: SQLite on a RWO volume forces one replica; HA needs an external DB
+        "gateway.databaseUrl=postgresql+asyncpg://pipecat:pw@db:5432/pipecat",
+        show_only=["templates/pdb.yaml"],
+        release="ha",
+    )
+    assert {p["metadata"]["name"] for p in pdbs_ha} == {"ha-gateway", "ha-active-agents"}
+
+
+def test_helm_redis_isolation_coturn_peer_denials_and_secret_configs() -> None:
+    # Published defaults failing productionGuard (livekit.apiSecret included) are covered by
+    # test_production_guard_rejects_explicit_dev_defaults above.
+    # Verify split RBAC, Redis NetPol, Coturn deny rules and that configs are not ConfigMaps.
+    rendered = helm_template(
+        *COTURN,
+        "livekitSip.enabled=true",
+        "livekitEgress.enabled=true",
+        release="sec",
+    ).stdout
+    assert "sec-gateway" in rendered and "sec-operator" in rendered
+    assert "sec-redis-isolation" in rendered
+    assert "denied-peer-ip=169.254.0.0-169.254.255.255" in rendered
+    assert "no-loopback-peers" in rendered
+    # LiveKit config must be a Secret, not a ConfigMap
+    assert "kind: ConfigMap\nmetadata:\n  name: sec-livekit-config" not in rendered

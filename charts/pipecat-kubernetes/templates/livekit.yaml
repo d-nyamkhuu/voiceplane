@@ -35,31 +35,22 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-livekit
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: livekit
+    {{- include "pipecat-k8s.componentLabels" (list . "livekit") | nindent 4 }}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: livekit
+      {{- include "pipecat-k8s.selectorLabels" (list . "livekit") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "pipecat-k8s.labels" . | nindent 8 }}
-        app.kubernetes.io/component: livekit
+        {{- include "pipecat-k8s.componentLabels" (list . "livekit") | nindent 8 }}
       annotations:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- include "pipecat-k8s.imagePullSecrets" . | nindent 6 }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+      {{- include "pipecat-k8s.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
       containers:
         - name: livekit
           image: {{ include "pipecat-k8s.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekit.image "digest" .Values.livekit.imageDigest) | quote }}
@@ -96,11 +87,7 @@ spec:
               port: {{ .Values.livekit.service.wsPort }}
             initialDelaySeconds: 5
             periodSeconds: 10
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+          {{- include "pipecat-k8s.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           resources:
             {{- toYaml .Values.livekit.resources | nindent 12 }}
       volumes:
@@ -118,13 +105,11 @@ metadata:
   name: {{ include "pipecat-k8s.fullname" . }}-livekit
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "pipecat-k8s.labels" . | nindent 4 }}
-    app.kubernetes.io/component: livekit
+    {{- include "pipecat-k8s.componentLabels" (list . "livekit") | nindent 4 }}
 spec:
   type: {{ .Values.livekit.service.type }}
   selector:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: livekit
+    {{- include "pipecat-k8s.selectorLabels" (list . "livekit") | nindent 4 }}
   ports:
     - name: ws
       port: {{ .Values.livekit.service.wsPort }}

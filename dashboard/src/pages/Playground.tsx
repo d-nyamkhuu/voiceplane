@@ -32,6 +32,7 @@ import {
   type TransportName
 } from "../api/client";
 import { CopyChip, ScopeGuardBanner, type OrgOption } from "../components/ui";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 
 type PlaygroundMode = TransportName | "telephony";
 
@@ -148,7 +149,7 @@ export function Playground({
   const isAllOrgs = activeNamespace === "*";
 
   const [selectedAgent, setSelectedAgent] = useState(initialAgent || agents[0]?.name || "");
-  const [copiedLogs, setCopiedLogs] = useState(false);
+  const { copied: copiedLogs, copy: copyLogs } = useCopyFeedback(1500);
   const consoleRef = useRef<HTMLDivElement | null>(null);
   const [transport, setTransport] = useState<PlaygroundMode>("livekit");
   const [telephonyCarrier, setTelephonyCarrier] = useState<TelephonyProviderName>("twilio");
@@ -1800,13 +1801,9 @@ export function Playground({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      const txt = logs.map((l) => `${l.time} ${l.message}`).join("\n");
-                      void navigator.clipboard.writeText(txt).then(() => {
-                        setCopiedLogs(true);
-                        setTimeout(() => setCopiedLogs(false), 1500);
-                      });
-                    }}
+                    onClick={() =>
+                      void copyLogs(logs.map((l) => `${l.time} ${l.message}`).join("\n"))
+                    }
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-indigo-700"
                   >
                     {copiedLogs ? (

@@ -1,0 +1,143 @@
+"""Gateway startup and serving: configuration security checks, /readyz, Alembic migrations,
+and dashboard SPA static-file serving."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from gateway_profiles import hardened_settings, static_key_settings
+from pipecat_k8s_gateway.config import GatewaySettings
+from pipecat_k8s_gateway.db import SessionStore
+from pydantic import ValidationError
+from sqlalchemy import inspect, text
+
+
+# Combined security review 2026-11-24, finding C2, H3, H4.
+def test_startup_configuration_checks() -> None:
+    with pytest.raises(ValidationError):
+        GatewaySettings(auth_mode="Enforced")  # H4: typo is rejected, never "dev mode"
+    with pytest.raises(ValidationError):
+        GatewaySettings(oauth2_default_role="system_admin")
+
+    insecure = GatewaySettings(
+        jwt_secret="dev-insecure-jwt-secret-change-in-prod",
+        session_token_secret="short",
+        internal_auth_secret="",
+        livekit_api_key="devkey",
+        livekit_api_secret="secret-dev-livekit-key-at-least-32-chars",
+        admin_password="admin123",
+    )
+    problems = " | ".join(insecure.security_problems())
+    for needle in (
+        "PIPECAT_JWT_SECRET is a published default",
+        "PIPECAT_SESSION_TOKEN_SECRET is shorter",
+        "PIPECAT_INTERNAL_AUTH_SECRET is not set",
+        "PIPECAT_LIVEKIT_API_KEY",
+        "PIPECAT_ADMIN_PASSWORD",
+    ):
+        assert needle in problems
+    with pytest.raises(RuntimeError):
+        insecure.enforce_security()
+    insecure.model_copy(update={"allow_insecure_defaults": True}).enforce_security()
+
+    open_oauth = static_key_settings(oauth2_enabled=True, livekit_enabled=False)
+    assert any("OAuth2" in p for p in open_oauth.security_problems())
+    assert static_key_settings(livekit_enabled=False).security_problems() == []
+    assert GatewaySettings().oauth2_default_role == "viewer"
+    assert GatewaySettings().cookie_secure is True
+
+
+# Post-remediation review 2026-11-24, finding E2.
+def test_startup_check_rejects_weak_static_keys_and_optional_mode(tmp_path) -> None:
+    strong = "k" * 40
+    for overrides, needle in (
+        ({"private_api_keys": "dev-token"}, "PIPECAT_PRIVATE_API_KEYS entry 1"),
+        ({"public_api_keys": f"{strong},pk_dev_test"}, "PIPECAT_PUBLIC_API_KEYS entry 2"),
+        ({"private_api_keys": "short-key"}, "shorter than"),
+        ({"auth_mode": "optional"}, "PIPECAT_AUTH_MODE=optional"),
+    ):
+        problems = " | ".join(hardened_settings(tmp_path, **overrides).security_problems())
+        assert needle in problems, (overrides, problems)
+    ok = hardened_settings(tmp_path, private_api_keys=strong).security_problems()
+    assert not [p for p in ok if "API_KEYS" in p]
+
+
+async def test_gateway_readyz_reports_healthy_and_degraded(
+    tmp_path: Path, gateway_app, asgi_client
+) -> None:
+    app = gateway_app(auth_mode="optional", dashboard_dist_dir=str(tmp_path / "no-dist"))
+    async with app.router.lifespan_context(app), asgi_client(app) as client:
+        ok = await client.get("/readyz")
+        assert ok.status_code == 200
+        assert ok.json() == {
+            "status": "ready",
+            "checks": {"redis": "ok", "database": "ok"},
+        }
+
+        # Simulate Redis outage -> 503 not_ready
+        app.state.ctx.redis.ping = AsyncMock(side_effect=ConnectionError("redis down"))
+        degraded = await client.get("/readyz")
+        assert degraded.status_code == 503
+        body = degraded.json()
+        assert body["status"] == "not_ready"
+        assert body["checks"]["redis"].startswith("error:")
+        assert body["checks"]["database"] == "ok"
+
+
+async def test_alembic_fresh_db_migrates_to_head(tmp_path: Path) -> None:
+    # 1. Fresh DB gets migrated and stamped at head
+    fresh_url = f"sqlite+aiosqlite:///{tmp_path / 'fresh.db'}"
+    store = SessionStore(fresh_url)
+    await store.init_db()
+    async with store.engine.connect() as conn:
+        tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+        assert {
+            "sessions",
+            "users",
+            "api_keys",
+            "audit_logs",
+            "projects",
+            "webhooks",
+            "agent_revisions",
+            "org_quotas",
+            "scim_tokens",
+            "session_events",
+            "alembic_version",
+        } <= tables
+        rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+        assert rev == "0004_api_key_owner"
+    await store.close()
+
+
+# Security remediation, finding C-1.
+async def test_spa_path_traversal_blocked(tmp_path: Path, gateway_app, asgi_client) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
+    (dist_dir / "app.js").write_text("console.log('ok')", encoding="utf-8")
+    secret_file = tmp_path / "host-secret.txt"
+    secret_file.write_text("SUPER_SECRET_TOKEN", encoding="utf-8")
+
+    app = gateway_app(
+        auth_mode="enforced",
+        jwt_secret="c1-jwt-secret-32-chars-minimum-ok",
+        dashboard_dist_dir=str(dist_dir),
+    )
+    async with app.router.lifespan_context(app), asgi_client(app) as client:
+        ok_asset = await client.get("/app.js")
+        assert ok_asset.status_code == 200
+        assert "console.log" in ok_asset.text
+
+        # Traversal attempts must never leak files outside dist_dir
+        for bad_path in (
+            f"/{secret_file}",
+            "/../host-secret.txt",
+            "/%2e%2e/host-secret.txt",
+            "//etc/passwd",
+        ):
+            resp = await client.get(bad_path)
+            assert "SUPER_SECRET_TOKEN" not in resp.text
+            assert "root:x:0:0:" not in resp.text
+            assert resp.text == "<html>SPA</html>"

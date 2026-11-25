@@ -76,34 +76,42 @@ spec:
                   x-kubernetes-validations:
                     - rule: "!has(self.minAgents) || !has(self.maxAgents) || self.maxAgents >= self.minAgents"
                       message: "scaling.maxAgents must be greater than or equal to scaling.minAgents"
+                  # Bounds mirror ScalingSpec / SessionSpec in pipecat_k8s_common/crd.py.
                   properties:
                     minAgents:
                       type: integer
                       minimum: 0
+                      maximum: 100
                     maxAgents:
                       type: integer
                       minimum: 1
+                      maximum: 500
                     cooldownSeconds:
                       type: integer
                       minimum: 0
+                      maximum: 3600
                     reusePolicy:
                       type: string
                       enum: ["Never", "Cooldown"]
                     coldStartTimeoutSeconds:
                       type: integer
                       minimum: 5
+                      maximum: 600
                 session:
                   type: object
                   properties:
                     maxDurationSeconds:
                       type: integer
-                      minimum: 1
+                      minimum: 30
+                      maximum: 14400
                     idleTimeoutSeconds:
                       type: integer
-                      minimum: 1
+                      minimum: 10
+                      maximum: 3600
                     drainGracePeriodSeconds:
                       type: integer
-                      minimum: 1
+                      minimum: 10
+                      maximum: 14400
                 secretRefs:
                   type: array
                   items:

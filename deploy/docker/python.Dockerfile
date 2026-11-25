@@ -1,0 +1,73 @@
+# syntax=docker/dockerfile:1
+# First-party Python images. Build from the repository root, selecting the image with --target:
+#   docker build --target gateway     -t pipecat-k8s/gateway:dev     -f deploy/docker/python.Dockerfile .
+#   docker build --target operator    -t pipecat-k8s/operator:dev    -f deploy/docker/python.Dockerfile .
+#   docker build --target runner-base -t pipecat-k8s/runner-base:dev -f deploy/docker/python.Dockerfile .
+# Bot images build on runner-base (see examples/livekit-agent/Dockerfile).
+
+# ---------------------------------------------------------------- virtualenvs (uv, compiled bytecode)
+FROM python:3.12-slim AS builder
+
+COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /bin/uv
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+WORKDIR /build
+COPY packages/common /build/packages/common
+
+FROM builder AS gateway-venv
+COPY packages/gateway /build/packages/gateway
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /app/.venv && \
+    uv pip install --python /app/.venv/bin/python /build/packages/common /build/packages/gateway
+
+FROM builder AS operator-venv
+COPY packages/operator /build/packages/operator
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /app/.venv && \
+    uv pip install --python /app/.venv/bin/python /build/packages/common /build/packages/operator
+
+FROM builder AS runner-venv
+COPY packages/runner /build/packages/runner
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /app/.venv && \
+    uv pip install --python /app/.venv/bin/python /build/packages/common /build/packages/runner
+
+# ---------------------------------------------------------------- minimal non-root runtimes
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:$PATH"
+
+RUN groupadd -g 10001 appgroup && \
+    useradd -u 10001 -g appgroup -m -d /home/appuser -s /usr/sbin/nologin appuser
+
+WORKDIR /app
+
+FROM runtime AS gateway
+# Code and virtualenv stay root-owned and read-only for the runtime user (UID 10001).
+COPY --from=gateway-venv /app/.venv /app/.venv
+RUN chmod -R a+rX,go-w /app
+USER 10001:10001
+EXPOSE 8000
+CMD ["uvicorn", "pipecat_k8s_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+FROM runtime AS operator
+COPY --from=operator-venv /app/.venv /app/.venv
+RUN chmod -R a+rX,go-w /app
+USER 10001:10001
+EXPOSE 9090
+ENTRYPOINT ["kopf", "run", "-A", "--liveness=http://0.0.0.0:8081/healthz", "-m", "pipecat_k8s_operator.main"]
+
+FROM runtime AS runner-base
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libsndfile1 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=runner-venv /app/.venv /app/.venv
+RUN chmod -R a+rX,go-w /app
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["pipecat-k8s-runner"]
+CMD ["--bot", "bot:bot", "--host", "0.0.0.0", "--port", "8080"]

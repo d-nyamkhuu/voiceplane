@@ -88,7 +88,6 @@ export interface AgentSpec {
 export interface AgentObservabilitySpec {
   enableOtel?: boolean;
   otlpEndpoint?: string | null;
-  enableMetrics?: boolean;
   /** Store user/bot transcript text in the Call Session Viewer (off by default). */
   captureTranscripts?: boolean;
   /** Store tool-call arguments and results in the Call Session Viewer (off by default). */

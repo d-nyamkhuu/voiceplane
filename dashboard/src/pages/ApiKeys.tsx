@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useState } from "react";
 import { Key, Plus, Search } from "lucide-react";
 import {
   api,
@@ -22,6 +22,7 @@ import {
   formatShortDateTime,
   type OrgOption
 } from "../components/ui";
+import { useResource } from "../hooks/useResource";
 
 interface Props {
   organizations: OrgOption[];
@@ -70,8 +71,13 @@ export function ApiKeys({ organizations, caps }: Props) {
           : []
       : [activeNs];
 
-  const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const {
+    data: keys,
+    loading,
+    error,
+    setError,
+    reload: load
+  } = useResource(() => api.listApiKeys(), [] as ApiKeyRecord[]);
   const [query, setQuery] = useState("");
   const [showRevoked, setShowRevoked] = useState(true);
 
@@ -83,23 +89,7 @@ export function ApiKeys({ organizations, caps }: Props) {
   const [expiresInDays, setExpiresInDays] = useState("");
   const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ApiKeyRecord | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const load = useCallback(async () => {
-    try {
-      setKeys(await api.listApiKeys());
-      setError(null);
-    } catch (err) {
-      setError(formatApiError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   function openCreateModal() {
     setError(null);
@@ -343,7 +333,10 @@ export function ApiKeys({ organizations, caps }: Props) {
                 },
                 {
                   label: "CLI / Env",
-                  code: `export PIPECAT_K8S_URL="${origin}"\nexport PIPECAT_K8S_API_KEY="${createdKey.key}"\npipecat-k8s agents list`
+                  code:
+                    createdKey.keyType === "public"
+                      ? `export PIPECAT_K8S_URL="${origin}"\nexport PIPECAT_PUBLIC_API_KEY="${createdKey.key}"\npipecat-k8s agent start <agent-name>`
+                      : `export PIPECAT_K8S_URL="${origin}"\nexport PIPECAT_PRIVATE_API_KEY="${createdKey.key}"\npipecat-k8s agent list`
                 }
               ]
             : undefined

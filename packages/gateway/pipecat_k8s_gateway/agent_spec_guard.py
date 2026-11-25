@@ -8,6 +8,7 @@ spec can no longer reach the cluster through a writer that skips a check.
 from __future__ import annotations
 
 from fastapi import HTTPException
+from pipecat_k8s_common.constants import canary_code_configmap_name, code_configmap_name
 from pipecat_k8s_common.crd import PipecatAgentSpec
 
 from pipecat_k8s_gateway.auth_service import Principal
@@ -15,14 +16,6 @@ from pipecat_k8s_gateway.context import GatewayContext
 from pipecat_k8s_gateway.webhooks import emit_event
 
 DOCKER_CONFIG_SECRET_TYPE = "kubernetes.io/dockerconfigjson"
-
-
-def managed_code_configmap(agent_name: str) -> str:
-    return f"pipecat-code-{agent_name}"[:63].rstrip("-")
-
-
-def canary_code_configmap(agent_name: str) -> str:
-    return f"{f'pipecat-code-{agent_name}'[:56].rstrip('-')}-canary"
 
 
 async def _enforce_max_agents(ctx: GatewayContext, name: str, namespace: str) -> None:
@@ -58,8 +51,7 @@ async def _enforce_secret_types(
     ctx: GatewayContext, namespace: str, secret_refs: list[str], pull_secrets: list[str]
 ) -> None:
     """M1: ``secretRefs`` name only Opaque Secrets; pull secrets only dockerconfigjson."""
-    get_secret_type = getattr(ctx.k8s, "get_secret_type", None)
-    if not callable(get_secret_type) or not getattr(ctx.k8s, "connected", False):
+    if not ctx.k8s.connected:
         return
     for ref in dict.fromkeys([*secret_refs, *pull_secrets]):
         allowed = (
@@ -67,7 +59,7 @@ async def _enforce_secret_types(
             if ref in pull_secrets and ref not in secret_refs
             else {"Opaque"}
         )
-        sec_type = await get_secret_type(ref, namespace)
+        sec_type = await ctx.k8s.get_secret_type(ref, namespace)
         if sec_type is not None and sec_type not in allowed:
             raise HTTPException(
                 status_code=400,
@@ -77,11 +69,8 @@ async def _enforce_secret_types(
 
 async def _enforce_isolation(ctx: GatewayContext, namespace: str) -> None:
     """H7: never deploy into a namespace whose isolation is not in place."""
-    ensure_isolation = getattr(ctx.k8s, "ensure_tenant_isolation", None)
-    if not callable(ensure_isolation):
-        return
     try:
-        await ensure_isolation(namespace, ctx.settings)
+        await ctx.k8s.ensure_tenant_isolation(namespace, ctx.settings)
     except Exception as exc:
         raise HTTPException(
             status_code=502,
@@ -107,8 +96,8 @@ async def enforce_agent_spec_write(
         )
 
     # M2: code ConfigMaps are always the managed ones for this agent, never caller-chosen.
-    managed_cm = managed_code_configmap(name)
-    canary_cm = canary_code_configmap(name)
+    managed_cm = code_configmap_name(name)
+    canary_cm = canary_code_configmap_name(name)
     if spec.codeConfigMap not in (None, managed_cm):
         raise HTTPException(
             status_code=400,

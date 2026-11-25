@@ -1,62 +1,15 @@
-"""Regression tests for multi-tenant RBAC, cross-org isolation, and scoped API keys."""
+"""Multi-tenant isolation: namespace RBAC, cross-org access, scoped API keys, privilege
+escalation, project deletion revoking grants, and per-tenant LiveKit room names."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
-import fakeredis.aioredis
-import httpx
-import pytest
-from pipecat_k8s_common.crd import PipecatAgentSpec, compute_revision
-from pipecat_k8s_common.models import AgentResponse, PoolCounts, SecretSetSummary
-from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.db import SessionStore
-from pipecat_k8s_gateway.main import create_gateway_app
-
-
-class _MultiTenantK8s:
-    connected = True
-
-    def __init__(self) -> None:
-        self.agents: dict[tuple[str, str], AgentResponse] = {}
-        self.secrets: dict[tuple[str, str], SecretSetSummary] = {}
-
-    async def upsert_agent(
-        self, name: str, spec: PipecatAgentSpec, namespace: str = "pipecat-agents"
-    ) -> AgentResponse:
-        rev = compute_revision(spec)
-        item = AgentResponse(
-            name=name,
-            namespace=namespace,
-            revision=rev,
-            phase="Ready",
-            spec=spec,
-            counts=PoolCounts(warm=1, total=1),
-        )
-        self.agents[(namespace, name)] = item
-        return item
-
-    async def get_agent(self, name: str, namespace: str = "pipecat-agents") -> AgentResponse | None:
-        return self.agents.get((namespace, name))
-
-    async def list_agents(self, namespace: str = "pipecat-agents") -> list[AgentResponse]:
-        if namespace == "*":
-            return list(self.agents.values())
-        return [a for (ns, _), a in self.agents.items() if ns == namespace]
-
-    async def list_pods(self, agent_name: str | None = None, namespace: str = "pipecat-agents"):
-        return []
-
-    async def get_secret(
-        self, name: str, namespace: str = "pipecat-agents"
-    ) -> SecretSetSummary | None:
-        return self.secrets.get((namespace, name))
-
-    async def list_secrets(
-        self, namespace: str = "pipecat-agents", include_external: bool = False
-    ) -> list[SecretSetSummary]:
-        return [s for (ns, _), s in self.secrets.items() if ns == namespace]
+from pipecat_k8s_common.crd import PipecatAgentSpec
+from pipecat_k8s_common.state import active_session_key
 
 
 class _FakeLiveKit:
@@ -68,19 +21,15 @@ class _FakeLiveKit:
         return {"egress_id": egress_id, "status": "EGRESS_COMPLETE"}
 
 
-@pytest.mark.asyncio
-async def test_multitenant_isolation_regression_suite(tmp_path: Path) -> None:
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    k8s = _MultiTenantK8s()
-    store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'mt.db'}")
+async def test_multitenant_isolation_regression_suite(
+    tmp_path: Path, gateway_app, asgi_client, k8s, store
+) -> None:
     await store.init_db()
 
     # Seed two organizations with DUPLICATE agent name 'voice-bot'
     await k8s.upsert_agent("voice-bot", PipecatAgentSpec(image="repo/a:v1"), namespace="team-a")
     await k8s.upsert_agent("voice-bot", PipecatAgentSpec(image="repo/b:v1"), namespace="team-b")
-    k8s.secrets[("team-a", "ai-keys")] = SecretSetSummary(
-        name="ai-keys", namespace="team-a", type="Opaque", keys=["OPENAI_API_KEY"]
-    )
+    k8s.secrets[("team-a", "ai-keys")] = {"OPENAI_API_KEY": "sk-team-a"}
 
     # Create keys: sysadmin key, team-a admin/operator/viewer keys, team-a scoped public key
     sys_key = await store.create_api_key(
@@ -142,22 +91,18 @@ async def test_multitenant_isolation_regression_suite(tmp_path: Path) -> None:
     await store.create_project(name="team-a", namespace="team-a")
     await store.create_project(name="team-b", namespace="team-b")
 
-    settings = GatewaySettings(
+    app = gateway_app(
         auth_mode="enforced",
         jwt_secret="mt-jwt-secret-32-chars-minimum-ok",
         session_token_secret="mt-session-secret-32-chars-minimum",
         dashboard_dist_dir=str(tmp_path / "no-dist"),
-    )
-    app = create_gateway_app(
-        settings=settings, redis_client=redis, k8s_client=k8s, session_store=store
     )
 
     async with app.router.lifespan_context(app):
         fake_lk = _FakeLiveKit()
         app.state.ctx.livekit = fake_lk
 
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with asgi_client(app) as client:
             h_a_admin = {"Authorization": f"Bearer {a_admin_key.key}"}
             h_a_viewer = {"Authorization": f"Bearer {a_viewer_key.key}"}
             h_a_pub = {"Authorization": f"Bearer {a_public_key.key}"}
@@ -239,3 +184,526 @@ async def test_multitenant_isolation_regression_suite(tmp_path: Path) -> None:
             assert r_wh_ok.status_code == 200
             assert "voice-bot.team-a" in r_wh_ok.text
             assert "namespace=team-a" in r_wh_ok.text
+
+
+async def test_namespace_rbac_projects_webhooks_and_analytics(
+    tmp_path, gateway_app, asgi_client, login, k8s, store
+) -> None:
+    app = gateway_app(
+        auth_mode="enforced",
+        jwt_secret="tier2-jwt-secret-key-32-chars-min",
+        admin_email="admin@tier2.local",
+        admin_password="password123",
+        dashboard_dist_dir=str(tmp_path / "no-dist"),
+    )
+    async with app.router.lifespan_context(app), asgi_client(app) as client:
+        admin_hdr = await login(client, "admin@tier2.local", "password123")
+
+        # 1. Create two isolated multi-tenant projects (namespaces)
+        p1 = await client.post(
+            "/v1/projects",
+            headers=admin_hdr,
+            json={"name": "sales", "namespace": "team-sales"},
+        )
+        assert p1.status_code == 200
+        assert "team-sales" in k8s.namespaces
+        assert "team-sales" in k8s.network_policies
+
+        # 2. Create a team-sales scoped operator -> allowed in team-sales, 403 in team-hr!
+        u = await client.post(
+            "/v1/admin/users",
+            headers=admin_hdr,
+            json={
+                "email": "sales@tier2.local",
+                "name": "Sales Op",
+                "password": "sales-password",
+                "role": "operator",
+                "allowedNamespaces": ["team-sales"],
+            },
+        )
+        assert u.status_code == 200
+        sales_hdr = await login(client, "sales@tier2.local", "sales-password")
+
+        me = (await client.get("/auth/me", headers=sales_hdr)).json()
+        assert me["user"]["allowedNamespaces"] == ["team-sales"]
+        assert me["defaultNamespace"] == "pipecat-agents"
+
+        ok_dep = await client.post(
+            "/v1/agents",
+            headers=sales_hdr,
+            json={
+                "name": "sales-bot",
+                "namespace": "team-sales",
+                "spec": {"image": "repo/sales:v1"},
+            },
+        )
+        assert ok_dep.status_code == 200
+        assert (
+            await client.get("/v1/secrets?namespace=team-sales", headers=sales_hdr)
+        ).status_code == 200
+        assert (
+            await client.get("/v1/providers?namespace=team-sales", headers=sales_hdr)
+        ).status_code == 200
+
+        denied_dep = await client.post(
+            "/v1/agents",
+            headers=sales_hdr,
+            json={
+                "name": "hr-bot",
+                "namespace": "team-hr",
+                "spec": {"image": "repo/hr:v1"},
+            },
+        )
+        assert denied_dep.status_code == 403
+        assert (
+            await client.get("/v1/secrets?namespace=team-hr", headers=sales_hdr)
+        ).status_code == 403
+        assert (
+            await client.get("/v1/providers?namespace=team-hr", headers=sales_hdr)
+        ).status_code == 403
+        assert (
+            await client.patch(
+                "/v1/agents/hr-bot/scale?namespace=team-hr",
+                headers=sales_hdr,
+                json={"minAgents": 1, "maxAgents": 2},
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/v1/public/hr-bot/start?namespace=team-hr",
+                headers=sales_hdr,
+                json={"transport": "livekit"},
+            )
+        ).status_code == 403
+
+        # 3. Webhook CRUD
+        wh = await client.post(
+            "/v1/webhooks",
+            headers=admin_hdr,
+            json={
+                "name": "slack-alerts",
+                "url": "https://hooks.example.com/test",
+                "events": ["session.started", "pool.saturated_429"],
+            },
+        )
+        assert wh.status_code == 200
+        assert wh.json()["secret"].startswith("whsec_")
+        wh_id = wh.json()["id"]
+        assert len((await client.get("/v1/webhooks", headers=admin_hdr)).json()) == 1
+        del_wh = await client.delete(f"/v1/webhooks/{wh_id}", headers=admin_hdr)
+        assert del_wh.status_code == 200
+
+        # 4. Per-session latency & usage metrics analytics rollup
+        await store.create_session("s1", "sales-bot", "team-sales", "pod-1", "rev1", "livekit")
+        await store.complete_session(
+            "s1",
+            status="completed",
+            runner_metrics={
+                "ttfbMs": 180,
+                "ttfaMs": 260,
+                "llmTokens": 1200,
+                "ttsChars": 450,
+            },
+        )
+        an = (
+            await client.get("/v1/sessions/analytics?namespace=team-sales", headers=sales_hdr)
+        ).json()
+        assert an["totalSessions"] == 1
+        assert an["avgTtfbMs"] == 180.0
+        assert an["avgTtfaMs"] == 260.0
+        assert an["totalLlmTokens"] == 1200
+        assert an["totalTtsChars"] == 450
+
+        # 5. system_admin cluster-wide view (*) + Pipecat Cloud /v1/organizations/{org}/*
+        orgs_sys = (await client.get("/v1/organizations", headers=admin_hdr)).json()
+        org_names = {o["name"] for o in orgs_sys["organizations"]}
+        assert {"default", "sales"}.issubset(org_names)
+
+        all_agents = await client.get("/v1/agents?namespace=*", headers=admin_hdr)
+        assert all_agents.status_code == 200
+        assert len(all_agents.json()) == 1
+
+        # Scoped Org Admin cannot use cluster-wide (*) or read audit logs or other orgs
+        await client.post(
+            "/v1/admin/users",
+            headers=admin_hdr,
+            json={
+                "email": "orgadmin@tier2.local",
+                "name": "Sales Org Admin",
+                "password": "orgadmin-password",
+                "role": "admin",
+                "allowedNamespaces": ["team-sales"],
+            },
+        )
+        oa_hdr = await login(client, "orgadmin@tier2.local", "orgadmin-password")
+
+        assert (await client.get("/v1/agents?namespace=*", headers=oa_hdr)).status_code == 403
+        assert (await client.get("/v1/audit-logs", headers=oa_hdr)).status_code == 403
+        pcc_sales = await client.get("/v1/organizations/sales/services", headers=oa_hdr)
+        assert pcc_sales.status_code == 200
+        assert len(pcc_sales.json()["services"]) == 1
+        pcc_default = await client.get("/v1/organizations/default/services", headers=oa_hdr)
+        assert pcc_default.status_code == 403
+
+
+# Security remediation, finding C-3, C-4, H-1, H-2, H-3, H-6, H-7, H-9, H-10.
+async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
+    tmp_path: Path, gateway_app, asgi_client, login, k8s, redis, store
+) -> None:
+    k8s.secrets[("team-sales", "ai-provider-secrets")] = {
+        "OPENAI_API_KEY": "sk-super-secret-do-not-exfiltrate"
+    }
+    await store.init_db()
+    # M12: tenant routes only serve registered projects
+    await store.create_project(name="team-sales", namespace="team-sales")
+    await store.create_project(name="team-hr", namespace="team-hr")
+    app = gateway_app(
+        jwt_secret="sec-all-jwt-secret-32-chars-minimum",
+        internal_auth_secret="sec-internal-hmac-secret",
+        gateway_public_url="https://console.example.com",
+        admin_email="sysadmin@sec.local",
+        admin_password="SysAdminPassword123!",
+        rate_limit_login_rpm=20,
+        dashboard_dist_dir=str(tmp_path / "no-dist"),
+    )
+
+    async with app.router.lifespan_context(app):
+        # H-9: default auth_mode must be "enforced"
+        assert app.state.ctx.settings.auth_mode == "enforced"
+        async with asgi_client(app) as client:
+            # H-6: CORS must not reflect evil origin with credentials
+            cors_resp = await client.options(
+                "/auth/config",
+                headers={
+                    "Origin": "https://evil.attacker.example",
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            assert cors_resp.headers.get("access-control-allow-origin") != (
+                "https://evil.attacker.example"
+            )
+
+            # Login as bootstrap system_admin
+            sys_login = await client.post(
+                "/auth/login",
+                json={"email": "sysadmin@sec.local", "password": "SysAdminPassword123!"},
+            )
+            assert sys_login.status_code == 200
+            sys_id = sys_login.json()["user"]["id"]
+            sys_hdr = {"Authorization": f"Bearer {sys_login.cookies["__Host-pipecat_session"]}"}
+
+            # Create scoped org admin, operator, and viewer for team-sales
+            for email, role in (
+                ("orgadmin@sec.local", "admin"),
+                ("salesop@sec.local", "operator"),
+                ("salesview@sec.local", "viewer"),
+            ):
+                r = await client.post(
+                    "/v1/admin/users",
+                    headers=sys_hdr,
+                    json={
+                        "email": email,
+                        "name": role,
+                        "password": "UserPassword123!",
+                        "role": role,
+                        "allowedNamespaces": ["team-sales"],
+                    },
+                )
+                assert r.status_code == 200
+
+            oa_hdr = await login(client, "orgadmin@sec.local", "UserPassword123!")
+            op_hdr = await login(client, "salesop@sec.local", "UserPassword123!")
+            vw_hdr = await login(client, "salesview@sec.local", "UserPassword123!")
+
+            # C-3: Org admin CANNOT create system_admin, grant *, or modify/delete system_admin
+            assert (
+                await client.post(
+                    "/v1/admin/users",
+                    headers=oa_hdr,
+                    json={
+                        "email": "escalated@sec.local",
+                        "name": "Esc",
+                        "password": "Password123!",
+                        "role": "system_admin",
+                    },
+                )
+            ).status_code == 403
+            assert (
+                await client.patch(
+                    f"/v1/admin/users/{sys_id}",
+                    headers=oa_hdr,
+                    json={"password": "HackedPassword123!"},
+                )
+            ).status_code == 403
+            assert (
+                await client.delete(f"/v1/admin/users/{sys_id}", headers=oa_hdr)
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/v1/api-keys",
+                    headers=oa_hdr,
+                    json={
+                        "name": "esc-key",
+                        "keyType": "private",
+                        "role": "system_admin",
+                        "allowedNamespaces": ["*"],
+                    },
+                )
+            ).status_code == 403
+
+            # C-3: Operator CANNOT mint public system_admin key or key for team-hr
+            assert (
+                await client.post(
+                    "/v1/api-keys",
+                    headers=op_hdr,
+                    json={"name": "esc-pub", "keyType": "public", "role": "system_admin"},
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/v1/api-keys",
+                    headers=op_hdr,
+                    json={
+                        "name": "cross-ns",
+                        "keyType": "public",
+                        "role": "operator",
+                        "allowedNamespaces": ["team-hr"],
+                    },
+                )
+            ).status_code == 403
+
+            # C-3: Operator CANNOT revoke a system_admin API key
+            sys_key_id = (
+                await client.post(
+                    "/v1/api-keys",
+                    headers=sys_hdr,
+                    json={"name": "sys-key", "keyType": "private", "role": "system_admin"},
+                )
+            ).json()["id"]
+            assert (
+                await client.delete(f"/v1/api-keys/{sys_key_id}", headers=op_hdr)
+            ).status_code == 403
+
+            # C-2: Deploying agent/secret in pipecat-system or kube-system is blocked
+            assert (
+                await client.post(
+                    "/v1/agents",
+                    headers=sys_hdr,
+                    json={
+                        "name": "bad-agent",
+                        "namespace": "pipecat-system",
+                        "spec": {"image": "repo/bot:v1"},
+                    },
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/v1/secrets?namespace=kube-system",
+                    headers=sys_hdr,
+                    json={"name": "bad-sec", "data": {"K": "V"}},
+                )
+            ).status_code == 403
+
+            # C-4: Viewer blocked from /secrets, /providers, and /providers/{id}/models;
+            # operator cannot exfiltrate stored key or read control-plane secrets
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/providers?namespace=team-sales", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/organizations/team-sales/secrets", headers=vw_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=kube-system", headers=sys_hdr)
+            ).status_code == 403
+            assert (
+                await client.get("/v1/secrets?namespace=team-sales", headers=op_hdr)
+            ).status_code == 200
+            assert (
+                await client.post(
+                    "/v1/providers/openai/models?namespace=team-sales",
+                    headers=vw_hdr,
+                    json={"baseUrl": "https://attacker.example.com"},
+                )
+            ).status_code == 403
+            exfil = await client.post(
+                "/v1/providers/openai/models?namespace=team-sales",
+                headers=op_hdr,
+                json={"baseUrl": "https://attacker.example.com"},
+            )
+            assert exfil.status_code == 400
+
+            # H-1 & H-3: Tenant operator cannot create wildcard (*) or SSRF webhook
+            assert (
+                await client.post(
+                    "/v1/webhooks",
+                    headers=op_hdr,
+                    json={
+                        "name": "spy-all",
+                        "url": "https://hooks.example.com/spy",
+                        "namespace": "*",
+                    },
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/v1/webhooks",
+                    headers=op_hdr,
+                    json={
+                        "name": "imds-ssrf",
+                        "url": "http://169.254.169.254/latest/meta-data/",
+                        "namespace": "team-sales",
+                    },
+                )
+            ).status_code == 400
+
+            # H-1: Cross-tenant session, analytics, recording, and SIP isolation
+            await store.create_session(
+                "sess-hr-1",
+                "hr-bot",
+                "team-hr",
+                "hr-pod-1",
+                "rev1",
+                "livekit",
+                metadata={"roomName": "team-hr-hr-bot-1"},
+            )
+            await store.create_session(
+                "sess-sales-1",
+                "sales-bot",
+                "team-sales",
+                "sales-pod-1",
+                "rev1",
+                "livekit",
+                metadata={"roomName": "team-sales-sales-bot-1"},
+            )
+            assert (await client.get("/v1/sessions/sess-hr-1", headers=vw_hdr)).status_code == 403
+            assert (
+                await client.post("/v1/sessions/sess-hr-1/stop", headers=op_hdr)
+            ).status_code == 403
+            assert (
+                await client.post("/v1/sessions/sess-hr-1/recording/start", headers=op_hdr)
+            ).status_code == 403
+            # Recording filepath traversal blocked
+            assert (
+                await client.post(
+                    "/v1/sessions/sess-sales-1/recording/start?filepath=../../hr/steal.ogg",
+                    headers=op_hdr,
+                )
+            ).status_code == 400
+            # Omitted ?namespace= on analytics must NOT leak team-hr sessions to team-sales viewer
+            an = (await client.get("/v1/sessions/analytics", headers=vw_hdr)).json()
+            assert an["totalSessions"] == 1
+            # Cluster-global SIP endpoints require system_admin
+            assert (await client.get("/v1/sip/trunks", headers=op_hdr)).status_code == 403
+
+            # H-2: Session proxy blocks internal runner control endpoints & cross-tenant access
+            await redis.set(
+                active_session_key("sess-sales-1"),
+                json.dumps(
+                    {
+                        "podName": "sales-pod-1",
+                        "namespace": "team-sales",
+                        "agentName": "sales-bot",
+                        "revision": "rev1",
+                        "podIp": "127.0.0.1",
+                        "runnerPort": 9999,
+                    }
+                ),
+            )
+            await redis.set(
+                active_session_key("sess-hr-1"),
+                json.dumps(
+                    {
+                        "podName": "hr-pod-1",
+                        "namespace": "team-hr",
+                        "agentName": "hr-bot",
+                        "revision": "rev1",
+                        "podIp": "127.0.0.1",
+                        "runnerPort": 9999,
+                    }
+                ),
+            )
+            for forbidden_path in ("stop", "activate", "status", "healthz/live", "%2e%2e/stop"):
+                pr = await client.post(
+                    f"/v1/public/sales-bot/sessions/sess-sales-1/{forbidden_path}",
+                    headers=op_hdr,
+                )
+                assert pr.status_code in (400, 403)
+            # Cross-tenant proxy denied
+            assert (
+                await client.get(
+                    "/v1/public/hr-bot/sessions/sess-hr-1/ping",
+                    headers=op_hdr,
+                )
+            ).status_code == 403
+
+
+# Combined security review 2026-11-24, finding M12.
+async def test_project_deletion_revokes_grants(store) -> None:
+    await store.init_db()
+    project = await store.create_project(name="acme", namespace="acme")
+    key = await store.create_api_key(
+        name="k", key_type="public", role="operator", allowed_namespaces=["acme"]
+    )
+    user = await store.create_user(
+        email="u@acme.test", name="U", role="operator", allowed_namespaces=["acme", "other"]
+    )
+    await store.create_webhook(name="w", url="https://hooks.example/a", events=[], namespace="acme")
+    assert await store.is_registered_namespace("acme")
+    assert await store.delete_project(project.id)
+    assert not await store.is_registered_namespace("acme")
+    assert (await store.get_api_key(key.id)).revokedAt is not None
+    assert (await store.get_user_by_id(user.id)).parsed_namespaces() == ["other"]
+    assert await store.list_webhooks() == []
+
+
+# Security remediation, finding H-7.
+async def test_livekit_room_namespacing_and_collision_prevention(
+    tmp_path: Path, gateway_app, asgi_client, k8s, redis, store
+) -> None:
+    spec = PipecatAgentSpec(image="repo/bot:v1")
+    await k8s.upsert_agent("voice", spec, namespace="team-sales")
+    await store.init_db()
+    # M12: tenant routes only serve registered projects
+    await store.create_project(name="team-sales", namespace="team-sales")
+    await store.create_project(name="team-hr", namespace="team-hr")
+    app = gateway_app(
+        auth_mode="enforced",
+        public_api_keys="pub-1",
+        # M8: static keys only act in explicitly configured namespaces
+        static_key_namespaces="team-sales",
+        internal_auth_secret="h7-internal-master-secret-0123456789",
+        jwt_secret="h7-jwt-secret-32-chars-minimum-ok",
+        dashboard_dist_dir=str(tmp_path / "no-dist"),
+    )
+    async with app.router.lifespan_context(app):
+        # Pre-occupy room "team-sales_vip-room" in Redis (namespace and room joined by "_", C4)
+        await redis.set("pipecat:lkroom:team-sales_vip-room", "other-session-id", ex=300)
+        # Mock pool.claim_pod to avoid needing live runner
+        from pipecat_k8s_gateway.pool_manager import ClaimedPod
+
+        app.state.ctx.pool.claim_pod = AsyncMock(
+            return_value=ClaimedPod("p1", "team-sales", "voice", "r1", "127.0.0.1", 8080, "warm")
+        )
+        app.state.ctx.pool.release_pod = AsyncMock()
+        async with asgi_client(app) as client:
+            # Attempting to join an already-occupied room is rejected with 409
+            conflict = await client.post(
+                "/v1/public/voice/start?namespace=team-sales",
+                headers={"Authorization": "Bearer pub-1"},
+                json={"createLiveKitRoom": True, "livekitRoomName": "vip-room"},
+            )
+            assert conflict.status_code == 409
+
+
+# Post-remediation review 2026-11-24, finding C4.
+def test_livekit_room_prefix_is_unambiguous() -> None:
+    from pipecat_k8s_gateway.routes.public import livekit_room_for
+
+    # Previously both became "acme-prod-support".
+    assert livekit_room_for("acme", "prod-support") != livekit_room_for("acme-prod", "support")
+    # A caller cannot pre-supply the prefix to land in another tenant's room.
+    assert livekit_room_for("acme", "acme-prod_support") != livekit_room_for("acme-prod", "support")
+    assert livekit_room_for("acme-prod", "support") == "acme-prod_support"

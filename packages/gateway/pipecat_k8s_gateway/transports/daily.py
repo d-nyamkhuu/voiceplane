@@ -7,8 +7,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
 
-from pipecat_k8s_gateway.ssrf import safe_async_client
+from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
+from pipecat_k8s_gateway.transports.session import SessionStart, collect_transport_config
 
 
 @dataclass
@@ -83,3 +85,49 @@ class DailyProvisioner:
             user_token=user_tok_resp.json()["token"],
             bot_token=bot_tok_resp.json()["token"],
         )
+
+
+async def prepare(start: SessionStart) -> None:
+    """Create a Daily room (platform key, or the agent's own key/endpoint) and meeting tokens."""
+    ctx = start.ctx
+    daily_provisioner = ctx.daily
+    daily_spec = start.spec.transports.daily
+    daily_cfg = await collect_transport_config(start, explicit_secret_ref=daily_spec.secretRef)
+    custom_daily_key = (daily_cfg.get("DAILY_API_KEY") or "").strip()
+    custom_daily_url = (
+        (daily_spec.apiUrl or daily_cfg.get("DAILY_API_URL") or "").strip().rstrip("/")
+    )
+    platform_url = ctx.daily.api_url.rstrip("/")
+    if custom_daily_url and custom_daily_url != platform_url:
+        # H1: the platform key is bound to the administrator-configured Daily origin.
+        # A tenant-chosen endpoint must come with the tenant's own key.
+        if not custom_daily_key:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "A custom Daily API URL requires the agent's own DAILY_API_KEY "
+                    "(the platform key is only sent to the platform Daily endpoint)"
+                ),
+            )
+        allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
+        try:
+            await validate_outbound_url(custom_daily_url, allow_internal_hosts=allow_hosts)
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid Daily API URL: {exc}") from exc
+        daily_provisioner = DailyProvisioner(
+            api_key=custom_daily_key,
+            api_url=custom_daily_url,
+            restrict_outbound=True,
+            allow_internal_hosts=allow_hosts,
+        )
+    elif custom_daily_key:
+        daily_provisioner = DailyProvisioner(api_key=custom_daily_key, api_url=platform_url)
+    creds = await daily_provisioner.provision(
+        session_id=start.session_id,
+        room_properties=start.req.dailyRoomProperties,
+        ttl_seconds=start.spec.session.maxDurationSeconds + 300,
+    )
+    start.activate.dailyRoom = creds.room_url
+    start.activate.dailyToken = creds.bot_token
+    start.response.dailyRoom = creds.room_url
+    start.response.dailyToken = creds.user_token

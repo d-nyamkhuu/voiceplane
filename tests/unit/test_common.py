@@ -1,14 +1,25 @@
-"""Unit tests for pipecat_k8s_common: CRD models, revision hashing, profiles, and auth."""
+"""Unit tests for pipecat_k8s_common: CRD models and schema, revision hashing, profiles, auth."""
 
 from __future__ import annotations
 
 import pytest
+import yaml
+from helm_render import CHART_DIR
+from kubernetes_asyncio.client.exceptions import ApiException
 from pipecat_k8s_common.auth import (
     mint_session_token,
     verify_bearer_token,
     verify_session_token,
 )
-from pipecat_k8s_common.crd import EnvVarSpec, PipecatAgentSpec, ScalingSpec, compute_revision
+from pipecat_k8s_common.crd import (
+    CanarySpec,
+    EnvVarSpec,
+    PipecatAgentSpec,
+    ScalingSpec,
+    build_canary_pod_spec,
+    compute_revision,
+)
+from pipecat_k8s_common.k8s import ignore_404
 from pipecat_k8s_common.profiles import resolve_resources
 
 
@@ -38,6 +49,51 @@ def test_revision_hash_ignores_scaling_but_tracks_template_changes() -> None:
     assert compute_revision(spec_a) == compute_revision(spec_b)
     assert compute_revision(spec_a) != compute_revision(spec_c)
     assert compute_revision(spec_a) != compute_revision(spec_d)
+    # Pinned: a changed hash rolls every agent's pods on upgrade.
+    assert compute_revision(PipecatAgentSpec(image="r/b:v1")) == "e6db97f75d"
+
+
+def test_canary_pod_spec_override_rules() -> None:
+    stable = PipecatAgentSpec(
+        image="repo/bot:v1",
+        imagePullPolicy="Never",
+        agentProfile="agent-2x",
+        secretRefs=["keys"],
+        env=[EnvVarSpec(name="A", value="1")],
+        command=["python"],
+        codeConfigMap="pipecat-code-bot",
+        codeSha256="abc",
+    )
+    unset = build_canary_pod_spec(
+        stable.model_copy(
+            update={"canary": CanarySpec(revision="c1", image="repo/bot:v2", agentProfile="")}
+        )
+    )
+    assert unset.image == "repo/bot:v2"
+    assert unset.imagePullPolicy == "Never" and unset.agentProfile == "agent-2x"
+    assert unset.secretRefs == ["keys"] and unset.env == stable.env
+    assert unset.command == ["python"]
+    # The canary never inherits the stable bot code.
+    assert unset.codeConfigMap is None and unset.codeSha256 is None
+    assert unset.canary is None
+
+    emptied = build_canary_pod_spec(
+        stable.model_copy(
+            update={
+                "canary": CanarySpec(
+                    revision="c1", image="repo/bot:v2", secretRefs=[], env=[], command=[]
+                )
+            }
+        )
+    )
+    assert emptied.secretRefs == [] and emptied.env == [] and emptied.command == []
+
+
+def test_ignore_404_swallows_only_not_found() -> None:
+    with ignore_404():
+        raise ApiException(status=404)
+    with pytest.raises(ApiException), ignore_404():
+        raise ApiException(status=500)
 
 
 def test_compute_profiles_and_custom_gpu_override() -> None:
@@ -66,3 +122,29 @@ def test_bearer_and_hmac_session_tokens() -> None:
 
     expired = mint_session_token("my-hmac-key", "sess-123", "voice-agent", ttl_seconds=-5)
     assert verify_session_token("my-hmac-key", expired) is None
+
+
+def test_crd_includes_cel_scaling_validation() -> None:
+    crd = yaml.safe_load((CHART_DIR / "crds" / "pipecatagent-crd.yaml").read_text())
+    spec_props = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"][
+        "properties"
+    ]
+    validations = spec_props["scaling"]["x-kubernetes-validations"]
+    assert any("self.maxAgents >= self.minAgents" in v["rule"] for v in validations)
+    assert spec_props["runnerPort"]["maximum"] == 65535
+
+
+# Post-remediation review 2026-11-24, finding E6.
+def test_unlisted_resource_names_are_dropped() -> None:
+    from pipecat_k8s_common.profiles import resolve_resources
+
+    res = resolve_resources(
+        "agent-1x",
+        {
+            "limits": {"amd.com/gpu": "8", "hugepages-2Mi": "1Gi", "ephemeral-storage": "2Gi"},
+            "requests": {"example.com/fpga": "1"},
+        },
+    )
+    assert "amd.com/gpu" not in res["limits"] and "hugepages-2Mi" not in res["limits"]
+    assert "example.com/fpga" not in res["requests"]
+    assert res["limits"]["ephemeral-storage"] == "2Gi"

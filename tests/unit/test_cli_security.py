@@ -97,13 +97,41 @@ def test_secrets_set_reads_value_from_stdin_not_argv(captured: dict[str, Any]) -
     assert "sk-123" not in result.output
 
 
-def test_secrets_set_from_file_and_legacy_warning(captured: dict[str, Any], tmp_path: Path) -> None:
+def test_secrets_set_from_file(captured: dict[str, Any], tmp_path: Path) -> None:
     f = tmp_path / "key.txt"
     f.write_text("from-file-value\n", encoding="utf-8")
-    result = runner.invoke(cli.app, ["secrets", "set", "s1", "--from-file", f"A={f}", "B=legacy"])
+    result = runner.invoke(cli.app, ["secrets", "set", "s1", "--from-file", f"A={f}"])
     assert result.exit_code == 0, result.output
-    assert captured["json"]["data"] == {"A": "from-file-value", "B": "legacy"}
-    assert "Warning" in result.output
+    assert captured["json"]["data"] == {"A": "from-file-value"}
+
+
+def test_secrets_set_rejects_key_value_on_argv(captured: dict[str, Any]) -> None:
+    result = runner.invoke(cli.app, ["secrets", "set", "s1", "B=legacy"], input="x\n")
+    assert result.exit_code != 0
+    assert captured == {}
+    assert "legacy" not in result.output
+
+
+def test_image_pull_secret_rejects_password_on_argv(captured: dict[str, Any]) -> None:
+    result = runner.invoke(
+        cli.app,
+        ["secrets", "image-pull-secret", "reg", "--server", "ghcr.io", "--username", "u",
+         "--password", "hunter2"],
+    )  # fmt: skip
+    assert result.exit_code != 0
+    assert captured == {}
+
+
+def test_gateway_url_is_a_global_option(
+    captured: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = runner.invoke(cli.app, ["--gateway-url", "https://gw.example/", "keys", "create", "k"])
+    assert result.exit_code == 0, result.output
+    assert captured["url"] == "https://gw.example/v1/api-keys"
+
+    monkeypatch.setenv("PIPECAT_K8S_URL", "https://env.example")
+    runner.invoke(cli.app, ["keys", "create", "k"])
+    assert captured["url"] == "https://env.example/v1/api-keys"
 
 
 def test_image_pull_secret_password_from_stdin(captured: dict[str, Any]) -> None:
