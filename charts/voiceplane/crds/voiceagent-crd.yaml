@@ -49,7 +49,6 @@ spec:
               type: object
               required:
                 - image
-              x-kubernetes-preserve-unknown-fields: true
               properties:
                 image:
                   type: string
@@ -61,8 +60,19 @@ spec:
                   type: array
                   items:
                     type: string
+                command:
+                  type: array
+                  items:
+                    type: string
+                args:
+                  type: array
+                  items:
+                    type: string
                 agentProfile:
                   type: string
+                resources:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
                 codeConfigMap:
                   type: string
                 codeSha256:
@@ -71,12 +81,42 @@ spec:
                   type: integer
                   minimum: 1
                   maximum: 65535
+                serviceAccountName:
+                  type: string
+                nodeSelector:
+                  type: object
+                  additionalProperties:
+                    type: string
+                tolerations:
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                env:
+                  type: array
+                  items:
+                    type: object
+                    required: ["name"]
+                    properties:
+                      name:
+                        type: string
+                      value:
+                        type: string
+                secretRefs:
+                  type: array
+                  items:
+                    type: string
+                secretDigests:
+                  type: object
+                  additionalProperties:
+                    type: string
+                rolloutNonce:
+                  type: string
                 scaling:
                   type: object
                   x-kubernetes-validations:
                     - rule: "!has(self.minAgents) || !has(self.maxAgents) || self.maxAgents >= self.minAgents"
                       message: "scaling.maxAgents must be greater than or equal to scaling.minAgents"
-                  # Bounds mirror ScalingSpec / SessionSpec in voiceplane_common/crd.py.
                   properties:
                     minAgents:
                       type: integer
@@ -112,23 +152,35 @@ spec:
                       type: integer
                       minimum: 10
                       maximum: 14400
-                secretRefs:
-                  type: array
-                  items:
-                    type: string
                 transports:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    default:
+                      type: string
                 observability:
                   type: object
-                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    enableOtel:
+                      type: boolean
+                    otlpEndpoint:
+                      type: string
+                    captureTranscripts:
+                      type: boolean
+                    captureToolPayloads:
+                      type: boolean
+                    autoRecord:
+                      type: boolean
                 canary:
                   type: object
-                  x-kubernetes-preserve-unknown-fields: true
+                  required:
+                    - revision
+                    - image
                   properties:
                     revision:
                       type: string
                       minLength: 1
+                      maxLength: 32
                     weight:
                       type: integer
                       minimum: 0
@@ -136,6 +188,44 @@ spec:
                     image:
                       type: string
                       minLength: 1
+                    imagePullPolicy:
+                      type: string
+                      enum: ["Always", "IfNotPresent", "Never"]
+                    imagePullSecrets:
+                      type: array
+                      items:
+                        type: string
+                    command:
+                      type: array
+                      items:
+                        type: string
+                    args:
+                      type: array
+                      items:
+                        type: string
+                    runnerPort:
+                      type: integer
+                      minimum: 1
+                      maximum: 65535
+                    agentProfile:
+                      type: string
+                    resources:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    secretRefs:
+                      type: array
+                      items:
+                        type: string
+                    env:
+                      type: array
+                      items:
+                        type: object
+                        required: ["name"]
+                        properties:
+                          name:
+                            type: string
+                          value:
+                            type: string
                     codeConfigMap:
                       type: string
                     codeSha256:

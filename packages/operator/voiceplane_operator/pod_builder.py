@@ -39,6 +39,13 @@ _RESERVED_ENV_VARS: frozenset[str] = frozenset(
     }
 )
 
+_DEFAULT_CACHE_ENV: tuple[tuple[str, str], ...] = (
+    ("HOME", "/tmp"),
+    ("XDG_CACHE_HOME", "/tmp/.cache"),
+    ("HF_HOME", "/tmp/.cache/huggingface"),
+    ("NUMBA_CACHE_DIR", "/tmp/.cache/numba"),
+)
+
 
 class PodSpecRejected(ValueError):
     """The tenant-supplied agent spec asks for something the platform does not allow."""
@@ -162,14 +169,29 @@ def build_agent_pod_manifest(
             env_list.append({"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": otlp})
             env_list.append({"name": "OTEL_SERVICE_NAME", "value": f"voiceplane-{agent_name}"})
 
+    user_env_names = {
+        env_var.name for env_var in spec.env if env_var.name not in _RESERVED_ENV_VARS
+    }
+    for cache_key, cache_val in _DEFAULT_CACHE_ENV:
+        if cache_key not in user_env_names:
+            env_list.append({"name": cache_key, "value": cache_val})
+
     for env_var in spec.env:
         if env_var.name in _RESERVED_ENV_VARS:
             continue
         env_list.append({"name": env_var.name, "value": env_var.value})
 
+    raw_secret_refs: list[str | None] = [
+        *spec.secretRefs,
+        spec.transports.livekit.secretRef,
+        spec.transports.daily.secretRef,
+        spec.transports.smallwebrtc.secretRef,
+        spec.transports.sip.secretRef,
+    ]
+    deduped_secrets = list(dict.fromkeys(s.strip() for s in raw_secret_refs if s and s.strip()))
     env_from: list[dict[str, Any]] = [
         {"secretRef": {"name": secret_name, "optional": False}}
-        for secret_name in spec.secretRefs
+        for secret_name in deduped_secrets
     ]
 
     container: dict[str, Any] = {
@@ -183,6 +205,12 @@ def build_agent_pod_manifest(
         "ports": [{"name": "runner", "containerPort": spec.runnerPort, "protocol": "TCP"}],
         "env": env_list,
         "resources": resources,
+        "startupProbe": {
+            "httpGet": {"path": "/healthz/live", "port": spec.runnerPort},
+            "initialDelaySeconds": 1,
+            "periodSeconds": 2,
+            "failureThreshold": 90,
+        },
         "livenessProbe": {
             "httpGet": {"path": "/healthz/live", "port": spec.runnerPort},
             "initialDelaySeconds": 5,
@@ -230,12 +258,27 @@ def build_agent_pod_manifest(
             }
         )
 
+    container.setdefault("volumeMounts", []).append(
+        {
+            "name": "tmp",
+            "mountPath": "/tmp",
+        }
+    )
+    volumes.append(
+        {
+            "name": "tmp",
+            "emptyDir": {"sizeLimit": "512Mi"},
+        }
+    )
+
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
         "terminationGracePeriodSeconds": spec.session.drainGracePeriodSeconds,
         "securityContext": {
             "runAsNonRoot": True,
+            "runAsUser": 10001,
+            "runAsGroup": 10001,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
         "containers": [container],

@@ -1,5 +1,5 @@
-# Used when building with dashboard/ as the context. kind-up.sh builds with the repo root as
-# context, where the root .dockerignore applies.
+# Standard dashboard container builds run from the repository root (`docker build -f dashboard/Dockerfile .`),
+# where the root .dockerignore applies. This file is kept for standalone context builds inside `dashboard/`.
 node_modules
 dist
 .git

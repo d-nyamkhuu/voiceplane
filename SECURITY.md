@@ -4,7 +4,7 @@
 
 Please **do not** open public GitHub issues for suspected security vulnerabilities.
 
-Instead, report vulnerabilities privately via GitHub Security Advisories on this repository (or contact the maintainer directly) with:
+Instead, report vulnerabilities privately via [GitHub Security Advisories](https://github.com/d-nyamkhuu/voiceplane/security/advisories/new) on this repository with:
 - A clear description of the issue and affected component (Gateway, Operator, Runner, CLI, Dashboard, or Helm chart).
 - Steps to reproduce or a minimal proof of concept.
 - Potential impact and any suggested remediation.
@@ -23,4 +23,4 @@ Voiceplane is designed with defense-in-depth defaults for multi-tenant Kubernete
 - **HIPAA-Safe Defaults:** Call recording (`livekitEgress.enabled`) and call timeline transcript/tool-payload capture (`spec.observability.captureTranscripts`, `captureToolPayloads`) are all disabled by default, with automatic timeline retention cleanup (`VOICEPLANE_SESSION_EVENT_RETENTION_DAYS=30`).
 - **CLI Secret Hygiene:** `~/.config/voiceplane/config.toml` is written atomically with `0600` permissions, and `voiceplane secrets set` / `image-pull-secret` refuse plaintext secret values on `argv`.
 
-See [docs/security-and-auth.md](docs/security-and-auth.md) for full configuration details and [docs/reviews/](docs/reviews/) for past security review artifacts.
+See [docs/security-and-auth.md](docs/security-and-auth.md) for full configuration details.

@@ -37,13 +37,17 @@ class SessionStart:
     call_data: dict[str, Any] | None = None
     # Set as soon as the LiveKit room lock is held, so a later failure can release it.
     locked_livekit_room: str | None = None
+    daily_room_name: str | None = None
+    trusted_dialout_uri: str | None = None
 
 
-async def collect_transport_config(
-    start: SessionStart, explicit_secret_ref: str | None = None
+async def collect_agent_secret_config(
+    ctx: GatewayContext,
+    spec: VoiceAgentSpec,
+    namespace: str,
+    explicit_secret_ref: str | None = None,
 ) -> dict[str, str]:
     """Merge agent env vars and referenced Opaque secrets server-side (never exposed to clients)."""
-    ctx, spec = start.ctx, start.spec
     merged: dict[str, str] = {e.name: e.value for e in (spec.env or []) if e.name}
     if ctx.k8s.connected:
         secret_names: list[str] = list(spec.secretRefs or [])
@@ -56,8 +60,17 @@ async def collect_transport_config(
             ]
         for sec_name in secret_names:
             data = await ctx.k8s.get_secret_data(
-                sec_name, namespace=start.namespace, allow_external=True
+                sec_name, namespace=namespace, allow_external=True
             )
             if isinstance(data, dict):
                 merged.update({str(k): str(v) for k, v in data.items() if v is not None})
     return merged
+
+
+async def collect_transport_config(
+    start: SessionStart, explicit_secret_ref: str | None = None
+) -> dict[str, str]:
+    """Merge agent env vars and referenced Opaque secrets server-side (never exposed to clients)."""
+    return await collect_agent_secret_config(
+        start.ctx, start.spec, start.namespace, explicit_secret_ref=explicit_secret_ref
+    )

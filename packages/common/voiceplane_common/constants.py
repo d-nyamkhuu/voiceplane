@@ -1,5 +1,6 @@
 """Core Kubernetes labels, CRD identifiers, and state enums."""
 
+import hashlib
 from enum import StrEnum
 
 CRD_GROUP = "voiceplane.io"
@@ -19,17 +20,27 @@ LABEL_SECRET_TYPE = "voiceplane.io/secret-type"
 # admission policy only lets it bind roles in) namespaces carrying this label (H2, M1).
 LABEL_TENANT_NAMESPACE = "voiceplane.io/tenant"
 AGENT_NETWORK_POLICY_NAME = "voiceplane-agents-isolation"
+AGENT_ACTIVE_PDB_NAME = "voiceplane-active-calls-pdb"
 
 
 def code_configmap_name(agent_name: str) -> str:
-    """Name of the managed ConfigMap holding an agent's bot.py (a valid 63-char DNS label)."""
-    return f"voiceplane-code-{agent_name}"[:63].rstrip("-")
+    """Managed ConfigMap name for an agent's bot.py (collision-safe 63-char DNS label)."""
+    full = f"voiceplane-code-{agent_name}"
+    if len(full) <= 63:
+        return full.rstrip("-")
+    digest = hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:8]
+    prefix = f"voiceplane-code-{agent_name}"[:54].rstrip("-")
+    return f"{prefix}-{digest}"
 
 
 def canary_code_configmap_name(agent_name: str) -> str:
-    """Name of the managed ConfigMap holding an agent's canary bot.py."""
-    base = f"voiceplane-code-{agent_name}"[:56].rstrip("-")
-    return f"{base}-canary"
+    """Managed ConfigMap name for an agent's canary bot.py (collision-safe 63-char DNS label)."""
+    if len(agent_name) <= 40:
+        base = f"voiceplane-code-{agent_name}".rstrip("-")
+        return f"{base}-canary"
+    digest = hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:8]
+    prefix = f"voiceplane-code-{agent_name}"[:47].rstrip("-")
+    return f"{prefix}-{digest}-canary"
 
 
 ANNOTATION_SESSION_STARTED_AT = "voiceplane.io/session-started-at"

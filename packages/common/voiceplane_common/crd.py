@@ -146,6 +146,8 @@ class ObservabilitySpec(BaseModel):
     # and tool-call arguments/results are redacted before the gateway stores them.
     captureTranscripts: bool = False
     captureToolPayloads: bool = False
+    # Opt-in automatic call audio recording (Tier 1: runner WAV capture + optional LiveKit Egress).
+    autoRecord: bool = False
 
 
 class CanarySpec(BaseModel):
@@ -206,6 +208,14 @@ class VoiceAgentSpec(BaseModel):
         description="SHA-256 digest of mounted bot.py for zero-downtime rolling updates",
     )
     observability: ObservabilitySpec = Field(default_factory=ObservabilitySpec)
+    secretDigests: dict[str, str] = Field(
+        default_factory=dict,
+        description="SHA-256 digests of Secrets so secret updates trigger zero-downtime rollouts",
+    )
+    rolloutNonce: str | None = Field(
+        default=None,
+        description="Optional explicit restart nonce to trigger a zero-downtime warm-pool rollout",
+    )
     canary: CanarySpec | None = Field(
         default=None,
         description="Optional canary release configuration for weighted traffic splitting",
@@ -275,12 +285,20 @@ def compute_revision(spec: VoiceAgentSpec) -> str:
         "serviceAccountName": spec.serviceAccountName,
         # "enableMetrics" was a dead field (removed); it stays in the fingerprint with its old
         # default so existing agents keep their revision and are not rolled on upgrade.
-        "observability": {"enableMetrics": True, **spec.observability.model_dump()},
+        "observability": {
+            "enableMetrics": True,
+            **spec.observability.model_dump(exclude={"autoRecord"}),
+            **({"autoRecord": True} if spec.observability.autoRecord else {}),
+        },
         "session_idle": spec.session.idleTimeoutSeconds,
     }
     if spec.codeConfigMap:
         template_fingerprint["codeConfigMap"] = spec.codeConfigMap
     if spec.codeSha256:
         template_fingerprint["codeSha256"] = spec.codeSha256
+    if spec.secretDigests:
+        template_fingerprint["secretDigests"] = sorted(spec.secretDigests.items())
+    if spec.rolloutNonce:
+        template_fingerprint["rolloutNonce"] = spec.rolloutNonce
     raw = json.dumps(template_fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:10]

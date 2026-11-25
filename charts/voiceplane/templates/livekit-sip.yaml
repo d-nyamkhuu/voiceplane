@@ -19,6 +19,18 @@ spec:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- if .Values.livekitSip.hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      {{- with .Values.livekitSip.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.livekitSip.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
       {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
       containers:
@@ -51,6 +63,16 @@ spec:
             - name: sip-tcp
               containerPort: {{ .Values.livekitSip.sipPort }}
               protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.livekitSip.sipPort }}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: {{ .Values.livekitSip.sipPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
           {{- include "voiceplane.containerSecurityContext" dict | nindent 10 }}
           resources:
             {{- toYaml .Values.livekitSip.resources | nindent 12 }}

@@ -2,6 +2,8 @@ import React, { useMemo } from "react";
 import {
   BarChart3,
   Building2,
+  Check,
+  Copy,
   FileText,
   Key,
   Layers,
@@ -22,6 +24,7 @@ import {
 import type { AuthMeResponse } from "../api/client";
 import type { RoleCapabilities } from "../auth/permissions";
 import type { OrgOption } from "../components/ui";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 
 export interface NavItem {
   id: string;
@@ -113,6 +116,12 @@ export function SidebarContent({
     () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent),
     []
   );
+  const { copied: copiedMetricsCmd, copy: copyMetricsCmd } = useCopyFeedback();
+  const authUser = authMe?.user;
+  const showPasswordButton =
+    Boolean(authMe?.authenticated) &&
+    !(authUser?.authProvider && authUser.authProvider !== "local") &&
+    !["oauth2", "saml", "scim"].includes(authUser?.authType || "");
 
   return (
     <>
@@ -261,14 +270,16 @@ export function SidebarContent({
               </span>
               {authMe.authenticated ? (
                 <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={onChangePassword}
-                    className="inline-flex min-h-[26px] items-center rounded px-1.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
-                    title="Change password"
-                  >
-                    Password
-                  </button>
+                  {showPasswordButton && (
+                    <button
+                      type="button"
+                      onClick={onChangePassword}
+                      className="inline-flex min-h-[26px] items-center rounded px-1.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
+                      title="Change password"
+                    >
+                      Password
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onLogout}
@@ -290,21 +301,39 @@ export function SidebarContent({
           </div>
         )}
         {!collapsed && (
-          <div className="flex items-center justify-between px-1 text-xs text-slate-500">
+          <div className="flex items-center justify-between gap-1 px-1 text-xs text-slate-500">
             {caps.isSystemAdmin ? (
-              <a
-                href="/metrics"
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex min-h-[26px] items-center text-[11px] hover:text-indigo-600"
+              <button
+                type="button"
+                onClick={() =>
+                  void copyMetricsCmd("kubectl port-forward svc/voiceplane-gateway-metrics 9090")
+                }
+                title="Copy: kubectl port-forward svc/voiceplane-gateway-metrics 9090 (Prometheus :9090/metrics is cluster-internal)"
+                className="inline-flex min-h-[26px] min-w-0 items-center gap-1 truncate text-left font-mono text-[10px] text-slate-500 hover:text-indigo-600"
               >
-                Prometheus /metrics ↗
-              </a>
+                {copiedMetricsCmd ? (
+                  <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3 w-3 shrink-0" />
+                )}
+                <span className="truncate">
+                  {copiedMetricsCmd ? "Copied :9090 port-forward" : "port-forward :9090/metrics"}
+                </span>
+              </button>
             ) : (
               <span className="text-[11px] text-slate-400">
                 {caps.isViewer ? "Read-only mode" : "Tenant workspace"}
               </span>
             )}
+            <a
+              href="/healthz"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex min-h-[26px] shrink-0 items-center text-[10px] text-slate-400 hover:text-indigo-600"
+              title="Gateway health status"
+            >
+              /healthz
+            </a>
           </div>
         )}
       </div>

@@ -2,7 +2,9 @@
 proxy_http_version 1.1;
 proxy_set_header Host $http_host;
 proxy_set_header X-Real-IP $remote_addr;
-# Overwrite (never append to) any client-supplied X-Forwarded-For.
+# Overwrite (never append to) any client-supplied X-Forwarded-For, while preserving
+# upstream ingress/ALB hops in X-Original-Forwarded-For for trusted_proxies evaluation.
+proxy_set_header X-Original-Forwarded-For $http_x_forwarded_for;
 proxy_set_header X-Forwarded-For $remote_addr;
 proxy_set_header X-Forwarded-Proto $scheme;
 # Proves to the gateway that X-Forwarded-For was set by this nginx.

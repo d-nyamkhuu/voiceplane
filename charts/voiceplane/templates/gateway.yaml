@@ -53,6 +53,7 @@ spec:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ include "voiceplane.gatewaySaName" . }}
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default 120 }}
       {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
       {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
       containers:
@@ -229,22 +230,39 @@ spec:
               value: {{ .Values.gateway.auth.scim.defaultRole | quote }}
             - name: VOICEPLANE_SCIM_DEFAULT_NAMESPACE
               value: {{ .Values.gateway.auth.scim.defaultNamespace | quote }}
+            {{- $livekitGatewayEnabled := or .Values.livekit.enabled (and .Values.livekit.apiKey .Values.livekit.apiSecret) }}
             - name: VOICEPLANE_LIVEKIT_ENABLED
-              value: {{ .Values.livekit.enabled | quote }}
+              value: {{ $livekitGatewayEnabled | quote }}
+            {{- if .Values.livekitEgress.enabled }}
+            - name: VOICEPLANE_LIVEKIT_EGRESS_ENABLED
+              value: "true"
+            {{- end }}
             - name: VOICEPLANE_LIVEKIT_URL
               value: {{ .Values.livekit.clientUrl | quote }}
             - name: VOICEPLANE_LIVEKIT_INTERNAL_URL
+              {{- if .Values.livekit.internalUrl }}
+              value: {{ .Values.livekit.internalUrl | quote }}
+              {{- else if .Values.livekit.enabled }}
               value: "ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+              {{- else }}
+              value: {{ .Values.livekit.clientUrl | quote }}
+              {{- end }}
             - name: VOICEPLANE_LIVEKIT_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ $chartSecret }}
                   key: livekitApiKey
+                  {{- if not $livekitGatewayEnabled }}
+                  optional: true
+                  {{- end }}
             - name: VOICEPLANE_LIVEKIT_API_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ $chartSecret }}
                   key: livekitApiSecret
+                  {{- if not $livekitGatewayEnabled }}
+                  optional: true
+                  {{- end }}
             - name: VOICEPLANE_DAILY_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -325,6 +343,12 @@ spec:
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 10
+          {{- if and (not $sqlite) (gt (int .Values.gateway.replicas) 1) }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          {{- end }}
           {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           volumeMounts:
             - name: tmp

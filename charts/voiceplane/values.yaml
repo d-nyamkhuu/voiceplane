@@ -37,6 +37,7 @@ global:
   # allows first-party images without a registry host and with the dev/latest tag.
   # Never set on a real cluster: an unqualified name resolves to Docker Hub.
   allowLocalDevImages: false
+  # List of Secret names (strings, e.g. ["my-registry-secret"]) for pulling private images.
   imagePullSecrets: []
 
 # Per-tenant-namespace defaults. Rendered as ResourceQuota/LimitRange in the agents namespace
@@ -130,6 +131,8 @@ operator:
 
 gateway:
   replicas: 1
+  # Grace period for active WebSocket / streaming log connections to finish during rollouts.
+  terminationGracePeriodSeconds: 120
   image:
     repository: voiceplane/gateway
     tag: "" # Empty = the chart appVersion
@@ -358,20 +361,32 @@ redis:
 
 livekit:
   enabled: true
+  replicas: 1
   image: livekit/livekit-server:v1.13.11
   imageDigest: ""
-  apiKey: "" # Empty = generated
-  apiSecret: "" # Empty = generated
+  apiKey: "" # Empty = generated (when livekit.enabled is true)
+  apiSecret: "" # Empty = generated (when livekit.enabled is true)
   clientUrl: "ws://localhost:7880"
+  # Optional cluster-internal URL override when livekit.enabled is false (Mode C external LiveKit)
+  internalUrl: ""
+  # Send signed room/participant/SIP/egress webhooks to the Gateway (/internal/livekit/webhook).
+  webhookEnabled: true
+  # Mode B: opt-in hostNetwork for direct node NIC UDP media without kube-proxy NAT overhead.
+  hostNetwork: false
+  nodeSelector: {}
+  tolerations: []
   service:
-    # deploy/kind overrides to NodePort. Use LoadBalancer/hostNetwork or TURN for real media.
+    # Mode A (default): single-port UDP mux on rtcUdpPort (7882) + TCP fallback on rtcTcpPort (7881)
+    # so standard cloud LoadBalancer / NodePort Services work without thousands of UDP ports.
     type: ClusterIP
     wsPort: 7880
     wsNodePort: 30880
     rtcTcpPort: 7881
     rtcTcpNodePort: 30881
+    rtcUdpPort: 7882
+    rtcUdpNodePort: 30882
   rtcPortRangeStart: 50000
-  rtcPortRangeEnd: 50020
+  rtcPortRangeEnd: 50100
   # Advertise a loopback (127.0.0.1) ICE candidate. Only useful for local kind clusters where
   # browsers reach LiveKit through localhost port mappings (deploy/kind enables it).
   enableLoopbackCandidate: false
@@ -399,6 +414,10 @@ coturn:
   enabled: false
   image: coturn/coturn:4.19.2
   imageDigest: ""
+  # Mode B: opt-in hostNetwork for wide UDP relay port range (49152-65535) on cloud nodes.
+  hostNetwork: false
+  nodeSelector: {}
+  tolerations: []
   # TURN REST API shared secret (use-auth-secret). Empty = generated. The gateway mints
   # time-limited credentials from it; there is no static TURN user.
   sharedSecret: ""
@@ -412,6 +431,12 @@ coturn:
   totalQuota: 500
   # Disable TCP relay allocations (RFC 6062). WebRTC only needs UDP relays.
   noTcpRelay: true
+  # Optional TURNS / DTLS certificate (Secret containing tls.crt and tls.key).
+  tls:
+    enabled: false
+    secretName: ""
+    port: 5349
+    nodePort: 30349
   # When true, peers in coturn.allowedPeerCidrs are allowed despite the private-range denies.
   allowClusterPeers: false
   # Specific ranges coturn may relay to when allowClusterPeers is true, e.g. your pod CIDR
@@ -425,7 +450,7 @@ coturn:
       cpu: "1"
       memory: 256Mi
   service:
-    type: ClusterIP # Use LoadBalancer or NodePort for external WebRTC clients
+    type: ClusterIP # Use LoadBalancer, NodePort, or hostNetwork for external WebRTC clients
     port: 3478
     nodePort: 30478
 
@@ -435,6 +460,11 @@ livekitSip:
   replicas: 1
   image: livekit/sip:v1.25.0
   imageDigest: ""
+  # Recommended on cloud clusters so inbound/outbound SIP RTP (10000-10100/UDP) binds directly on
+  # dedicated media nodes without Kubernetes Service UDP range limitations.
+  hostNetwork: false
+  nodeSelector: {}
+  tolerations: []
   sipPort: 5060
   rtpPortRangeStart: 10000
   rtpPortRangeEnd: 10100
@@ -456,6 +486,9 @@ livekitEgress:
   replicas: 1
   image: livekit/egress:v1.15.0
   imageDigest: ""
+  # Optional pre-created ServiceAccount annotated for AWS IRSA or GKE Workload Identity
+  # (sets automountServiceAccountToken: true when specified).
+  serviceAccountName: ""
   # Headless Chrome requires >64Mi /dev/shm to avoid renderer crashes during composite recording
   shmSize: "512Mi"
   storage:
@@ -463,7 +496,11 @@ livekitEgress:
     bucket: ""
     region: "us-east-1"
     endpoint: ""
-    existingSecret: "" # Optional K8s Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or GOOGLE_APPLICATION_CREDENTIALS
+    # Optional K8s Secret:
+    # - S3: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY via envFrom
+    # - GCS: mounted at /var/run/secrets/voiceplane-egress/<gcsCredentialsKey>
+    existingSecret: ""
+    gcsCredentialsKey: "credentials.json"
   resources:
     requests:
       cpu: 1000m
@@ -498,6 +535,9 @@ networkPolicy:
     namespace: kube-system
     podLabels:
       k8s-app: kube-dns
+    # Optional NodeLocal DNSCache / VPC DNS resolver CIDRs (e.g. ["169.254.20.10/32"] on GKE/EKS)
+    # allowed on port 53 UDP/TCP alongside kube-dns pods.
+    nodeLocalCidrs: []
   # Extra CIDRs to exclude from the public-internet egress rule (e.g. your node/LB public IPs).
   extraDeniedCidrs: []
   # Private/VPC CIDRs agent pods may reach on ALL ports (e.g. on-prem SIP PBX, TURN, MOQ relay).

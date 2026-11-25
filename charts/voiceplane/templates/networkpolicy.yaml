@@ -75,6 +75,12 @@ spec:
           port: 3478
         - protocol: TCP
           port: 3478
+        {{- if .Values.coturn.tls.enabled }}
+        - protocol: TCP
+          port: {{ .Values.coturn.tls.port | default 5349 }}
+        - protocol: UDP
+          port: {{ .Values.coturn.tls.port | default 5349 }}
+        {{- end }}
     {{- end }}
     {{- if .Values.livekitSip.enabled }}
     - to:

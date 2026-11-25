@@ -13,7 +13,7 @@ else
 fi
 
 echo "==> [2/4] Building Docker images (tag=${IMAGE_TAG})..."
-# runner-base is built because the example agent image builds on it.
+# runner-base is the default base image for inline bot.py agents and the example agent.
 for target in operator gateway runner-base; do
   docker build --target "${target}" -t "voiceplane/${target}:${IMAGE_TAG}" -f "${ROOT_DIR}/deploy/docker/python.Dockerfile" "${ROOT_DIR}"
 done
@@ -24,6 +24,7 @@ echo "==> [3/4] Loading images into kind cluster '${CLUSTER_NAME}'..."
 kind load docker-image "voiceplane/operator:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 kind load docker-image "voiceplane/gateway:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 kind load docker-image "voiceplane/dashboard:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
+kind load docker-image "voiceplane/runner-base:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 kind load docker-image "voiceplane/example-livekit-agent:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 
 echo "==> [4/4] Installing voiceplane Helm chart..."

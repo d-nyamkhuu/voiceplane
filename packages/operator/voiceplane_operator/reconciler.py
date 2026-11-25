@@ -17,6 +17,16 @@ from voiceplane_common.constants import (
 )
 from voiceplane_common.crd import PoolCounts, VoiceAgentSpec, compute_revision
 
+_WAITING_ERROR_REASONS: frozenset[str] = frozenset(
+    {
+        "ImagePullBackOff",
+        "ErrImagePull",
+        "CreateContainerConfigError",
+        "CrashLoopBackOff",
+        "InvalidImageName",
+    }
+)
+
 
 @dataclass
 class PodSnapshot:
@@ -35,6 +45,8 @@ class PodSnapshot:
     drain_started_at: float | None = None
     cooldown_until: float | None = None
     deleting: bool = False
+    waiting_reason: str | None = None
+    waiting_message: str | None = None
 
     @classmethod
     def from_k8s_pod(cls, pod: dict) -> PodSnapshot:
@@ -47,6 +59,21 @@ class PodSnapshot:
         ready = any(
             c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
         )
+
+        waiting_reason: str | None = None
+        waiting_message: str | None = None
+        container_statuses = (
+            status.get("containerStatuses") or status.get("container_statuses") or []
+        )
+        for cs in container_statuses:
+            cs_state = cs.get("state") or {}
+            waiting = cs_state.get("waiting")
+            if isinstance(waiting, dict):
+                reason = waiting.get("reason")
+                if reason in _WAITING_ERROR_REASONS:
+                    waiting_reason = reason
+                    waiting_message = waiting.get("message") or ""
+                    break
 
         raw_state = labels.get(LABEL_STATE, PodState.PENDING.value)
         try:
@@ -77,6 +104,8 @@ class PodSnapshot:
             drain_started_at=_parse_float(ANNOTATION_DRAIN_STARTED_AT),
             cooldown_until=_parse_float(ANNOTATION_COOLDOWN_UNTIL),
             deleting=bool(meta.get("deletionTimestamp") or meta.get("deletion_timestamp")),
+            waiting_reason=waiting_reason,
+            waiting_message=waiting_message,
         )
 
 
@@ -89,6 +118,7 @@ class ReconcilePlan:
     pods_to_create: int = 0
     canary_pods_to_create: int = 0
     pods_to_delete: list[str] = field(default_factory=list)
+    pods_to_delete_unconditional: set[str] = field(default_factory=set)
     pods_to_mark_warm: list[PodSnapshot] = field(default_factory=list)
     pods_to_mark_draining: list[str] = field(default_factory=list)
     pods_to_sync_warm_redis: list[PodSnapshot] = field(default_factory=list)
@@ -114,6 +144,9 @@ def plan_reconciliation(
     pods: list[PodSnapshot],
     now: float,
     demand: int = 0,
+    *,
+    stable_demand: int = 0,
+    canary_demand: int = 0,
 ) -> ReconcilePlan:
     """Compute exact pod pool transitions without performing any I/O.
 
@@ -122,7 +155,9 @@ def plan_reconciliation(
     - Active canary pods stay ACTIVE while their canary revision is enabled.
     - Old-revision warm/pending pods are replaced immediately.
     - Idle warm pool is replenished up to `minAgents + demand`, capped by `maxAgents`.
-    - When canary is active (weight > 0), warm capacity is split across stable and canary tracks.
+    - When canary is active (weight > 0), warm capacity is split across stable and canary tracks,
+      while track-specific cold-start demand (`stable_demand`, `canary_demand`) directly targets
+      the requested revision even when `minAgents=0`.
     - Excess warm pods are scaled down only after cooldown expires.
     - Runaway active/draining pods exceeding maxDuration/drainGrace are terminated.
     """
@@ -154,6 +189,7 @@ def plan_reconciliation(
         # 1. Completed, failed, or explicitly terminated pods -> delete
         if pod.phase in ("Succeeded", "Failed") or pod.state == PodState.TERMINATED:
             plan.pods_to_delete.append(pod.name)
+            plan.pods_to_delete_unconditional.add(pod.name)
             plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
             continue
 
@@ -164,6 +200,7 @@ def plan_reconciliation(
                 and (now - pod.session_started_at) > spec.session.maxDurationSeconds
             ):
                 plan.pods_to_delete.append(pod.name)
+                plan.pods_to_delete_unconditional.add(pod.name)
                 continue
 
             if pod.revision not in valid_revs:
@@ -185,6 +222,7 @@ def plan_reconciliation(
             )
             if exceeded_drain or exceeded_session:
                 plan.pods_to_delete.append(pod.name)
+                plan.pods_to_delete_unconditional.add(pod.name)
             else:
                 draining_count += 1
             continue
@@ -219,23 +257,42 @@ def plan_reconciliation(
     # 6. Capacity math: keep minAgents + cold-start demand warm, never exceed maxAgents
     occupied = active_count + draining_count
     headroom = max(0, spec.scaling.maxAgents - occupied)
-    desired_total_buffer = min(spec.scaling.minAgents + max(0, demand), headroom)
+    s_demand = max(0, stable_demand)
+    c_demand = max(0, canary_demand)
 
     if canary_rev:
+        unscoped_demand = max(0, demand - s_demand - c_demand)
+        remaining_headroom = max(0, headroom - s_demand - c_demand)
+        base_buffer = min(spec.scaling.minAgents + unscoped_demand, remaining_headroom)
         # Ensure canary gets at least 1 warm pod when minAgents >= 1 and headroom allows >= 2
         if (
-            desired_total_buffer == 1
+            base_buffer == 1
             and spec.scaling.minAgents >= 1
-            and headroom >= 2
+            and remaining_headroom >= 2
             and canary_weight < 100
         ):
-            stable_desired, canary_desired = 1, 1
+            stable_base, canary_base = 1, 1
         else:
-            stable_desired, canary_desired = _split_canary_buffer(
-                desired_total_buffer, canary_weight
-            )
+            stable_base, canary_base = _split_canary_buffer(base_buffer, canary_weight)
+
+        stable_desired = stable_base + s_demand
+        canary_desired = canary_base + c_demand
+        if stable_desired + canary_desired > headroom:
+            if headroom <= 0:
+                stable_desired, canary_desired = 0, 0
+            else:
+                total_req = stable_desired + canary_desired
+                canary_clamped = round(headroom * (canary_desired / total_req))
+                if canary_desired > 0 and stable_desired > 0 and headroom >= 2:
+                    canary_clamped = max(1, min(headroom - 1, canary_clamped))
+                else:
+                    canary_clamped = min(headroom, max(0, canary_clamped))
+                canary_desired = canary_clamped
+                stable_desired = headroom - canary_desired
     else:
-        stable_desired, canary_desired = desired_total_buffer, 0
+        effective_demand = max(0, demand, s_demand)
+        stable_desired = min(spec.scaling.minAgents + effective_demand, headroom)
+        canary_desired = 0
 
     def _reconcile_track(
         desired: int,

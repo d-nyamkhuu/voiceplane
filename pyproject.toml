@@ -2,6 +2,7 @@
 name = "voiceplane-workspace"
 version = "0.1.0"
 description = "Open-source self-hosted Kubernetes platform for Pipecat real-time voice and multimodal AI agents"
+license = "MIT"
 requires-python = ">=3.11"
 # Virtual workspace root (no build-system): `uv sync` installs every package below, editable.
 dependencies = [

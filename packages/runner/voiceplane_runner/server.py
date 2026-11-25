@@ -1,4 +1,4 @@
-"""FastAPI runner server for pod pre-warming, activation, WS handoff, and graceful drain."""
+"""FastAPI runner server for pod pre-warming, activation, WS handoff, DTMF, and graceful drain."""
 
 from __future__ import annotations
 
@@ -16,12 +16,18 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from voiceplane_common.auth import verify_internal_request
 from voiceplane_common.constants import PodState, ReusePolicy, TransportType
-from voiceplane_common.models import ActivatePodRequest, SessionCompletionRequest
+from voiceplane_common.models import (
+    ActivatePodRequest,
+    SessionCompletionRequest,
+    SessionDtmfRequest,
+)
 
+from voiceplane_runner.recording import derive_recording_url
 from voiceplane_runner.timeline import (
     SessionTimelineCollector,
     derive_events_url,
@@ -36,6 +42,9 @@ from voiceplane_runner.types import (
     SIPRunnerArguments,
     SmallWebRTCRunnerArguments,
     WebSocketRunnerArguments,
+    install_pipecat_hooks,
+    reset_current_runner_args,
+    set_current_runner_args,
 )
 
 logger = logging.getLogger("voiceplane_runner")
@@ -43,9 +52,13 @@ logger = logging.getLogger("voiceplane_runner")
 BotFunc = Callable[[RunnerArguments], Awaitable[Any]]
 PrewarmFunc = Callable[[], Awaitable[Any] | Any]
 
+_COMPLETE_RETRY_BACKOFFS: tuple[float, ...] = (0.2, 0.6, 1.5)
+_RECORDING_RETRY_BACKOFFS: tuple[float, ...] = (0.2, 0.6)
+
 
 def load_bot_entrypoint(target: str) -> tuple[BotFunc, PrewarmFunc | None, Any]:
     """Load `module:func` entrypoint, optional `prewarm` hook, and optional `register_routes`."""
+    install_pipecat_hooks()
     cwd = os.getcwd()
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
@@ -68,7 +81,9 @@ class AgentRunner:
         pod_name: str | None = None,
         reuse_policy: ReusePolicy | str = ReusePolicy.NEVER,
         auto_exit_on_complete: bool = True,
+        dev_mode: bool = False,
     ) -> None:
+        install_pipecat_hooks()
         self.bot_fn = bot_fn
         self.prewarm_fn = prewarm_fn
         self.pod_name = pod_name or os.getenv("POD_NAME", "local-runner")
@@ -82,6 +97,7 @@ class AgentRunner:
             else reuse_policy
         )
         self.auto_exit_on_complete = auto_exit_on_complete
+        self.dev_mode = dev_mode
 
         self.state: PodState = PodState.PENDING
         self.prewarmed: bool = False
@@ -89,8 +105,12 @@ class AgentRunner:
         self.started_at: float = time.time()
 
         self._lock = asyncio.Lock()
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._active_request: ActivatePodRequest | None = None
         self._active_task: asyncio.Task[Any] | None = None
+        self._active_ws: WebSocket | None = None
+        self._active_runner_args: RunnerArguments | None = None
+        self._connect_watchdog_task: asyncio.Task[Any] | None = None
         self._cancel_event: asyncio.Event | None = None
         self._force_stop: bool = False
         self._ws_connected = asyncio.Event()
@@ -99,6 +119,28 @@ class AgentRunner:
         self._active_session_done.set()
         self._smallwebrtc_handler: Any = None
         self._smallwebrtc_pc_id: str | None = None
+        self._dtmf_history: list[str] = []
+        self._last_timeline: SessionTimelineCollector | None = None
+        self._last_recording_wav: bytes | None = None
+
+    @property
+    def current_or_last_timeline(self) -> SessionTimelineCollector | None:
+        if self._active_runner_args is not None and self._active_runner_args.timeline is not None:
+            return self._active_runner_args.timeline
+        return self._last_timeline
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    def _cancel_connect_watchdog(self) -> None:
+        watchdog = self._connect_watchdog_task
+        self._connect_watchdog_task = None
+        if watchdog is not None and not watchdog.done() and watchdog is not asyncio.current_task():
+            watchdog.cancel()
 
     async def run_prewarm(self) -> None:
         """Execute user prewarm hook before signaling readiness to Kubernetes."""
@@ -115,7 +157,7 @@ class AgentRunner:
 
     async def activate(self, req: ActivatePodRequest) -> dict[str, Any]:
         """Claim this warm pod for a single session."""
-        async with self._lock:
+        async with self._get_lock():
             if not self.prewarmed:
                 raise HTTPException(status_code=503, detail="Pod is still prewarming")
             if self.draining:
@@ -126,13 +168,16 @@ class AgentRunner:
                     detail=f"Pod is not warm (current state: {self.state})",
                 )
 
+            self._cancel_connect_watchdog()
             self.state = PodState.ACTIVE
             self._active_request = req
+            self._active_runner_args = None
             self._cancel_event = asyncio.Event()
             self._force_stop = False
-            self._ws_connected.clear()
-            self._offer_received.clear()
-            self._active_session_done.clear()
+            self._dtmf_history = []
+            self._ws_connected = asyncio.Event()
+            self._offer_received = asyncio.Event()
+            self._active_session_done = asyncio.Event()
 
             if req.transport in (
                 TransportType.LIVEKIT,
@@ -145,6 +190,11 @@ class AgentRunner:
                     self._run_session_wrapper(req, runner_args),
                     name=f"session-{req.sessionId}",
                 )
+            elif req.transport in (TransportType.WEBSOCKET, TransportType.SMALLWEBRTC):
+                self._connect_watchdog_task = asyncio.create_task(
+                    self._watch_inbound_connect(req),
+                    name=f"connect-watchdog-{req.sessionId}",
+                )
 
             return {
                 "accepted": True,
@@ -152,6 +202,71 @@ class AgentRunner:
                 "podName": self.pod_name,
                 "transport": req.transport,
             }
+
+    async def _watch_inbound_connect(self, req: ActivatePodRequest) -> None:
+        """Fail-safe handshake watchdog if a WS or SmallWebRTC client never connects."""
+        connect_timeout_env = float(os.getenv("VOICEPLANE_CONNECT_TIMEOUT_SECONDS", "45"))
+        timeout_secs = max(0.05, min(connect_timeout_env, float(req.idleTimeoutSeconds)))
+        ready_ev = (
+            self._ws_connected
+            if req.transport == TransportType.WEBSOCKET
+            else self._offer_received
+        )
+        try:
+            await asyncio.wait_for(ready_ev.wait(), timeout=timeout_secs)
+            return
+        except TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            return
+
+        async with self._get_lock():
+            if (
+                self.state not in (PodState.ACTIVE, PodState.DRAINING)
+                or self._active_request is not req
+                or ready_ev.is_set()
+            ):
+                return
+            logger.warning(
+                "Session %s (%s) timed out after %.1fs waiting for client handshake",
+                req.sessionId,
+                req.transport,
+                timeout_secs,
+            )
+            if self._smallwebrtc_handler is not None:
+                with suppress(Exception):
+                    await self._smallwebrtc_handler.close()
+                self._smallwebrtc_handler = None
+            self._smallwebrtc_pc_id = None
+            self._active_request = None
+            self._active_task = None
+            self._active_runner_args = None
+            self._cancel_event = None
+            self._connect_watchdog_task = None
+
+        await self._notify_gateway_complete(
+            req,
+            "timeout",
+            "Client did not connect within handshake timeout",
+            metrics={},
+        )
+
+        should_exit = False
+        async with self._get_lock():
+            if self.draining or self.reuse_policy == ReusePolicy.NEVER:
+                self.state = PodState.TERMINATED
+                should_exit = self.auto_exit_on_complete and not self.draining
+            else:
+                self.state = PodState.WARM
+            self._active_session_done.set()
+
+        if should_exit:
+            logger.info(
+                "Session %s connect-timed-out (reusePolicy=%s); terminating pod cleanly",
+                req.sessionId,
+                self.reuse_policy,
+            )
+            asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
 
     def _build_outbound_args(self, req: ActivatePodRequest) -> RunnerArguments:
         assert self._cancel_event is not None
@@ -207,12 +322,17 @@ class AgentRunner:
     async def handle_websocket(self, websocket: WebSocket, session_id: str) -> None:
         """Accept Gateway-proxied WebSocket and execute `bot(WebSocketRunnerArguments)`."""
         req = self._active_request
-        if self.state != PodState.ACTIVE or req is None or req.sessionId != session_id:
+        if (
+            self.state not in (PodState.ACTIVE, PodState.DRAINING)
+            or req is None
+            or req.sessionId != session_id
+        ):
             await websocket.close(code=1008, reason="Unknown or inactive session")
             return
 
         await websocket.accept()
         self._ws_connected.set()
+        self._cancel_connect_watchdog()
         assert self._cancel_event is not None
         parsed_call_data = CallData.model_validate(req.callData) if req.callData else None
         runner_args = WebSocketRunnerArguments(
@@ -224,7 +344,18 @@ class AgentRunner:
             idle_timeout_seconds=req.idleTimeoutSeconds,
             cancel_event=self._cancel_event,
         )
-        await self._run_session_wrapper(req, runner_args)
+        self._active_ws = websocket
+        bot_task = asyncio.create_task(
+            self._run_session_wrapper(req, runner_args),
+            name=f"session-{req.sessionId}",
+        )
+        self._active_task = bot_task
+        try:
+            with suppress(asyncio.CancelledError):
+                await bot_task
+        finally:
+            if self._active_ws is websocket:
+                self._active_ws = None
 
     def _build_ice_servers(self, raw_servers: list[dict[str, Any]] | None) -> list[Any]:
         """Convert JSON ICE server dicts into aiortc/Pipecat IceServer instances."""
@@ -246,7 +377,7 @@ class AgentRunner:
     async def handle_smallwebrtc_offer(self, offer: dict[str, Any]) -> dict[str, Any]:
         """Accept SmallWebRTC SDP offer, open aiortc PeerConnection, and invoke bot."""
         req = self._active_request
-        if self.state != PodState.ACTIVE or req is None:
+        if self.state not in (PodState.ACTIVE, PodState.DRAINING) or req is None:
             raise HTTPException(status_code=409, detail="No active SmallWebRTC session")
         if req.transport != TransportType.SMALLWEBRTC:
             raise HTTPException(status_code=400, detail="Active session is not SmallWebRTC")
@@ -274,20 +405,23 @@ class AgentRunner:
             )
 
         async def _on_connection(webrtc_connection: Any) -> None:
-            runner_args = SmallWebRTCRunnerArguments(
-                session_id=req.sessionId,
-                body=req.body,
-                idle_timeout_seconds=req.idleTimeoutSeconds,
-                cancel_event=self._cancel_event,
-                webrtc_connection=webrtc_connection,
-                offer_type=offer_type,
-                ice_servers=req.iceServers or [],
-            )
             self._offer_received.set()
-            self._active_task = asyncio.create_task(
-                self._run_session_wrapper(req, runner_args),
-                name=f"session-{req.sessionId}",
-            )
+            self._cancel_connect_watchdog()
+            # Guard against duplicate bot pipelines during WebRTC SDP renegotiations.
+            if self._active_task is None or self._active_task.done():
+                runner_args = SmallWebRTCRunnerArguments(
+                    session_id=req.sessionId,
+                    body=req.body,
+                    idle_timeout_seconds=req.idleTimeoutSeconds,
+                    cancel_event=self._cancel_event,
+                    webrtc_connection=webrtc_connection,
+                    offer_type=offer_type,
+                    ice_servers=req.iceServers or [],
+                )
+                self._active_task = asyncio.create_task(
+                    self._run_session_wrapper(req, runner_args),
+                    name=f"session-{req.sessionId}",
+                )
 
         sw_req = SmallWebRTCRequest(
             sdp=sdp_str,
@@ -337,36 +471,141 @@ class AgentRunner:
         )
         return {"status": "ok", "acceptedCandidates": len(candidates)}
 
+    async def _dispatch_dtmf(self, digits: str) -> dict[str, Any]:
+        """Dispatch outbound DTMF digits into the active session pipeline, timeline, and hooks."""
+        req = self._active_request
+        if self.state not in (PodState.ACTIVE, PodState.DRAINING) or req is None:
+            raise HTTPException(status_code=409, detail="No active session")
+
+        self._dtmf_history.append(digits)
+        runner_args = self._active_runner_args
+        collector = getattr(runner_args, "timeline", None) if runner_args is not None else None
+        pipeline_task = (
+            getattr(runner_args, "_pipeline_task", None) if runner_args is not None else None
+        )
+
+        dispatched_digits: list[str] = []
+        for ch in digits:
+            if ch in ("w", "W"):
+                await asyncio.sleep(0.5 if ch == "w" else 1.0)
+                continue
+            digit = ch.upper()
+            dispatched_digits.append(digit)
+            if collector is not None:
+                collector.record(
+                    category="dtmf",
+                    event_type="bot.dtmf",
+                    actor="bot",
+                    title=f"DTMF keypad: {digit}",
+                    payload={"digit": digit},
+                )
+            if pipeline_task is not None and hasattr(pipeline_task, "queue_frame"):
+                with suppress(Exception):
+                    from pipecat.frames.frames import KeypadEntry, OutputDTMFFrame
+
+                    frame = OutputDTMFFrame(button=KeypadEntry(digit))
+                    frame._voiceplane_dtmf_recorded = True  # type: ignore[attr-defined]
+                    await pipeline_task.queue_frame(frame)
+
+        if runner_args is not None:
+            callbacks: list[Callable[[str], Any]] = []
+            direct_cb = getattr(runner_args, "on_dtmf", None)
+            if callable(direct_cb):
+                callbacks.append(direct_cb)
+            for cb in getattr(runner_args, "_dtmf_callbacks", None) or []:
+                if callable(cb):
+                    callbacks.append(cb)
+            for cb in callbacks:
+                res = cb(digits)
+                if inspect.isawaitable(res):
+                    await res
+
+        return {
+            "sent": True,
+            "digits": digits,
+            "dispatched": "".join(dispatched_digits),
+            "sessionId": req.sessionId,
+        }
+
     async def stop_active_session(self, reason: str = "stopped_by_gateway") -> dict[str, Any]:
         """Gracefully signal the running bot pipeline to end, cancelling if it stalls."""
         self._force_stop = True
+        self._cancel_connect_watchdog()
         if self._cancel_event is not None:
             self._cancel_event.set()
+
+        ws = self._active_ws
+        if ws is not None:
+            with suppress(Exception):
+                await ws.close(code=1000, reason=reason[:120])
+
+        runner_args = self._active_runner_args
+        pipeline_task = (
+            getattr(runner_args, "_pipeline_task", None) if runner_args is not None else None
+        )
+        if pipeline_task is not None and hasattr(pipeline_task, "cancel"):
+            with suppress(Exception):
+                await asyncio.wait_for(pipeline_task.cancel(reason=reason), timeout=1.0)
+
         task = self._active_task
-        if task is not None and not task.done():
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            wait_secs = 0.5 if ws is not None else 5.0
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                await asyncio.wait_for(asyncio.shield(task), timeout=wait_secs)
             except TimeoutError:
                 logger.warning(
-                    "Pod %s active session did not exit within 5s on /stop; cancelling task",
+                    "Pod %s active session did not exit within %.1fs on /stop; cancelling task",
                     self.pod_name,
+                    wait_secs,
                 )
                 task.cancel()
                 with suppress(TimeoutError, asyncio.CancelledError, Exception):
                     await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
+        elif task is None and self.state in (PodState.ACTIVE, PodState.DRAINING):
+            # Session was stopped before any inbound WS/WebRTC client connected.
+            pending_req: ActivatePodRequest | None = None
+            should_exit = False
+            async with self._get_lock():
+                if self._active_task is None and self.state in (PodState.ACTIVE, PodState.DRAINING):
+                    pending_req = self._active_request
+                    if self._smallwebrtc_handler is not None:
+                        with suppress(Exception):
+                            await self._smallwebrtc_handler.close()
+                        self._smallwebrtc_handler = None
+                    self._smallwebrtc_pc_id = None
+                    self._active_request = None
+                    self._active_runner_args = None
+                    self._cancel_event = None
+                    if self.draining or self.reuse_policy == ReusePolicy.NEVER:
+                        self.state = PodState.TERMINATED
+                        should_exit = self.auto_exit_on_complete and not self.draining
+                    else:
+                        self.state = PodState.WARM
+                    self._active_session_done.set()
+
+            if pending_req is not None:
+                await self._notify_gateway_complete(
+                    pending_req, "cancelled", reason, metrics={}
+                )
+            if should_exit:
+                asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
+
         return {"stopped": True, "reason": reason}
 
     async def begin_drain(self) -> None:
         """Mark pod as draining; wait for active calls unless force-stopped."""
         self.draining = True
-        if self.state == PodState.ACTIVE:
-            if self._force_stop or (self._cancel_event is not None and self._cancel_event.is_set()):
+        if self.state in (PodState.ACTIVE, PodState.DRAINING):
+            if self._force_stop or (
+                self._cancel_event is not None and self._cancel_event.is_set()
+            ):
                 logger.info(
                     "Pod %s shutting down after explicit stop; cancelling any remaining task",
                     self.pod_name,
                 )
+                self._cancel_connect_watchdog()
                 task = self._active_task
                 if task is not None and not task.done():
                     task.cancel()
@@ -393,14 +632,22 @@ class AgentRunner:
             callback_key=self.callback_key,
             capture_transcripts=req.captureTranscripts,
             capture_tool_payloads=req.captureToolPayloads,
+            record_audio=req.recordAudio,
         )
         runner_args.timeline = collector
+        self._active_runner_args = runner_args
+        self._last_timeline = collector
+        self._last_recording_wav = None
         collector.start()
+        ctx_token = set_current_runner_args(runner_args)
         try:
             await asyncio.wait_for(
                 self.bot_fn(runner_args),
                 timeout=float(req.maxDurationSeconds),
             )
+            if self._force_stop:
+                status = "cancelled"
+                exit_reason = "Session stopped by control plane"
         except TimeoutError:
             status = "timeout"
             exit_reason = f"Exceeded maxDurationSeconds ({req.maxDurationSeconds}s)"
@@ -409,8 +656,12 @@ class AgentRunner:
             status = "cancelled"
             exit_reason = "Session cancelled"
         except WebSocketDisconnect:
-            status = "completed"
-            exit_reason = "WebSocket client disconnected"
+            status = "cancelled" if self._force_stop else "completed"
+            exit_reason = (
+                "Session stopped by control plane"
+                if self._force_stop
+                else "WebSocket client disconnected"
+            )
         except Exception as exc:
             status = "error"
             exit_reason = f"{type(exc).__name__}: {exc}"
@@ -424,6 +675,8 @@ class AgentRunner:
             )
             logger.exception("Session %s failed with error", req.sessionId)
         finally:
+            reset_current_runner_args(ctx_token)
+            self._cancel_connect_watchdog()
             if self._smallwebrtc_handler is not None:
                 with suppress(Exception):
                     await self._smallwebrtc_handler.close()
@@ -431,26 +684,83 @@ class AgentRunner:
             self._smallwebrtc_pc_id = None
             with suppress(Exception):
                 await collector.close()
+
+            recorder = collector.audio_recorder
+            if req.recordAudio and recorder is not None and recorder.has_audio:
+                try:
+                    wav_bytes = recorder.to_wav_bytes()
+                    self._last_recording_wav = wav_bytes
+                    recording_url = derive_recording_url(req.gatewayCallbackUrl)
+                    if recording_url:
+                        await self._upload_session_recording(req, recording_url, wav_bytes)
+                except Exception:
+                    logger.warning(
+                        "Failed preparing/uploading audio recording for session %s",
+                        req.sessionId,
+                        exc_info=True,
+                    )
+
             await self._notify_gateway_complete(
                 req, status, exit_reason, metrics=collector.summary_metrics()
             )
-            async with self._lock:
+            should_exit = False
+            async with self._get_lock():
                 self._active_request = None
                 self._active_task = None
+                self._active_runner_args = None
                 self._cancel_event = None
                 if self.draining or self.reuse_policy == ReusePolicy.NEVER:
                     self.state = PodState.TERMINATED
+                    should_exit = self.auto_exit_on_complete and not self.draining
                 else:
                     self.state = PodState.WARM
                 self._active_session_done.set()
 
-            if self.state == PodState.TERMINATED and self.auto_exit_on_complete:
+            if should_exit:
                 logger.info(
                     "Session %s finished (reusePolicy=%s); terminating pod cleanly",
                     req.sessionId,
                     self.reuse_policy,
                 )
                 asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
+
+    async def _upload_session_recording(
+        self, req: ActivatePodRequest, recording_url: str, wav_bytes: bytes
+    ) -> None:
+        """Upload signed RIFF WAV audio recording to ``POST /internal/sessions/{id}/recording``."""
+        max_attempts = len(_RECORDING_RETRY_BACKOFFS) + 1
+        for attempt in range(max_attempts):
+            try:
+                resp = await post_signed_callback(
+                    recording_url,
+                    wav_bytes,
+                    callback_token=req.callbackToken,
+                    callback_key=self.callback_key,
+                    content_type="audio/wav",
+                )
+                if resp.status_code < 400:
+                    return
+                if (
+                    resp.status_code >= 500 or resp.status_code == 401
+                ) and attempt < len(_RECORDING_RETRY_BACKOFFS):
+                    await asyncio.sleep(_RECORDING_RETRY_BACKOFFS[attempt])
+                    continue
+                logger.warning(
+                    "Gateway returned %s uploading recording for session %s",
+                    resp.status_code,
+                    req.sessionId,
+                )
+                return
+            except httpx.HTTPError:
+                if attempt < len(_RECORDING_RETRY_BACKOFFS):
+                    await asyncio.sleep(_RECORDING_RETRY_BACKOFFS[attempt])
+                    continue
+                logger.warning(
+                    "Failed uploading WAV recording for session %s to %s",
+                    req.sessionId,
+                    recording_url,
+                    exc_info=True,
+                )
 
     async def _notify_gateway_complete(
         self,
@@ -463,25 +773,52 @@ class AgentRunner:
             return
         payload = SessionCompletionRequest(
             podName=self.pod_name,
-            status=status,
+            status=status,  # type: ignore[arg-type]
             exitReason=exit_reason,
             metrics=metrics or {},
         )
         raw_body = payload.model_dump_json().encode("utf-8")
-        try:
-            await post_signed_callback(
-                req.gatewayCallbackUrl,
-                raw_body,
-                callback_token=req.callbackToken,
-                callback_key=self.callback_key,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to report session %s completion to %s",
-                req.sessionId,
-                req.gatewayCallbackUrl,
-                exc_info=True,
-            )
+        max_attempts = len(_COMPLETE_RETRY_BACKOFFS) + 1
+        for attempt in range(max_attempts):
+            try:
+                resp = await post_signed_callback(
+                    req.gatewayCallbackUrl,
+                    raw_body,
+                    callback_token=req.callbackToken,
+                    callback_key=self.callback_key,
+                )
+                if resp.status_code < 400:
+                    return
+                if (
+                    resp.status_code >= 500 or resp.status_code == 401
+                ) and attempt < len(_COMPLETE_RETRY_BACKOFFS):
+                    await asyncio.sleep(_COMPLETE_RETRY_BACKOFFS[attempt])
+                    continue
+                logger.warning(
+                    "Gateway returned HTTP %s on completion callback for session %s",
+                    resp.status_code,
+                    req.sessionId,
+                )
+                return
+            except httpx.HTTPError:
+                if attempt < len(_COMPLETE_RETRY_BACKOFFS):
+                    await asyncio.sleep(_COMPLETE_RETRY_BACKOFFS[attempt])
+                    continue
+                logger.warning(
+                    "Failed to report session %s completion to %s after %d attempts",
+                    req.sessionId,
+                    req.gatewayCallbackUrl,
+                    max_attempts,
+                    exc_info=True,
+                )
+            except Exception:
+                logger.warning(
+                    "Unexpected error reporting session %s completion to %s",
+                    req.sessionId,
+                    req.gatewayCallbackUrl,
+                    exc_info=True,
+                )
+                return
 
 
 def _format_whip_ice_link_headers(ice_servers: list[dict[str, Any]] | None) -> list[str]:
@@ -542,9 +879,9 @@ def _parse_trickle_ice_sdpfrag(body: str) -> list[dict[str, Any]]:
 
 
 # Paths reachable without the per-session token: health probes, and the HMAC-signed control
-# endpoints (/activate, /stop) which carry their own authentication.
+# endpoints (/activate, /stop, /dtmf) which carry their own authentication.
 _PUBLIC_RUNNER_PATHS = frozenset(
-    {"/healthz/live", "/healthz/ready", "/status", "/activate", "/stop"}
+    {"/healthz/live", "/healthz/ready", "/status", "/activate", "/stop", "/dtmf"}
 )
 
 
@@ -561,7 +898,11 @@ class SessionTokenMiddleware:
         self.runner = runner
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] not in ("http", "websocket") or scope.get("path") in _PUBLIC_RUNNER_PATHS:
+        if (
+            self.runner.dev_mode
+            or scope["type"] not in ("http", "websocket")
+            or scope.get("path") in _PUBLIC_RUNNER_PATHS
+        ):
             await self.app(scope, receive, send)
             return
         presented = ""
@@ -584,8 +925,14 @@ class SessionTokenMiddleware:
 def create_runner_app(
     runner: AgentRunner,
     register_routes_fn: Callable[[FastAPI], None] | None = None,
+    *,
+    dev_mode: bool = False,
 ) -> FastAPI:
     """Build the FastAPI application exposing runner health, activation, and transport routes."""
+    if dev_mode or runner.dev_mode:
+        from voiceplane_runner.dev import configure_dev_runner
+
+        configure_dev_runner(runner)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -609,9 +956,16 @@ def create_runner_app(
 
     @app.get("/healthz/ready")
     async def readiness() -> JSONResponse:
-        if runner.prewarmed and runner.state in (PodState.WARM, PodState.ACTIVE):
+        if (
+            runner.prewarmed
+            and not runner.draining
+            and runner.state in (PodState.WARM, PodState.ACTIVE)
+        ):
             return JSONResponse({"status": "ready", "state": runner.state}, status_code=200)
-        return JSONResponse({"status": "not_ready", "state": runner.state}, status_code=503)
+        return JSONResponse(
+            {"status": "draining" if runner.draining else "not_ready", "state": runner.state},
+            status_code=503,
+        )
 
     @app.get("/status")
     async def status() -> dict[str, Any]:
@@ -628,7 +982,10 @@ def create_runner_app(
 
     async def _verify_internal(request: Request) -> None:
         if not runner.command_key:
-            if os.getenv("VOICEPLANE_RUNNER_INSECURE_DEV", "false").lower() == "true":
+            if (
+                runner.dev_mode
+                or os.getenv("VOICEPLANE_RUNNER_INSECURE_DEV", "false").lower() == "true"
+            ):
                 return
             # Fail closed (M3): no key means no gateway can be authenticated.
             raise HTTPException(
@@ -672,6 +1029,15 @@ def create_runner_app(
     async def stop(request: Request) -> dict[str, Any]:
         await _verify_internal(request)
         return await runner.stop_active_session()
+
+    @app.post("/dtmf")
+    async def dtmf(request: Request) -> dict[str, Any]:
+        await _verify_internal(request)
+        try:
+            payload = SessionDtmfRequest.model_validate_json(await request.body())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid DTMF payload") from exc
+        return await runner._dispatch_dtmf(payload.digits)
 
     @app.websocket("/ws/{session_id}")
     async def ws_endpoint(websocket: WebSocket, session_id: str) -> None:
@@ -762,6 +1128,11 @@ def create_runner_app(
     async def whip_delete(pc_id: str | None = None) -> dict[str, Any]:
         """RFC 9725 WHIP session teardown endpoint."""
         return await runner.stop_active_session(reason="whip_delete")
+
+    if runner.dev_mode:
+        from voiceplane_runner.dev import mount_dev_routes
+
+        mount_dev_routes(app, runner)
 
     if register_routes_fn is not None:
         register_routes_fn(app)

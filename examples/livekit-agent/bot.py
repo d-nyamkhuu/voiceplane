@@ -19,7 +19,7 @@ import struct
 from typing import Any
 
 from fastapi import FastAPI
-from pipecat.runner.types import (
+from voiceplane_runner.types import (
     DailyRunnerArguments,
     LiveKitRunnerArguments,
     MOQRunnerArguments,
@@ -61,14 +61,14 @@ def register_routes(app: FastAPI) -> None:
     async def session_ping() -> dict[str, Any]:
         return {
             "pong": True,
-            "agent": os.getenv("PIPECAT_AGENT_NAME", "example-livekit-agent"),
-            "revision": os.getenv("PIPECAT_REVISION", "dev"),
+            "agent": os.getenv("VOICEPLANE_AGENT_NAME", "example-livekit-agent"),
+            "revision": os.getenv("VOICEPLANE_REVISION", "dev"),
             "prewarmed": bool(_PREWARMED_MODELS),
             "livekitRtcReady": "livekit_rtc" in _PREWARMED_MODELS,
         }
 
 
-async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
+async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> bool:
     """Attempt to launch a real Pipecat LiveKit voice pipeline if provider keys are present."""
     if not (os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY")):
         return False
@@ -85,9 +85,9 @@ async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
         )
 
         transport = LiveKitTransport(
-            url=args.url,
-            token=args.token,
-            room_name=args.room_name,
+            url=runner_args.url,
+            token=runner_args.token,
+            room_name=runner_args.room_name,
             params=LiveKitParams(
                 audio_in_enabled=True,
                 audio_out_enabled=True,
@@ -104,6 +104,7 @@ async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
         task = PipelineTask(
             pipeline,
             params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+            observers=[runner_args.create_timeline_observer()],
         )
 
         caller_joined = asyncio.Event()
@@ -114,7 +115,9 @@ async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
             @transport.event_handler("on_first_participant_joined")
             async def _on_first_joined(_transport: Any, participant_id: str) -> None:
                 logger.info(
-                    "Caller joined Pipecat LiveKit room=%s id=%s", args.room_name, participant_id
+                    "Caller joined Pipecat LiveKit room=%s id=%s",
+                    runner_args.room_name,
+                    participant_id,
                 )
                 caller_joined.set()
 
@@ -124,7 +127,7 @@ async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
             ) -> None:
                 logger.info(
                     "Caller left Pipecat LiveKit room=%s id=%s (reason=%s); ending session",
-                    args.room_name,
+                    runner_args.room_name,
                     participant_id,
                     reason,
                 )
@@ -134,7 +137,8 @@ async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
             @transport.event_handler("on_client_disconnected")
             async def _on_client_disconnected(_transport: Any, _participant: Any = None) -> None:
                 logger.info(
-                    "LiveKit client disconnected from room=%s; ending session", args.room_name
+                    "LiveKit client disconnected from room=%s; ending session",
+                    runner_args.room_name,
                 )
                 call_ended.set()
                 await task.cancel()
@@ -142,9 +146,11 @@ async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
             logger.debug("Optional LiveKit transport disconnect hooks unavailable", exc_info=True)
 
         async def watch_cancel() -> None:
-            cancel_task = asyncio.create_task(args.cancel_event.wait())
+            cancel_task = asyncio.create_task(runner_args.cancel_event.wait())
             ended_task = asyncio.create_task(call_ended.wait())
-            idle_timeout = float(args.body.get("holdSeconds", args.idle_timeout_seconds or 300))
+            idle_timeout = float(
+                runner_args.body.get("holdSeconds", runner_args.idle_timeout_seconds or 300)
+            )
 
             async def watch_idle_no_join() -> None:
                 try:
@@ -154,7 +160,7 @@ async def _run_pipecat_livekit_pipeline(args: LiveKitRunnerArguments) -> bool:
                 except TimeoutError:
                     logger.info(
                         "No caller joined LiveKit room=%s within %.0fs; ending session",
-                        args.room_name,
+                        runner_args.room_name,
                         idle_timeout,
                     )
 
@@ -709,7 +715,7 @@ async def _run_telephony_websocket(args: WebSocketRunnerArguments) -> None:
 
 async def _run_pipecat_transport_pipeline(
     transport: Any,
-    args: RunnerArguments,
+    runner_args: RunnerArguments,
     transport_label: str,
     on_ready_cb: Any = None,
 ) -> None:
@@ -789,6 +795,7 @@ async def _run_pipecat_transport_pipeline(
     task = PipelineTask(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=[runner_args.create_timeline_observer()],
     )
     session_ended = asyncio.Event()
 
@@ -802,7 +809,7 @@ async def _run_pipecat_transport_pipeline(
 
         @transport.event_handler("on_client_connected")
         async def _on_connected(_transport: Any, _client: Any = None) -> None:
-            logger.info("%s client connected (session=%s)", transport_label, args.session_id)
+            logger.info("%s client connected (session=%s)", transport_label, runner_args.session_id)
             await asyncio.sleep(0.4)
             await _send_chime()
             with contextlib.suppress(Exception):
@@ -811,7 +818,7 @@ async def _run_pipecat_transport_pipeline(
                         message={
                             "event": "agent_greeting",
                             "transport": transport_label,
-                            "sessionId": args.session_id,
+                            "sessionId": runner_args.session_id,
                             "message": (
                                 f"Connected via {transport_label}! Playing greeting chime. "
                                 "Speak into your mic to test live voice loopback."
@@ -822,7 +829,9 @@ async def _run_pipecat_transport_pipeline(
 
         @transport.event_handler("on_client_disconnected")
         async def _on_disconnected(_transport: Any, _client: Any = None) -> None:
-            logger.info("%s client disconnected (session=%s)", transport_label, args.session_id)
+            logger.info(
+                "%s client disconnected (session=%s)", transport_label, runner_args.session_id
+            )
             session_ended.set()
             await task.cancel()
 
@@ -848,7 +857,7 @@ async def _run_pipecat_transport_pipeline(
                             message={
                                 "event": "agent_echo",
                                 "transport": transport_label,
-                                "sessionId": args.session_id,
+                                "sessionId": runner_args.session_id,
                                 "echo": message,
                             }
                         )
@@ -858,8 +867,8 @@ async def _run_pipecat_transport_pipeline(
         on_ready_cb(transport, task, session_ended)
 
     async def _watch_stop() -> None:
-        hold = float(args.body.get("holdSeconds", args.idle_timeout_seconds or 300))
-        cancel_t = asyncio.create_task(args.cancel_event.wait())
+        hold = float(runner_args.body.get("holdSeconds", runner_args.idle_timeout_seconds or 300))
+        cancel_t = asyncio.create_task(runner_args.cancel_event.wait())
         ended_t = asyncio.create_task(session_ended.wait())
         try:
             await asyncio.wait(

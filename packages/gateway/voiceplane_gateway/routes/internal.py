@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import ValidationError
 from voiceplane_common.auth import verify_callback_token, verify_internal_request
 from voiceplane_common.models import (
@@ -16,6 +17,7 @@ from voiceplane_common.models import (
 
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.deps import get_ctx
+from voiceplane_gateway.routes.public import handle_livekit_webhook_request
 from voiceplane_gateway.session_lifecycle import (
     callback_token_secret,
     finish_session,
@@ -139,3 +141,60 @@ async def session_complete(session_id: str, request: Request) -> dict[str, bool]
         session.podName,
     )
     return {"recorded": True}
+
+
+MAX_RECORDING_BYTES = 26_214_400  # 25 MiB
+
+
+@router.post("/sessions/{session_id}/recording")
+async def upload_session_recording(
+    session_id: str,
+    request: Request,
+    duration_ms: int | None = Query(default=None, ge=0),
+) -> dict[str, Any]:
+    """Runner -> gateway signed call recording upload (<= 25 MiB)."""
+    ctx = get_ctx(request)
+    session, raw_body = await _authenticate_internal_session_callback(ctx, session_id, request)
+    if len(raw_body) > MAX_RECORDING_BYTES:
+        raise HTTPException(status_code=413, detail="Recording payload exceeds 25 MiB limit")
+    if len(raw_body) == 0:
+        raise HTTPException(status_code=400, detail="Recording payload must not be empty")
+
+    content_type = (
+        (request.headers.get("content-type") or "audio/wav").split(";", 1)[0].strip()
+        or "audio/wav"
+    )
+    resolved_duration = duration_ms
+    if resolved_duration is None:
+        hdr_dur = request.headers.get("X-Voiceplane-Duration-Ms")
+        if hdr_dur and hdr_dur.isdigit():
+            resolved_duration = int(hdr_dur)
+
+    await ctx.sessions.save_session_recording(
+        session_id=session_id,
+        namespace=session.namespace,
+        agent_name=session.agentName,
+        content_type=content_type,
+        audio_bytes=raw_body,
+        duration_ms=resolved_duration,
+    )
+    await ctx.sessions.update_session_metadata(
+        session_id,
+        {
+            "hasRecording": True,
+            "recordingSizeBytes": len(raw_body),
+            "recordingContentType": content_type,
+        },
+    )
+    return {
+        "stored": True,
+        "sessionId": session_id,
+        "sizeBytes": len(raw_body),
+        "contentType": content_type,
+    }
+
+
+@router.post("/livekit/webhook")
+async def internal_livekit_webhook(request: Request) -> dict[str, Any]:
+    """Cluster-internal LiveKit SIP webhook endpoint."""
+    return await handle_livekit_webhook_request(get_ctx(request), request)

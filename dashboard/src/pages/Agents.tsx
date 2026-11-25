@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -11,6 +12,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCw,
   Search,
   Terminal,
   Trash2,
@@ -100,6 +102,34 @@ const ALL_TELEPHONY_PROVIDERS: Array<{ id: string; label: string }> = [
   { id: "genesys", label: "Genesys" }
 ];
 
+function formatArgvInput(items?: string[] | null): string {
+  if (!items || items.length === 0) return "";
+  if (items.some((tok) => /\s|"|'/.test(tok))) {
+    return JSON.stringify(items);
+  }
+  return items.join(" ");
+}
+
+function parseArgvInput(raw: string, fieldLabel: string): string[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`${fieldLabel} JSON array is invalid.`);
+    }
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
+      throw new Error(`${fieldLabel} must be a JSON array of strings or space-separated tokens.`);
+    }
+    return parsed.length > 0 ? (parsed as string[]) : null;
+  }
+  const tokens = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
+  const cleaned = tokens.map((tok) => tok.replace(/^(['"])(.*)\1$/, "$2"));
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export function Agents({
   agents,
   pods,
@@ -125,6 +155,7 @@ export function Agents({
   const [query, setQuery] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [scalingAgentKey, setScalingAgentKey] = useState<string | null>(null);
+  const [restartingAgentKey, setRestartingAgentKey] = useState<string | null>(null);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("general");
@@ -133,6 +164,7 @@ export function Agents({
   const [pendingTemplateId, setPendingTemplateId] = useState<string | null>(null);
 
   const [editing, setEditing] = useState(false);
+  const [editingAgent, setEditingAgent] = useState<AgentResponse | null>(null);
   const [hadCodeBefore, setHadCodeBefore] = useState(false);
   const [deployMode, setDeployMode] = useState<"code" | "image">("code");
   const [botCode, setBotCode] = useState(BOT_TEMPLATES[0].code);
@@ -140,10 +172,15 @@ export function Agents({
   const [targetNs, setTargetNs] = useState(activeNs);
   const [name, setName] = useState("my-voice-bot");
   const [image, setImage] = useState(defaultRunnerImage);
+  const [commandInput, setCommandInput] = useState("");
+  const [argsInput, setArgsInput] = useState("");
+  const [runnerPort, setRunnerPort] = useState(8080);
   const [minAgents, setMinAgents] = useState(1);
   const [maxAgents, setMaxAgents] = useState(5);
   const [reusePolicy, setReusePolicy] = useState<"Never" | "Cooldown">("Never");
   const [cooldownSeconds, setCooldownSeconds] = useState(300);
+  const [maxDurationSeconds, setMaxDurationSeconds] = useState(3600);
+  const [idleTimeoutSeconds, setIdleTimeoutSeconds] = useState(300);
   // Kept from the loaded spec so a dashboard save never drops API-set observability fields.
   const [observability, setObservability] = useState<AgentObservabilitySpec>({});
   const [profile, setProfile] = useState("agent-1x");
@@ -169,10 +206,12 @@ export function Agents({
   const [sipDomain, setSipDomain] = useState("");
   const [sipUser, setSipUser] = useState("");
   const [sipProto, setSipProto] = useState<"udp" | "tcp" | "tls">("udp");
+  const [sipAllowSessionOverrides, setSipAllowSessionOverrides] = useState(false);
   const [moqEnabled, setMoqEnabled] = useState(true);
   const [moqRelayUrl, setMoqRelayUrl] = useState("");
   const [moqInternalRelayUrl, setMoqInternalRelayUrl] = useState("");
   const [moqVerifySsl, setMoqVerifySsl] = useState(true);
+  const [moqAllowSessionOverrides, setMoqAllowSessionOverrides] = useState(false);
   const [selectedSecrets, setSelectedSecrets] = useState<string[]>([]);
   const [selectedPullSecrets, setSelectedPullSecrets] = useState<string[]>([]);
   const [envRows, setEnvRows] = useState<KeyValueRow[]>([]);
@@ -213,6 +252,7 @@ export function Agents({
     if (isAllOrgs || !canOperate) return;
     codeReqIdRef.current++;
     setEditing(false);
+    setEditingAgent(null);
     setHadCodeBefore(false);
     setDrawerTab("general");
     setDirty(false);
@@ -222,10 +262,15 @@ export function Agents({
     setTargetNs(activeNs);
     setName("my-voice-bot");
     setImage(defaultRunnerImage);
+    setCommandInput("");
+    setArgsInput("");
+    setRunnerPort(8080);
     setMinAgents(1);
     setMaxAgents(5);
     setReusePolicy("Never");
     setCooldownSeconds(300);
+    setMaxDurationSeconds(3600);
+    setIdleTimeoutSeconds(300);
     setObservability({});
     setProfile("agent-1x");
     setTransport("livekit");
@@ -247,10 +292,12 @@ export function Agents({
     setSipDomain("");
     setSipUser("");
     setSipProto("udp");
+    setSipAllowSessionOverrides(false);
     setMoqEnabled(true);
     setMoqRelayUrl("");
     setMoqInternalRelayUrl("");
     setMoqVerifySsl(true);
+    setMoqAllowSessionOverrides(false);
     setSelectedSecrets([]);
     setSelectedPullSecrets([]);
     setEnvRows([]);
@@ -271,6 +318,7 @@ export function Agents({
     if (!canOperate) return;
     const isCodeAgent = Boolean(agent.spec.codeConfigMap);
     setEditing(true);
+    setEditingAgent(agent);
     setHadCodeBefore(isCodeAgent);
     setDrawerTab("general");
     setDirty(false);
@@ -278,10 +326,15 @@ export function Agents({
     setTargetNs(agent.namespace);
     setName(agent.name);
     setImage(agent.spec.image);
+    setCommandInput(formatArgvInput(agent.spec.command));
+    setArgsInput(formatArgvInput(agent.spec.args));
+    setRunnerPort(agent.spec.runnerPort ?? 8080);
     setMinAgents(agent.spec.scaling.minAgents);
     setMaxAgents(agent.spec.scaling.maxAgents);
     setReusePolicy(agent.spec.scaling.reusePolicy);
     setCooldownSeconds(agent.spec.scaling.cooldownSeconds);
+    setMaxDurationSeconds(agent.spec.session?.maxDurationSeconds ?? 3600);
+    setIdleTimeoutSeconds(agent.spec.session?.idleTimeoutSeconds ?? 300);
     setObservability(agent.spec.observability ?? {});
     setProfile(agent.spec.agentProfile);
     const tr = agent.spec.transports;
@@ -315,10 +368,12 @@ export function Agents({
     setSipUser(tr.sip?.user || "");
     const sp = (tr.sip?.transport || "udp").toLowerCase();
     setSipProto(sp === "tcp" || sp === "tls" ? sp : "udp");
+    setSipAllowSessionOverrides(Boolean(tr.sip?.allowSessionOverrides));
     setMoqEnabled(tr.moq?.enabled ?? true);
     setMoqRelayUrl(tr.moq?.relayUrl || "");
     setMoqInternalRelayUrl(tr.moq?.internalRelayUrl || "");
     setMoqVerifySsl(tr.moq?.verifySsl ?? true);
+    setMoqAllowSessionOverrides(Boolean(tr.moq?.allowSessionOverrides));
     setSelectedSecrets(agent.spec.secretRefs || []);
     setSelectedPullSecrets(agent.spec.imagePullSecrets || []);
     setEnvRows((agent.spec.env || []).map((e) => ({ key: e.name, value: e.value })));
@@ -414,34 +469,71 @@ export function Agents({
         parsedInternalIceServers = parsed as Array<Record<string, unknown>>;
       }
 
+      const parsedCommand =
+        deployMode === "image"
+          ? parseArgvInput(commandInput, "Container Command")
+          : editingAgent?.spec.command ?? null;
+      const parsedArgs =
+        deployMode === "image"
+          ? parseArgvInput(argsInput, "Container Args")
+          : editingAgent?.spec.args ?? null;
+      const clampedPort = Math.max(1, Math.min(65535, Math.round(runnerPort) || 8080));
+      const clampedMaxDuration = Math.max(
+        30,
+        Math.min(14400, Math.round(maxDurationSeconds) || 3600)
+      );
+      const clampedIdleTimeout = Math.max(
+        10,
+        Math.min(3600, Math.round(idleTimeoutSeconds) || 300)
+      );
+
       const resolvedImage =
         deployMode === "code" ? image.trim() || defaultRunnerImage : image.trim();
+      const baseSpec = editing ? editingAgent?.spec : undefined;
+      const baseTr = baseSpec?.transports;
+
       await api.upsertAgent(
         name.trim(),
         {
+          ...(baseSpec ?? {}),
           image: resolvedImage,
+          command: parsedCommand,
+          args: parsedArgs,
+          runnerPort: deployMode === "image" ? clampedPort : baseSpec?.runnerPort ?? 8080,
           agentProfile: profile,
           scaling: {
+            coldStartTimeoutSeconds: baseSpec?.scaling?.coldStartTimeoutSeconds ?? 60,
             minAgents,
             maxAgents: Math.max(maxAgents, minAgents),
             cooldownSeconds,
-            reusePolicy,
-            coldStartTimeoutSeconds: 60
+            reusePolicy
+          },
+          session: {
+            drainGracePeriodSeconds: baseSpec?.session?.drainGracePeriodSeconds ?? 3600,
+            maxDurationSeconds: clampedMaxDuration,
+            idleTimeoutSeconds: clampedIdleTimeout
           },
           transports: {
             default: transport,
             livekit: {
+              ...(baseTr?.livekit ?? {}),
               enabled: lkEnabled || transport === "livekit",
               url: lkUrl.trim() || null,
               secretRef: lkSecretRef || null
             },
             daily: {
+              ...(baseTr?.daily ?? {}),
               enabled: dailyEnabled || transport === "daily",
               apiUrl: dailyApiUrl.trim() || null,
               secretRef: dailySecretRef || null
             },
-            websocket: { enabled: true, telephonyProviders },
+            websocket: {
+              ...(baseTr?.websocket ?? {}),
+              enabled: baseTr?.websocket?.enabled ?? true,
+              telephonyProviders
+            },
             smallwebrtc: {
+              ...(baseTr?.smallwebrtc ?? {}),
               enabled: swEnabled || transport === "smallwebrtc",
               iceServers: parsedIceServers,
               internalIceServers: parsedInternalIceServers,
@@ -450,22 +542,29 @@ export function Agents({
               iceProvider: swIceProvider || null
             },
             sip: {
+              ...(baseTr?.sip ?? {}),
               enabled: sipEnabled || transport === "sip",
               domain: sipDomain.trim() || null,
               user: sipUser.trim() || null,
-              transport: sipProto
+              transport: sipProto,
+              allowSessionOverrides: sipAllowSessionOverrides
             },
             moq: {
+              ...(baseTr?.moq ?? {}),
               enabled: moqEnabled || transport === "moq",
               relayUrl: moqRelayUrl.trim() || null,
               internalRelayUrl: moqInternalRelayUrl.trim() || null,
-              verifySsl: moqVerifySsl
+              verifySsl: moqVerifySsl,
+              allowSessionOverrides: moqAllowSessionOverrides
             }
           },
           secretRefs: selectedSecrets,
           imagePullSecrets: selectedPullSecrets,
           env: parsedEnv,
-          observability
+          observability: {
+            ...(baseSpec?.observability ?? {}),
+            ...observability
+          }
         },
         targetNs,
         deployMode === "code"
@@ -505,6 +604,24 @@ export function Agents({
       toast.error(`Failed to scale '${agent.name}'`, formatApiError(err));
     } finally {
       setScalingAgentKey(null);
+    }
+  }
+
+  async function handleRestart(agent: AgentResponse) {
+    const key = `${agent.namespace}/${agent.name}`;
+    if (restartingAgentKey === key) return;
+    setRestartingAgentKey(key);
+    try {
+      const updated = await api.restartAgent(agent.name, agent.namespace);
+      toast.success(
+        `Rolling restart triggered for '${agent.name}'`,
+        `Cycling warm pods to rev-${updated.revision.slice(0, 7)} while draining live calls.`
+      );
+      onRefresh();
+    } catch (err) {
+      toast.error(`Failed to restart '${agent.name}'`, formatApiError(err));
+    } finally {
+      setRestartingAgentKey(null);
     }
   }
 
@@ -645,9 +762,12 @@ export function Agents({
                   const rowKey = `${agent.namespace}/${agent.name}`;
                   const isExpanded = expandedKey === rowKey;
                   const isScaling = scalingAgentKey === rowKey;
+                  const isRestarting = restartingAgentKey === rowKey;
                   const agentPods = pods.filter(
                     (p) => p.agentName === agent.name && p.namespace === agent.namespace
                   );
+                  const waitingPods = agentPods.filter((p) => Boolean(p.waitingReason));
+                  const hasDiagnostics = Boolean(agent.statusMessage) || waitingPods.length > 0;
                   return (
                     <React.Fragment key={rowKey}>
                       <tr className="transition hover:bg-slate-50/70">
@@ -791,6 +911,18 @@ export function Agents({
                               )}
                               <button
                                 type="button"
+                                onClick={() => void handleRestart(agent)}
+                                disabled={isRestarting}
+                                aria-label={`Rolling restart ${agent.name}`}
+                                className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-600 disabled:opacity-40"
+                                title="Rolling Restart — cycle warm pods cleanly"
+                              >
+                                <RotateCw
+                                  className={`h-3.5 w-3.5 ${isRestarting ? "animate-spin text-indigo-600" : ""}`}
+                                />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => openEditDrawer(agent)}
                                 aria-label={`Edit ${agent.name}`}
                                 className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-600"
@@ -813,6 +945,48 @@ export function Agents({
                           )}
                         </td>
                       </tr>
+
+                      {hasDiagnostics && (
+                        <tr className="bg-rose-50/50">
+                          <td colSpan={colCount} className="px-4 py-2.5">
+                            <div className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-rose-200/90 bg-white px-3 py-2 text-xs text-rose-900">
+                              <div className="flex min-w-0 items-start gap-2">
+                                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
+                                <div className="min-w-0 space-y-0.5">
+                                  {agent.statusMessage && (
+                                    <div className="font-medium text-rose-800">
+                                      {agent.statusMessage}
+                                    </div>
+                                  )}
+                                  {waitingPods.map((wp) => (
+                                    <div
+                                      key={wp.name}
+                                      className="text-[11px] text-rose-700"
+                                    >
+                                      Pod <code className="font-mono font-semibold">{wp.name}</code>:{" "}
+                                      <code className="rounded bg-rose-100 px-1 py-0.5 font-mono font-semibold text-rose-800">
+                                        {wp.waitingReason}
+                                      </code>
+                                      {wp.waitingMessage ? ` — ${wp.waitingMessage}` : ""}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                              {waitingPods[0] && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onInspectPodLogs(waitingPods[0].name, waitingPods[0].namespace)
+                                  }
+                                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+                                >
+                                  <Terminal className="h-3 w-3" /> Inspect Pod
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
 
                       {isExpanded && (
                         <tr className="bg-slate-50/70">
@@ -839,13 +1013,20 @@ export function Agents({
                                     key={p.name}
                                     type="button"
                                     onClick={() => onInspectPodLogs(p.name, p.namespace)}
-                                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs shadow-2xs transition hover:border-indigo-300"
+                                    className={`inline-flex items-center gap-2 rounded-lg border bg-white px-3 py-1.5 text-xs shadow-2xs transition hover:border-indigo-300 ${
+                                      p.waitingReason ? "border-rose-300" : "border-slate-200"
+                                    }`}
                                   >
                                     <Terminal className="h-3.5 w-3.5 text-slate-400" />
                                     <span className="font-mono font-medium text-slate-800">
                                       {p.name}
                                     </span>
                                     <StatusBadge status={podDisplayState(p)} />
+                                    {p.waitingReason && (
+                                      <span className="rounded bg-rose-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-700">
+                                        {p.waitingReason}
+                                      </span>
+                                    )}
                                   </button>
                                 ))}
                               </div>
@@ -1093,6 +1274,57 @@ export function Agents({
                   </div>
                 )}
               </div>
+
+              {deployMode === "image" && (
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs">
+                  <div className="font-semibold text-slate-800">
+                    Custom Container Runtime Options{" "}
+                    <span className="font-normal text-slate-500">
+                      (optional overrides for image ENTRYPOINT / CMD / port)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <label className="block sm:col-span-2">
+                      <span className="font-medium text-slate-700">Command (ENTRYPOINT)</span>
+                      <input
+                        value={commandInput}
+                        onChange={(e) => {
+                          setCommandInput(e.target.value);
+                          setDirty(true);
+                        }}
+                        placeholder='e.g. python -m app.runner or ["python","-m","bot"]'
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="font-medium text-slate-700">Runner HTTP Port</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={runnerPort}
+                        onChange={(e) => {
+                          setRunnerPort(Number(e.target.value));
+                          setDirty(true);
+                        }}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900"
+                      />
+                    </label>
+                  </div>
+                  <label className="block">
+                    <span className="font-medium text-slate-700">Arguments (CMD)</span>
+                    <input
+                      value={argsInput}
+                      onChange={(e) => {
+                        setArgsInput(e.target.value);
+                        setDirty(true);
+                      }}
+                      placeholder='e.g. --log-level info or ["--workers","1"]'
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900"
+                    />
+                  </label>
+                </div>
+              )}
             </div>
           )}
 
@@ -1241,17 +1473,55 @@ export function Agents({
                 </label>
               )}
 
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">Max Call Duration (seconds)</span>
+                  <input
+                    type="number"
+                    min={30}
+                    max={14400}
+                    value={maxDurationSeconds}
+                    onChange={(e) => {
+                      setMaxDurationSeconds(Number(e.target.value));
+                      setDirty(true);
+                    }}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                  <span className="mt-0.5 block text-[11px] text-slate-500">
+                    Hard watchdog limit per session (30–14400s).
+                  </span>
+                </label>
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">Idle Timeout (seconds)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={3600}
+                    value={idleTimeoutSeconds}
+                    onChange={(e) => {
+                      setIdleTimeoutSeconds(Number(e.target.value));
+                      setDirty(true);
+                    }}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                  <span className="mt-0.5 block text-[11px] text-slate-500">
+                    Pipeline inactivity timeout (10–3600s).
+                  </span>
+                </label>
+              </div>
+
               <div className="space-y-2 text-xs">
-                <div className="font-semibold text-slate-800">Call Session Viewer content</div>
+                <div className="font-semibold text-slate-800">Call Observability</div>
                 <p className="text-slate-500">
-                  Off by default. Transcripts and tool payloads can contain personal or payment
-                  data; they are kept for the configured retention period and shown only to
+                  Off by default. Transcripts, tool payloads, and call recordings can contain
+                  personal or payment data; they are retained according to policy and shown only to
                   operators and above.
                 </p>
                 {(
                   [
                     ["captureTranscripts", "Store user and assistant transcripts"],
-                    ["captureToolPayloads", "Store tool-call arguments and results"]
+                    ["captureToolPayloads", "Store tool-call arguments and results"],
+                    ["autoRecord", "Auto-record call audio"]
                   ] as const
                 ).map(([key, label]) => (
                   <label key={key} className="flex items-center gap-2 text-slate-700">
@@ -1676,6 +1946,18 @@ export function Agents({
                             placeholder="Default SIP user (e.g. voiceplane)"
                             className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900 sm:col-span-3"
                           />
+                          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 sm:col-span-3">
+                            <input
+                              type="checkbox"
+                              checked={sipAllowSessionOverrides}
+                              onChange={(e) => {
+                                setSipAllowSessionOverrides(e.target.checked);
+                                setDirty(true);
+                              }}
+                              className="rounded border-slate-300 accent-indigo-600"
+                            />
+                            Allow per-session SIP domain / dial-out URI overrides from public callers
+                          </label>
                         </div>
                       )}
                     </div>
@@ -1746,6 +2028,18 @@ export function Agents({
                               className="rounded border-slate-300 accent-indigo-600"
                             />
                             Verify TLS certificate on MOQ relay
+                          </label>
+                          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600">
+                            <input
+                              type="checkbox"
+                              checked={moqAllowSessionOverrides}
+                              onChange={(e) => {
+                                setMoqAllowSessionOverrides(e.target.checked);
+                                setDirty(true);
+                              }}
+                              className="rounded border-slate-300 accent-indigo-600"
+                            />
+                            Allow per-session MOQ relay URL overrides from public callers
                           </label>
                         </div>
                       )}

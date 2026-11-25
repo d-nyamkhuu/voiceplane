@@ -30,7 +30,7 @@ from voiceplane_common.constants import (
     RESERVED_SYSTEM_NAMESPACES,
     PodState,
 )
-from voiceplane_common.crd import VoiceAgentSpec, build_canary_pod_spec
+from voiceplane_common.crd import VoiceAgentSpec, build_canary_pod_spec, compute_revision
 from voiceplane_common.k8s import ignore_404
 from voiceplane_common.state import DEMAND_CHANNEL
 
@@ -57,8 +57,9 @@ _networking_v1: client.NetworkingV1Api | None = None
 
 
 def _env_true(value: Any) -> Any:
-    # Only the string "true" (any case) is true; anything else, including "1" or "", is false.
-    return value if isinstance(value, bool) else str(value).lower() == "true"
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes")
 
 
 def _split_csv(value: Any) -> Any:
@@ -178,6 +179,35 @@ async def _init_clients() -> None:
     _redis_sync = OperatorRedisSync(_redis)
 
 
+def _format_api_error(exc: ApiException) -> str:
+    if exc.body:
+        try:
+            parsed = json.loads(exc.body)
+            if isinstance(parsed, dict) and parsed.get("message"):
+                return str(parsed["message"])
+        except ValueError:
+            return str(exc.body).strip()
+    return f"{exc.status} {exc.reason}".strip() if exc.status else str(exc)
+
+
+async def _mark_pod_draining(namespace: str, pod_name: str, now: float) -> None:
+    assert _core_v1 is not None
+    with ignore_404():
+        await _core_v1.patch_namespaced_pod(
+            name=pod_name,
+            namespace=namespace,
+            body={
+                "metadata": {
+                    "labels": {LABEL_STATE: PodState.DRAINING.value},
+                    "annotations": {
+                        ANNOTATION_DRAIN_STARTED_AT: str(now),
+                        "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+                    },
+                }
+            },
+        )
+
+
 async def reconcile_agent(
     name: str,
     namespace: str,
@@ -208,10 +238,38 @@ async def reconcile_agent(
     # VoiceAgent (by uid) are managed; a look-alike labelled pod is ignored entirely.
     owned = [p for p in pod_list.items if _is_owned_by(p, uid)]
     snapshots = [PodSnapshot.from_k8s_pod(p.to_dict()) for p in owned]
+    snapshot_by_name = {s.name: s for s in snapshots}
+
+    current_rev = compute_revision(spec)
+    canary_rev = (
+        spec.canary.revision
+        if spec.canary is not None
+        and spec.canary.weight > 0
+        and spec.canary.revision != current_rev
+        else None
+    )
     demand = await _redis_sync.get_demand(namespace, name)
-    plan = plan_reconciliation(spec=spec, pods=snapshots, now=time.time(), demand=demand)
+    stable_demand = await _redis_sync.get_revision_demand(namespace, name, current_rev)
+    canary_demand = (
+        await _redis_sync.get_revision_demand(namespace, name, canary_rev) if canary_rev else 0
+    )
+
+    now = time.time()
+    plan = plan_reconciliation(
+        spec=spec,
+        pods=snapshots,
+        now=now,
+        demand=demand,
+        stable_demand=stable_demand,
+        canary_demand=canary_demand,
+    )
 
     await _redis_sync.set_current_revision(namespace, name, plan.current_revision)
+    await _redis_sync.set_canary_revision(namespace, name, plan.canary_revision)
+
+    valid_revs = {plan.current_revision}
+    if plan.canary_revision:
+        valid_revs.add(plan.canary_revision)
 
     # Remove stale pods from Redis warm set BEFORE deleting from K8s
     for pod_name, rev in plan.pods_to_remove_warm_redis:
@@ -219,40 +277,29 @@ async def reconcile_agent(
 
     # Mark old-revision active pods as DRAINING (never kill active calls!)
     for pod_name in plan.pods_to_mark_draining:
-        with ignore_404():
-            await _core_v1.patch_namespaced_pod(
-                name=pod_name,
-                namespace=namespace,
-                body={
-                    "metadata": {
-                        "labels": {LABEL_STATE: PodState.DRAINING.value},
-                        "annotations": {
-                            ANNOTATION_DRAIN_STARTED_AT: str(time.time()),
-                            "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
-                        },
-                    }
-                },
-            )
-            logger.info("Marked old-revision active pod %s/%s as DRAINING", namespace, pod_name)
+        await _mark_pod_draining(namespace, pod_name, now)
+        logger.info("Marked old-revision active pod %s/%s as DRAINING", namespace, pod_name)
 
     # Promote newly ready pending pods to WARM and publish cold-start wakeup
     for pod in plan.pods_to_mark_warm:
+        if pod.pod_ip:
+            registered = await _redis_sync.register_warm_pod(
+                namespace=namespace,
+                agent=name,
+                revision=pod.revision,
+                pod_name=pod.name,
+                pod_ip=pod.pod_ip,
+                runner_port=pod.runner_port,
+                publish_ready=True,
+            )
+            if not registered:
+                continue
         with ignore_404():
             await _core_v1.patch_namespaced_pod(
                 name=pod.name,
                 namespace=namespace,
                 body={"metadata": {"labels": {LABEL_STATE: PodState.WARM.value}}},
             )
-            if pod.pod_ip:
-                await _redis_sync.register_warm_pod(
-                    namespace=namespace,
-                    agent=name,
-                    revision=pod.revision,
-                    pod_name=pod.name,
-                    pod_ip=pod.pod_ip,
-                    runner_port=pod.runner_port,
-                    publish_ready=True,
-                )
             logger.info("Promoted pod %s/%s to WARM (ip=%s)", namespace, pod.name, pod.pod_ip)
 
     # Keep existing warm pods synchronized in Redis (self-healing)
@@ -268,11 +315,53 @@ async def reconcile_agent(
                 publish_ready=False,
             )
 
-    # Delete terminated / failed / old-warm / excess pods
+    live_active_or_draining: set[str] = {
+        s.name
+        for s in snapshots
+        if not s.deleting
+        and s.phase not in ("Succeeded", "Failed")
+        and s.state in (PodState.ACTIVE, PodState.DRAINING)
+        and s.name not in plan.pods_to_delete_unconditional
+    }
+    deleted_pods: set[str] = set()
+
+    # Delete terminated / failed / old-warm / excess pods (checking Redis claims first!)
     for pod_name in plan.pods_to_delete:
+        if pod_name not in plan.pods_to_delete_unconditional and await _redis_sync.is_pod_claimed(
+            namespace, name, pod_name
+        ):
+            live_active_or_draining.add(pod_name)
+            snap = snapshot_by_name.get(pod_name)
+            if snap is not None and snap.revision not in valid_revs:
+                await _mark_pod_draining(namespace, pod_name, now)
+                logger.info(
+                    "Pod %s/%s was claimed concurrently; marked DRAINING instead of deleting",
+                    namespace,
+                    pod_name,
+                )
+            else:
+                logger.info(
+                    "Skipping scale-down delete of %s/%s: concurrently claimed by Gateway",
+                    namespace,
+                    pod_name,
+                )
+            continue
+
         with ignore_404():
             await _core_v1.delete_namespaced_pod(name=pod_name, namespace=namespace)
+            deleted_pods.add(pod_name)
             logger.info("Deleted pod %s/%s", namespace, pod_name)
+
+    evicted_active = await _redis_sync.reconcile_active_set(
+        namespace=namespace,
+        agent=name,
+        live_active_or_draining_pods=live_active_or_draining,
+        now=now,
+    )
+    if evicted_active:
+        logger.info(
+            "Evicted stale active_set entries for %s/%s: %s", namespace, name, evicted_active
+        )
 
     # Spawn new pre-warmed pods to satisfy minAgents + demand (stable + canary tracks)
     if (plan.pods_to_create or plan.canary_pods_to_create) and not await _namespace_isolated(
@@ -303,7 +392,12 @@ async def reconcile_agent(
             (plan.canary_pods_to_create, plan.canary_revision, build_canary_pod_spec(spec))
         )
 
+    create_error: str | None = None
+    created_count = 0
+    total_planned_creates = plan.pods_to_create + plan.canary_pods_to_create
     for count, rev, pod_spec in create_batches:
+        if create_error is not None:
+            break
         for _ in range(count):
             if not uid:
                 break
@@ -332,13 +426,30 @@ async def reconcile_agent(
                     "counts": plan.counts.model_dump(),
                     "message": str(exc),
                 }
-            await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
-            logger.info(
-                "Created pre-warm pod %s/%s (rev=%s)",
-                namespace,
-                manifest["metadata"]["name"],
-                rev,
-            )
+            try:
+                await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
+                created_count += 1
+                logger.info(
+                    "Created pre-warm pod %s/%s (rev=%s)",
+                    namespace,
+                    manifest["metadata"]["name"],
+                    rev,
+                )
+            except ApiException as exc:
+                err_detail = _format_api_error(exc)
+                create_error = f"Failed to create pod: {err_detail}"
+                logger.warning(
+                    "Failed to create pod for %s/%s (rev=%s): %s",
+                    namespace,
+                    name,
+                    rev,
+                    err_detail,
+                )
+                break
+
+    if create_error is not None and uid:
+        uncreated = max(0, total_planned_creates - created_count)
+        plan.counts.pending = max(0, plan.counts.pending - uncreated)
 
     # Update Prometheus gauges
     for state_name in ("pending", "warm", "active", "draining"):
@@ -346,13 +457,27 @@ async def reconcile_agent(
             getattr(plan.counts, state_name)
         )
 
+    waiting_error: str | None = None
+    for snap in snapshots:
+        if (
+            not snap.deleting
+            and snap.name not in deleted_pods
+            and snap.state == PodState.PENDING
+            and snap.waiting_reason
+        ):
+            waiting_error = f"Pod {snap.name}: {snap.waiting_reason} ({snap.waiting_message})"
+            break
+
+    status_message = create_error or waiting_error
+    status_phase = "Degraded" if status_message else plan.phase
+
     status_out: dict[str, Any] = {
         "currentRevision": plan.current_revision,
-        "phase": plan.phase,
+        "canaryRevision": plan.canary_revision,
+        "phase": status_phase,
         "counts": plan.counts.model_dump(),
+        "message": status_message,
     }
-    if plan.canary_revision:
-        status_out["canaryRevision"] = plan.canary_revision
     return status_out
 
 
@@ -497,12 +622,18 @@ async def on_agent_timer(
     await _reconcile_and_patch(name, namespace, spec, uid)
 
 
-@kopf.on.delete(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
+@kopf.on.delete(CRD_GROUP, CRD_VERSION, CRD_PLURAL, optional=True)
 async def on_agent_delete(
     name: str, namespace: str, status: dict[str, Any], **_kwargs: Any
 ) -> None:
     if _redis_sync is not None:
-        await _redis_sync.cleanup_agent(namespace, name, status.get("currentRevision", ""))
+        st = status or {}
+        await _redis_sync.cleanup_agent(
+            namespace,
+            name,
+            st.get("currentRevision", ""),
+            st.get("canaryRevision"),
+        )
 
 
 @kopf.on.event("", "v1", "pods", labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE})

@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0 or v0.1.0; defaults to git ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    name: Build & Push Multi-Arch GHCR Images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          RAW="${{ inputs.version || github.ref_name }}"
+          VERSION="${RAW#v}"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION="0.1.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "sha_tag=sha-${GITHUB_SHA::12}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push runner-base (multi-arch)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/python.Dockerfile
+          target: runner-base
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/d-nyamkhuu/voiceplane/runner-base:${{ steps.meta.outputs.version }}
+            ghcr.io/d-nyamkhuu/voiceplane/runner-base:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=release-runner-base
+          cache-to: type=gha,mode=max,scope=release-runner-base
+
+      - name: Build & push operator (multi-arch)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/python.Dockerfile
+          target: operator
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/d-nyamkhuu/voiceplane/operator:${{ steps.meta.outputs.version }}
+            ghcr.io/d-nyamkhuu/voiceplane/operator:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=release-operator
+          cache-to: type=gha,mode=max,scope=release-operator
+
+      - name: Build & push gateway (multi-arch)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/python.Dockerfile
+          target: gateway
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/d-nyamkhuu/voiceplane/gateway:${{ steps.meta.outputs.version }}
+            ghcr.io/d-nyamkhuu/voiceplane/gateway:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=release-gateway
+          cache-to: type=gha,mode=max,scope=release-gateway
+
+      - name: Build & push dashboard (multi-arch)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dashboard/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/d-nyamkhuu/voiceplane/dashboard:${{ steps.meta.outputs.version }}
+            ghcr.io/d-nyamkhuu/voiceplane/dashboard:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=release-dashboard
+          cache-to: type=gha,mode=max,scope=release-dashboard
+
+      - name: Build & push example-livekit-agent (multi-arch)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: examples/livekit-agent/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            RUNNER_BASE=ghcr.io/d-nyamkhuu/voiceplane/runner-base:${{ steps.meta.outputs.version }}
+          tags: |
+            ghcr.io/d-nyamkhuu/voiceplane/example-livekit-agent:${{ steps.meta.outputs.version }}
+            ghcr.io/d-nyamkhuu/voiceplane/example-livekit-agent:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=release-example-livekit-agent
+          cache-to: type=gha,mode=max,scope=release-example-livekit-agent
+
+  helm:
+    name: Package & Push OCI Helm Chart
+    runs-on: ubuntu-latest
+    needs: images
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Log in to GHCR OCI Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Package & push voiceplane chart
+        run: |
+          helm package charts/voiceplane \
+            --version "${{ needs.images.outputs.version }}" \
+            --app-version "${{ needs.images.outputs.version }}" \
+            --destination dist/charts
+          helm push "dist/charts/voiceplane-${{ needs.images.outputs.version }}.tgz" oci://ghcr.io/d-nyamkhuu/charts
+
+  pypi-build:
+    name: Build Python Packages (sdist + wheel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build voiceplane-common, voiceplane-runner, and voiceplane-cli
+        run: |
+          uv python install 3.12
+          for pkg in voiceplane-common voiceplane-runner voiceplane-cli; do
+            uv build --package "${pkg}" --out-dir dist/pypi
+          done
+          ls -la dist/pypi
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-distributions
+          path: dist/pypi/*
+          if-no-files-found: error
+
+  pypi-publish:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    runs-on: ubuntu-latest
+    needs: [pypi-build, images]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: pypi
+      url: https://pypi.org/p/voiceplane-runner
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-distributions
+          path: dist/pypi
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi/

@@ -6,6 +6,17 @@ build-backend = "hatchling.build"
 name = "voiceplane-operator"
 version = "0.1.0"
 description = "Kubernetes Operator managing VoiceAgent warm pools, pod-per-session FSM, and zero-downtime call draining"
+license = "MIT"
+authors = [{ name = "d-nyamkhuu" }]
+keywords = ["voiceplane", "pipecat", "kubernetes", "operator", "kopf", "voice-ai"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 requires-python = ">=3.11"
 dependencies = [
   "voiceplane-common>=0.1.0",
@@ -15,6 +26,10 @@ dependencies = [
   "redis>=5.0.0",
   "prometheus-client>=0.20.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/d-nyamkhuu/voiceplane"
+Repository = "https://github.com/d-nyamkhuu/voiceplane"
 
 [tool.hatch.build.targets.wheel]
 packages = ["voiceplane_operator"]

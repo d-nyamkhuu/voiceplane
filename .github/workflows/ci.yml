@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    name: Python Lint & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 & sync locked workspace
+        run: |
+          uv python install 3.12
+          uv sync --locked --python 3.12
+
+      - name: Ruff lint
+        run: uv run ruff check packages tests examples scripts
+
+      - name: Pytest suite
+        run: uv run pytest -q
+
+  helm:
+    name: Helm Chart Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Helm lint (default profile)
+        run: make helm-lint
+
+      - name: Helm lint (all optional components enabled)
+        run: |
+          helm lint charts/voiceplane \
+            --set global.clientSideRender=true \
+            --set gateway.existingSecret=ci-secret \
+            --set "networkPolicy.apiServerCidrs[0]=10.0.0.1/32" \
+            --set "networkPolicy.dns.nodeLocalCidrs[0]=169.254.20.10/32" \
+            --set gateway.proxySharedSecret=ci-proxy-secret-0123456789abcdef \
+            --set livekit.apiKey=lkkey123456 \
+            --set livekit.apiSecret=lksecret0123456789abcdefghijklmnop \
+            --set redis.password=redispass0123456789abcdefghijklmnop \
+            --set coturn.enabled=true \
+            --set coturn.sharedSecret=turnsecret0123456789abcdefghijklmnop \
+            --set coturn.tls.enabled=true \
+            --set coturn.tls.secretName=coturn-tls \
+            --set livekitSip.enabled=true \
+            --set livekitEgress.enabled=true \
+            --set livekitEgress.storage.type=gcs \
+            --set livekitEgress.storage.bucket=voiceplane-recordings \
+            --set livekitEgress.storage.existingSecret=gcs-creds \
+            --set gateway.httpRoute.enabled=true \
+            --set "gateway.httpRoute.parentRefs[0].name=main-gateway" \
+            --set observability.serviceMonitor.enabled=true \
+            --set observability.prometheusRule.enabled=true
+
+      - name: Helm lint (Mode C — bundled LiveKit disabled)
+        run: |
+          helm lint charts/voiceplane \
+            --set global.clientSideRender=true \
+            --set gateway.existingSecret=ci-secret \
+            --set "networkPolicy.apiServerCidrs[0]=10.0.0.1/32" \
+            --set gateway.proxySharedSecret=ci-proxy-secret-0123456789abcdef \
+            --set livekit.enabled=false \
+            --set redis.password=redispass0123456789abcdefghijklmnop
+
+  dashboard:
+    name: Dashboard SPA Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install dependencies & build SPA
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+
+  docker:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gateway
+            file: deploy/docker/python.Dockerfile
+            target: gateway
+          - name: operator
+            file: deploy/docker/python.Dockerfile
+            target: operator
+          - name: runner-base
+            file: deploy/docker/python.Dockerfile
+            target: runner-base
+          - name: dashboard
+            file: dashboard/Dockerfile
+            target: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.name }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          push: false
+          load: true
+          tags: voiceplane/${{ matrix.name }}:ci
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

@@ -95,6 +95,7 @@ async def test_alembic_fresh_db_migrates_to_head(tmp_path: Path) -> None:
         tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
         assert {
             "sessions",
+            "session_recordings",
             "users",
             "api_keys",
             "audit_logs",
@@ -107,7 +108,7 @@ async def test_alembic_fresh_db_migrates_to_head(tmp_path: Path) -> None:
             "alembic_version",
         } <= tables
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0004_api_key_owner"
+        assert rev == "0005_recordings_and_indexes"
     await store.close()
 
 

@@ -9,8 +9,9 @@ An open-source, 100% self-hosted Kubernetes control plane and data plane for dep
 - **Sub-200ms Warm Pod Pools & Model Pre-Warming:** Keep idle pods booted with `pipecat-ai` + Silero VAD/turn models pre-loaded via `prewarm()`, claim atomically via Redis Lua, replenish automatically, or scale to zero (`minAgents: 0`).
 - **Pod-per-Session Isolation & Zero-Downtime Rolling Draining:** Custom Kubernetes Operator (`kopf` + `kubernetes-asyncio`) manages `VoiceAgent` (`voiceagents.voiceplane.io/v1alpha1`) pods across an explicit FSM (`pending → warm → active → draining → terminated`). Rolling updates recycle warm pods immediately while letting live calls finish cleanly.
 - **Pipecat Client Data-Plane Compatibility:** Drop-in `POST /v1/public/{agent}/start`, per-session HTTP proxy `/v1/public/{agent}/sessions/{id}/{path}`, WebSockets (`/ws/session/{id}`, `/ws/{provider}`), SmallWebRTC/WHIP, and native LiveKit room/JWT provisioning.
-- **Native Control Plane, CLI & Dashboard:** Canonical `/v1/*` API, upgraded `voiceplane` CLI (`voiceplane.toml`, `0600` local context config, `--output rich|plain|json`, rollbacks, secrets, session timeline inspection), and React + Vite Dashboard with an in-browser **Voice Playground**.
-- **Enterprise-Ready Security & Governance:** OIDC/OAuth2 + SAML 2.0 SSO, SCIM 2.0 provisioning, RBAC (`viewer` / `operator` / `admin` / `system_admin`), multi-tenant namespace isolation with `ValidatingAdmissionPolicy` + `NetworkPolicy` + `ResourceQuota`, per-pod derived HMAC-SHA256 keys, immutable audit logs, signed webhooks, air-gapped registry mirroring, SIP trunking, and opt-in HIPAA-safe call recording.
+- **Outbound Dialing, Call Transfers & Transport-Agnostic Recording:** Trigger outbound PSTN/SIP calls (`POST /v1/agents/{name}/dialout` across LiveKit SIP, Twilio, Telnyx, and baresip), execute live cold/warm call transfers (`/v1/sessions/{id}/transfer`) and DTMF injection, and capture opt-in WAV/Egress call recordings (`spec.observability.autoRecord`) with embedded playback in the Call Session Viewer.
+- **Native Control Plane, `voiceplane dev` CLI & Dashboard:** Canonical `/v1/*` API, `voiceplane` CLI (`voiceplane dev` zero-K8s local runner, `voiceplane.toml` with `bot_file`, rollbacks, canary traffic splitting, outbound dial/transfer), and React + Vite Dashboard with a full-duplex **Voice Playground** (including browser 8kHz μ-law PSTN simulation).
+- **Enterprise-Ready Security & Governance:** OIDC/OAuth2 + SAML 2.0 SSO, SCIM 2.0 provisioning, RBAC (`viewer` / `operator` / `admin` / `system_admin`), multi-tenant namespace isolation with `ValidatingAdmissionPolicy` + `NetworkPolicy` + `ResourceQuota`, per-pod derived HMAC-SHA256 keys, immutable audit logs, signed webhooks with delivery retry, air-gapped registry mirroring, and SIP trunking.
 
 ---
 
@@ -68,7 +69,8 @@ ADMIN_PASS=$(kubectl -n voiceplane-system get secret voiceplane-secrets \
 printf '%s\n' "$ADMIN_PASS" | .venv/bin/voiceplane auth login \
   --email admin@voiceplane.local --password-stdin
 
-# Store AI provider credentials in the cluster (never leaves your VPC)
+# Copy .env.example, add your OPENAI_API_KEY / DEEPGRAM_API_KEY, and store in-cluster
+cp .env.example .env
 .venv/bin/voiceplane secrets set ai-keys --file .env
 
 # Deploy the reference LiveKit agent from voiceplane.toml
@@ -78,6 +80,8 @@ printf '%s\n' "$ADMIN_PASS" | .venv/bin/voiceplane auth login \
 .venv/bin/voiceplane agent status example-livekit-agent
 open http://localhost:8000
 ```
+
+> **Fast Local Iteration (No Docker / Kubernetes Required):** Run `.venv/bin/voiceplane dev examples/livekit-agent/bot.py` to test and hot-reload any `bot.py` locally with `voiceplane-runner` before deploying to your cluster.
 
 ---
 
@@ -100,9 +104,13 @@ open http://localhost:8000
 ```bash
 make install          # uv sync --locked (installs all workspace packages editable)
 make test             # Run unit + integration tests (pytest)
-make lint             # Ruff lint across packages/ and tests/
+make lint             # Ruff lint across packages/, tests/, examples/, and scripts/
 make dashboard-build  # Type-check & build React + Vite dashboard
 make helm-lint        # Lint charts/voiceplane
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and [SECURITY.md](SECURITY.md) for vulnerability reporting and security architecture notes.
+
+## License
+
+Voiceplane is released under the **MIT License**. See [LICENSE](LICENSE) for full license text.

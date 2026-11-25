@@ -97,6 +97,14 @@ observability:
   grafanaDashboard:
     enabled: true
 
+networkPolicy:
+  # Permit Gateway pods to reach external managed PostgreSQL (RDS) and Valkey/Redis (ElastiCache) CIDRs
+  gatewayAllowedEgressCidrs:
+    - "10.20.30.0/24"
+  # If using external Valkey/Redis (redis.externalUrl), also permit Operator egress:
+  operatorAllowedEgressCidrs:
+    - "10.20.30.0/24"
+
 pdb:
   enabled: true
   gatewayMinAvailable: 1
@@ -104,7 +112,11 @@ pdb:
 
 ### 3. Install / Upgrade
 
+> **Important on Upgrades (CRD Sync):** Helm intentionally does not update CustomResourceDefinitions in `crds/` during `helm upgrade`. Always apply the latest `VoiceAgent` CRD before running `helm upgrade`:
+
 ```bash
+kubectl apply -f charts/voiceplane/crds/voiceagent-crd.yaml
+
 helm upgrade --install voiceplane charts/voiceplane \
   --namespace voiceplane-system \
   --create-namespace \
@@ -113,6 +125,62 @@ helm upgrade --install voiceplane charts/voiceplane \
 ```
 
 > **Note:** On startup, the Gateway automatically runs Alembic database migrations (`packages/gateway/voiceplane_gateway/migrations/`) against PostgreSQL or SQLite.
+
+---
+
+## Cloud WebRTC Networking Modes (A / B / C)
+
+WebRTC media requires direct UDP reachability without symmetric kube-proxy port translation breaking ICE candidates. Choose one of three supported topologies depending on scale:
+
+### Mode A: Single-Port UDP Mux + `LoadBalancer` *(Default — Recommended for EKS / GKE / AKS)*
+By default, bundled LiveKit multiplexes all WebRTC ICE/RTP traffic onto a single UDP port (`7882/UDP`) plus TCP fallback (`7881/TCP`) exposed through a Kubernetes `LoadBalancer` Service:
+
+```yaml
+livekit:
+  enabled: true
+  clientUrl: "wss://livekit.example.com"
+  useExternalIp: true
+  service:
+    type: LoadBalancer # Exposes 7880/TCP, 7881/TCP, and 7882/UDP single-port mux
+    rtcUdpPort: 7882
+    rtcTcpPort: 7881
+```
+
+This avoids opening wide ephemeral NodePort ranges on cloud load balancers while supporting hundreds of concurrent calls per SFU pod.
+
+### Mode B: `hostNetwork: true` on Dedicated Media Nodes *(SIP / Coturn / Multi-Node LiveKit)*
+When running **LiveKit SIP** (which requires a contiguous RTP UDP range such as `10000-20000/UDP`), **Coturn** TURN relays, or multi-node high-throughput **LiveKit** SFU pools, schedule media pods onto nodes with public Elastic/Static IPs using `hostNetwork: true` (`dnsPolicy: ClusterFirstWithHostNet` is set automatically):
+
+```yaml
+livekit:
+  enabled: true
+  hostNetwork: true
+  useExternalIp: true
+
+livekitSip:
+  enabled: true
+  hostNetwork: true
+
+coturn:
+  enabled: true
+  hostNetwork: true
+```
+
+### Mode C: External LiveKit SFU or Non-LiveKit Transports (`livekit.enabled: false`)
+If you use LiveKit Cloud, an existing dedicated SFU cluster, or run exclusively over SmallWebRTC/WHIP, WebSockets, Telephony Media Streams, or Daily, disable the bundled SFU and supply external credentials:
+
+```yaml
+# Option C1: External LiveKit Cloud / dedicated SFU (no in-cluster LiveKit Deployment)
+livekit:
+  enabled: false
+  clientUrl: "wss://your-project.livekit.cloud"
+  apiKey: "APIxxxxxxxxxxxx"
+  apiSecret: "<32+ char LiveKit secret>"
+
+# Option C2: Pure SmallWebRTC / Daily / WebSocket / Telephony (no LiveKit keys needed)
+livekit:
+  enabled: false
+```
 
 ---
 
@@ -132,8 +200,7 @@ To run completely offline without pulling from Docker Hub, GHCR, or public regis
 ```yaml
 global:
   mirrorRegistry: "registry.internal.corp/voiceplane-mirror"
-  imagePullSecrets:
-    - name: internal-registry-creds
+  imagePullSecrets: ["internal-registry-creds"]
 
 gateway:
   # Allow outbound calls to on-prem LLM/STT/TTS/webhook hosts
@@ -154,10 +221,12 @@ Setting `global.mirrorRegistry` rewrites **every** chart image (Gateway, Operato
 ## Optional Enterprise Add-Ons
 
 ### LiveKit SIP Trunking (`livekitSip.enabled: true`)
-Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `10000-10100` for inbound/outbound PSTN calls (Twilio, Telnyx, Asterisk, FreeSWITCH). Manage trunks and dispatch rules via the Dashboard (`SIP & Telephony`) or `/v1/sip/trunks` and `/v1/sip/dispatch-rules` (`system_admin`).
+Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `10000-10100` for inbound/outbound PSTN calls (Twilio, Telnyx, Asterisk, FreeSWITCH). Manage inbound trunks, outbound trunks, dispatch rules, and outbound dialouts via the Dashboard (`SIP & Telephony`) or `/v1/sip/trunks`, `/v1/sip/outbound-trunks`, `/v1/sip/dispatch-rules`, and `/v1/agents/{name}/dialout` (`operator`+ for active namespace, `system_admin` cluster-wide).
 
-### Opt-In Call Recording (`livekitEgress.enabled: true`)
-Disabled by default (HIPAA-safe). Enable with an S3 or GCS bucket and credentials Secret (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`):
+### Opt-In Call Recording (`spec.observability.autoRecord` & `livekitEgress.enabled: true`)
+Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in recording modes:
+1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures stereo/mixed caller + assistant WAV audio across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`.
+2. **Cloud Bucket Archival via LiveKit Egress (`livekitEgress.enabled: true`):** Streams LiveKit room recordings directly to S3 or GCS using a credentials Secret (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`):
 
 ```yaml
 livekitEgress:

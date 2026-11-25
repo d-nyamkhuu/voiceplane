@@ -1,7 +1,14 @@
 {{- if .Values.dashboard.enabled }}
 {{- $connect := list -}}
-{{- if .Values.livekit.enabled -}}
-{{- $connect = append $connect .Values.livekit.clientUrl -}}
+{{- $livekitActive := or .Values.livekit.enabled (and .Values.livekit.apiKey .Values.livekit.apiSecret) -}}
+{{- if and $livekitActive .Values.livekit.clientUrl -}}
+{{- $lkUrl := toString .Values.livekit.clientUrl -}}
+{{- $connect = append $connect $lkUrl -}}
+{{- if hasPrefix "wss://" $lkUrl -}}
+{{- $connect = append $connect (printf "https://%s" (trimPrefix "wss://" $lkUrl)) -}}
+{{- else if hasPrefix "ws://" $lkUrl -}}
+{{- $connect = append $connect (printf "http://%s" (trimPrefix "ws://" $lkUrl)) -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.gateway.moqRelayUrl -}}
 {{- $connect = append $connect .Values.gateway.moqRelayUrl -}}
@@ -9,6 +16,7 @@
 {{- range .Values.dashboard.cspConnectSrc -}}
 {{- $connect = append $connect . -}}
 {{- end }}
+{{- $connect = uniq $connect -}}
 {{- range $connect }}
 {{- if regexMatch "[;,'\"\\s]" (toString .) }}
 {{- fail (printf "dashboard CSP connect-src entry %q must be a single source expression (no spaces, quotes, commas or semicolons)" (toString .)) }}
@@ -67,9 +75,36 @@ spec:
               port: 8080
             initialDelaySeconds: 5
             periodSeconds: 10
-          {{- include "voiceplane.containerSecurityContext" dict | nindent 10 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
+            - name: nginx-confd
+              mountPath: /etc/nginx/conf.d
+            - name: nginx-snippets
+              mountPath: /etc/nginx/snippets
+          {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           resources:
             {{- toYaml .Values.dashboard.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: nginx-cache
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: nginx-run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: nginx-confd
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: nginx-snippets
+          emptyDir:
+            sizeLimit: 16Mi
 ---
 apiVersion: v1
 kind: Service

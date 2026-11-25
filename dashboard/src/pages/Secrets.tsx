@@ -224,22 +224,54 @@ export function Secrets({
   async function handleSaveProvider(e: React.FormEvent) {
     e.preventDefault();
     if (!activeProvider || isAllOrgs) return;
+    const chosenSet = secretSetName.trim() || "ai-provider-secrets";
+    const hasSecretInput = Object.values(secretValues).some((v) => v.trim().length > 0);
+    const hasConfigInput = Object.values(configValues).some((v) => v.trim().length > 0);
+    if (secretSetMode === "new" && !hasSecretInput && !hasConfigInput) {
+      setError(
+        "Enter at least one credential value to create a new secret set, or select an existing secret set to attach."
+      );
+      return;
+    }
+    if (secretSetMode === "existing" && !hasSecretInput && !hasConfigInput && !attachAgent) {
+      setError("Enter a new key value to rotate, or choose an agent below to attach this secret set.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const res = await api.configureProvider(
         {
-          secretSetName: secretSetName.trim() || "ai-provider-secrets",
+          secretSetName: chosenSet,
           secrets: secretValues,
           attachToAgent: attachAgent || null,
           agentEnv: configValues
         },
         targetNs
       );
+      let attachedName = res.attachedAgent;
+      // Ensure existing secret set is bound even when all secret/config inputs were left blank.
+      if (attachAgent && secretSetMode === "existing") {
+        const targetAgent = scopedAgents.find((a) => a.name === attachAgent);
+        if (targetAgent && !(targetAgent.spec.secretRefs || []).includes(chosenSet)) {
+          await api.upsertAgent(
+            targetAgent.name,
+            {
+              ...targetAgent.spec,
+              secretRefs: [...(targetAgent.spec.secretRefs || []), chosenSet]
+            },
+            targetNs,
+            { note: `Attached secret set '${chosenSet}'` }
+          );
+          attachedName = targetAgent.name;
+        }
+      }
       toast.success(
-        `Saved ${activeProvider.name} credentials`,
-        `Secret '${secretSetName}' in '${targetNs}'${
-          res.attachedAgent ? ` · rolled out '${res.attachedAgent}'` : ""
+        hasSecretInput
+          ? `Saved ${activeProvider.name} credentials`
+          : `Attached '${chosenSet}'`,
+        `Secret '${chosenSet}' in '${targetNs}'${
+          attachedName ? ` · bound to '${attachedName}'` : ""
         }`
       );
       setActiveProvider(null);
@@ -748,7 +780,13 @@ export function Secrets({
               disabled={busy}
               className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:opacity-50"
             >
-              {busy ? "Saving..." : "Save Secret"}
+              {busy
+                ? "Saving..."
+                : secretSetMode === "existing" &&
+                    !Object.values(secretValues).some((v) => v.trim().length > 0) &&
+                    attachAgent
+                  ? "Attach Secret Set"
+                  : "Save Secret"}
             </button>
           </>
         }
@@ -814,7 +852,7 @@ export function Secrets({
                     <input
                       type={revealed ? "text" : "password"}
                       placeholder={
-                        f.configured
+                        f.configured || secretSetMode === "existing"
                           ? "•••••••••••••••• (leave blank to keep existing)"
                           : f.placeholder
                       }

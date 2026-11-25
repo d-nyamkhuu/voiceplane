@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 from collections.abc import Iterable
 from enum import StrEnum
 from pathlib import Path
@@ -14,19 +15,23 @@ from typing import Any
 import httpx
 import typer
 import yaml
+from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
-from voiceplane_common.constants import DEFAULT_AGENTS_NAMESPACE, TransportType
+from voiceplane_common.constants import DEFAULT_AGENTS_NAMESPACE, ReusePolicy, TransportType
 from voiceplane_common.crd import ScalingSpec, VoiceAgentSpec
 
 from voiceplane_cli.config import (
     DEFAULT_DEPLOY_CONFIG,
+    DEFAULT_RUNNER_IMAGE,
     CLIConfig,
+    _toml_quote,
     cli_config_path,
     load_cli_config,
     load_deploy_toml,
+    peek_deploy_agent_name,
     save_cli_config,
     to_crd_manifest,
 )
@@ -38,19 +43,56 @@ class OutputFormat(StrEnum):
     JSON = "json"
 
 
+class DialoutProvider(StrEnum):
+    LIVEKIT_SIP = "livekit_sip"
+    TWILIO = "twilio"
+    TELNYX = "telnyx"
+    SIP = "sip"
+
+
+class TransferMode(StrEnum):
+    COLD = "cold"
+    WARM = "warm"
+
+
 app = typer.Typer(
     name="voiceplane",
     help="Deploy, scale, and operate self-hosted Voiceplane voice AI agents on Kubernetes.",
     no_args_is_help=True,
+    pretty_exceptions_show_locals=False,
 )
-auth_app = typer.Typer(help="Authenticate with a Voiceplane gateway and manage local credentials.")
-agent_app = typer.Typer(help="Inspect, scale, roll back, start, and view logs for deployed agents.")
-secrets_app = typer.Typer(help="Manage cluster-local Kubernetes Secret sets and pull secrets.")
-sessions_app = typer.Typer(help="Inspect and control active/historical agent sessions.")
-keys_app = typer.Typer(help="Create, list, and revoke public/private API keys.")
-projects_app = typer.Typer(help="Manage multi-tenant projects (Kubernetes namespaces) and context.")
-webhooks_app = typer.Typer(help="Manage HMAC-signed outbound event webhooks.")
-audit_app = typer.Typer(help="Inspect and export immutable SOC 2 / HIPAA audit logs.")
+auth_app = typer.Typer(
+    help="Authenticate with a Voiceplane gateway and manage local credentials.",
+    pretty_exceptions_show_locals=False,
+)
+agent_app = typer.Typer(
+    help="Inspect, scale, roll back, start, and view logs for deployed agents.",
+    pretty_exceptions_show_locals=False,
+)
+secrets_app = typer.Typer(
+    help="Manage cluster-local Kubernetes Secret sets and pull secrets.",
+    pretty_exceptions_show_locals=False,
+)
+sessions_app = typer.Typer(
+    help="Inspect and control active/historical agent sessions.",
+    pretty_exceptions_show_locals=False,
+)
+keys_app = typer.Typer(
+    help="Create, list, and revoke public/private API keys.",
+    pretty_exceptions_show_locals=False,
+)
+projects_app = typer.Typer(
+    help="Manage multi-tenant projects (Kubernetes namespaces) and context.",
+    pretty_exceptions_show_locals=False,
+)
+webhooks_app = typer.Typer(
+    help="Manage HMAC-signed outbound event webhooks.",
+    pretty_exceptions_show_locals=False,
+)
+audit_app = typer.Typer(
+    help="Inspect and export immutable SOC 2 / HIPAA audit logs.",
+    pretty_exceptions_show_locals=False,
+)
 
 app.add_typer(auth_app, name="auth")
 app.add_typer(agent_app, name="agent")
@@ -81,6 +123,119 @@ _ANSI_ESCAPE_RE = re.compile(
     r"|\x9b[0-?]*[ -/]*[@-~]"  # 8-bit CSI
 )
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+
+
+_STARTER_BOT_PY = '''"""Starter Voiceplane Pipecat voice agent.
+
+Run locally:
+    voiceplane dev
+
+Deploy directly to Kubernetes (no Docker build required):
+    voiceplane deploy
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any
+
+from voiceplane_runner.types import (
+    LiveKitRunnerArguments,
+    RunnerArguments,
+    WebSocketRunnerArguments,
+)
+
+logger = logging.getLogger("voiceplane.agent")
+_PREWARMED: dict[str, Any] = {}
+
+
+async def prewarm() -> None:
+    """Runs once during Pending -> Warm before this pod accepts live calls."""
+    try:
+        from pipecat.audio.vad.silero import SileroVADAnalyzer  # type: ignore[import-not-found]
+
+        _PREWARMED["vad"] = SileroVADAnalyzer()
+        logger.info("Prewarmed SileroVADAnalyzer")
+    except Exception:
+        _PREWARMED["vad"] = None
+
+
+async def bot(runner_args: RunnerArguments) -> None:
+    """Entrypoint invoked when a warm pod is claimed for a voice session."""
+    observer = runner_args.create_timeline_observer()
+
+    if isinstance(runner_args, LiveKitRunnerArguments) and (
+        os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY")
+    ):
+        from pipecat.pipeline.pipeline import Pipeline
+        from pipecat.pipeline.runner import PipelineRunner
+        from pipecat.pipeline.task import PipelineParams, PipelineTask
+        from pipecat.services.deepgram.stt import DeepgramSTTService
+        from pipecat.services.deepgram.tts import DeepgramTTSService
+        from pipecat.services.openai.llm import OpenAILLMService
+        from pipecat.transports.livekit.transport import LiveKitParams, LiveKitTransport
+
+        transport = LiveKitTransport(
+            url=runner_args.url,
+            token=runner_args.token,
+            room_name=runner_args.room_name,
+            params=LiveKitParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                vad_analyzer=_PREWARMED.get("vad"),
+            ),
+        )
+        stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
+        llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
+        tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
+        pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
+        task = PipelineTask(
+            pipeline,
+            params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+            observers=[observer],
+        )
+        runner = PipelineRunner(handle_sigint=False)
+        await runner.run(task)
+        return
+
+    if isinstance(runner_args, WebSocketRunnerArguments):
+        ws = runner_args.websocket
+        await ws.send_text(json.dumps({"event": "ready", "sessionId": runner_args.session_id}))
+        while not runner_args.cancel_event.is_set():
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if text := msg.get("text"):
+                await ws.send_text(json.dumps({"echo": text, "sessionId": runner_args.session_id}))
+            elif raw := msg.get("bytes"):
+                await ws.send_bytes(raw)
+        return
+
+    logger.info("Session %s active; waiting for cancel signal...", runner_args.session_id)
+    await runner_args.cancel_event.wait()
+'''
+
+_STARTER_DOCKERFILE = f"""# syntax=docker/dockerfile:1
+ARG RUNNER_BASE={DEFAULT_RUNNER_IMAGE}
+FROM ${{RUNNER_BASE}}
+
+# Root-owned and read-only for the non-root runtime user (UID 10001).
+COPY --chmod=0644 bot.py /app/bot.py
+USER 10001:10001
+"""
+
+_STARTER_ENV_EXAMPLE = """# AI provider keys (upload: voiceplane secrets set ai-keys --file .env)
+OPENAI_API_KEY=
+DEEPGRAM_API_KEY=
+ELEVENLABS_API_KEY=
+
+# Optional local LiveKit settings for `voiceplane dev`
+LIVEKIT_URL=ws://localhost:7880
+LIVEKIT_API_KEY=
+LIVEKIT_API_SECRET=
+"""
 
 
 def _resolve_gateway_url(flag_value: str | None, cfg: CLIConfig) -> str:
@@ -258,6 +413,47 @@ def _api(
     except httpx.HTTPError as exc:
         err_console.print(f"[red]Request failed:[/red] {escape(sanitize_terminal_text(exc))}")
         raise typer.Exit(1) from exc
+
+
+def _try_fetch_existing_agent_spec(name: str, namespace: str | None) -> dict[str, Any] | None:
+    """Best-effort GET /v1/agents/{name} so updates preserve omitted spec fields and canaries."""
+    kwargs: dict[str, Any] = {"headers": _auth_headers(), "timeout": 5.0}
+    ns_p = _ns_params(namespace)
+    if ns_p:
+        kwargs["params"] = ns_p
+    try:
+        resp = httpx.get(f"{_gateway_base}/v1/agents/{name}", **kwargs)
+        if resp.status_code == 200:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                spec = payload.get("spec")
+                if isinstance(spec, dict) and spec:
+                    return spec
+    except Exception:
+        pass
+    return None
+
+
+def _build_spec_allowing_empty_image(
+    raw_spec: dict[str, Any], *, has_bot_code: bool
+) -> VoiceAgentSpec:
+    try:
+        return VoiceAgentSpec.model_validate(raw_spec)
+    except ValidationError:
+        if has_bot_code and not raw_spec.get("image"):
+            spec = VoiceAgentSpec.model_validate({**raw_spec, "image": DEFAULT_RUNNER_IMAGE})
+            object.__setattr__(spec, "image", "")
+            return spec
+        raise
+
+
+def _read_bot_file_arg(bot_file: Path) -> str:
+    if not bot_file.is_file():
+        raise typer.BadParameter(f"Bot file not found: {bot_file}", param_hint="--bot-file")
+    code = bot_file.read_text(encoding="utf-8")
+    if not code.strip():
+        raise typer.BadParameter(f"Bot file must not be empty: {bot_file}", param_hint="--bot-file")
+    return code
 
 
 def _read_secret_value(key: str, *, allow_stdin: bool) -> str:
@@ -469,22 +665,48 @@ def auth_logout(
     )
 
 
-# ---------- Init & Deploy ----------
+# ---------- Init, Local Dev & Deploy ----------
 
 
 @app.command()
 def init(
-    name: str = typer.Option("my-voice-agent", prompt="Agent name"),
-    image: str = typer.Option("voiceplane/example-livekit-agent:dev", prompt="Container image"),
-    min_agents: int = typer.Option(1, help="Pre-warmed idle pods"),
-    max_agents: int = typer.Option(10, help="Max concurrent pods"),
-    output: Path = typer.Option(DEFAULT_DEPLOY_CONFIG, help="Output config path"),
+    name: str = typer.Option("my-voice-agent", "--name", help="VoiceAgent name (DNS label)"),
+    image: str | None = typer.Option(
+        None,
+        "--image",
+        help=f"Container image (defaults to {DEFAULT_RUNNER_IMAGE} with bot_file = 'bot.py')",
+    ),
+    min_agents: int = typer.Option(1, "--min-agents", help="Pre-warmed idle pods"),
+    max_agents: int = typer.Option(10, "--max-agents", help="Max concurrent pods"),
+    output: Path = typer.Option(DEFAULT_DEPLOY_CONFIG, "--output", "-f", "--file"),
+    config_only: bool = typer.Option(
+        False, "--config-only", help="Only generate voiceplane.toml without starter project files"
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Overwrite an existing voiceplane.toml file"
+    ),
 ) -> None:
-    """Scaffold a Voiceplane `voiceplane.toml` deployment file."""
-    content = f'''agent_name = "{name}"
-image = "{image}"
+    """Scaffold a Voiceplane project (`voiceplane.toml`, `bot.py`, `Dockerfile`, `.env.example`)."""
+    if output.exists() and not force:
+        err_console.print(
+            f"[red]Refusing to overwrite existing {escape(str(output))} "
+            "(pass --force to overwrite).[/red]"
+        )
+        raise typer.Exit(1)
+
+    resolved_image = image.strip() if image and image.strip() else DEFAULT_RUNNER_IMAGE
+    use_bot_file = image is None or resolved_image == DEFAULT_RUNNER_IMAGE
+    bot_file_line = (
+        f"bot_file = {_toml_quote('bot.py')}"
+        if use_bot_file
+        else f"# bot_file = {_toml_quote('bot.py')}"
+    )
+
+    content = f"""agent_name = {_toml_quote(name)}
+image = {_toml_quote(resolved_image)}
+{bot_file_line}
 agent_profile = "agent-1x"
-# secret_sets = ["my-agent-secrets"]
+# secret_sets = ["ai-keys"]
 # image_pull_secrets = ["my-registry-creds"]
 
 [scaling]
@@ -499,13 +721,155 @@ idle_timeout_seconds = 300
 
 [transports]
 default = "livekit"
-'''
+"""
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(content, encoding="utf-8")
+    created_files: list[str] = [str(output)]
+
+    if not config_only:
+        target_dir = output.parent
+        scaffolds = (
+            (target_dir / "bot.py", _STARTER_BOT_PY),
+            (target_dir / "Dockerfile", _STARTER_DOCKERFILE),
+            (target_dir / ".env.example", _STARTER_ENV_EXAMPLE),
+        )
+        for path_item, template in scaffolds:
+            if not path_item.exists():
+                path_item.write_text(template, encoding="utf-8")
+                created_files.append(str(path_item))
+
+    summary = ", ".join(created_files)
     _emit_message(
-        f"Created {output}",
-        f"[green]Created {_safe(output)}[/green]",
-        data={"path": str(output), "agentName": name, "image": image},
+        f"Created {summary}",
+        f"[green]Initialized Voiceplane project:[/green] {_safe(summary)}",
+        data={
+            "path": str(output),
+            "agentName": name,
+            "image": resolved_image,
+            "botFile": "bot.py" if use_bot_file else None,
+            "createdFiles": created_files,
+        },
     )
+
+
+def _normalize_dev_target(raw_target: str | None, config_file: Path) -> str:
+    chosen = (raw_target or "").strip()
+    if not chosen and config_file.is_file():
+        try:
+            with config_file.open("rb") as f:
+                raw_cfg = tomllib.load(f)
+            cfg_bot_file = raw_cfg.get("bot_file")
+            if isinstance(cfg_bot_file, str) and cfg_bot_file.strip():
+                bot_path = Path(cfg_bot_file.strip())
+                if not bot_path.is_absolute():
+                    bot_path = (config_file.parent / bot_path).resolve()
+                chosen = f"{bot_path}:bot"
+        except Exception:
+            pass
+    if not chosen:
+        chosen = "bot:bot"
+
+    mod_part, sep, fn_part = chosen.partition(":")
+    func_name = fn_part.strip() if sep and fn_part.strip() else "bot"
+    if mod_part.endswith(".py") or "/" in mod_part or "\\" in mod_part:
+        resolved_path = Path(mod_part).expanduser().resolve()
+        parent = str(resolved_path.parent)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        return f"{resolved_path.stem}:{func_name}"
+
+    cwd = os.getcwd()
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
+    return f"{mod_part}:{func_name}"
+
+
+@app.command("dev")
+def dev(
+    target: str | None = typer.Argument(
+        None,
+        help="Bot entrypoint ('module:func' or 'bot.py'; defaults to voiceplane.toml or 'bot:bot')",
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="Local bind host"),
+    port: int = typer.Option(8080, "--port", "-p", min=1, max=65535, help="Local bind port"),
+    env_file: Path = typer.Option(
+        Path(".env"), "--env-file", help="Load KEY=VALUE pairs into environment if present"
+    ),
+    config_file: Path = typer.Option(
+        DEFAULT_DEPLOY_CONFIG,
+        "-f",
+        "--file",
+        help="Optional voiceplane.toml for bot_file and [env]",
+    ),
+) -> None:
+    """Run a local Voiceplane runner dev server with prewarm and interactive test endpoints."""
+    if env_file.is_file():
+        for k, v in _parse_env_lines(env_file.read_text(encoding="utf-8")).items():
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+    if config_file.is_file():
+        try:
+            with config_file.open("rb") as f:
+                raw_cfg = tomllib.load(f)
+            env_tbl = raw_cfg.get("env")
+            if isinstance(env_tbl, dict):
+                for k, v in env_tbl.items():
+                    os.environ.setdefault(str(k), str(v))
+        except Exception:
+            pass
+
+    resolved_target = _normalize_dev_target(target, config_file)
+
+    try:
+        import voiceplane_runner  # noqa: F401
+    except ImportError as exc:
+        err_console.print(
+            "[red]voiceplane-runner is not installed.[/red] "
+            "Install it with: [bold]uv pip install voiceplane-runner[/bold]"
+        )
+        raise typer.Exit(1) from exc
+
+    dev_mod: Any = None
+    try:
+        import voiceplane_runner.dev as _dev_mod
+
+        dev_mod = _dev_mod
+    except ImportError:
+        dev_mod = None
+
+    run_dev_fn = getattr(dev_mod, "run_dev_server", None) if dev_mod is not None else None
+    if callable(run_dev_fn):
+        run_dev_fn(target=resolved_target, host=host, port=port)
+        return
+
+    import uvicorn
+    from voiceplane_runner.server import AgentRunner, create_runner_app, load_bot_entrypoint
+
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    bot_fn, prewarm_fn, register_routes_fn = load_bot_entrypoint(resolved_target)
+    runner_inst = AgentRunner(
+        bot_fn=bot_fn,
+        prewarm_fn=prewarm_fn,
+        reuse_policy=ReusePolicy.COOLDOWN,
+        auto_exit_on_complete=False,
+    )
+    create_dev_app_fn = (
+        getattr(dev_mod, "create_dev_runner_app", None) if dev_mod is not None else None
+    )
+    if callable(create_dev_app_fn):
+        console.print(
+            f"[green]Starting Voiceplane Local Voice Playground[/green] "
+            f"target={_safe(resolved_target)} url=http://{_safe(display_host)}:{port}/dev"
+        )
+        runner_app = create_dev_app_fn(runner_inst, register_routes_fn=register_routes_fn)
+    else:
+        console.print(
+            f"[green]Starting Voiceplane local runner[/green] "
+            f"target={_safe(resolved_target)} url=http://{_safe(display_host)}:{port}"
+        )
+        runner_app = create_runner_app(runner_inst, register_routes_fn=register_routes_fn)
+    uvicorn.run(runner_app, host=host, port=port, log_level="info")
 
 
 @app.command()
@@ -513,6 +877,14 @@ def deploy(
     config_file: Path = typer.Option(DEFAULT_DEPLOY_CONFIG, "-f", "--file"),
     agent_name: str | None = typer.Option(None, "--name", help="Override agent name"),
     image: str | None = typer.Option(None, "--image", help="Override container image"),
+    bot_file: Path | None = typer.Option(
+        None, "--bot-file", help="Upload Python bot.py source into a managed ConfigMap"
+    ),
+    clear_bot_code: bool = typer.Option(
+        False,
+        "--clear-bot-code",
+        help="Remove inline bot.py ConfigMap when switching back to a custom image",
+    ),
     min_agents: int | None = typer.Option(None, "--min-agents"),
     max_agents: int | None = typer.Option(None, "--max-agents"),
     profile: str | None = typer.Option(None, "--profile"),
@@ -527,24 +899,57 @@ def deploy(
     ),
 ) -> None:
     """Deploy or update a VoiceAgent from voiceplane.toml or CLI flags."""
+    if bot_file is not None and clear_bot_code:
+        raise typer.BadParameter("Cannot pass both --bot-file and --clear-bot-code")
+
+    cli_bot_code = _read_bot_file_arg(bot_file) if bot_file is not None else None
+    bot_code: str | None = None
+
     if config_file.exists():
         try:
-            name, spec = load_deploy_toml(config_file)
+            peeked_name = agent_name or peek_deploy_agent_name(config_file)
+        except Exception as exc:
+            raise typer.BadParameter(str(exc), param_hint="--file") from exc
+        existing_spec = (
+            _try_fetch_existing_agent_spec(peeked_name, namespace)
+            if (peeked_name and not dry_run)
+            else None
+        )
+        try:
+            loaded = load_deploy_toml(config_file, existing_spec=existing_spec)
         except ValueError as exc:
             raise typer.BadParameter(str(exc), param_hint="--file") from exc
+        name, spec = loaded.name, loaded.spec
+        bot_code = loaded.bot_code
     else:
-        if not agent_name or not image:
+        if not agent_name or (not image and cli_bot_code is None):
             err_console.print(
-                f"[red]Provide {escape(str(config_file))} or both --name and --image[/red]"
+                f"[red]Provide {escape(str(config_file))} or --name with --image / --bot-file[/red]"
             )
             raise typer.Exit(2)
         name = agent_name
-        spec = VoiceAgentSpec(image=image)
+        existing_spec = _try_fetch_existing_agent_spec(name, namespace) if not dry_run else None
+        raw_base = dict(existing_spec) if existing_spec else {}
+        if image:
+            raw_base["image"] = image
+        elif not raw_base.get("image"):
+            raw_base["image"] = ""
+        spec = _build_spec_allowing_empty_image(raw_base, has_bot_code=cli_bot_code is not None)
 
     if agent_name:
         name = agent_name
+    if cli_bot_code is not None:
+        bot_code = cli_bot_code
+    if clear_bot_code:
+        bot_code = None
+        spec.codeConfigMap = None
+        spec.codeSha256 = None
     if image:
         spec.image = image
+    if clear_bot_code and not spec.image:
+        raise typer.BadParameter(
+            "Provide --image (or set image in voiceplane.toml) when using --clear-bot-code"
+        )
     if profile:
         spec.agentProfile = profile
     for sec in secret_set or []:
@@ -571,6 +976,10 @@ def deploy(
     body: dict[str, object] = {"name": name, "spec": spec.model_dump(mode="json")}
     if target_ns:
         body["namespace"] = target_ns
+    if bot_code is not None:
+        body["botCode"] = bot_code
+    if clear_bot_code:
+        body["clearBotCode"] = True
     effective_note = note.strip() or ("Forced deploy via CLI" if force else "")
     if effective_note:
         body["note"] = effective_note
@@ -702,6 +1111,155 @@ def agent_rollback(
         f"[green]Rolled back '{_safe(data['name'])}'[/green] -> revision {_safe(data['revision'])}",
         data=data,
     )
+
+
+@agent_app.command("restart")
+def agent_restart(
+    name: str,
+    note: str = typer.Option("", "--note", help="Optional audit/rollout note"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
+) -> None:
+    """Trigger a zero-downtime warm-pool rolling restart (e.g. after external secret updates)."""
+    payload: dict[str, Any] = {"note": note} if note.strip() else {}
+    data = _api(
+        "post",
+        f"/v1/agents/{name}/restart",
+        params=_ns_params(namespace),
+        json=payload,
+        timeout=15.0,
+    ).json()
+    rev = data.get("revision", "-") if isinstance(data, dict) else "-"
+    resolved_name = data.get("name", name) if isinstance(data, dict) else name
+    _emit_message(
+        f"Triggered rolling restart for '{resolved_name}' (revision={rev})",
+        f"[green]Triggered rolling restart for '{_safe(resolved_name)}'[/green] "
+        f"(revision={_safe(rev)})",
+        data=data,
+    )
+
+
+@agent_app.command("canary")
+def agent_canary(
+    name: str,
+    weight: int | None = typer.Option(
+        None, "--weight", "-w", min=0, max=100, help="Canary traffic percentage (0 aborts canary)"
+    ),
+    revision: str | None = typer.Option(
+        None, "--revision", "-r", help="Target an existing revision hash for canary traffic"
+    ),
+    bot_file: Path | None = typer.Option(
+        None, "--bot-file", help="Deploy a new canary revision from a local bot.py file"
+    ),
+    image: str | None = typer.Option(
+        None, "--image", help="Deploy a new canary revision using a container image"
+    ),
+    promote: bool = typer.Option(
+        False, "--promote", help="Promote the active canary rollout to 100% stable"
+    ),
+    note: str = typer.Option("", "--note", help="Optional canary release note"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
+) -> None:
+    """Inspect, start/adjust/abort (`--weight`), or promote (`--promote`) a canary traffic split."""
+    if promote and weight is not None:
+        raise typer.BadParameter("Cannot pass both --promote and --weight")
+
+    if promote:
+        data = _api(
+            "post",
+            f"/v1/agents/{name}/canary/promote",
+            params=_ns_params(namespace),
+            timeout=15.0,
+        ).json()
+        rev = data.get("revision", "-") if isinstance(data, dict) else "-"
+        _emit_message(
+            f"Promoted canary for '{name}' to 100% stable (revision={rev})",
+            f"[green]Promoted canary for '{_safe(name)}' to 100% stable[/green] "
+            f"(revision={_safe(rev)})",
+            data=data,
+        )
+        return
+
+    if weight is None:
+        if revision or bot_file is not None or image:
+            raise typer.BadParameter("Pass --weight <0-100> when configuring a canary rollout")
+        status_data = _api(
+            "get", f"/v1/agents/{name}/canary", params=_ns_params(namespace)
+        ).json()
+        stable_m = status_data.get("stableMetrics") or {}
+        canary_m = status_data.get("canaryMetrics") or {}
+        _print_kv(
+            f"Canary Status: {sanitize_terminal_text(name)}",
+            (
+                ("Agent", status_data.get("agentName", name)),
+                ("Namespace", status_data.get("namespace", "-")),
+                ("Active", "yes" if status_data.get("active") else "no"),
+                ("Stable Revision", status_data.get("stableRevision", "-")),
+                ("Canary Revision", status_data.get("canaryRevision") or "-"),
+                ("Weight (%)", status_data.get("weight", 0)),
+                ("Canary Image", status_data.get("canaryImage") or "-"),
+                ("Note", status_data.get("canaryNote") or "-"),
+                (
+                    "Stable Sessions / Error Rate",
+                    f"{stable_m.get('totalSessions', 0)} / {stable_m.get('errorRate', 0.0):.1%}",
+                ),
+                (
+                    "Canary Sessions / Error Rate",
+                    f"{canary_m.get('totalSessions', 0)} / {canary_m.get('errorRate', 0.0):.1%}",
+                ),
+            ),
+            raw_data=status_data,
+        )
+        return
+
+    if revision and (bot_file is not None or image):
+        raise typer.BadParameter("Pass either --revision or --image/--bot-file, not both")
+
+    req_body: dict[str, Any] = {"weight": weight}
+    if note.strip():
+        req_body["note"] = note.strip()
+
+    if weight > 0:
+        if revision:
+            req_body["revision"] = revision
+        elif bot_file is not None or image:
+            canary_code = _read_bot_file_arg(bot_file) if bot_file is not None else None
+            base_spec = _try_fetch_existing_agent_spec(name, namespace) or {}
+            base_spec.pop("canary", None)
+            if image:
+                base_spec["image"] = image
+            elif not base_spec.get("image"):
+                base_spec["image"] = "" if canary_code is not None else DEFAULT_RUNNER_IMAGE
+            candidate = _build_spec_allowing_empty_image(
+                base_spec, has_bot_code=canary_code is not None
+            )
+            req_body["spec"] = candidate.model_dump(mode="json")
+            if canary_code is not None:
+                req_body["botCode"] = canary_code
+
+    data = _api(
+        "put",
+        f"/v1/agents/{name}/canary",
+        params=_ns_params(namespace),
+        json=req_body,
+        timeout=15.0,
+    ).json()
+    if weight == 0:
+        _emit_message(
+            f"Aborted canary rollout for '{name}' (100% traffic on stable)",
+            f"[yellow]Aborted canary rollout for '{_safe(name)}'[/yellow] (100% stable)",
+            data=data,
+        )
+    else:
+        canary_info = (
+            ((data.get("spec") or {}).get("canary") or {}) if isinstance(data, dict) else {}
+        )
+        c_rev = canary_info.get("revision") or revision or "-"
+        _emit_message(
+            f"Updated canary for '{name}' -> weight={weight}% (canary_rev={c_rev})",
+            f"[green]Updated canary for '{_safe(name)}'[/green] -> "
+            f"weight={weight}% (canary_rev={_safe(c_rev)})",
+            data=data,
+        )
 
 
 @agent_app.command("scale")
@@ -1017,7 +1575,7 @@ def sessions_get(
                 ("Transport", session.get("transport", "-")),
                 ("Duration (ms)", session.get("durationMs") or "-"),
                 ("Total Events", len(events)),
-                ("Turns", summary.get("totalTurns", summary.get("turns", "-"))),
+                ("Turns", summary.get("turnCount", summary.get("totalTurns", "-"))),
             ),
             raw_data=data,
         )
@@ -1029,8 +1587,14 @@ def sessions_get(
                     (
                         e.get("timestamp", "-"),
                         e.get("eventType", e.get("type", "-")),
-                        e.get("role", "-"),
-                        e.get("text") or e.get("toolName") or e.get("summary") or "",
+                        e.get("actor", e.get("role", "-")),
+                        (
+                            e.get("text")
+                            or (e.get("payload") or {}).get("toolName")
+                            or e.get("title")
+                            or e.get("summary")
+                            or ""
+                        ),
                     )
                     for e in events
                 ),
@@ -1066,6 +1630,108 @@ def sessions_stop(session_id: str) -> None:
         f"Stopped session {session_id}",
         f"[yellow]Stopped session {_safe(session_id)}[/yellow]",
         data={"sessionId": session_id, **data},
+    )
+
+
+@sessions_app.command("dialout")
+def sessions_dialout(
+    agent_name: str,
+    to_number: str = typer.Option(..., "--to", help="Destination E.164 number or SIP URI"),
+    from_number: str | None = typer.Option(None, "--from", help="Caller ID / source number"),
+    provider: DialoutProvider = typer.Option(
+        DialoutProvider.LIVEKIT_SIP,
+        "--provider",
+        help="Outbound telephony provider: livekit_sip, twilio, telnyx, or sip",
+    ),
+    trunk_id: str | None = typer.Option(
+        None, "--trunk-id", help="LiveKit outbound SIP trunk ID (when --provider livekit_sip)"
+    ),
+    secret_ref: str | None = typer.Option(
+        None, "--secret-ref", help="Optional K8s Secret name holding carrier credentials"
+    ),
+    record: bool | None = typer.Option(
+        None, "--record/--no-record", help="Override automatic session audio recording"
+    ),
+    body_json: str = typer.Option("{}", "--body", help="Custom JSON context passed to bot(args)"),
+    namespace: str | None = typer.Option(None, "-n", "--namespace"),
+) -> None:
+    """Place an outbound PSTN/SIP call handled by a warm Voiceplane agent pod."""
+    try:
+        parsed_body = json.loads(body_json)
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(f"Invalid JSON for --body: {exc}") from exc
+    if not isinstance(parsed_body, dict):
+        raise typer.BadParameter("--body must be a JSON object")
+
+    payload: dict[str, Any] = {
+        "toNumber": to_number,
+        "provider": provider.value,
+        "body": parsed_body,
+    }
+    if from_number:
+        payload["fromNumber"] = from_number
+    if trunk_id:
+        payload["sipTrunkId"] = trunk_id
+    if secret_ref:
+        payload["secretRef"] = secret_ref
+    if record is not None:
+        payload["recordSession"] = record
+
+    data = _api(
+        "post",
+        f"/v1/agents/{agent_name}/dialout",
+        params=_ns_params(namespace),
+        json=payload,
+        timeout=30.0,
+    ).json()
+    sess_id = data.get("sessionId") or "-"
+    status_val = data.get("status", "dialing")
+    _emit_message(
+        f"Dialing {to_number} via {provider.value} for agent '{agent_name}' "
+        f"(session={sess_id}, status={status_val})",
+        f"[green]Dialing {_safe(to_number)}[/green] via {_safe(provider.value)} "
+        f"for '{_safe(agent_name)}' (session={_safe(sess_id)}, status={_safe(status_val)})",
+        data=data,
+    )
+
+
+@sessions_app.command("transfer")
+def sessions_transfer(
+    session_id: str,
+    transfer_to: str = typer.Option(
+        ..., "--to", help="Destination phone number or SIP URI to transfer the call to"
+    ),
+    mode: TransferMode = typer.Option(
+        TransferMode.COLD, "--mode", help="Transfer mode: cold (REFER/redirect) or warm"
+    ),
+    play_dialtone: bool = typer.Option(
+        False, "--play-dialtone", help="Play audible dialtone to caller during transfer"
+    ),
+    participant_identity: str | None = typer.Option(
+        None, "--participant", help="Specific SIP participant identity in LiveKit room"
+    ),
+) -> None:
+    """Transfer an active PSTN/SIP voice session to another phone number or SIP endpoint."""
+    payload: dict[str, Any] = {
+        "transferTo": transfer_to,
+        "mode": mode.value,
+    }
+    if play_dialtone:
+        payload["playDialtone"] = True
+    if participant_identity:
+        payload["participantIdentity"] = participant_identity
+
+    data = _api(
+        "post",
+        f"/v1/sessions/{session_id}/transfer",
+        json=payload,
+        timeout=20.0,
+    ).json()
+    _emit_message(
+        f"Transferred session {session_id} to {transfer_to} (mode={mode.value})",
+        f"[green]Transferred session {_safe(session_id)}[/green] -> "
+        f"{_safe(transfer_to)} (mode={_safe(mode.value)})",
+        data=data,
     )
 
 

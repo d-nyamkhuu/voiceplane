@@ -6,20 +6,41 @@ import {
   Copy,
   Eye,
   Phone,
+  PhoneOutgoing,
   Plus,
   Radio,
   Route,
+  ShieldCheck,
   Trash2
 } from "lucide-react";
-import { api, formatApiError, type AgentResponse, type TelephonyProviderName } from "../api/client";
+import {
+  api,
+  formatApiError,
+  getActiveNamespace,
+  type AgentResponse,
+  type OutboundDialResponse,
+  type SecretSetSummary,
+  type TelephonyProviderName
+} from "../api/client";
 import { StatusBadge } from "../components/Badges";
 import { useToast } from "../components/Toast";
-import { ConfirmDialog, CopyChip, SlideOverDrawer } from "../components/ui";
+import {
+  ConfirmDialog,
+  CopyChip,
+  ScopeGuardBanner,
+  SlideOverDrawer,
+  type OrgOption
+} from "../components/ui";
 import { useCopyFeedback } from "../hooks/useCopyFeedback";
 
 interface Props {
   agents: AgentResponse[];
+  secrets?: SecretSetSummary[];
   isSystemAdmin: boolean;
+  canOperate?: boolean;
+  organizations?: OrgOption[];
+  onSwitchOrg?: (ns: string) => void;
+  onRefresh?: () => void;
 }
 
 const TELEPHONY_CARRIERS: Array<{
@@ -44,8 +65,19 @@ function httpToWs(base: string): string {
   return clean;
 }
 
-export function Sip({ agents, isSystemAdmin }: Props) {
+export function Sip({
+  agents,
+  secrets = [],
+  isSystemAdmin,
+  canOperate = true,
+  organizations = [],
+  onSwitchOrg,
+  onRefresh
+}: Props) {
   const toast = useToast();
+  const activeNs = getActiveNamespace();
+  const isAllOrgs = activeNs === "*";
+
   const [selectedAgentKey, setSelectedAgentKey] = useState(
     agents[0] ? `${agents[0].namespace}/${agents[0].name}` : ""
   );
@@ -60,21 +92,51 @@ export function Sip({ agents, isSystemAdmin }: Props) {
   const [previewBusy, setPreviewBusy] = useState<string | null>(null);
 
   const [sipTrunks, setSipTrunks] = useState<Array<Record<string, unknown>>>([]);
+  const [outboundTrunks, setOutboundTrunks] = useState<Array<Record<string, unknown>>>([]);
   const [sipRules, setSipRules] = useState<Array<Record<string, unknown>>>([]);
   const [sipStatus, setSipStatus] = useState<string | null>(null);
 
+  // Inbound Trunk drawer
   const [trunkDrawer, setTrunkDrawer] = useState(false);
   const [trunkName, setTrunkName] = useState("");
   const [trunkNumbers, setTrunkNumbers] = useState("");
+  const [trunkAllowedAddresses, setTrunkAllowedAddresses] = useState("");
+  const [trunkAuthUser, setTrunkAuthUser] = useState("");
+  const [trunkAuthPass, setTrunkAuthPass] = useState("");
 
+  // Outbound Trunk drawer
+  const [outTrunkDrawer, setOutTrunkDrawer] = useState(false);
+  const [outTrunkName, setOutTrunkName] = useState("");
+  const [outTrunkAddress, setOutTrunkAddress] = useState("");
+  const [outTrunkNumbers, setOutTrunkNumbers] = useState("");
+  const [outTrunkTransport, setOutTrunkTransport] = useState<"udp" | "tcp" | "tls">("udp");
+  const [outTrunkAuthUser, setOutTrunkAuthUser] = useState("");
+  const [outTrunkAuthPass, setOutTrunkAuthPass] = useState("");
+
+  // Dispatch Rule drawer
   const [ruleDrawer, setRuleDrawer] = useState(false);
   const [ruleName, setRuleName] = useState("");
   const [rulePrefix, setRulePrefix] = useState("sip-");
   const [ruleAgent, setRuleAgent] = useState("");
   const [ruleTrunkIds, setRuleTrunkIds] = useState<string[]>([]);
 
+  // Outbound Dial (Dialout) drawer
+  const [dialDrawer, setDialDrawer] = useState(false);
+  const [dialAgentKey, setDialAgentKey] = useState("");
+  const [dialProvider, setDialProvider] = useState<"livekit_sip" | "twilio" | "telnyx" | "sip">(
+    "livekit_sip"
+  );
+  const [dialToNumber, setDialToNumber] = useState("");
+  const [dialFromNumber, setDialFromNumber] = useState("");
+  const [dialSipTrunkId, setDialSipTrunkId] = useState("");
+  const [dialSecretRef, setDialSecretRef] = useState("");
+  const [dialRecordSession, setDialRecordSession] = useState(false);
+  const [dialBodyJson, setDialBodyJson] = useState("{\n  \"campaign\": \"outbound-test\"\n}");
+  const [dialError, setDialError] = useState<string | null>(null);
+  const [lastDialout, setLastDialout] = useState<OutboundDialResponse | null>(null);
+
   const [deleteTarget, setDeleteTarget] = useState<{
-    kind: "trunk" | "rule";
+    kind: "trunk" | "outbound_trunk" | "rule";
     id: string;
     label: string;
   } | null>(null);
@@ -84,29 +146,38 @@ export function Sip({ agents, isSystemAdmin }: Props) {
     if (!selectedAgentKey && agents.length > 0) {
       setSelectedAgentKey(`${agents[0].namespace}/${agents[0].name}`);
     }
-  }, [agents, selectedAgentKey]);
+    if (!dialAgentKey && agents.length > 0) {
+      setDialAgentKey(`${agents[0].namespace}/${agents[0].name}`);
+    }
+  }, [agents, selectedAgentKey, dialAgentKey]);
 
   const selectedAgent =
     agents.find((a) => `${a.namespace}/${a.name}` === selectedAgentKey) || agents[0] || null;
+  const dialTargetAgent =
+    agents.find((a) => `${a.namespace}/${a.name}` === dialAgentKey) || agents[0] || null;
   const enabledCarriers = new Set(
     selectedAgent?.spec.transports.websocket?.telephonyProviders ??
       TELEPHONY_CARRIERS.map((c) => c.id)
   );
 
+  const queryNs = isAllOrgs ? undefined : activeNs;
+
   const load = useCallback(async () => {
-    if (!isSystemAdmin) return;
+    if (!canOperate || (isAllOrgs && !isSystemAdmin)) return;
     try {
-      const [trunks, rules] = await Promise.all([
-        api.listSipTrunks(),
-        api.listSipDispatchRules()
+      const [trunks, outTrunks, rules] = await Promise.all([
+        api.listSipTrunks(queryNs),
+        api.listSipOutboundTrunks(queryNs).catch(() => []),
+        api.listSipDispatchRules(queryNs)
       ]);
       setSipTrunks(trunks);
+      setOutboundTrunks(outTrunks);
       setSipRules(rules);
       setSipStatus(null);
     } catch {
       setSipStatus("LiveKit SIP bridge is not enabled (set livekitSip.enabled=true in Helm).");
     }
-  }, [isSystemAdmin]);
+  }, [canOperate, isAllOrgs, isSystemAdmin, queryNs]);
 
   useEffect(() => {
     void load();
@@ -143,20 +214,63 @@ export function Sip({ agents, isSystemAdmin }: Props) {
     e.preventDefault();
     setBusy(true);
     try {
+      const allowed = trunkAllowedAddresses
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean);
       await api.createSipTrunk({
         name: trunkName.trim(),
         numbers: trunkNumbers
           .split(",")
           .map((n) => n.trim())
-          .filter(Boolean)
+          .filter(Boolean),
+        ...(allowed.length > 0 ? { allowedAddresses: allowed } : {}),
+        ...(trunkAuthUser.trim() ? { authUsername: trunkAuthUser.trim() } : {}),
+        ...(trunkAuthPass ? { authPassword: trunkAuthPass } : {}),
+        ...(queryNs ? { namespace: queryNs } : {})
       });
       setTrunkName("");
       setTrunkNumbers("");
+      setTrunkAllowedAddresses("");
+      setTrunkAuthUser("");
+      setTrunkAuthPass("");
       setTrunkDrawer(false);
       toast.success("Created LiveKit SIP inbound trunk");
       await load();
     } catch (err) {
       toast.error("SIP trunk creation failed", formatApiError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateOutboundTrunk(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const numbers = outTrunkNumbers
+        .split(",")
+        .map((n) => n.trim())
+        .filter(Boolean);
+      await api.createSipOutboundTrunk({
+        name: outTrunkName.trim(),
+        address: outTrunkAddress.trim(),
+        numbers,
+        transport: outTrunkTransport,
+        ...(outTrunkAuthUser.trim() ? { authUsername: outTrunkAuthUser.trim() } : {}),
+        ...(outTrunkAuthPass ? { authPassword: outTrunkAuthPass } : {}),
+        ...(queryNs ? { namespace: queryNs } : {})
+      });
+      setOutTrunkName("");
+      setOutTrunkAddress("");
+      setOutTrunkNumbers("");
+      setOutTrunkAuthUser("");
+      setOutTrunkAuthPass("");
+      setOutTrunkDrawer(false);
+      toast.success("Created LiveKit SIP outbound trunk");
+      await load();
+    } catch (err) {
+      toast.error("Outbound SIP trunk creation failed", formatApiError(err));
     } finally {
       setBusy(false);
     }
@@ -169,12 +283,13 @@ export function Sip({ agents, isSystemAdmin }: Props) {
       const selectedTrunks =
         ruleTrunkIds.length > 0
           ? ruleTrunkIds
-          : sipTrunks.map((t) => String(t.sip_trunk_id || "")).filter(Boolean);
+          : sipTrunks.map((t) => String(t.sip_trunk_id || t.sipTrunkId || "")).filter(Boolean);
       await api.createSipDispatchRule({
         name: ruleName.trim(),
         roomPrefix: rulePrefix.trim() || "sip-",
         trunkIds: selectedTrunks,
-        agentName: ruleAgent.trim() || null
+        agentName: ruleAgent.trim() || null,
+        ...(queryNs ? { namespace: queryNs } : {})
       });
       setRuleName("");
       setRuleAgent("");
@@ -189,18 +304,73 @@ export function Sip({ agents, isSystemAdmin }: Props) {
     }
   }
 
+  async function handleDialout(e: React.FormEvent) {
+    e.preventDefault();
+    if (!dialTargetAgent) {
+      setDialError("Select a target agent first.");
+      return;
+    }
+    let parsedBody: Record<string, unknown> = {};
+    if (dialBodyJson.trim()) {
+      try {
+        const raw = JSON.parse(dialBodyJson);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new Error("Context body must be a JSON object.");
+        }
+        parsedBody = raw as Record<string, unknown>;
+      } catch (err) {
+        setDialError(err instanceof Error ? err.message : "Invalid JSON context body.");
+        return;
+      }
+    }
+    setBusy(true);
+    setDialError(null);
+    try {
+      const res = await api.dialoutAgent(
+        dialTargetAgent.name,
+        {
+          toNumber: dialToNumber.trim(),
+          ...(dialFromNumber.trim() ? { fromNumber: dialFromNumber.trim() } : {}),
+          provider: dialProvider,
+          ...(dialSipTrunkId.trim() ? { sipTrunkId: dialSipTrunkId.trim() } : {}),
+          ...(dialSecretRef.trim() ? { secretRef: dialSecretRef.trim() } : {}),
+          recordSession: dialRecordSession,
+          body: parsedBody
+        },
+        dialTargetAgent.namespace
+      );
+      setLastDialout(res);
+      setDialDrawer(false);
+      toast.success(
+        `Dialing ${res.toNumber}`,
+        `Agent '${res.agentName}' via ${res.provider}${res.sessionId ? ` (session ${res.sessionId.slice(0, 12)})` : ""}`
+      );
+      onRefresh?.();
+    } catch (err) {
+      setDialError(formatApiError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function confirmDelete() {
     if (!deleteTarget) return;
     setBusy(true);
     try {
       if (deleteTarget.kind === "trunk") {
-        await api.deleteSipTrunk(deleteTarget.id);
+        await api.deleteSipTrunk(deleteTarget.id, queryNs);
+      } else if (deleteTarget.kind === "outbound_trunk") {
+        await api.deleteSipOutboundTrunk(deleteTarget.id, queryNs);
       } else {
-        await api.deleteSipDispatchRule(deleteTarget.id);
+        await api.deleteSipDispatchRule(deleteTarget.id, queryNs);
       }
-      toast.success(
-        `Deleted ${deleteTarget.kind === "trunk" ? "SIP trunk" : "dispatch rule"} '${deleteTarget.label}'`
-      );
+      const kindLabel =
+        deleteTarget.kind === "trunk"
+          ? "inbound SIP trunk"
+          : deleteTarget.kind === "outbound_trunk"
+            ? "outbound SIP trunk"
+            : "dispatch rule";
+      toast.success(`Deleted ${kindLabel} '${deleteTarget.label}'`);
       setDeleteTarget(null);
       await load();
     } catch (err) {
@@ -213,16 +383,82 @@ export function Sip({ agents, isSystemAdmin }: Props) {
   const baseHttp = publicOrigin.replace(/\/+$/, "");
   const baseWs = httpToWs(baseHttp);
   const isLocalOrigin = /^http:\/\/|^https?:\/\/(localhost|127\.0\.0\.1)/i.test(baseHttp);
+  const orgSecrets = secrets.filter(
+    (s) =>
+      s.type !== "kubernetes.io/dockerconfigjson" &&
+      (!dialTargetAgent || s.namespace === dialTargetAgent.namespace)
+  );
+  const mutationsDisabled = isAllOrgs && !isSystemAdmin;
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">SIP &amp; Telephony</h1>
-        <p className="mt-0.5 text-xs text-slate-500">
-          Inbound PSTN carrier webhooks (7 Media Streams protocols) and cluster-global LiveKit SIP
-          trunking.
-        </p>
+      {isAllOrgs && onSwitchOrg && (
+        <ScopeGuardBanner
+          message="Select a specific organization to place outbound calls or create organization-scoped SIP trunks."
+          organizations={organizations}
+          onSwitchOrg={onSwitchOrg}
+        />
+      )}
+
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">SIP &amp; Telephony</h1>
+          <p className="mt-0.5 text-xs text-slate-500">
+            Inbound PSTN carrier webhooks (7 Media Streams protocols), LiveKit SIP inbound/outbound
+            trunking, and outbound agent dialout.
+          </p>
+        </div>
+        {canOperate && (
+          <button
+            type="button"
+            disabled={agents.length === 0 || isAllOrgs}
+            title={
+              isAllOrgs
+                ? "Select an organization to place an outbound call"
+                : agents.length === 0
+                  ? "Deploy an agent first"
+                  : undefined
+            }
+            onClick={() => {
+              setDialError(null);
+              setDialDrawer(true);
+            }}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <PhoneOutgoing className="h-4 w-4" /> Place Outbound Call
+          </button>
+        )}
       </div>
+
+      {/* Outbound Call Result Strip */}
+      {lastDialout && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950">
+          <div className="flex flex-wrap items-center gap-2">
+            <PhoneOutgoing className="h-4 w-4 text-emerald-600" />
+            <span>
+              Outbound call to <strong className="font-mono">{lastDialout.toNumber}</strong> on{" "}
+              <strong>{lastDialout.agentName}</strong> ({lastDialout.provider}) — status:{" "}
+              <code className="rounded bg-white px-1.5 py-0.5 font-mono">{lastDialout.status}</code>
+            </span>
+            {lastDialout.sessionId && (
+              <CopyChip
+                value={lastDialout.sessionId}
+                display={`Session: ${lastDialout.sessionId.slice(0, 12)}`}
+              />
+            )}
+            {lastDialout.callId && (
+              <CopyChip value={lastDialout.callId} display={`Call: ${lastDialout.callId}`} />
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setLastDialout(null)}
+            className="text-[11px] font-medium text-emerald-800 hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Telephony Media Streams Webhooks & WS Endpoints */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
@@ -267,6 +503,25 @@ export function Sip({ agents, isSystemAdmin }: Props) {
           </div>
         </div>
 
+        {/* Carrier Webhook Authentication Notice */}
+        <div className="flex items-start gap-2.5 border-b border-indigo-100 bg-indigo-50/50 px-5 py-2.5 text-[11px] text-slate-700">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" />
+          <div>
+            <strong className="font-semibold text-slate-900">Carrier Webhook Authentication:</strong>{" "}
+            Append{" "}
+            <code className="rounded bg-white px-1 py-0.5 font-mono text-indigo-700">
+              ?token=&lt;VOICEPLANE_TELEPHONY_AUTH_SECRET&gt;
+            </code>{" "}
+            (included in the copied URLs below) or pass{" "}
+            <code className="rounded bg-white px-1 py-0.5 font-mono">Authorization: Bearer pk_...</code>{" "}
+            so inbound carrier requests never fail with <code className="font-mono">401</code>.
+            Twilio webhooks also verify native{" "}
+            <code className="rounded bg-white px-1 py-0.5 font-mono">X-Twilio-Signature</code>{" "}
+            automatically when <code className="font-mono">VOICEPLANE_TWILIO_AUTH_TOKEN</code> is
+            configured on the Gateway.
+          </div>
+        </div>
+
         {isLocalOrigin && (
           <div className="flex items-center gap-2 border-b border-amber-200 bg-amber-50/70 px-5 py-2 text-[11px] text-amber-900">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
@@ -290,7 +545,9 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   <tr>
                     <th className="whitespace-nowrap px-5 py-2.5">Carrier</th>
                     <th className="whitespace-nowrap px-4 py-2.5">Status</th>
-                    <th className="whitespace-nowrap px-4 py-2.5">Inbound Webhook URL</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">
+                      Inbound Webhook URL (?token=...)
+                    </th>
                     <th className="whitespace-nowrap px-4 py-2.5">Direct WebSocket URL</th>
                     <th className="whitespace-nowrap px-4 py-2.5 text-right">Response</th>
                   </tr>
@@ -299,9 +556,9 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   {TELEPHONY_CARRIERS.map((carrier) => {
                     const enabled = enabledCarriers.has(carrier.id);
                     const org = selectedAgent.namespace;
-                    const webhookPath = `/v1/public/webhooks/${org}/${selectedAgent.name}/${carrier.id}`;
+                    const webhookPath = `/v1/public/webhooks/${org}/${selectedAgent.name}/${carrier.id}?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`;
                     const webhookUrl = `${baseHttp}${webhookPath}`;
-                    const wsPath = `/ws/${carrier.id}?namespace=${encodeURIComponent(org)}&agent=${encodeURIComponent(selectedAgent.name)}`;
+                    const wsPath = `/ws/${carrier.id}?namespace=${encodeURIComponent(org)}&agent=${encodeURIComponent(selectedAgent.name)}&token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`;
                     const wsUrl = `${baseWs}${wsPath}`;
                     return (
                       <tr key={carrier.id} className="hover:bg-slate-50/60">
@@ -318,11 +575,15 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                           <CopyChip
                             value={webhookUrl}
                             display={webhookPath}
-                            maxWidthClass="max-w-[235px]"
+                            maxWidthClass="max-w-[265px]"
                           />
                         </td>
                         <td className="px-4 py-3">
-                          <CopyChip value={wsUrl} display={wsPath} maxWidthClass="max-w-[235px]" />
+                          <CopyChip
+                            value={wsUrl}
+                            display={wsPath}
+                            maxWidthClass="max-w-[245px]"
+                          />
                         </td>
                         <td className="whitespace-nowrap px-4 py-3 text-right">
                           <button
@@ -388,34 +649,45 @@ export function Sip({ agents, isSystemAdmin }: Props) {
         )}
       </div>
 
-      {/* LiveKit SIP Trunking (System Admin cluster-global section with co-located actions) */}
-      {isSystemAdmin && (
+      {/* LiveKit SIP Trunking (Accessible to Operator, Admin, and System Admin) */}
+      {canOperate && (
         <div className="space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                LiveKit SIP Trunking (Cluster-Global)
+                LiveKit SIP Trunking ({isAllOrgs ? "Cluster-Wide" : activeNs})
               </h2>
               <p className="text-xs text-slate-500">
-                Terminate PSTN SIP trunks directly into LiveKit rooms with inbound dispatch rules.
+                Configure inbound/outbound SIP trunks and automatic LiveKit room dispatch rules.
               </p>
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => setTrunkDrawer(true)}
-                disabled={Boolean(sipStatus)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={Boolean(sipStatus) || mutationsDisabled || isAllOrgs}
+                title={isAllOrgs ? "Select an organization first" : undefined}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <Plus className="h-3.5 w-3.5" /> Add SIP Trunk
+                <Plus className="h-3.5 w-3.5" /> Inbound Trunk
+              </button>
+              <button
+                type="button"
+                onClick={() => setOutTrunkDrawer(true)}
+                disabled={Boolean(sipStatus) || mutationsDisabled || isAllOrgs}
+                title={isAllOrgs ? "Select an organization first" : undefined}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" /> Outbound Trunk
               </button>
               <button
                 type="button"
                 onClick={() => setRuleDrawer(true)}
-                disabled={Boolean(sipStatus)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={Boolean(sipStatus) || mutationsDisabled || isAllOrgs}
+                title={isAllOrgs ? "Select an organization first" : undefined}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <Plus className="h-3.5 w-3.5" /> Add Dispatch Rule
+                <Plus className="h-3.5 w-3.5" /> Dispatch Rule
               </button>
             </div>
           </div>
@@ -427,13 +699,13 @@ export function Sip({ agents, isSystemAdmin }: Props) {
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
             {/* Inbound Trunks */}
             <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
               <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
                 <Phone className="h-4 w-4 text-indigo-600" />
                 <h3 className="text-sm font-semibold text-slate-900">
-                  LiveKit Inbound SIP Trunks ({sipTrunks.length})
+                  Inbound SIP Trunks ({sipTrunks.length})
                 </h3>
               </div>
               {sipTrunks.length === 0 ? (
@@ -443,23 +715,36 @@ export function Sip({ agents, isSystemAdmin }: Props) {
               ) : (
                 <div className="divide-y divide-slate-200/80">
                   {sipTrunks.map((t, idx) => {
-                    const id = String(t.sip_trunk_id || idx);
+                    const id = String(t.sip_trunk_id || t.sipTrunkId || idx);
                     const label = String(t.name || id);
                     const nums = Array.isArray(t.numbers) ? (t.numbers as string[]) : [];
+                    const cidrs = Array.isArray(t.allowed_addresses)
+                      ? (t.allowed_addresses as string[])
+                      : Array.isArray(t.allowedAddresses)
+                        ? (t.allowedAddresses as string[])
+                        : [];
                     return (
                       <div
                         key={id}
-                        className="flex items-center justify-between px-5 py-3.5 text-xs"
+                        className="flex items-center justify-between gap-2 px-5 py-3.5 text-xs"
                       >
                         <div className="min-w-0">
-                          <div className="font-semibold text-slate-900">{label}</div>
-                          <div className="mt-1 flex flex-wrap gap-1.5">
+                          <div className="truncate font-semibold text-slate-900">{label}</div>
+                          <div className="mt-1 flex flex-wrap gap-1">
                             {nums.map((n) => (
                               <span
                                 key={n}
-                                className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                                className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700"
                               >
                                 {n}
+                              </span>
+                            ))}
+                            {cidrs.map((c) => (
+                              <span
+                                key={c}
+                                className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700"
+                              >
+                                {c}
                               </span>
                             ))}
                           </div>
@@ -469,7 +754,67 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                           onClick={() => setDeleteTarget({ kind: "trunk", id, label })}
                           aria-label={`Delete SIP trunk ${label}`}
                           title="Delete SIP trunk"
-                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Outbound Trunks */}
+            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+              <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
+                <PhoneOutgoing className="h-4 w-4 text-violet-600" />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Outbound SIP Trunks ({outboundTrunks.length})
+                </h3>
+              </div>
+              {outboundTrunks.length === 0 ? (
+                <div className="px-6 py-10 text-center text-xs text-slate-500">
+                  No SIP outbound trunks configured.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200/80">
+                  {outboundTrunks.map((t, idx) => {
+                    const id = String(t.sip_trunk_id || t.sipTrunkId || idx);
+                    const label = String(t.name || id);
+                    const addr = String(t.address || "");
+                    const nums = Array.isArray(t.numbers) ? (t.numbers as string[]) : [];
+                    return (
+                      <div
+                        key={id}
+                        className="flex items-center justify-between gap-2 px-5 py-3.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-slate-900">{label}</div>
+                          {addr && (
+                            <div className="truncate font-mono text-[11px] text-slate-500">
+                              {addr}
+                            </div>
+                          )}
+                          {nums.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {nums.map((n) => (
+                                <span
+                                  key={n}
+                                  className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700"
+                                >
+                                  {n}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget({ kind: "outbound_trunk", id, label })}
+                          aria-label={`Delete outbound SIP trunk ${label}`}
+                          title="Delete outbound SIP trunk"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -485,7 +830,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
               <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
                 <Route className="h-4 w-4 text-emerald-600" />
                 <h3 className="text-sm font-semibold text-slate-900">
-                  LiveKit SIP Dispatch Rules ({sipRules.length})
+                  SIP Dispatch Rules ({sipRules.length})
                 </h3>
               </div>
               {sipRules.length === 0 ? (
@@ -495,23 +840,25 @@ export function Sip({ agents, isSystemAdmin }: Props) {
               ) : (
                 <div className="divide-y divide-slate-200/80">
                   {sipRules.map((r, idx) => {
-                    const id = String(r.sip_dispatch_rule_id || idx);
+                    const id = String(r.sip_dispatch_rule_id || r.sipDispatchRuleId || idx);
                     const label = String(r.name || id);
                     return (
                       <div
                         key={id}
-                        className="flex items-center justify-between px-5 py-3.5 text-xs"
+                        className="flex items-center justify-between gap-2 px-5 py-3.5 text-xs"
                       >
-                        <div>
-                          <div className="font-semibold text-slate-900">{label}</div>
-                          <div className="mt-0.5 font-mono text-[11px] text-slate-500">{id}</div>
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-slate-900">{label}</div>
+                          <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+                            {id}
+                          </div>
                         </div>
                         <button
                           type="button"
                           onClick={() => setDeleteTarget({ kind: "rule", id, label })}
                           aria-label={`Delete dispatch rule ${label}`}
                           title="Delete dispatch rule"
-                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -523,11 +870,11 @@ export function Sip({ agents, isSystemAdmin }: Props) {
             </div>
           </div>
 
-          {/* Add Trunk Drawer */}
+          {/* Add Inbound Trunk Drawer */}
           <SlideOverDrawer
             open={trunkDrawer}
             title="Add Inbound SIP Trunk"
-            subtitle="Connect external PSTN phone numbers to LiveKit SIP."
+            subtitle="Connect external PSTN phone numbers and carrier CIDRs to LiveKit SIP."
             onClose={() => setTrunkDrawer(false)}
             footer={
               <>
@@ -544,7 +891,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   disabled={busy}
                   className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                 >
-                  {busy ? "Creating..." : "Create Trunk"}
+                  {busy ? "Creating..." : "Create Inbound Trunk"}
                 </button>
               </>
             }
@@ -572,6 +919,146 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
                 />
               </label>
+              <label className="block text-xs">
+                <span className="font-semibold text-slate-800">
+                  Allowed Carrier CIDRs (optional, comma-separated)
+                </span>
+                <input
+                  placeholder="54.172.60.0/30, 192.76.120.0/24"
+                  value={trunkAllowedAddresses}
+                  onChange={(e) => setTrunkAllowedAddresses(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                />
+              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">
+                    SIP Auth Username (optional)
+                  </span>
+                  <input
+                    placeholder="sip-user"
+                    value={trunkAuthUser}
+                    onChange={(e) => setTrunkAuthUser(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">
+                    SIP Auth Password (optional)
+                  </span>
+                  <input
+                    type="password"
+                    placeholder="••••••••"
+                    value={trunkAuthPass}
+                    onChange={(e) => setTrunkAuthPass(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+              </div>
+            </form>
+          </SlideOverDrawer>
+
+          {/* Add Outbound Trunk Drawer */}
+          <SlideOverDrawer
+            open={outTrunkDrawer}
+            title="Add Outbound SIP Trunk"
+            subtitle="Configure a SIP termination trunk for outbound PSTN dialing via LiveKit SIP."
+            onClose={() => setOutTrunkDrawer(false)}
+            footer={
+              <>
+                <button
+                  type="button"
+                  onClick={() => setOutTrunkDrawer(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  form="sip-outbound-trunk-form"
+                  disabled={busy}
+                  className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {busy ? "Creating..." : "Create Outbound Trunk"}
+                </button>
+              </>
+            }
+          >
+            <form
+              id="sip-outbound-trunk-form"
+              onSubmit={handleCreateOutboundTrunk}
+              className="space-y-4"
+            >
+              <label className="block text-xs">
+                <span className="font-semibold text-slate-800">Trunk Name</span>
+                <input
+                  placeholder="e.g. twilio-outbound"
+                  value={outTrunkName}
+                  onChange={(e) => setOutTrunkName(e.target.value)}
+                  required
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                />
+              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="block text-xs sm:col-span-2">
+                  <span className="font-semibold text-slate-800">SIP Termination Address</span>
+                  <input
+                    placeholder="my-trunk.pstn.twilio.com"
+                    value={outTrunkAddress}
+                    onChange={(e) => setOutTrunkAddress(e.target.value)}
+                    required
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">Transport</span>
+                  <select
+                    value={outTrunkTransport}
+                    onChange={(e) => setOutTrunkTransport(e.target.value as "udp" | "tcp" | "tls")}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white py-2 pl-2.5 font-mono text-xs text-slate-900"
+                  >
+                    <option value="udp">UDP</option>
+                    <option value="tcp">TCP</option>
+                    <option value="tls">TLS</option>
+                  </select>
+                </label>
+              </div>
+              <label className="block text-xs">
+                <span className="font-semibold text-slate-800">
+                  Outbound Caller ID Numbers (comma-separated E.164)
+                </span>
+                <input
+                  placeholder="+15551234567"
+                  value={outTrunkNumbers}
+                  onChange={(e) => setOutTrunkNumbers(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                />
+              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">
+                    SIP Auth Username (optional)
+                  </span>
+                  <input
+                    placeholder="outbound-user"
+                    value={outTrunkAuthUser}
+                    onChange={(e) => setOutTrunkAuthUser(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">
+                    SIP Auth Password (optional)
+                  </span>
+                  <input
+                    type="password"
+                    placeholder="••••••••"
+                    value={outTrunkAuthPass}
+                    onChange={(e) => setOutTrunkAuthPass(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+              </div>
             </form>
           </SlideOverDrawer>
 
@@ -579,7 +1066,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
           <SlideOverDrawer
             open={ruleDrawer}
             title="Add SIP Dispatch Rule"
-            subtitle="Route incoming SIP calls into individual LiveKit rooms."
+            subtitle="Route incoming SIP calls into individual LiveKit rooms and claim an agent pod."
             onClose={() => setRuleDrawer(false)}
             footer={
               <>
@@ -645,7 +1132,7 @@ export function Sip({ agents, isSystemAdmin }: Props) {
                   </span>
                   <div className="flex flex-wrap gap-1.5">
                     {sipTrunks.map((t, idx) => {
-                      const id = String(t.sip_trunk_id || idx);
+                      const id = String(t.sip_trunk_id || t.sipTrunkId || idx);
                       const label = String(t.name || id);
                       const selected = ruleTrunkIds.includes(id);
                       return (
@@ -674,9 +1161,181 @@ export function Sip({ agents, isSystemAdmin }: Props) {
             </form>
           </SlideOverDrawer>
 
+          {/* Place Outbound Call (Dialout) Drawer */}
+          <SlideOverDrawer
+            open={dialDrawer}
+            title="Place Outbound Call (Dialout)"
+            subtitle="Claim a warm agent pod and dial an external phone number or SIP URI."
+            onClose={() => setDialDrawer(false)}
+            footer={
+              <>
+                <button
+                  type="button"
+                  onClick={() => setDialDrawer(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  form="dialout-form"
+                  disabled={busy || !dialTargetAgent}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <PhoneOutgoing className="h-3.5 w-3.5" />
+                  {busy ? "Dialing..." : "Start Outbound Call"}
+                </button>
+              </>
+            }
+          >
+            <form id="dialout-form" onSubmit={handleDialout} className="space-y-4 text-xs">
+              {dialError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+                  {dialError}
+                </div>
+              )}
+              <label className="block">
+                <span className="font-semibold text-slate-800">Voice Agent</span>
+                <select
+                  value={
+                    dialTargetAgent ? `${dialTargetAgent.namespace}/${dialTargetAgent.name}` : ""
+                  }
+                  onChange={(e) => setDialAgentKey(e.target.value)}
+                  required
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 text-xs text-slate-900"
+                >
+                  {agents.map((a) => (
+                    <option key={`${a.namespace}/${a.name}`} value={`${a.namespace}/${a.name}`}>
+                      {a.name} · {a.namespace} ({a.counts.warm} warm)
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="font-semibold text-slate-800">Outbound Provider</span>
+                <select
+                  value={dialProvider}
+                  onChange={(e) =>
+                    setDialProvider(
+                      e.target.value as "livekit_sip" | "twilio" | "telnyx" | "sip"
+                    )
+                  }
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 text-xs text-slate-900"
+                >
+                  <option value="livekit_sip">LiveKit SIP Bridge (livekit_sip)</option>
+                  <option value="twilio">Twilio Programmable Voice (twilio)</option>
+                  <option value="telnyx">Telnyx Call Control (telnyx)</option>
+                  <option value="sip">Direct Agent SIP / baresip (sip)</option>
+                </select>
+              </label>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="font-semibold text-slate-800">Destination Number / SIP URI</span>
+                  <input
+                    value={dialToNumber}
+                    onChange={(e) => setDialToNumber(e.target.value)}
+                    placeholder="+15551234567"
+                    required
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-semibold text-slate-800">Caller ID (optional)</span>
+                  <input
+                    value={dialFromNumber}
+                    onChange={(e) => setDialFromNumber(e.target.value)}
+                    placeholder="+15559876543"
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+              </div>
+
+              {dialProvider === "livekit_sip" ? (
+                <label className="block">
+                  <span className="font-semibold text-slate-800">
+                    Outbound SIP Trunk (optional if default trunk exists)
+                  </span>
+                  {outboundTrunks.length > 0 ? (
+                    <select
+                      value={dialSipTrunkId}
+                      onChange={(e) => setDialSipTrunkId(e.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 font-mono text-xs text-slate-900"
+                    >
+                      <option value="">Auto-select outbound trunk</option>
+                      {outboundTrunks.map((t, idx) => {
+                        const id = String(t.sip_trunk_id || t.sipTrunkId || idx);
+                        const label = String(t.name || id);
+                        return (
+                          <option key={id} value={id}>
+                            {label} ({id})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  ) : (
+                    <input
+                      value={dialSipTrunkId}
+                      onChange={(e) => setDialSipTrunkId(e.target.value)}
+                      placeholder="ST_..."
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                    />
+                  )}
+                </label>
+              ) : (
+                <label className="block">
+                  <span className="font-semibold text-slate-800">
+                    Carrier Credentials Secret Set (optional)
+                  </span>
+                  <select
+                    value={dialSecretRef}
+                    onChange={(e) => setDialSecretRef(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 font-mono text-xs text-slate-900"
+                  >
+                    <option value="">Default gateway / agent secret</option>
+                    {orgSecrets.map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={dialRecordSession}
+                  onChange={(e) => setDialRecordSession(e.target.checked)}
+                  className="rounded border-slate-300 accent-indigo-600"
+                />
+                Record call audio for this outbound session
+              </label>
+
+              <label className="block">
+                <span className="font-semibold text-slate-800">
+                  Custom Session Context JSON (<code className="font-mono">args.body</code>)
+                </span>
+                <textarea
+                  rows={4}
+                  value={dialBodyJson}
+                  onChange={(e) => setDialBodyJson(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white p-2.5 font-mono text-xs text-slate-900"
+                />
+              </label>
+            </form>
+          </SlideOverDrawer>
+
           <ConfirmDialog
             open={Boolean(deleteTarget)}
-            title={`Delete ${deleteTarget?.kind === "trunk" ? "SIP trunk" : "dispatch rule"} '${deleteTarget?.label}'?`}
+            title={`Delete ${
+              deleteTarget?.kind === "trunk"
+                ? "inbound SIP trunk"
+                : deleteTarget?.kind === "outbound_trunk"
+                  ? "outbound SIP trunk"
+                  : "dispatch rule"
+            } '${deleteTarget?.label}'?`}
             description="Active or incoming SIP routing relying on this resource will stop immediately."
             confirmLabel="Delete"
             busy={busy}

@@ -22,13 +22,20 @@ test-integration:
 	$(PYTEST) tests/integration -v
 
 lint:
-	$(VENV)/bin/ruff check packages tests
+	$(VENV)/bin/ruff check packages tests examples scripts
 
 dashboard-build:
-	cd dashboard && npm install && npm run build
+	cd dashboard && npm ci && npm run build
 
 helm-lint:
-	helm lint charts/voiceplane
+	helm lint charts/voiceplane \
+		--set global.clientSideRender=true \
+		--set gateway.existingSecret=ci-secret \
+		--set "networkPolicy.apiServerCidrs[0]=10.0.0.1/32" \
+		--set gateway.proxySharedSecret=ci-proxy-secret-0123456789abcdef \
+		--set livekit.apiKey=lkkey123456 \
+		--set livekit.apiSecret=lksecret0123456789abcdefghijklmnop \
+		--set redis.password=redispass0123456789abcdefghijklmnop
 
 docker-build:
 	for target in runner-base operator gateway; do \

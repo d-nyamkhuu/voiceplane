@@ -147,14 +147,22 @@ def test_pod_builder_mounts_code_configmap_read_only() -> None:
             "mountPath": "/app/bot.py",
             "subPath": "bot.py",
             "readOnly": True,
-        }
+        },
+        {
+            "name": "tmp",
+            "mountPath": "/tmp",
+        },
     ]
     vols = pod["spec"]["volumes"]
     assert vols == [
         {
             "name": "bot-code",
             "configMap": {"name": "voiceplane-code-my-bot", "defaultMode": 0o444},
-        }
+        },
+        {
+            "name": "tmp",
+            "emptyDir": {"sizeLimit": "512Mi"},
+        },
     ]
 
 

@@ -40,12 +40,14 @@ export interface AgentTransportsSpec {
     user?: string | null;
     transport?: "udp" | "tcp" | "tls" | string;
     secretRef?: string | null;
+    allowSessionOverrides?: boolean;
   };
   moq?: {
     enabled?: boolean;
     relayUrl?: string | null;
     internalRelayUrl?: string | null;
     verifySsl?: boolean;
+    allowSessionOverrides?: boolean;
   };
 }
 
@@ -53,16 +55,42 @@ export interface CanarySpec {
   revision: string;
   weight: number;
   image: string;
+  imagePullPolicy?: "Always" | "IfNotPresent" | "Never" | null;
+  imagePullSecrets?: string[] | null;
+  command?: string[] | null;
+  args?: string[] | null;
+  runnerPort?: number | null;
   agentProfile?: string | null;
+  resources?: Record<string, unknown> | null;
+  secretRefs?: string[] | null;
+  env?: Array<{ name: string; value: string }> | null;
   codeConfigMap?: string | null;
   codeSha256?: string | null;
   note?: string;
 }
 
+export interface AgentObservabilitySpec {
+  enableOtel?: boolean;
+  otlpEndpoint?: string | null;
+  /** Store user/bot transcript text in the Call Session Viewer (off by default). */
+  captureTranscripts?: boolean;
+  /** Store tool-call arguments and results in the Call Session Viewer (off by default). */
+  captureToolPayloads?: boolean;
+  /** Opt-in automatic call audio recording (runner WAV capture + optional LiveKit Egress). */
+  autoRecord?: boolean;
+}
+
+export type ObservabilitySpec = AgentObservabilitySpec;
+
 export interface AgentSpec {
   image: string;
   imagePullPolicy?: "Always" | "IfNotPresent" | "Never" | null;
+  imagePullSecrets?: string[];
+  command?: string[] | null;
+  args?: string[] | null;
+  runnerPort?: number;
   agentProfile: string;
+  resources?: Record<string, unknown> | null;
   scaling: {
     minAgents: number;
     maxAgents: number;
@@ -77,22 +105,19 @@ export interface AgentSpec {
   };
   transports: AgentTransportsSpec;
   secretRefs: string[];
-  imagePullSecrets?: string[];
   env?: Array<{ name: string; value: string }>;
+  nodeSelector?: Record<string, string>;
+  tolerations?: Array<Record<string, unknown>>;
+  serviceAccountName?: string | null;
   codeConfigMap?: string | null;
   codeSha256?: string | null;
   observability?: AgentObservabilitySpec;
+  secretDigests?: Record<string, string>;
+  rolloutNonce?: string | null;
   canary?: CanarySpec | null;
 }
 
-export interface AgentObservabilitySpec {
-  enableOtel?: boolean;
-  otlpEndpoint?: string | null;
-  /** Store user/bot transcript text in the Call Session Viewer (off by default). */
-  captureTranscripts?: boolean;
-  /** Store tool-call arguments and results in the Call Session Viewer (off by default). */
-  captureToolPayloads?: boolean;
-}
+export type VoiceAgentSpec = AgentSpec;
 
 export interface RevisionMetricsSummary {
   totalSessions: number;
@@ -184,7 +209,9 @@ export interface AgentResponse {
   name: string;
   namespace: string;
   revision: string;
+  canaryRevision?: string | null;
   phase: string;
+  statusMessage?: string | null;
   spec: AgentSpec;
   counts: PoolCounts;
   createdAt?: string | null;
@@ -204,6 +231,8 @@ export interface PodSummary {
   nodeName?: string | null;
   /** Kubernetes is deleting the pod; `state` keeps its last pool state. */
   terminating?: boolean;
+  waitingReason?: string | null;
+  waitingMessage?: string | null;
 }
 
 /** Pool state to show: a pod being deleted reads "terminating", unless it still serves (or
@@ -245,6 +274,7 @@ export interface SessionEventRecord {
     | "tool"
     | "metric"
     | "interruption"
+    | "dtmf"
     | "error"
     | string;
   eventType: string;
@@ -291,6 +321,82 @@ export interface SessionTimelineResponse {
   events: SessionEventRecord[];
 }
 
+export interface SessionRecordingInfoResponse {
+  sessionId: string;
+  available: boolean;
+  contentType?: string | null;
+  sizeBytes?: number | null;
+  durationMs?: number | null;
+  audioUrl?: string | null;
+  egressIds?: string[];
+}
+
+export interface SessionTransferRequest {
+  transferTo: string;
+  mode?: "cold" | "warm";
+  playDialtone?: boolean;
+  participantIdentity?: string;
+  headers?: Record<string, string>;
+}
+
+export interface SessionTransferResponse {
+  sessionId: string;
+  transferred: boolean;
+  mode: string;
+  transferTo: string;
+  provider: string;
+}
+
+export interface SipTrunkCreateRequest {
+  name: string;
+  numbers: string[];
+  allowedAddresses?: string[];
+  authUsername?: string;
+  authPassword?: string;
+  namespace?: string;
+}
+
+export interface SipOutboundTrunkCreateRequest {
+  name: string;
+  address: string;
+  numbers?: string[];
+  transport?: "udp" | "tcp" | "tls";
+  authUsername?: string;
+  authPassword?: string;
+  namespace?: string;
+}
+
+export interface SipDispatchRuleCreateRequest {
+  name: string;
+  roomPrefix: string;
+  trunkIds: string[];
+  agentName?: string | null;
+  namespace?: string;
+  pin?: string | null;
+}
+
+export interface OutboundDialRequest {
+  toNumber: string;
+  fromNumber?: string;
+  provider?: "livekit_sip" | "twilio" | "telnyx" | "sip";
+  sipTrunkId?: string;
+  secretRef?: string;
+  recordSession?: boolean;
+  body?: Record<string, unknown>;
+}
+
+export interface OutboundDialResponse {
+  sessionId?: string | null;
+  agentName: string;
+  namespace: string;
+  provider: string;
+  toNumber: string;
+  fromNumber?: string | null;
+  callId?: string | null;
+  roomName?: string | null;
+  status: string;
+}
+
 export interface SecretSetSummary {
   name: string;
   namespace: string;
@@ -320,6 +426,7 @@ export interface StartSessionResponse {
   transport: string;
   podName: string;
   revision: string;
+  releaseTrack?: "stable" | "canary";
   livekitUrl?: string | null;
   livekitToken?: string | null;
   roomName?: string | null;
@@ -365,8 +472,11 @@ export interface CurrentUser {
   name: string;
   role: UserRole;
   authType: string;
+  authProvider?: string;
   allowedNamespaces?: string[];
 }
+
+export type AuthUser = CurrentUser;
 
 export interface AuthMeResponse {
   authenticated: boolean;
@@ -396,6 +506,7 @@ export interface ApiKeyRecord {
   role: UserRole;
   allowedNamespaces?: string[];
   createdBy?: string | null;
+  ownerUserId?: string | null;
   createdAt: string;
   lastUsedAt?: string | null;
   expiresAt?: string | null;
@@ -451,8 +562,11 @@ export interface WebhookDeliveryRecord {
   statusCode?: number | null;
   success: boolean;
   error?: string | null;
+  attempts?: number;
   createdAt: string;
 }
+
+export type WebhookDeliveryResponse = WebhookDeliveryRecord;
 
 export interface AuditLogEntry {
   id: string;
@@ -498,12 +612,19 @@ export interface SessionAnalytics {
   errorSessions: number;
   avgDurationMs: number;
   avgTtfbMs?: number | null;
+  p50TtfbMs?: number | null;
+  p95TtfbMs?: number | null;
   avgTtfaMs?: number | null;
+  p50TtfaMs?: number | null;
+  p95TtfaMs?: number | null;
   totalLlmTokens: number;
   totalTtsChars: number;
 }
 
-let activeNamespace: string = localStorage.getItem("voiceplane_active_namespace") || "voiceplane-agents";
+export type SessionAnalyticsResponse = SessionAnalytics;
+
+let activeNamespace: string =
+  localStorage.getItem("voiceplane_active_namespace") || "voiceplane-agents";
 
 export function getActiveNamespace(): string {
   return activeNamespace;
@@ -546,6 +667,28 @@ export function formatApiError(err: unknown): string {
   return raw.replace(/^Error:\s*/i, "").replace(/^\d{3}:\s*/, "");
 }
 
+function parseErrorText(res: Response, txt: string): string {
+  let msg = txt || res.statusText || "Request failed";
+  try {
+    const parsed = JSON.parse(txt);
+    if (typeof parsed.error === "string") {
+      msg = parsed.error;
+    } else if (typeof parsed.detail === "string") {
+      msg = parsed.detail;
+    } else if (Array.isArray(parsed.detail)) {
+      msg = parsed.detail
+        .map((d: { loc?: unknown[]; msg?: string }) => {
+          const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+          return loc ? `${loc}: ${d.msg || "invalid value"}` : d.msg || "invalid value";
+        })
+        .join("; ");
+    }
+  } catch {
+    // keep raw text
+  }
+  return `${res.status}: ${msg}`;
+}
+
 async function req<T>(url: string, init?: RequestInit, isPublic = false): Promise<T> {
   const res = await fetch(url, {
     credentials: "include",
@@ -557,27 +700,13 @@ async function req<T>(url: string, init?: RequestInit, isPublic = false): Promis
   });
   if (!res.ok) {
     const txt = await res.text();
-    let msg = txt || res.statusText || "Request failed";
-    try {
-      const parsed = JSON.parse(txt);
-      if (typeof parsed.error === "string") {
-        msg = parsed.error;
-      } else if (typeof parsed.detail === "string") {
-        msg = parsed.detail;
-      } else if (Array.isArray(parsed.detail)) {
-        msg = parsed.detail
-          .map((d: { loc?: unknown[]; msg?: string }) => {
-            const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
-            return loc ? `${loc}: ${d.msg || "invalid value"}` : d.msg || "invalid value";
-          })
-          .join("; ");
-      }
-    } catch {
-      // keep raw text
-    }
-    throw new Error(`${res.status}: ${msg}`);
+    throw new Error(parseErrorText(res, txt));
   }
   return (await res.json()) as T;
+}
+
+export function getSessionRecordingAudioUrl(sessionId: string): string {
+  return `/v1/sessions/${encodeURIComponent(sessionId)}/recording/audio`;
 }
 
 export const api = {
@@ -693,6 +822,11 @@ export const api = {
     req<WebhookDeliveryRecord[]>(
       `/v1/webhooks/${encodeURIComponent(id)}/deliveries?limit=${limit}`
     ),
+  retryWebhookDelivery: (webhookId: string, deliveryId: string) =>
+    req<WebhookDeliveryRecord>(
+      `/v1/webhooks/${encodeURIComponent(webhookId)}/deliveries/${encodeURIComponent(deliveryId)}/retry`,
+      { method: "POST" }
+    ),
   deleteWebhook: (id: string) =>
     req<{ deleted: boolean }>(`/v1/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
@@ -712,7 +846,7 @@ export const api = {
       credentials: "include",
       headers: authHeaders(false)
     });
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    if (!res.ok) throw new Error(parseErrorText(res, await res.text()));
     return await res.blob();
   },
 
@@ -739,13 +873,14 @@ export const api = {
     },
     namespace?: string
   ) =>
-    req<{ secretSet: SecretSetSummary | null; attachedAgent: string | null; newRevision: string | null }>(
-      withNs("/v1/providers/configure", namespace),
-      {
-        method: "POST",
-        body: JSON.stringify(payload)
-      }
-    ),
+    req<{
+      secretSet: SecretSetSummary | null;
+      attachedAgent: string | null;
+      newRevision: string | null;
+    }>(withNs("/v1/providers/configure", namespace), {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
 
   // Cluster & Agents
   getOverview: () => req<ClusterOverview>(withNs("/v1/overview")),
@@ -754,7 +889,7 @@ export const api = {
     name: string,
     spec: Partial<AgentSpec> & { image: string },
     namespace?: string,
-    opts?: { botCode?: string; clearBotCode?: boolean }
+    opts?: { botCode?: string; clearBotCode?: boolean; note?: string }
   ) =>
     req<AgentResponse>("/v1/agents", {
       method: "POST",
@@ -763,7 +898,8 @@ export const api = {
         namespace: namespace || activeNamespace,
         spec,
         ...(opts?.botCode !== undefined ? { botCode: opts.botCode } : {}),
-        ...(opts?.clearBotCode ? { clearBotCode: true } : {})
+        ...(opts?.clearBotCode ? { clearBotCode: true } : {}),
+        ...(opts?.note ? { note: opts.note } : {})
       })
     }),
   getAgentCode: (name: string, namespace?: string) =>
@@ -799,11 +935,23 @@ export const api = {
       withNs(`/v1/agents/${encodeURIComponent(name)}/canary/promote`, namespace),
       { method: "POST" }
     ),
+  restartAgent: (name: string, namespace?: string) =>
+    req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/restart`, namespace), {
+      method: "POST"
+    }),
   scaleAgent: (name: string, minAgents: number, maxAgents: number, namespace?: string) =>
     req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/scale`, namespace), {
       method: "PATCH",
       body: JSON.stringify({ minAgents, maxAgents })
     }),
+  dialoutAgent: (agentName: string, body: OutboundDialRequest, namespace?: string) =>
+    req<OutboundDialResponse>(
+      withNs(`/v1/agents/${encodeURIComponent(agentName)}/dialout`, namespace),
+      {
+        method: "POST",
+        body: JSON.stringify(body)
+      }
+    ),
   deleteAgent: (name: string, namespace?: string) =>
     req<{ deleted: boolean }>(withNs(`/v1/agents/${encodeURIComponent(name)}`, namespace), {
       method: "DELETE"
@@ -820,8 +968,9 @@ export const api = {
         headers: authHeaders(false)
       }
     );
-    if (!res.ok) throw new Error(await res.text());
-    return await res.text();
+    const txt = await res.text();
+    if (!res.ok) throw new Error(parseErrorText(res, txt));
+    return txt;
   },
   listSessions: (agent?: string) =>
     req<SessionRecord[]>(
@@ -829,6 +978,19 @@ export const api = {
     ),
   getSessionTimeline: (sessionId: string) =>
     req<SessionTimelineResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/timeline`),
+  getSessionRecording: (sessionId: string) =>
+    req<SessionRecordingInfoResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/recording`),
+  getSessionRecordingAudioUrl,
+  transferSession: (sessionId: string, body: SessionTransferRequest) =>
+    req<SessionTransferResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/transfer`, {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+  sendSessionDtmf: (sessionId: string, digits: string) =>
+    req<Record<string, unknown>>(`/v1/sessions/${encodeURIComponent(sessionId)}/dtmf`, {
+      method: "POST",
+      body: JSON.stringify({ digits })
+    }),
   stopSession: (sessionId: string) =>
     req<{ stopped: boolean }>(`/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {
       method: "POST"
@@ -851,36 +1013,51 @@ export const api = {
       `/v1/sessions/${encodeURIComponent(sessionId)}/recording/${encodeURIComponent(egressId)}/stop`,
       { method: "POST" }
     ),
-  // LiveKit SIP Trunks & Dispatch Rules
-  listSipTrunks: () => req<Array<Record<string, unknown>>>("/v1/sip/trunks"),
-  createSipTrunk: (payload: {
-    name: string;
-    numbers: string[];
-    allowedAddresses?: string[];
-  }) =>
-    req<Record<string, unknown>>("/v1/sip/trunks", {
+
+  // LiveKit SIP Inbound/Outbound Trunks & Dispatch Rules
+  listSipTrunks: (namespace?: string) =>
+    req<Array<Record<string, unknown>>>(withNs("/v1/sip/trunks", namespace)),
+  createSipTrunk: (payload: SipTrunkCreateRequest) =>
+    req<Record<string, unknown>>(withNs("/v1/sip/trunks", payload.namespace || undefined), {
       method: "POST",
       body: JSON.stringify(payload)
     }),
-  deleteSipTrunk: (trunkId: string) =>
-    req<Record<string, unknown>>(`/v1/sip/trunks/${encodeURIComponent(trunkId)}`, {
-      method: "DELETE"
-    }),
-  listSipDispatchRules: () => req<Array<Record<string, unknown>>>("/v1/sip/dispatch-rules"),
-  createSipDispatchRule: (payload: {
-    name: string;
-    roomPrefix: string;
-    trunkIds: string[];
-    agentName?: string | null;
-  }) =>
-    req<Record<string, unknown>>("/v1/sip/dispatch-rules", {
-      method: "POST",
-      body: JSON.stringify(payload)
-    }),
-  deleteSipDispatchRule: (ruleId: string) =>
-    req<Record<string, unknown>>(`/v1/sip/dispatch-rules/${encodeURIComponent(ruleId)}`, {
-      method: "DELETE"
-    }),
+  deleteSipTrunk: (trunkId: string, namespace?: string) =>
+    req<Record<string, unknown>>(
+      withNs(`/v1/sip/trunks/${encodeURIComponent(trunkId)}`, namespace),
+      { method: "DELETE" }
+    ),
+  listSipOutboundTrunks: (namespace?: string) =>
+    req<Array<Record<string, unknown>>>(withNs("/v1/sip/outbound-trunks", namespace)),
+  createSipOutboundTrunk: (payload: SipOutboundTrunkCreateRequest) =>
+    req<Record<string, unknown>>(
+      withNs("/v1/sip/outbound-trunks", payload.namespace || undefined),
+      {
+        method: "POST",
+        body: JSON.stringify(payload)
+      }
+    ),
+  deleteSipOutboundTrunk: (trunkId: string, namespace?: string) =>
+    req<Record<string, unknown>>(
+      withNs(`/v1/sip/outbound-trunks/${encodeURIComponent(trunkId)}`, namespace),
+      { method: "DELETE" }
+    ),
+  listSipDispatchRules: (namespace?: string) =>
+    req<Array<Record<string, unknown>>>(withNs("/v1/sip/dispatch-rules", namespace)),
+  createSipDispatchRule: (payload: SipDispatchRuleCreateRequest) =>
+    req<Record<string, unknown>>(
+      withNs("/v1/sip/dispatch-rules", payload.namespace || undefined),
+      {
+        method: "POST",
+        body: JSON.stringify(payload)
+      }
+    ),
+  deleteSipDispatchRule: (ruleId: string, namespace?: string) =>
+    req<Record<string, unknown>>(
+      withNs(`/v1/sip/dispatch-rules/${encodeURIComponent(ruleId)}`, namespace),
+      { method: "DELETE" }
+    ),
+
   listSecrets: (namespace?: string, includeExternal = false) => {
     const base = withNs("/v1/secrets", namespace);
     const url = includeExternal
@@ -978,7 +1155,7 @@ export const api = {
     );
     const body = await res.text();
     if (!res.ok) {
-      throw new Error(`${res.status}: ${body}`);
+      throw new Error(parseErrorText(res, body));
     }
     return { body, contentType: res.headers.get("content-type") || "text/plain" };
   }

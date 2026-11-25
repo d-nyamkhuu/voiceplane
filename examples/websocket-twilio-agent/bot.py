@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 
-from pipecat_k8s_runner.types import RunnerArguments, WebSocketRunnerArguments
+from voiceplane_runner.types import RunnerArguments, WebSocketRunnerArguments
 
 logger = logging.getLogger("example.websocket_twilio")
 

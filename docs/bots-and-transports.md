@@ -31,12 +31,19 @@ async def bot(args: RunnerArguments) -> None:
         ...
 ```
 
-### `RunnerArguments` Compatibility
+### `RunnerArguments` Compatibility & Auto-Instrumentation
 All argument classes in `voiceplane_runner.types` inherit directly from `pipecat.runner.types.*` (passing strict `isinstance()` checks against native `pipecat-ai` types) while adding Voiceplane helpers:
-- `args.session_id`, `args.agent_name`, `args.pod_name`, `args.body` (custom JSON payload from `/start`)
+- `args.session_id`, `args.agent_name`, `args.pod_name`, `args.body` (custom JSON payload from `/start` or `/dialout`)
 - `args.cancel_event` (`asyncio.Event` triggered on `/stop` or drain timeout)
-- `args.create_timeline_observer()` — returns a Pipecat `BaseObserver` that batches turn, transcript, tool-call, barge-in, and TTFB/TTFA latency metrics to the Gateway.
-- Subclasses: `LiveKitRunnerArguments`, `DailyRunnerArguments`, `WebSocketRunnerArguments`, `SmallWebRTCRunnerArguments`, `SIPRunnerArguments`, `MOQRunnerArguments`.
+- **Auto-attached `SessionTimelineObserver`:** `voiceplane-runner` automatically attaches a `SessionTimelineObserver` to `PipelineTask` runs so turn boundaries, barge-in interruptions, DTMF events, tool-call durations, and TTFB/TTFA metrics stream to the Call Session Viewer with zero boilerplate (you can also instantiate it explicitly via `args.create_timeline_observer()`). Transcript text and tool arguments/results remain redacted unless `spec.observability.captureTranscripts` / `captureToolPayloads` are enabled.
+- **Transport-agnostic `autoRecord`:** When `spec.observability.autoRecord: true` (or `recordSession: true` on `/start` or `/dialout`), `voiceplane-runner` captures mixed caller + bot WAV audio directly from the pipeline across **all** transports and uploads it to the Gateway for playback at `/v1/sessions/{session_id}/recording/audio`.
+- **Typed Subclasses:**
+  - `LiveKitRunnerArguments` (`url`, `token`, `room_name`)
+  - `DailyRunnerArguments` (`room_url`, `token`)
+  - `WebSocketRunnerArguments` (`websocket`, `transport_type`, `call_data: CallData | None` containing `call_id`, `stream_id`, `from_number`, `to_number`, and `custom_parameters`)
+  - `SmallWebRTCRunnerArguments` (`webrtc_connection`, `ice_servers`)
+  - `SIPRunnerArguments` (`user`, `domain`, `password`, `transport`, `dialout_uri`)
+  - `MOQRunnerArguments` (`relay_url`, `namespace`, `participant_id`, `peer_id`, `verify_ssl`, `serve`)
 
 ### Two Ways to Deploy Bot Code
 
@@ -87,20 +94,31 @@ Test any transport live from the Dashboard's built-in **Voice Playground**:
 
 ### 1. LiveKit (Default / First-Class)
 - Set `transports.default: livekit` (and `createLiveKitRoom: true` in `/start`).
-- The Gateway provisions an isolated, tenant-prefixed LiveKit room (`<namespace>_<room>`) and returns `livekitUrl`, `livekitToken` (for the client), and `livekitRoomName`, while handing the bot pod a separate internal URL (`VOICEPLANE_LIVEKIT_INTERNAL_URL`) and bot JWT.
-- Supports bundled LiveKit (`livekit.enabled: true`), SIP trunking (`livekitSip.enabled: true`), and opt-in S3/GCS Egress recording (`livekitEgress.enabled: true`).
+- The Gateway provisions an isolated, tenant-prefixed LiveKit room (`<namespace>_<room>`) and returns `livekitUrl`, `livekitToken` (for the client), and `roomName`, while handing the bot pod a separate internal URL (`VOICEPLANE_LIVEKIT_INTERNAL_URL`) and bot JWT.
+- Supports bundled LiveKit (`livekit.enabled: true` with single-port `7882/UDP` mux), inbound/outbound SIP trunking (`livekitSip.enabled: true` + `/internal/livekit/webhook` / `/v1/public/webhooks/livekit`), cold/warm call transfers, and opt-in S3/GCS Egress recording (`livekitEgress.enabled: true`).
 
 ### 2. Generic WebSockets
 - Start a session with `{"transport": "websocket"}` to receive a one-time signed `wsUrl` (`/ws/session/{session_id}?token=...`) and `sessionToken`.
 - Tokens are single-use (replay-protected in Redis via `voiceplane:wstoken:{jti}`).
 
-### 3. Telephony Media Streams (7 Carriers)
-Supports **Twilio**, **Telnyx**, **Plivo**, **Exotel**, **Vonage**, **Jambonz**, and **Genesys**:
+### 3. Telephony Media Streams (All 7 Pipecat Serializers)
+Supports all 7 Pipecat telephony Media Streams providers out of the box (and can be tested live with browser microphone μ-law/PCM capture in the **Voice Playground → PSTN** tab):
+
+| Provider | Pipecat Serializer | Webhook Format | Wire Audio Framing |
+|---|---|---|---|
+| `twilio` | `TwilioFrameSerializer` | TwiML XML (`<Connect><Stream>`) | Base64 8kHz G.711 μ-law JSON |
+| `telnyx` | `TelnyxFrameSerializer` | TeXML (`<Connect><Stream>`) | Base64 8kHz G.711 μ-law JSON |
+| `plivo` | `PlivoFrameSerializer` | Plivo XML (`<Stream>`) | Base64 8kHz G.711 μ-law JSON |
+| `exotel` | `ExotelFrameSerializer` | Exotel Stream XML (`<Response><Stream>`) | Base64 8kHz G.711 μ-law JSON |
+| `vonage` | `VonageFrameSerializer` | NCCO JSON (`connect` WebSocket) | Binary 16kHz L16 PCM |
+| `jambonz` | `JambonzFrameSerializer` | `listen` JSON verb | Binary 8kHz L16 PCM |
+| `genesys` | `GenesysAudioHookSerializer` | AudioHook v2 JSON + binary | Binary 8kHz G.711 PCMU |
+
 - **Inbound webhook XML/JSON generators:**
-  - `POST /v1/public/{agent}/telephony/{provider}/webhook`
-  - `POST /v1/public/webhooks/{org}/{agent}/{provider}` (embeds `_pipecatCloudServiceHost` for carrier compatibility)
+  - `POST /v1/public/{agent}/telephony/{provider}/webhook?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`
+  - `POST /v1/public/webhooks/{org}/{agent}/{provider}?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` (embeds `_pipecatCloudServiceHost` for carrier compatibility)
 - **Media Streams WebSocket ingress:** `/ws/{provider}` (e.g., `/ws/twilio`, `/ws/telnyx`).
-- Authenticate carrier ingress with `VOICEPLANE_TELEPHONY_AUTH_SECRET` or native Twilio request validation (`VOICEPLANE_TWILIO_AUTH_TOKEN` / `X-Twilio-Signature`).
+- Authenticate carrier ingress with `?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or native Twilio request validation (`VOICEPLANE_TWILIO_AUTH_TOKEN` / `X-Twilio-Signature`).
 
 ### 4. SmallWebRTC / Generic WebRTC (WHIP)
 - Start with `{"transport": "smallwebrtc"}` (aliases `"webrtc"` and `"whip"` are accepted).

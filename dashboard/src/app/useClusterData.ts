@@ -19,11 +19,13 @@ const POLL_INTERVAL_MS = 4000;
  * and the request-id guard drops the previous org's in-flight response.
  */
 export function useClusterData({
+  authChecked,
   showLogin,
   canOperate,
   activeNs,
   onUnauthorized
 }: {
+  authChecked: boolean;
   showLogin: boolean;
   canOperate: boolean;
   activeNs: string;
@@ -48,7 +50,7 @@ export function useClusterData({
 
   const refresh = useCallback(
     async (manual = false) => {
-      if (showLogin) return;
+      if (!authChecked || showLogin) return;
       const reqId = ++refreshReqIdRef.current;
       if (manual) setSyncing(true);
       try {
@@ -82,11 +84,11 @@ export function useClusterData({
         }
       }
     },
-    [showLogin, canOperate]
+    [authChecked, showLogin, canOperate]
   );
 
   useEffect(() => {
-    if (showLogin) return;
+    if (!authChecked || showLogin) return;
     void refresh();
     const timer = setInterval(() => {
       if (!liveSyncPaused && document.visibilityState === "visible") {
@@ -94,7 +96,7 @@ export function useClusterData({
       }
     }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [refresh, showLogin, activeNs, liveSyncPaused]);
+  }, [refresh, authChecked, showLogin, activeNs, liveSyncPaused]);
 
   return {
     overview,

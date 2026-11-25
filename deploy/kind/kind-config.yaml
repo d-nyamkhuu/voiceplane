@@ -19,3 +19,8 @@ nodes:
         hostPort: 7881
         listenAddress: "127.0.0.1"
         protocol: TCP
+      # LiveKit WebRTC single-port UDP mux
+      - containerPort: 30882
+        hostPort: 7882
+        listenAddress: "127.0.0.1"
+        protocol: UDP

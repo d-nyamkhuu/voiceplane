@@ -28,9 +28,11 @@ dashboard:
 
 livekit:
   service:
-    # kind-config.yaml maps 127.0.0.1:7880/7881 -> NodePorts 30880/30881
+    # kind-config.yaml maps 127.0.0.1:7880/7881/7882 -> NodePorts 30880/30881/30882
     type: NodePort
-  # Browsers on localhost reach LiveKit media through the 7881 TCP mapping.
+    rtcUdpPort: 7882
+    rtcUdpNodePort: 30882
+  # Browsers on localhost reach LiveKit media through the 7882 UDP mux and 7881 TCP mappings.
   enableLoopbackCandidate: true
 
 agents:

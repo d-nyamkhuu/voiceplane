@@ -221,6 +221,11 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     # E4: the gateway reads, creates and replaces the isolation policy (k8s_client
     # ensure_project_network_policy); it has no patch/delete on it. Pods: state labels via patch.
     assert verbs("voiceplane-gateway-tenant", "networkpolicies") == {"get", "create", "update"}
+    assert verbs("voiceplane-gateway-tenant", "poddisruptionbudgets") == {
+        "get",
+        "create",
+        "update",
+    }
     assert verbs("voiceplane-gateway-tenant", "resourcequotas") == {"get", "create", "update"}
     assert verbs("voiceplane-gateway-tenant", "pods") == {"get", "list", "watch", "patch"}
 
@@ -350,7 +355,8 @@ def test_agent_network_policy_contents() -> None:
     }
     assert by_component["gateway"]["ports"] == [{"protocol": "TCP", "port": 8000}]
     lk_ports = by_component["livekit"]["ports"]
-    assert {"protocol": "UDP", "port": 50000, "endPort": 50020} in lk_ports
+    assert {"protocol": "UDP", "port": 7882} in lk_ports
+    assert {"protocol": "UDP", "port": 50000, "endPort": 50100} in lk_ports
     turn_ports = by_component["coturn"]["ports"]
     assert {"protocol": "UDP", "port": 49152, "endPort": 65535} in turn_ports
 
@@ -524,7 +530,9 @@ def test_dashboard_and_gateway_share_proxy_secret() -> None:
             "name": "voiceplane-secrets",
             "key": "proxySharedSecret",
         }
-    assert dash["VOICEPLANE_CSP_CONNECT_SRC"]["value"] == "ws://localhost:7880"
+    assert dash["VOICEPLANE_CSP_CONNECT_SRC"]["value"] == (
+        "ws://localhost:7880 http://localhost:7880"
+    )
 
 
 # ---------------------------------------------------------------- images / kind

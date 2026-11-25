@@ -350,7 +350,7 @@ denied-peer-ip list. Space-separated; split with splitList " ".
 {{- end }}
 {{- end -}}
 
-{{/* NetworkPolicy peer for cluster DNS pods. */}}
+{{/* NetworkPolicy peer for cluster DNS pods (plus optional NodeLocal DNSCache CIDRs). */}}
 {{- define "voiceplane.dnsEgressRule" -}}
 - to:
     - namespaceSelector:
@@ -359,6 +359,10 @@ denied-peer-ip list. Space-separated; split with splitList " ".
       podSelector:
         matchLabels:
           {{- toYaml .Values.networkPolicy.dns.podLabels | nindent 10 }}
+    {{- range .Values.networkPolicy.dns.nodeLocalCidrs }}
+    - ipBlock:
+        cidr: {{ . | quote }}
+    {{- end }}
   ports:
     - protocol: UDP
       port: 53
@@ -378,8 +382,10 @@ denied-peer-ip list. Space-separated; split with splitList " ".
 
 {{/*
 Kubernetes API endpoints for the gateway/operator egress policies, as JSON {"cidrs": [...], "ports": [...]}.
-Explicit networkPolicy.apiServerCidrs win; otherwise they are discovered from the default/kubernetes
-EndpointSlice at install time. "cidrs" is empty when neither is available (e.g. helm template).
+Explicit networkPolicy.apiServerCidrs win; otherwise they are discovered from both the
+default/kubernetes EndpointSlice and the default/kubernetes Service clusterIP(s) (so pre-DNAT CNIs
+such as AWS VPC CNI on EKS permit 10.96.0.1:443 alongside control-plane endpoint IPs). "cidrs" is
+empty when neither is available (e.g. helm template).
 */}}
 {{- define "voiceplane.apiServerEndpoints" -}}
 {{- $cidrs := list -}}
@@ -404,6 +410,28 @@ EndpointSlice at install time. "cidrs" is empty when neither is available (e.g. 
 {{- end -}}
 {{- range ($slice.ports | default list) -}}
 {{- $ports = append $ports (int .port) -}}
+{{- end -}}
+{{- end -}}
+{{- $svc := lookup "v1" "Service" "default" "kubernetes" -}}
+{{- if $svc -}}
+{{- $svcSpec := get $svc "spec" | default dict -}}
+{{- $clusterIps := get $svcSpec "clusterIPs" | default list -}}
+{{- if and (not $clusterIps) (get $svcSpec "clusterIP") -}}
+{{- $clusterIps = list (get $svcSpec "clusterIP") -}}
+{{- end -}}
+{{- range $clusterIps -}}
+{{- if and . (ne (toString .) "None") -}}
+{{- if contains ":" (toString .) -}}
+{{- $cidrs = append $cidrs (printf "%s/128" (toString .)) -}}
+{{- else -}}
+{{- $cidrs = append $cidrs (printf "%s/32" (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range (get $svcSpec "ports" | default list) -}}
+{{- if .port -}}
+{{- $ports = append $ports (int .port) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -483,6 +511,10 @@ egress:
         port: {{ .Values.livekit.service.wsPort }}
       - protocol: TCP
         port: {{ .Values.livekit.service.rtcTcpPort }}
+      {{- if gt (int (.Values.livekit.service.rtcUdpPort | default 0)) 0 }}
+      - protocol: UDP
+        port: {{ .Values.livekit.service.rtcUdpPort }}
+      {{- end }}
       - protocol: UDP
         port: {{ .Values.livekit.rtcPortRangeStart }}
         endPort: {{ .Values.livekit.rtcPortRangeEnd }}
@@ -496,6 +528,12 @@ egress:
         port: 3478
       - protocol: TCP
         port: 3478
+      {{- if .Values.coturn.tls.enabled }}
+      - protocol: TCP
+        port: {{ .Values.coturn.tls.port | default 5349 }}
+      - protocol: UDP
+        port: {{ .Values.coturn.tls.port | default 5349 }}
+      {{- end }}
       - protocol: UDP
         port: {{ .Values.coturn.minPort }}
         endPort: {{ .Values.coturn.maxPort }}
