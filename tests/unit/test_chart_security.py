@@ -221,6 +221,11 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     # E4: the gateway reads, creates and replaces the isolation policy (k8s_client
     # ensure_project_network_policy); it has no patch/delete on it. Pods: state labels via patch.
     assert verbs("voiceplane-gateway-tenant", "networkpolicies") == {"get", "create", "update"}
+    assert verbs("voiceplane-gateway-tenant", "poddisruptionbudgets") == {
+        "get",
+        "create",
+        "update",
+    }
     assert verbs("voiceplane-gateway-tenant", "resourcequotas") == {"get", "create", "update"}
     assert verbs("voiceplane-gateway-tenant", "pods") == {"get", "list", "watch", "patch"}
 

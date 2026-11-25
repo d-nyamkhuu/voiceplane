@@ -88,10 +88,13 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
-  # The gateway reads, creates and replaces (corrects drift in) the isolation policy, quota and
-  # LimitRange; it never patches or deletes them.
+  # The gateway reads, creates and replaces (corrects drift in) the isolation policy, PDB, quota
+  # and LimitRange; it never patches or deletes them.
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
     verbs: ["get", "create", "update"]
   - apiGroups: [""]
     resources: ["resourcequotas", "limitranges"]

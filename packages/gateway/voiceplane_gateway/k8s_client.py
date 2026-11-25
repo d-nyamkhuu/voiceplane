@@ -990,6 +990,7 @@ class K8sControlPlane:
             },
             "spec": {
                 "maxUnavailable": 0,
+                "unhealthyPodEvictionPolicy": "AlwaysAllow",
                 "selector": {
                     "matchLabels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE},
                     "matchExpressions": [

@@ -353,9 +353,15 @@ def test_secrets_env_file_unset_delete_and_sessions_get(
                         "transport": "livekit",
                         "durationMs": 4200,
                     },
-                    "summary": {"totalTurns": 3},
+                    "summary": {"turnCount": 3},
                     "events": [
-                        {"timestamp": "t1", "eventType": "turn", "role": "user", "text": "hi"}
+                        {
+                            "timestamp": "t1",
+                            "eventType": "user.transcript",
+                            "actor": "user",
+                            "title": "User transcript",
+                            "text": "hi",
+                        }
                     ],
                 }
             )
@@ -409,7 +415,12 @@ def test_secrets_env_file_unset_delete_and_sessions_get(
 
     r_tl = runner.invoke(cli.app, ["-o", "json", "sessions", "get", "sess-1", "--timeline"])
     assert r_tl.exit_code == 0, r_tl.output
-    assert json.loads(r_tl.output)["summary"]["totalTurns"] == 3
+    assert json.loads(r_tl.output)["summary"]["turnCount"] == 3
+
+    r_tl_plain = runner.invoke(cli.app, ["-o", "plain", "sessions", "get", "sess-1", "--timeline"])
+    assert r_tl_plain.exit_code == 0, r_tl_plain.output
+    assert "Turns\t3" in r_tl_plain.output
+    assert "user.transcript\tuser\thi" in r_tl_plain.output
 
 
 def test_api_http_error_exits_with_code_1(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -447,3 +458,159 @@ async def test_native_delete_secret_key_endpoint(
 
         r_missing = await client.delete("/v1/secrets/ai-keys/keys/OPENAI_API_KEY", headers=hdr)
         assert r_missing.status_code == 404
+
+
+def test_cli_init_scaffold_dev_and_use_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_cli_env: Path
+) -> None:
+    project_dir = tmp_path / "my-bot"
+    cfg_out = project_dir / "voiceplane.toml"
+
+    r_init = runner.invoke(
+        cli.app, ["-o", "json", "init", "--name", "sales-bot", "-f", str(cfg_out)]
+    )
+    assert r_init.exit_code == 0, r_init.output
+    payload = json.loads(r_init.output)
+    assert payload["agentName"] == "sales-bot"
+    assert (project_dir / "voiceplane.toml").is_file()
+    assert (project_dir / "bot.py").is_file()
+    assert (project_dir / "Dockerfile").is_file()
+    assert (project_dir / ".env.example").is_file()
+
+    # Refuses overwrite without --force
+    r_dup = runner.invoke(cli.app, ["init", "--name", "sales-bot", "-f", str(cfg_out)])
+    assert r_dup.exit_code == 1
+
+    # auth use-token stores credential securely
+    r_tok = runner.invoke(
+        cli.app, ["-o", "json", "auth", "use-token", "--stdin"], input="vp_priv_tok_123\n"
+    )
+    assert r_tok.exit_code == 0, r_tok.output
+    assert load_cli_config().token == "vp_priv_tok_123"
+
+    # voiceplane dev resolves bot.py from voiceplane.toml and invokes uvicorn.run
+    ran: dict[str, Any] = {}
+    import uvicorn
+
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda app_obj, **kw: ran.update({"app": app_obj, **kw}),
+    )
+    r_dev = runner.invoke(
+        cli.app,
+        ["dev", "-f", str(cfg_out), "--host", "127.0.0.1", "--port", "9099"],
+    )
+    assert r_dev.exit_code == 0, r_dev.output
+    assert ran["host"] == "127.0.0.1" and ran["port"] == 9099
+
+
+def test_cli_remaining_agent_session_key_webhook_and_analytics_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_get(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("GET", url, kwargs))
+        if url.endswith("/canary"):
+            return _FakeResp(
+                {
+                    "agentName": "bot-1",
+                    "namespace": "voiceplane-agents",
+                    "active": True,
+                    "stableRevision": "rev1",
+                    "canaryRevision": "rev2",
+                    "weight": 20,
+                    "stableMetrics": {"totalSessions": 10, "errorRate": 0.0},
+                    "canaryMetrics": {"totalSessions": 2, "errorRate": 0.0},
+                }
+            )
+        if url.endswith("/v1/sessions/analytics"):
+            return _FakeResp({"totalSessions": 12, "p50TtfbMs": 180.0, "p95TtfbMs": 320.0})
+        return _FakeResp({})
+
+    def fake_post(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("POST", url, kwargs))
+        if url.endswith("/restart"):
+            return _FakeResp({"name": "bot-1", "revision": "rev-restarted"})
+        if url.endswith("/canary/promote"):
+            return _FakeResp({"name": "bot-1", "revision": "rev2"})
+        if url.endswith("/dialout"):
+            return _FakeResp({"sessionId": "s-dial", "status": "dialing"})
+        if url.endswith("/transfer"):
+            return _FakeResp({"sessionId": "s-1", "transferred": True, "mode": "cold"})
+        if url.endswith("/stop"):
+            return _FakeResp({"stopped": True})
+        if url.endswith("/test"):
+            return _FakeResp({"success": True, "statusCode": 200, "error": None})
+        return _FakeResp({})
+
+    def fake_patch(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("PATCH", url, kwargs))
+        return _FakeResp({"name": "bot-1", "spec": {"scaling": kwargs.get("json")}})
+
+    def fake_put(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("PUT", url, kwargs))
+        return _FakeResp({"name": "bot-1", "spec": {"canary": {"revision": "rev2", "weight": 25}}})
+
+    def fake_delete(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("DELETE", url, kwargs))
+        return _FakeResp({"revoked": True})
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "patch", fake_patch)
+    monkeypatch.setattr(httpx, "put", fake_put)
+    monkeypatch.setattr(httpx, "delete", fake_delete)
+
+    assert runner.invoke(cli.app, ["-o", "json", "agent", "restart", "bot-1"]).exit_code == 0
+    assert (
+        runner.invoke(
+            cli.app,
+            ["-o", "json", "agent", "scale", "bot-1", "--min-agents", "2", "--max-agents", "8"],
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(cli.app, ["-o", "plain", "agent", "canary", "bot-1"]).exit_code == 0
+    assert (
+        runner.invoke(
+            cli.app, ["-o", "json", "agent", "canary", "bot-1", "--weight", "25", "-r", "rev2"]
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(cli.app, ["-o", "json", "agent", "canary", "bot-1", "--promote"]).exit_code
+        == 0
+    )
+    assert runner.invoke(cli.app, ["-o", "json", "sessions", "stop", "s-1"]).exit_code == 0
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "-o",
+                "json",
+                "sessions",
+                "dialout",
+                "bot-1",
+                "--to",
+                "+15551234567",
+                "--provider",
+                "livekit_sip",
+                "--trunk-id",
+                "ST_1",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli.app,
+            ["-o", "json", "sessions", "transfer", "s-1", "--to", "tel:+18005551212"],
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(cli.app, ["-o", "json", "keys", "revoke", "key-1"]).exit_code == 0
+    assert runner.invoke(cli.app, ["-o", "json", "webhooks", "test", "wh-1"]).exit_code == 0
+    r_ana = runner.invoke(cli.app, ["-o", "json", "analytics"])
+    assert r_ana.exit_code == 0 and json.loads(r_ana.output)["totalSessions"] == 12
+
