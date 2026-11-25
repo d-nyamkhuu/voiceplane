@@ -8,12 +8,17 @@ import hmac
 import json
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
 
 logger = logging.getLogger("voiceplane_gateway.webhooks")
+
+# Strong references to in-flight background webhook delivery tasks so GC never drops them.
+_background_tasks: set[asyncio.Task[Any]] = set()
+_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 3.0)
 
 
 def sign_webhook_payload(
@@ -30,20 +35,23 @@ def sign_webhook_payload(
     }
 
 
-async def deliver_single_webhook(
+async def attempt_webhook_post(
     ctx: GatewayContext,
-    webhook_id: str,
     url: str,
     secret: str,
     event_type: str,
     payload: dict[str, Any],
-) -> tuple[bool, int | None, str | None]:
+) -> tuple[bool, int | None, str | None, bool]:
+    """Perform one signed HTTP POST attempt.
+
+    Returns ``(success, status_code, error_message, retryable)``.
+    """
     envelope = {
         "event": event_type,
         "timestamp": int(time.time()),
         "data": payload,
     }
-    raw = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(envelope, separators=(",", ":"), default=str).encode("utf-8")
     headers = sign_webhook_payload(secret, raw)
     status_code: int | None = None
     success = False
@@ -65,17 +73,69 @@ async def deliver_single_webhook(
     except SSRFBlockedError as exc:
         err_msg = f"Blocked by SSRF policy: {exc}"
         logger.warning("Blocked webhook SSRF attempt %s -> %s: %s", event_type, url, exc)
+        return False, None, err_msg, False
     except Exception as exc:
         err_msg = f"Delivery failed ({type(exc).__name__})"
         logger.debug("Webhook delivery %s -> %s failed: %s", event_type, url, exc)
 
-    await ctx.sessions.record_webhook_delivery(
-        webhook_id=webhook_id,
-        event_type=event_type,
-        status_code=status_code,
-        success=success,
-        error=err_msg,
-    )
+    return success, status_code, err_msg, not success
+
+
+async def deliver_single_webhook(
+    ctx: GatewayContext,
+    webhook_id: str,
+    url: str,
+    secret: str,
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 3,
+) -> tuple[bool, int | None, str | None]:
+    payload_str = json.dumps(payload, separators=(",", ":"), default=str)
+    total_attempts = max(1, max_attempts)
+    success = False
+    status_code: int | None = None
+    err_msg: str | None = None
+    delivery_id: str | None = None
+
+    for attempt in range(1, total_attempts + 1):
+        success, status_code, err_msg, retryable = await attempt_webhook_post(
+            ctx, url, secret, event_type, payload
+        )
+        will_retry = retryable and attempt < total_attempts
+        delay = (
+            _RETRY_BACKOFF_SECONDS[min(attempt - 1, len(_RETRY_BACKOFF_SECONDS) - 1)]
+            if will_retry
+            else 0.0
+        )
+        next_retry = datetime.now(UTC) + timedelta(seconds=delay) if will_retry else None
+
+        if delivery_id is None:
+            recorded = await ctx.sessions.record_webhook_delivery(
+                webhook_id=webhook_id,
+                event_type=event_type,
+                status_code=status_code,
+                success=success,
+                error=err_msg,
+                attempts=attempt,
+                payload_json=payload_str,
+                next_retry_at=next_retry,
+            )
+            delivery_id = recorded.id
+        else:
+            await ctx.sessions.update_webhook_delivery(
+                delivery_id,
+                status_code=status_code,
+                success=success,
+                error=err_msg,
+                attempts=attempt,
+                next_retry_at=next_retry,
+            )
+
+        if not will_retry:
+            break
+        await asyncio.sleep(delay)
+
     return success, status_code, err_msg
 
 
@@ -90,7 +150,7 @@ async def emit_event(
     if not hooks:
         return
     for hook in hooks:
-        asyncio.create_task(
+        task = asyncio.create_task(
             deliver_single_webhook(
                 ctx=ctx,
                 webhook_id=hook.id,
@@ -101,3 +161,5 @@ async def emit_event(
             ),
             name=f"webhook-{hook.id[:8]}-{event_type}",
         )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)

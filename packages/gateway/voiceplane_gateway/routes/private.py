@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import logging
 import re
+import secrets
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from voiceplane_common.constants import canary_code_configmap_name, code_configmap_name
 from voiceplane_common.crd import (
@@ -28,18 +32,30 @@ from voiceplane_common.models import (
     CanaryStatusResponse,
     ClusterOverviewResponse,
     ImagePullSecretRequest,
+    OutboundDialRequest,
+    OutboundDialResponse,
     PodSummary,
     RevisionMetricsSummary,
     SecretSetSummary,
     SecretSetUpsertRequest,
+    SessionDtmfRequest,
+    SessionEventInput,
+    SessionRecordingInfoResponse,
     SessionRecordResponse,
     SessionTimelineResponse,
+    SessionTransferRequest,
+    SessionTransferResponse,
     SipDispatchRuleCreateRequest,
+    SipOutboundTrunkCreateRequest,
     SipTrunkCreateRequest,
 )
 
 from voiceplane_gateway.agent_spec_guard import enforce_agent_spec_write
-from voiceplane_gateway.auth_service import Principal, enforce_namespace_access
+from voiceplane_gateway.auth_service import (
+    Principal,
+    enforce_namespace_access,
+    resolve_target_namespace,
+)
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.deps import (
     Ctx,
@@ -54,13 +70,18 @@ from voiceplane_gateway.deps import (
     require_role,
     resolved_namespace_or_all,
 )
+from voiceplane_gateway.k8s_client import roll_agents_using_secret
 from voiceplane_gateway.routes.audit import record_audit
-from voiceplane_gateway.session_lifecycle import finish_session
+from voiceplane_gateway.routes.public import execute_outbound_dial, execute_session_transfer
+from voiceplane_gateway.session_lifecycle import finish_session, post_runner_command
 from voiceplane_gateway.timeline_privacy import (
     can_read_call_content,
     redact_timeline_for_viewer,
 )
-from voiceplane_gateway.transports.livekit import LiveKitProvisioner
+from voiceplane_gateway.transports.livekit import (
+    LiveKitProvisioner,
+    resolve_agent_livekit_provisioner,
+)
 from voiceplane_gateway.webhooks import emit_event
 
 logger = logging.getLogger("voiceplane_gateway.routes.private")
@@ -729,6 +750,61 @@ async def scale_agent(
     return agent
 
 
+@router.post("/agents/{name}/restart", response_model=AgentResponse)
+async def restart_agent(
+    name: str,
+    request: Request,
+    ctx: Ctx,
+    scoped: ScopedAgent = Depends(get_agent_or_404("operator", "restart an agent")),
+) -> AgentResponse:
+    principal, target_ns = scoped.principal, scoped.namespace
+    spec = scoped.agent.spec.model_copy(deep=True)
+    spec.rolloutNonce = secrets.token_hex(4)
+    await enforce_agent_spec_write(ctx, principal, name, target_ns, spec)
+    res = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
+    bot_code: str | None = None
+    if spec.codeConfigMap:
+        found = await ctx.k8s.get_agent_code(name, namespace=target_ns)
+        if found is not None:
+            bot_code = found[1]
+    await ctx.sessions.record_agent_revision(
+        namespace=target_ns,
+        agent_name=name,
+        revision=compute_revision(spec),
+        spec_dict=spec.model_dump(mode="json", exclude_none=True),
+        bot_code=bot_code,
+        created_by=principal.email,
+        note="Manual rolling restart",
+    )
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="agent.restart",
+        resource_type="agent",
+        resource_id=name,
+        details={
+            "namespace": target_ns,
+            "revision": res.revision,
+            "rolloutNonce": spec.rolloutNonce,
+        },
+    )
+    return res
+
+
+@router.post("/agents/{name}/dialout", response_model=OutboundDialResponse)
+async def agent_dialout(
+    name: str,
+    req: OutboundDialRequest,
+    request: Request,
+    ctx: Ctx,
+    scoped: ScopedAgent = Depends(get_agent_or_404("operator", "initiate an outbound call")),
+) -> OutboundDialResponse:
+    return await execute_outbound_dial(
+        ctx, request, scoped.principal, name, scoped.namespace, req
+    )
+
+
 @router.delete("/agents/{name}")
 async def delete_agent(
     name: str,
@@ -880,7 +956,197 @@ async def stop_session(
     return {"stopped": True}
 
 
+@router.post("/sessions/{session_id}/transfer", response_model=SessionTransferResponse)
+async def transfer_session(
+    session_id: str,
+    req: SessionTransferRequest,
+    request: Request,
+    ctx: Ctx,
+    scoped: ScopedSession = Depends(get_session_scoped("operator")),
+) -> SessionTransferResponse:
+    return await execute_session_transfer(
+        ctx, request, scoped.principal, scoped.session, req
+    )
+
+
+@router.post("/sessions/{session_id}/dtmf")
+async def send_session_dtmf(
+    session_id: str,
+    req: SessionDtmfRequest,
+    request: Request,
+    ctx: Ctx,
+    scoped: ScopedSession = Depends(get_session_scoped("operator")),
+) -> dict[str, object]:
+    session = scoped.session
+    if session.status != "active":
+        raise HTTPException(status_code=409, detail="Session is not active")
+    claimed = await ctx.pool.get_session_pod(session_id)
+    if claimed is None:
+        raise HTTPException(status_code=409, detail="Active runner pod not found for session")
+
+    try:
+        resp = await post_runner_command(
+            ctx,
+            claimed.namespace,
+            claimed.pod_name,
+            claimed.base_url,
+            "/dtmf",
+            {"digits": req.digits},
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Runner unreachable for DTMF: {exc}"
+        ) from exc
+    if resp.status_code >= 400:
+        raise HTTPException(
+            status_code=502, detail=f"Runner rejected DTMF ({resp.status_code})"
+        )
+
+    started_utc = (
+        session.startedAt
+        if session.startedAt.tzinfo is not None
+        else session.startedAt.replace(tzinfo=UTC)
+    )
+    offset_ms = max(0, int((datetime.now(UTC) - started_utc).total_seconds() * 1000))
+    await ctx.sessions.append_session_events(
+        session_id,
+        [
+            SessionEventInput(
+                offsetMs=offset_ms,
+                category="dtmf",
+                eventType="dtmf.sent",
+                actor="system",
+                title=f"Sent DTMF: {req.digits}",
+                status="ok",
+                payload={"digits": req.digits},
+            )
+        ],
+    )
+    await record_audit(
+        ctx,
+        request,
+        scoped.principal,
+        action="session.dtmf",
+        resource_type="session",
+        resource_id=session_id,
+        details={"digits": req.digits, "namespace": session.namespace},
+    )
+    return {"sessionId": session_id, "sent": True, "digits": req.digits}
+
+
+@router.get("/sessions/{session_id}/recording", response_model=SessionRecordingInfoResponse)
+async def get_session_recording_info(
+    session_id: str,
+    ctx: Ctx,
+    scoped: ScopedSession = Depends(get_session_scoped("viewer")),
+) -> SessionRecordingInfoResponse:
+    session = scoped.session
+    rec = await ctx.sessions.get_session_recording(session_id, include_blob=False)
+    raw_egress = (session.metadata or {}).get("egressIds") or []
+    egress_ids = [str(e) for e in raw_egress if e] if isinstance(raw_egress, list) else []
+    available = rec is not None and (rec.size_bytes > 0 or bool(rec.storage_uri))
+    dur_ms = (
+        rec.duration_ms if (rec and rec.duration_ms is not None) else session.durationMs
+    )
+    return SessionRecordingInfoResponse(
+        sessionId=session_id,
+        available=available,
+        contentType=rec.content_type if rec else None,
+        sizeBytes=rec.size_bytes if rec else None,
+        durationMs=dur_ms if available else None,
+        audioUrl=f"/v1/sessions/{session_id}/recording/audio" if available else None,
+        egressIds=egress_ids,
+    )
+
+
+@router.get("/sessions/{session_id}/recording/audio")
+async def stream_session_recording_audio(
+    session_id: str,
+    request: Request,
+    ctx: Ctx,
+    scoped: ScopedSession = Depends(get_session_scoped("viewer")),
+) -> Response:
+    if not can_read_call_content(scoped.principal.role):
+        raise HTTPException(
+            status_code=403,
+            detail="Insufficient permissions: reading call audio requires 'operator' role",
+        )
+    rec = await ctx.sessions.get_session_recording(session_id, include_blob=True)
+    if rec is None or rec.audio_blob is None:
+        raise HTTPException(status_code=404, detail="Session recording not found")
+
+    blob = rec.audio_blob
+    total = len(blob)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    range_hdr = request.headers.get("range")
+    if range_hdr and range_hdr.strip().lower().startswith("bytes="):
+        if total == 0:
+            return Response(
+                status_code=416,
+                headers={**base_headers, "Content-Range": "bytes */0"},
+            )
+        spec_part = range_hdr.strip()[6:].split(",", 1)[0].strip()
+        start_s, sep, end_s = spec_part.partition("-")
+        try:
+            if not sep:
+                raise ValueError("missing range separator")
+            if start_s == "":
+                suffix = int(end_s)
+                if suffix <= 0:
+                    raise ValueError("empty suffix")
+                start = max(0, total - suffix)
+                end = total - 1
+            else:
+                start = int(start_s)
+                end = int(end_s) if end_s else total - 1
+                end = min(end, total - 1)
+            if start < 0 or start > end or start >= total:
+                raise ValueError("out of bounds")
+        except ValueError:
+            return Response(
+                status_code=416,
+                headers={**base_headers, "Content-Range": f"bytes */{total}"},
+            )
+        chunk = blob[start : end + 1]
+        return Response(
+            content=chunk,
+            status_code=206,
+            media_type=rec.content_type,
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(len(chunk)),
+            },
+        )
+
+    return Response(
+        content=blob,
+        status_code=200,
+        media_type=rec.content_type,
+        headers={**base_headers, "Content-Length": str(total)},
+    )
+
+
 _RECORDING_LIVEKIT = "LiveKit is not enabled on this cluster"
+
+
+async def _resolve_session_and_livekit(
+    ctx: GatewayContext, principal: Principal, session_id: str
+) -> tuple[SessionRecordResponse, LiveKitProvisioner]:
+    session = await ctx.sessions.get_session(session_id)
+    if session is None:
+        if ctx.livekit is None:
+            raise HTTPException(status_code=400, detail=_RECORDING_LIVEKIT)
+        raise HTTPException(status_code=404, detail="Session not found")
+    enforce_namespace_access(principal, session.namespace)
+    lk = await resolve_agent_livekit_provisioner(ctx, session.agentName, session.namespace)
+    if lk is None:
+        raise HTTPException(status_code=400, detail=_RECORDING_LIVEKIT)
+    return session, lk
 
 
 @router.post("/sessions/{session_id}/recording/start")
@@ -890,13 +1156,10 @@ async def start_session_recording(
     ctx: Ctx,
     audio_only: bool = Query(default=True),
     filepath: str | None = Query(default=None),
-    # Declaration order is check order: role (401/403), LiveKit (400), session (404/403).
-    _principal: Principal = Depends(require_role("operator")),
-    livekit: LiveKitProvisioner = Depends(require_livekit(_RECORDING_LIVEKIT)),
-    scoped: ScopedSession = Depends(get_session_scoped("operator")),
+    principal: Principal = Depends(require_role("operator")),
 ) -> dict[str, object]:
     """Opt-in LiveKit Egress recording trigger for an active LiveKit session."""
-    session = scoped.session
+    session, livekit = await _resolve_session_and_livekit(ctx, principal, session_id)
     room_name = (session.metadata or {}).get("roomName")
     if not room_name or not isinstance(room_name, str):
         raise HTTPException(
@@ -927,7 +1190,7 @@ async def start_session_recording(
     await record_audit(
         ctx,
         request,
-        scoped.principal,
+        principal,
         action="session.recording_start",
         resource_type="session",
         resource_id=session_id,
@@ -947,12 +1210,10 @@ async def stop_session_recording(
     egress_id: str,
     request: Request,
     ctx: Ctx,
-    _principal: Principal = Depends(require_role("operator")),
-    livekit: LiveKitProvisioner = Depends(require_livekit(_RECORDING_LIVEKIT)),
-    scoped: ScopedSession = Depends(get_session_scoped("operator")),
+    principal: Principal = Depends(require_role("operator")),
 ) -> dict[str, object]:
     """Stop an in-progress LiveKit Egress recording for a session."""
-    session = scoped.session
+    session, livekit = await _resolve_session_and_livekit(ctx, principal, session_id)
     known_ids = (session.metadata or {}).get("egressIds") or []
     if not isinstance(known_ids, list) or egress_id not in known_ids:
         raise HTTPException(
@@ -970,7 +1231,7 @@ async def stop_session_recording(
     await record_audit(
         ctx,
         request,
-        scoped.principal,
+        principal,
         action="session.recording_stop",
         resource_type="session",
         resource_id=session_id,
@@ -1002,6 +1263,9 @@ async def upsert_secret(
 ) -> SecretSetSummary:
     target_ns = scope.namespace
     res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
+    await roll_agents_using_secret(
+        ctx, target_ns, req.name, created_by=scope.principal.email
+    )
     await record_audit(
         ctx,
         request,
@@ -1058,6 +1322,9 @@ async def delete_secret_key(
         raise HTTPException(
             status_code=404, detail=f"Key '{key}' not found in secret '{name}'"
         )
+    await roll_agents_using_secret(
+        ctx, target_ns, name, created_by=scope.principal.email
+    )
     await record_audit(
         ctx,
         request,
@@ -1093,22 +1360,76 @@ async def delete_secret(
     return {"deleted": True}
 
 
-# ---------- LiveKit SIP Trunking & Dispatch Rules (Cluster-Global: system_admin) ----------
+# ---------- LiveKit SIP Trunking & Dispatch Rules (Tenant-Scoped) ----------
 
-_system_admin = require_role("system_admin")
+_sip_admin = require_role("admin")
+_sip_operator = require_role("operator")
 _sip_livekit = require_livekit("LiveKit is not enabled")
+
+
+def _sip_item_namespace(item: dict[str, object]) -> str | None:
+    for raw in (
+        item.get("metadata"),
+        item.get("trunk", {}).get("metadata") if isinstance(item.get("trunk"), dict) else None,
+    ):
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("namespace"):
+                    return str(parsed["namespace"])
+            except Exception:
+                continue
+        elif isinstance(raw, dict) and raw.get("namespace"):
+            return str(raw["namespace"])
+    return None
+
+
+def _filter_sip_items(
+    items: list[dict[str, object]], principal: Principal, namespace: str | None
+) -> list[dict[str, object]]:
+    if namespace:
+        enforce_namespace_access(principal, namespace)
+    if namespace and namespace != "*":
+        items = [it for it in items if _sip_item_namespace(it) == namespace]
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
+        return items
+    return [it for it in items if _sip_item_namespace(it) in principal.allowed_namespaces]
+
+
+def _enforce_sip_item_delete(
+    items: list[dict[str, object]],
+    id_key: str,
+    target_id: str,
+    principal: Principal,
+    kind_label: str,
+) -> None:
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
+        return
+    for it in items:
+        if str(it.get(id_key) or "") == target_id:
+            item_ns = _sip_item_namespace(it)
+            if item_ns and item_ns in principal.allowed_namespaces:
+                return
+            raise HTTPException(
+                status_code=403,
+                detail=f"Access denied for {kind_label} '{target_id}'",
+            )
+    raise HTTPException(status_code=404, detail=f"{kind_label} '{target_id}' not found")
 
 
 @router.get("/sip/trunks")
 async def list_sip_trunks(
-    ctx: Ctx, _principal: Principal = Depends(_system_admin)
+    ctx: Ctx,
+    namespace: str | None = Query(default=None),
+    principal: Principal = Depends(_sip_admin),
 ) -> list[dict[str, object]]:
     if ctx.livekit is None:
         return []
     try:
-        return await ctx.livekit.list_sip_inbound_trunks()
+        items = await ctx.livekit.list_sip_inbound_trunks()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+    return _filter_sip_items(items, principal, namespace)
 
 
 @router.post("/sip/trunks")
@@ -1116,9 +1437,18 @@ async def create_sip_trunk(
     req: SipTrunkCreateRequest,
     request: Request,
     ctx: Ctx,
-    principal: Principal = Depends(_system_admin),
+    namespace: str | None = Query(default=None),
+    principal: Principal = Depends(_sip_admin),
     livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
+    target_ns = resolve_target_namespace(
+        principal,
+        req.namespace or namespace,
+        ctx.settings.agents_namespace,
+        action="create a SIP trunk",
+    )
+    await enforce_tenant_namespace(ctx, principal, target_ns, "create a SIP trunk")
+    meta_json = json.dumps({"namespace": target_ns}, separators=(",", ":"))
     try:
         trunk = await livekit.create_sip_inbound_trunk(
             name=req.name,
@@ -1126,6 +1456,7 @@ async def create_sip_trunk(
             allowed_addresses=req.allowedAddresses,
             auth_username=req.authUsername,
             auth_password=req.authPassword,
+            metadata=meta_json,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"LiveKit SIP create failed: {exc}") from exc
@@ -1136,7 +1467,7 @@ async def create_sip_trunk(
         action="sip.trunk_create",
         resource_type="sip_trunk",
         resource_id=str(trunk.get("sip_trunk_id", req.name)),
-        details={"name": req.name, "numbers": req.numbers},
+        details={"name": req.name, "numbers": req.numbers, "namespace": target_ns},
     )
     return trunk
 
@@ -1146,9 +1477,15 @@ async def delete_sip_trunk(
     trunk_id: str,
     request: Request,
     ctx: Ctx,
-    principal: Principal = Depends(_system_admin),
+    principal: Principal = Depends(_sip_admin),
     livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
+    if not principal.is_system_admin and "*" not in principal.allowed_namespaces:
+        try:
+            items = await livekit.list_sip_inbound_trunks()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+        _enforce_sip_item_delete(items, "sip_trunk_id", trunk_id, principal, "SIP trunk")
     try:
         res = await livekit.delete_sip_trunk(trunk_id)
     except Exception as exc:
@@ -1164,16 +1501,111 @@ async def delete_sip_trunk(
     return res
 
 
-@router.get("/sip/dispatch-rules")
-async def list_sip_dispatch_rules(
-    ctx: Ctx, _principal: Principal = Depends(_system_admin)
+@router.get("/sip/outbound-trunks")
+async def list_sip_outbound_trunks(
+    ctx: Ctx,
+    namespace: str | None = Query(default=None),
+    principal: Principal = Depends(_sip_admin),
 ) -> list[dict[str, object]]:
     if ctx.livekit is None:
         return []
     try:
-        return await ctx.livekit.list_sip_dispatch_rules()
+        items = await ctx.livekit.list_sip_outbound_trunks()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+    return _filter_sip_items(items, principal, namespace)
+
+
+@router.post("/sip/outbound-trunks")
+async def create_sip_outbound_trunk(
+    req: SipOutboundTrunkCreateRequest,
+    request: Request,
+    ctx: Ctx,
+    namespace: str | None = Query(default=None),
+    principal: Principal = Depends(_sip_admin),
+    livekit: LiveKitProvisioner = Depends(_sip_livekit),
+) -> dict[str, object]:
+    target_ns = resolve_target_namespace(
+        principal,
+        req.namespace or namespace,
+        ctx.settings.agents_namespace,
+        action="create a SIP outbound trunk",
+    )
+    await enforce_tenant_namespace(ctx, principal, target_ns, "create a SIP outbound trunk")
+    meta_json = json.dumps({"namespace": target_ns}, separators=(",", ":"))
+    try:
+        trunk = await livekit.create_sip_outbound_trunk(
+            name=req.name,
+            address=req.address,
+            numbers=req.numbers,
+            transport=req.transport,
+            auth_username=req.authUsername,
+            auth_password=req.authPassword,
+            metadata=meta_json,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"LiveKit SIP outbound trunk create failed: {exc}"
+        ) from exc
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="sip.outbound_trunk_create",
+        resource_type="sip_outbound_trunk",
+        resource_id=str(trunk.get("sip_trunk_id", req.name)),
+        details={
+            "name": req.name,
+            "address": req.address,
+            "numbers": req.numbers,
+            "namespace": target_ns,
+        },
+    )
+    return trunk
+
+
+@router.delete("/sip/outbound-trunks/{trunk_id}")
+async def delete_sip_outbound_trunk(
+    trunk_id: str,
+    request: Request,
+    ctx: Ctx,
+    principal: Principal = Depends(_sip_admin),
+    livekit: LiveKitProvisioner = Depends(_sip_livekit),
+) -> dict[str, object]:
+    if not principal.is_system_admin and "*" not in principal.allowed_namespaces:
+        try:
+            items = await livekit.list_sip_outbound_trunks()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+        _enforce_sip_item_delete(items, "sip_trunk_id", trunk_id, principal, "SIP outbound trunk")
+    try:
+        res = await livekit.delete_sip_trunk(trunk_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LiveKit SIP delete failed: {exc}") from exc
+    await record_audit(
+        ctx,
+        request,
+        principal,
+        action="sip.outbound_trunk_delete",
+        resource_type="sip_outbound_trunk",
+        resource_id=trunk_id,
+    )
+    return res
+
+
+@router.get("/sip/dispatch-rules")
+async def list_sip_dispatch_rules(
+    ctx: Ctx,
+    namespace: str | None = Query(default=None),
+    principal: Principal = Depends(_sip_operator),
+) -> list[dict[str, object]]:
+    if ctx.livekit is None:
+        return []
+    try:
+        items = await ctx.livekit.list_sip_dispatch_rules()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+    return _filter_sip_items(items, principal, namespace)
 
 
 @router.post("/sip/dispatch-rules")
@@ -1181,15 +1613,24 @@ async def create_sip_dispatch_rule(
     req: SipDispatchRuleCreateRequest,
     request: Request,
     ctx: Ctx,
-    principal: Principal = Depends(_system_admin),
+    namespace: str | None = Query(default=None),
+    principal: Principal = Depends(_sip_operator),
     livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
+    target_ns = resolve_target_namespace(
+        principal,
+        req.namespace or namespace,
+        ctx.settings.agents_namespace,
+        action="create a SIP dispatch rule",
+    )
+    await enforce_tenant_namespace(ctx, principal, target_ns, "create a SIP dispatch rule")
     try:
         rule = await livekit.create_sip_dispatch_rule(
             name=req.name,
             room_prefix=req.roomPrefix,
             trunk_ids=req.trunkIds,
             agent_name=req.agentName,
+            namespace=target_ns,
             pin=req.pin,
         )
     except Exception as exc:
@@ -1203,7 +1644,12 @@ async def create_sip_dispatch_rule(
         action="sip.dispatch_rule_create",
         resource_type="sip_dispatch_rule",
         resource_id=str(rule.get("sip_dispatch_rule_id", req.name)),
-        details={"name": req.name, "roomPrefix": req.roomPrefix, "agentName": req.agentName},
+        details={
+            "name": req.name,
+            "roomPrefix": req.roomPrefix,
+            "agentName": req.agentName,
+            "namespace": target_ns,
+        },
     )
     return rule
 
@@ -1213,9 +1659,17 @@ async def delete_sip_dispatch_rule(
     rule_id: str,
     request: Request,
     ctx: Ctx,
-    principal: Principal = Depends(_system_admin),
+    principal: Principal = Depends(_sip_operator),
     livekit: LiveKitProvisioner = Depends(_sip_livekit),
 ) -> dict[str, object]:
+    if not principal.is_system_admin and "*" not in principal.allowed_namespaces:
+        try:
+            items = await livekit.list_sip_dispatch_rules()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+        _enforce_sip_item_delete(
+            items, "sip_dispatch_rule_id", rule_id, principal, "SIP dispatch rule"
+        )
     try:
         res = await livekit.delete_sip_dispatch_rule(rule_id)
     except Exception as exc:

@@ -19,6 +19,9 @@
 {{- if and $g.databaseFromSecret (not $g.existingSecret) }}
 {{- fail "gateway.databaseFromSecret=true requires gateway.existingSecret (with a databaseUrl key); otherwise set gateway.databaseUrl" }}
 {{- end }}
+{{- if and .Values.coturn.enabled .Values.coturn.tls.enabled (not .Values.coturn.tls.secretName) }}
+{{- fail "coturn.tls.enabled=true requires coturn.tls.secretName (a Kubernetes TLS Secret with tls.crt and tls.key)" }}
+{{- end }}
 
 {{- /* H3: OAuth / SAML must not allow open self-registration unless explicitly requested. */ -}}
 {{- if and $g.auth.oauth2.enabled (not $g.auth.oauth2.allowOpenRegistration) }}
@@ -39,6 +42,9 @@
 {{- $clientSide := .Values.global.clientSideRender }}
 
 {{- /* E2: switches that grant the most. */ -}}
+{{- if and (gt (int .Values.operator.replicas) 1) (not .Values.operator.leaderElection) }}
+{{- fail "productionGuard: operator.replicas > 1 requires operator.leaderElection=true so multiple operators do not reconcile concurrently" }}
+{{- end }}
 {{- if eq (toString $g.auth.mode) "optional" }}
 {{- fail "productionGuard: gateway.auth.mode=optional serves anonymous requests as system_admin; use \"enforced\" (or set global.productionGuard=false for a throwaway cluster)" }}
 {{- end }}
@@ -106,7 +112,7 @@
 {{- if include "voiceplane.redisPasswordEnabled" . }}
 {{- $checks = append $checks (list "redis.password" .Values.redis.password 32) }}
 {{- end }}
-{{- if .Values.livekit.enabled }}
+{{- if or .Values.livekit.enabled .Values.livekit.apiSecret .Values.livekit.apiKey }}
 {{- $checks = append $checks (list "livekit.apiSecret" .Values.livekit.apiSecret 32) }}
 {{- $checks = append $checks (list "livekit.apiKey" .Values.livekit.apiKey 3) }}
 {{- end }}
@@ -139,7 +145,10 @@
 {{- fail "productionGuard: global.clientSideRender=true requires gateway.existingSecret (generated application secrets would change on every render)" }}
 {{- end }}
 {{- include "voiceplane.resolveSecrets" . }}
-{{- $rendered := list "proxySharedSecret" "livekitApiKey" "livekitApiSecret" }}
+{{- $rendered := list "proxySharedSecret" }}
+{{- if or .Values.livekit.enabled .Values.livekitSip.enabled .Values.livekitEgress.enabled }}
+{{- $rendered = concat $rendered (list "livekitApiKey" "livekitApiSecret") }}
+{{- end }}
 {{- if or .Values.redis.enabled (include "voiceplane.redisPasswordEnabled" .) }}
 {{- $rendered = append $rendered "redisPassword" }}
 {{- end }}

@@ -52,11 +52,10 @@ async def bot(runner_args: RunnerArguments) -> None:
     )
 
     pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
-    observers = [runner_args.create_timeline_observer()] if hasattr(runner_args, "create_timeline_observer") else []
     task = PipelineTask(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-        observers=observers,
+        observers=[runner_args.create_timeline_observer()],
     )
 
     @transport.event_handler("on_participant_left")
@@ -80,6 +79,7 @@ async def bot(runner_args: RunnerArguments) -> None:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import struct
@@ -96,10 +96,11 @@ async def bot(runner_args: RunnerArguments) -> None:
     ended = asyncio.Event()
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=400)
+    reader_tasks: list[asyncio.Task[None]] = []
     sr, spf = 48000, 960
 
     @room.on("participant_connected")
-    def on_join(p):
+    def on_join(_p):
         msg = json.dumps({"event": "agent_greeting", "message": "Hello from inline bot.py!"}).encode()
         loop.create_task(room.local_participant.publish_data(msg, reliable=True))
 
@@ -107,6 +108,27 @@ async def bot(runner_args: RunnerArguments) -> None:
     def on_leave(_p):
         if not room.remote_participants:
             ended.set()
+
+    @room.on("track_subscribed")
+    def on_track_subscribed(track: rtc.Track, _pub, _participant):
+        if track.kind != rtc.TrackKind.KIND_AUDIO:
+            return
+
+        async def read_audio() -> None:
+            buf = bytearray()
+            frame_bytes = spf * 2
+            async for event in rtc.AudioStream(track, sample_rate=sr, num_channels=1):
+                buf.extend(bytes(event.frame.data))
+                while len(buf) >= frame_bytes:
+                    chunk = bytes(buf[:frame_bytes])
+                    del buf[:frame_bytes]
+                    if queue.full():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            queue.get_nowait()
+                    with contextlib.suppress(asyncio.QueueFull):
+                        queue.put_nowait(chunk)
+
+        reader_tasks.append(loop.create_task(read_audio()))
 
     await room.connect(runner_args.url, runner_args.token)
     source = rtc.AudioSource(sr, 1)
@@ -132,7 +154,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     try:
         await asyncio.wait({c, e}, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for task in (t, c, e):
+        for task in (t, c, e, *reader_tasks):
             task.cancel()
         await room.disconnect()
 `
@@ -294,11 +316,10 @@ async def bot(runner_args: RunnerArguments) -> None:
     )
 
     pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
-    observers = [runner_args.create_timeline_observer()] if hasattr(runner_args, "create_timeline_observer") else []
     task = PipelineTask(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-        observers=observers,
+        observers=[runner_args.create_timeline_observer()],
     )
 
     @transport.event_handler("on_client_disconnected")

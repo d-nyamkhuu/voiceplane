@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import time
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from kubernetes_asyncio import client, config
 from kubernetes_asyncio.client.exceptions import ApiException
 from voiceplane_common import constants
 from voiceplane_common.constants import (
+    AGENT_ACTIVE_PDB_NAME,
     AGENT_NETWORK_POLICY_NAME,
     ANNOTATION_COOLDOWN_UNTIL,
     ANNOTATION_SESSION_STARTED_AT,
@@ -35,6 +37,9 @@ from voiceplane_common.constants import (
 from voiceplane_common.crd import PoolCounts, VoiceAgentSpec, compute_revision
 from voiceplane_common.k8s import ignore_404
 from voiceplane_common.models import AgentResponse, PodSummary, SecretSetSummary
+
+if TYPE_CHECKING:
+    from voiceplane_gateway.context import GatewayContext
 
 logger = logging.getLogger("voiceplane_gateway.k8s")
 
@@ -79,6 +84,7 @@ class K8sControlPlane:
         self._core: client.CoreV1Api | None = None
         self._custom: client.CustomObjectsApi | None = None
         self._networking: client.NetworkingV1Api | None = None
+        self._policy: client.PolicyV1Api | None = None
         self._rbac: client.RbacAuthorizationV1Api | None = None
         self._api_client: client.ApiClient | None = None
         self.connected: bool = False
@@ -96,6 +102,7 @@ class K8sControlPlane:
         self._core = client.CoreV1Api(self._api_client)
         self._custom = client.CustomObjectsApi(self._api_client)
         self._networking = client.NetworkingV1Api(self._api_client)
+        self._policy = client.PolicyV1Api(self._api_client)
         self._rbac = client.RbacAuthorizationV1Api(self._api_client)
         self.connected = True
 
@@ -119,7 +126,9 @@ class K8sControlPlane:
             name=meta["name"],
             namespace=meta.get("namespace", self.default_namespace),
             revision=status.get("currentRevision") or compute_revision(spec),
+            canaryRevision=status.get("canaryRevision"),
             phase=status.get("phase") or "Pending",
+            statusMessage=status.get("message"),
             spec=spec,
             counts=counts,
             createdAt=meta.get("creationTimestamp"),
@@ -134,7 +143,14 @@ class K8sControlPlane:
             )
         else:
             res = await custom.list_namespaced_custom_object(**_crd(ns))
-        return [self._crd_to_agent_response(item) for item in res.get("items", [])]
+        agents: list[AgentResponse] = []
+        for item in res.get("items", []):
+            try:
+                agents.append(self._crd_to_agent_response(item))
+            except Exception as exc:
+                bad_name = (item.get("metadata") or {}).get("name", "<unknown>")
+                logger.warning("Skipping malformed VoiceAgent CRD '%s': %s", bad_name, exc)
+        return agents
 
     async def get_agent(self, name: str, namespace: str | None = None) -> AgentResponse | None:
         _, custom = self._require_connected()
@@ -336,6 +352,40 @@ class K8sControlPlane:
             ready = any(
                 c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
             )
+            waiting_reason: str | None = None
+            waiting_message: str | None = None
+            c_statuses = list(
+                status.get("init_container_statuses")
+                or status.get("initContainerStatuses")
+                or []
+            ) + list(
+                status.get("container_statuses") or status.get("containerStatuses") or []
+            )
+            for cs in c_statuses:
+                if not isinstance(cs, dict):
+                    continue
+                cs_state = cs.get("state") or {}
+                waiting = cs_state.get("waiting")
+                if isinstance(waiting, dict) and waiting.get("reason"):
+                    waiting_reason = str(waiting["reason"])
+                    msg = waiting.get("message")
+                    if not msg:
+                        last_term = (cs.get("last_state") or cs.get("lastState") or {}).get(
+                            "terminated"
+                        )
+                        if isinstance(last_term, dict):
+                            msg = last_term.get("message") or last_term.get("reason")
+                    waiting_message = str(msg) if msg else None
+                    break
+                terminated = cs_state.get("terminated")
+                if isinstance(terminated, dict) and not ready:
+                    exit_code = terminated.get("exit_code", terminated.get("exitCode", 0))
+                    term_reason = terminated.get("reason")
+                    if exit_code not in (0, None) or term_reason not in (None, "Completed"):
+                        waiting_reason = str(term_reason or f"ExitCode:{exit_code}")
+                        msg = terminated.get("message")
+                        waiting_message = str(msg) if msg else None
+                        break
             created_at = meta.get("creation_timestamp")
             summaries.append(
                 PodSummary(
@@ -355,6 +405,8 @@ class K8sControlPlane:
                     ),
                     nodeName=spec.get("node_name"),
                     terminating=meta.get("deletion_timestamp") is not None,
+                    waitingReason=waiting_reason,
+                    waitingMessage=waiting_message,
                 )
             )
         return summaries
@@ -701,6 +753,7 @@ class K8sControlPlane:
             gateway_namespace=settings.control_plane_namespace,
             spec=settings.parsed_agent_network_policy_spec(),
         )
+        await self.ensure_active_calls_pdb(namespace)
         quota = settings.parsed_tenant_resource_quota()
         if quota:
             await self._apply_core_object(
@@ -923,6 +976,54 @@ class K8sControlPlane:
                 name=AGENT_NETWORK_POLICY_NAME, namespace=namespace, body=body
             )
 
+    async def ensure_active_calls_pdb(self, namespace: str) -> None:
+        """Ensure a PodDisruptionBudget protecting active and draining agent pods."""
+        if not self.connected or self._policy is None:
+            return
+        body: dict[str, Any] = {
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {
+                "name": AGENT_ACTIVE_PDB_NAME,
+                "namespace": namespace,
+                "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE},
+            },
+            "spec": {
+                "maxUnavailable": 0,
+                "selector": {
+                    "matchLabels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE},
+                    "matchExpressions": [
+                        {
+                            "key": LABEL_STATE,
+                            "operator": "In",
+                            "values": [PodState.ACTIVE.value, PodState.DRAINING.value],
+                        }
+                    ],
+                },
+            },
+        }
+        try:
+            current = None
+            with ignore_404():
+                current = await self._policy.read_namespaced_pod_disruption_budget(
+                    name=AGENT_ACTIVE_PDB_NAME, namespace=namespace
+                )
+            if current is None:
+                await self._policy.create_namespaced_pod_disruption_budget(
+                    namespace=namespace, body=body
+                )
+                return
+            if current.metadata and current.metadata.resource_version:
+                body["metadata"]["resourceVersion"] = current.metadata.resource_version
+            await self._policy.replace_namespaced_pod_disruption_budget(
+                name=AGENT_ACTIVE_PDB_NAME, namespace=namespace, body=body
+            )
+        except ApiException as exc:
+            if exc.status in (404, 405):
+                logger.debug("policy/v1 PodDisruptionBudget unsupported in %s: %s", namespace, exc)
+                return
+            raise
+
     async def delete_secret_key(
         self, name: str, key: str, namespace: str | None = None
     ) -> bool:
@@ -940,3 +1041,62 @@ class K8sControlPlane:
             await core.replace_namespaced_secret(name=name, namespace=ns, body=existing)
             return True
         return False
+
+
+def compute_secret_digest(secret_data: dict[str, str]) -> str:
+    """Compute a deterministic 12-char SHA-256 hex digest over sorted (k, v) secret pairs."""
+    raw = json.dumps(sorted(secret_data.items()), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _agent_references_secret(spec: VoiceAgentSpec, secret_name: str) -> bool:
+    if secret_name in (spec.secretRefs or []):
+        return True
+    tr = spec.transports
+    for sub in (tr.livekit, tr.daily, tr.smallwebrtc, tr.sip):
+        if getattr(sub, "secretRef", None) == secret_name:
+            return True
+    return bool(spec.canary is not None and secret_name in (spec.canary.secretRefs or []))
+
+
+async def roll_agents_using_secret(
+    ctx: GatewayContext,
+    namespace: str,
+    secret_name: str,
+    *,
+    created_by: str | None = None,
+) -> list[str]:
+    """Update secretDigests on any VoiceAgent in ``namespace`` referencing ``secret_name``."""
+    if not ctx.k8s.connected:
+        return []
+    secret_data = await ctx.k8s.get_secret_data(
+        secret_name, namespace=namespace, allow_external=True
+    )
+    if secret_data is None:
+        return []
+    digest = compute_secret_digest(secret_data)
+    rolled: list[str] = []
+    for agent in await ctx.k8s.list_agents(namespace=namespace):
+        if not _agent_references_secret(agent.spec, secret_name):
+            continue
+        spec = agent.spec.model_copy(deep=True)
+        if spec.secretDigests.get(secret_name) == digest:
+            continue
+        spec.secretDigests[secret_name] = digest
+        await ctx.k8s.upsert_agent(name=agent.name, spec=spec, namespace=namespace)
+        bot_code: str | None = None
+        if spec.codeConfigMap:
+            found = await ctx.k8s.get_agent_code(agent.name, namespace=namespace)
+            if found is not None:
+                bot_code = found[1]
+        await ctx.sessions.record_agent_revision(
+            namespace=namespace,
+            agent_name=agent.name,
+            revision=compute_revision(spec),
+            spec_dict=spec.model_dump(mode="json", exclude_none=True),
+            bot_code=bot_code,
+            created_by=created_by,
+            note=f"Secret '{secret_name}' updated",
+        )
+        rolled.append(agent.name)
+    return rolled

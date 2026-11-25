@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   ArrowUpRight,
   Code2,
+  Container,
   GitBranch,
   History,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Split,
   XCircle
 } from "lucide-react";
@@ -16,8 +18,9 @@ import {
   type AgentRevisionRecord,
   type CanaryStatusResponse
 } from "../api/client";
+import { BOT_TEMPLATES } from "../pages/botTemplates";
 import { useToast } from "./Toast";
-import { ConfirmDialog, SlideOverDrawer, formatShortDateTime } from "./ui";
+import { CodeEditor, ConfirmDialog, SlideOverDrawer, formatShortDateTime } from "./ui";
 
 interface Props {
   agent: AgentResponse | null;
@@ -36,10 +39,17 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Canary controls
+  // Canary mode: select existing revision vs stage brand-new canary directly
+  const [canaryMode, setCanaryMode] = useState<"existing" | "new">("existing");
   const [targetRevision, setTargetRevision] = useState("");
   const [weight, setWeight] = useState(10);
   const [canaryNote, setCanaryNote] = useState("");
+
+  // New canary staging fields
+  const [newSource, setNewSource] = useState<"code" | "image">("code");
+  const [newImage, setNewImage] = useState("");
+  const [newBotCode, setNewBotCode] = useState(BOT_TEMPLATES[0].code);
+  const [newCodeLoading, setNewCodeLoading] = useState(false);
 
   // Confirmations
   const [rollbackTarget, setRollbackTarget] = useState<AgentRevisionRecord | null>(null);
@@ -60,15 +70,17 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
       ]);
       setRevisions(revs);
       setCanary(canaryStatus);
+      const firstOther = revs.find((r) => !r.isCurrent);
       if (canaryStatus.active && canaryStatus.canaryRevision) {
         setTargetRevision(canaryStatus.canaryRevision);
         setWeight(canaryStatus.weight);
         setCanaryNote(canaryStatus.canaryNote || "");
+        setCanaryMode("existing");
       } else {
-        const firstOther = revs.find((r) => !r.isCurrent);
         setTargetRevision(firstOther?.revision || "");
         setWeight(10);
         setCanaryNote("");
+        if (!firstOther) setCanaryMode("new");
       }
     } catch (err) {
       setError(formatApiError(err));
@@ -78,38 +90,98 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
   }, [agentName, agentNamespace]);
 
   useEffect(() => {
-    if (!agentName || !agentNamespace) {
+    if (!agent || !agentName || !agentNamespace) {
       setRevisions([]);
       setCanary(null);
       setError(null);
       return;
     }
+    const isCode = Boolean(agent.spec.codeConfigMap);
+    setNewSource(isCode ? "code" : "image");
+    setNewImage(agent.spec.image);
+    if (isCode) {
+      setNewCodeLoading(true);
+      api
+        .getAgentCode(agentName, agentNamespace)
+        .then((res) => setNewBotCode(res.code))
+        .catch(() => setNewBotCode(BOT_TEMPLATES[0].code))
+        .finally(() => setNewCodeLoading(false));
+    } else {
+      setNewBotCode(BOT_TEMPLATES[0].code);
+      setNewCodeLoading(false);
+    }
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentName, agentNamespace, load]);
 
   async function applyCanary() {
     if (!agent) return;
-    if (weight > 0 && !targetRevision) {
-      setError("Select a non-current revision to route canary traffic to.");
+    if (canaryMode === "existing") {
+      if (weight > 0 && !targetRevision) {
+        setError("Select a non-current revision or switch to 'Deploy New Canary'.");
+        return;
+      }
+      setBusy(true);
+      setError(null);
+      try {
+        await api.updateAgentCanary(
+          agent.name,
+          {
+            weight,
+            revision: weight > 0 ? targetRevision : null,
+            note: canaryNote.trim()
+          },
+          agent.namespace
+        );
+        toast.success(
+          weight === 0 ? "Canary traffic aborted" : `Canary traffic set to ${weight}%`,
+          weight === 0
+            ? `${agent.name} is serving 100% stable traffic.`
+            : `Routing ${weight}% of new sessions to rev-${targetRevision.slice(0, 7)}.`
+        );
+        onChanged();
+        await load();
+      } catch (err) {
+        setError(formatApiError(err));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    // Deploy New Canary directly without touching 100% stable first
+    const effectiveWeight = weight > 0 ? weight : 10;
+    if (newSource === "image" && !newImage.trim()) {
+      setError("Container Image is required to stage a new canary.");
+      return;
+    }
+    if (newSource === "code" && !newBotCode.trim()) {
+      setError("bot.py source code is required to stage a new canary.");
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      await api.updateAgentCanary(
+      const updated = await api.updateAgentCanary(
         agent.name,
         {
-          weight,
-          revision: weight > 0 ? targetRevision : null,
-          note: canaryNote.trim()
+          weight: effectiveWeight,
+          spec: {
+            ...agent.spec,
+            canary: null,
+            image: newImage.trim() || agent.spec.image,
+            ...(newSource === "image" ? { codeConfigMap: null, codeSha256: null } : {})
+          },
+          botCode: newSource === "code" ? newBotCode : null,
+          note: canaryNote.trim() || `Staged new canary at ${effectiveWeight}%`
         },
         agent.namespace
       );
       toast.success(
-        weight === 0 ? "Canary traffic aborted" : `Canary traffic set to ${weight}%`,
-        weight === 0
-          ? `${agent.name} is serving 100% stable traffic.`
-          : `Routing ${weight}% of new sessions to rev-${targetRevision.slice(0, 7)}.`
+        `Staged new canary at ${effectiveWeight}%`,
+        `Routing ${effectiveWeight}% of new calls to canary${
+          updated.canaryRevision ? ` rev-${updated.canaryRevision.slice(0, 7)}` : ""
+        }.`
       );
       onChanged();
       await load();
@@ -207,7 +279,7 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
           )}
 
           {/* Canary Traffic Split Section */}
-          <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
@@ -330,36 +402,155 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
             {/* Interactive Controls */}
             {canOperate && (
               <div className="space-y-3 border-t border-slate-200/80 pt-3">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <label className="block text-xs">
-                    <span className="font-semibold text-slate-700">Target Canary Revision</span>
-                    <select
-                      value={targetRevision}
-                      onChange={(e) => setTargetRevision(e.target.value)}
-                      disabled={candidateRevs.length === 0 || busy}
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white py-2 pr-8 pl-2.5 text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
-                    >
-                      {candidateRevs.length === 0 ? (
-                        <option value="">Deploy a second revision to enable canary</option>
-                      ) : (
-                        candidateRevs.map((r) => (
-                          <option key={r.id} value={r.revision}>
-                            #{r.revisionNumber} · rev-{r.revision.slice(0, 7)} ({r.image.split("/").pop()})
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </label>
-                  <label className="block text-xs">
-                    <span className="font-semibold text-slate-700">Rollout Note (optional)</span>
-                    <input
-                      value={canaryNote}
-                      onChange={(e) => setCanaryNote(e.target.value)}
-                      placeholder="e.g. Testing new prompt + Deepgram Nova-3"
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
-                    />
-                  </label>
+                {/* Mode Toggle: Select Existing Revision vs Deploy New Canary */}
+                <div className="grid grid-cols-2 rounded-lg border border-slate-200 bg-white p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setCanaryMode("existing")}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 font-semibold transition ${
+                      canaryMode === "existing"
+                        ? "bg-slate-900 text-white shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <GitBranch className="h-3.5 w-3.5" /> Select Existing Revision
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCanaryMode("new");
+                      if (weight === 0) setWeight(10);
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 font-semibold transition ${
+                      canaryMode === "new"
+                        ? "bg-amber-600 text-white shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" /> Deploy New Canary
+                  </button>
                 </div>
+
+                {canaryMode === "existing" ? (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="block text-xs">
+                      <span className="font-semibold text-slate-700">Target Canary Revision</span>
+                      <select
+                        value={targetRevision}
+                        onChange={(e) => setTargetRevision(e.target.value)}
+                        disabled={candidateRevs.length === 0 || busy}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white py-2 pr-8 pl-2.5 text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
+                      >
+                        {candidateRevs.length === 0 ? (
+                          <option value="">No prior revision — use Deploy New Canary</option>
+                        ) : (
+                          candidateRevs.map((r) => (
+                            <option key={r.id} value={r.revision}>
+                              #{r.revisionNumber} · rev-{r.revision.slice(0, 7)} (
+                              {r.image.split("/").pop()})
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </label>
+                    <label className="block text-xs">
+                      <span className="font-semibold text-slate-700">Rollout Note (optional)</span>
+                      <input
+                        value={canaryNote}
+                        onChange={(e) => setCanaryNote(e.target.value)}
+                        placeholder="e.g. Testing new prompt + Deepgram Nova-3"
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <div className="space-y-3 rounded-xl border border-amber-200/80 bg-white p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800">
+                        Stage Brand-New Canary{" "}
+                        <span className="font-normal text-slate-500">
+                          (keeps stable at {100 - (weight > 0 ? weight : 10)}%)
+                        </span>
+                      </span>
+                      <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setNewSource("code")}
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                            newSource === "code"
+                              ? "bg-indigo-600 text-white"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          <Code2 className="h-3 w-3" /> Inline bot.py
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewSource("image")}
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                            newSource === "image"
+                              ? "bg-indigo-600 text-white"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          <Container className="h-3 w-3" /> Custom Image
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="block">
+                        <span className="font-semibold text-slate-700">
+                          {newSource === "code" ? "Base Runner Image" : "Canary Container Image"}
+                        </span>
+                        <input
+                          value={newImage}
+                          onChange={(e) => setNewImage(e.target.value)}
+                          placeholder="ghcr.io/org/voice-bot:v2"
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="font-semibold text-slate-700">Rollout Note (optional)</span>
+                        <input
+                          value={canaryNote}
+                          onChange={(e) => setCanaryNote(e.target.value)}
+                          placeholder="e.g. Candidate v2 prompt / model"
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
+                        />
+                      </label>
+                    </div>
+
+                    {newSource === "code" && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-700">Canary bot.py Source</span>
+                          <select
+                            value=""
+                            onChange={(e) => {
+                              const tpl = BOT_TEMPLATES.find((t) => t.id === e.target.value);
+                              if (tpl) setNewBotCode(tpl.code);
+                            }}
+                            className="rounded-md border border-slate-200 bg-white py-1 pl-2 text-[11px] font-medium text-slate-700"
+                          >
+                            <option value="">Load template...</option>
+                            {BOT_TEMPLATES.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <CodeEditor
+                          rows={9}
+                          value={newBotCode}
+                          onChange={setNewBotCode}
+                          disabled={newCodeLoading || busy}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div>
                   <div className="mb-1.5 flex items-center justify-between text-xs">
@@ -370,30 +561,34 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
                   </div>
                   <input
                     type="range"
-                    min={0}
+                    min={canaryMode === "new" ? 5 : 0}
                     max={100}
                     step={5}
-                    value={weight}
+                    value={canaryMode === "new" && weight === 0 ? 10 : weight}
                     onChange={(e) => setWeight(Number(e.target.value))}
-                    disabled={candidateRevs.length === 0 || busy}
+                    disabled={(canaryMode === "existing" && candidateRevs.length === 0) || busy}
                     className="w-full accent-amber-500"
                   />
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    {WEIGHT_PRESETS.map((p) => (
-                      <button
-                        key={p}
-                        type="button"
-                        disabled={candidateRevs.length === 0 || busy}
-                        onClick={() => setWeight(p)}
-                        className={`min-h-[26px] rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition ${
-                          weight === p
-                            ? "bg-amber-500 text-white"
-                            : "border border-slate-200 bg-white text-slate-600 hover:border-amber-300"
-                        }`}
-                      >
-                        {p}%
-                      </button>
-                    ))}
+                    {WEIGHT_PRESETS.filter((p) => (canaryMode === "new" ? p > 0 : true)).map(
+                      (p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          disabled={
+                            (canaryMode === "existing" && candidateRevs.length === 0) || busy
+                          }
+                          onClick={() => setWeight(p)}
+                          className={`min-h-[26px] rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition ${
+                            weight === p
+                              ? "bg-amber-500 text-white"
+                              : "border border-slate-200 bg-white text-slate-600 hover:border-amber-300"
+                          }`}
+                        >
+                          {p}%
+                        </button>
+                      )
+                    )}
                   </div>
                 </div>
 
@@ -401,12 +596,20 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={busy || (weight > 0 && !targetRevision)}
+                      disabled={
+                        busy ||
+                        newCodeLoading ||
+                        (canaryMode === "existing" && weight > 0 && !targetRevision)
+                      }
                       onClick={() => void applyCanary()}
                       className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
                     >
                       <Split className="h-3.5 w-3.5" />
-                      {busy ? "Applying..." : "Apply Traffic Split"}
+                      {busy
+                        ? "Applying..."
+                        : canaryMode === "new"
+                          ? `Deploy Canary (${weight > 0 ? weight : 10}%)`
+                          : "Apply Traffic Split"}
                     </button>
                     {canary?.active && (
                       <button
@@ -503,9 +706,7 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
                         <div className="truncate font-mono text-[11px] text-slate-600">
                           {rev.image} · {rev.agentProfile}
                         </div>
-                        {rev.note && (
-                          <div className="text-xs text-slate-700">{rev.note}</div>
-                        )}
+                        {rev.note && <div className="text-xs text-slate-700">{rev.note}</div>}
                         <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 tabular-nums">
                           <span>{formatShortDateTime(rev.createdAt)}</span>
                           {rev.createdBy && <span>by {rev.createdBy}</span>}
@@ -521,6 +722,7 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
                           <button
                             type="button"
                             onClick={() => {
+                              setCanaryMode("existing");
                               setTargetRevision(rev.revision);
                               if (weight === 0) setWeight(10);
                             }}

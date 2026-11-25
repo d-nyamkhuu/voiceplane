@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -32,7 +33,7 @@ from voiceplane_gateway.db import WebhookRow
 from voiceplane_gateway.deps import Ctx, enforce_tenant_namespace, get_ctx, require_role
 from voiceplane_gateway.routes.audit import record_audit
 from voiceplane_gateway.ssrf import SSRFBlockedError, validate_outbound_url
-from voiceplane_gateway.webhooks import deliver_single_webhook
+from voiceplane_gateway.webhooks import attempt_webhook_post, deliver_single_webhook
 
 logger = logging.getLogger("voiceplane_gateway.routes.projects")
 
@@ -132,6 +133,21 @@ async def delete_project(
     ctx: Ctx,
     principal: Principal = Depends(_system_admin),
 ) -> dict[str, bool]:
+    proj = await ctx.sessions.get_project(project_id)
+    if proj is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    if ctx.k8s.connected:
+        try:
+            for agent in await ctx.k8s.list_agents(namespace=proj.namespace):
+                await ctx.k8s.delete_agent(agent.name, namespace=proj.namespace)
+                await ctx.sessions.delete_agent_revisions(proj.namespace, agent.name)
+        except Exception:
+            logger.warning(
+                "Best-effort agent cleanup failed when deleting project %s (%s)",
+                project_id,
+                proj.namespace,
+                exc_info=True,
+            )
     deleted = await ctx.sessions.delete_project(project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Organization not found")
@@ -142,6 +158,7 @@ async def delete_project(
         action="organization.delete",
         resource_type="organization",
         resource_id=project_id,
+        details={"namespace": proj.namespace},
     )
     return {"deleted": True}
 
@@ -235,6 +252,7 @@ async def test_webhook(
         secret=hook.secret,
         event_type="webhook.test",
         payload={"webhookId": hook.id, "message": "Test delivery from voiceplane"},
+        max_attempts=1,
     )
     return {"success": ok, "statusCode": code, "error": err}
 
@@ -247,6 +265,60 @@ async def list_webhook_deliveries(
     _scoped: _ScopedWebhook = Depends(_viewer_webhook),
 ) -> list[WebhookDeliveryResponse]:
     return await ctx.sessions.list_webhook_deliveries(webhook_id, limit=limit)
+
+
+@router.post(
+    "/webhooks/{webhook_id}/deliveries/{delivery_id}/retry",
+    response_model=WebhookDeliveryResponse,
+)
+async def retry_webhook_delivery(
+    webhook_id: str,
+    delivery_id: str,
+    request: Request,
+    ctx: Ctx,
+    scoped: _ScopedWebhook = Depends(_operator_webhook),
+) -> WebhookDeliveryResponse:
+    hook = scoped.hook
+    delivery = await ctx.sessions.get_webhook_delivery(delivery_id)
+    if delivery is None or delivery.webhook_id != webhook_id:
+        raise HTTPException(status_code=404, detail="Webhook delivery not found")
+
+    payload: dict[str, Any] = {}
+    if delivery.payload_json:
+        try:
+            parsed = json.loads(delivery.payload_json)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except Exception:
+            payload = {}
+
+    ok, code, err, _ = await attempt_webhook_post(
+        ctx=ctx,
+        url=hook.url,
+        secret=hook.secret,
+        event_type=delivery.event_type,
+        payload=payload,
+    )
+    updated = await ctx.sessions.update_webhook_delivery(
+        delivery.id,
+        status_code=code,
+        success=ok,
+        error=err,
+        attempts=(delivery.attempts or 1) + 1,
+        next_retry_at=None,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Webhook delivery not found")
+    await record_audit(
+        ctx,
+        request,
+        scoped.principal,
+        action="webhook.delivery_retry",
+        resource_type="webhook",
+        resource_id=webhook_id,
+        details={"deliveryId": delivery_id, "success": ok, "attempts": updated.attempts},
+    )
+    return updated
 
 
 # ---------- Session Latency & Usage Analytics ----------

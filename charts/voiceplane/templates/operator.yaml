@@ -20,6 +20,8 @@ spec:
     metadata:
       labels:
         {{- include "voiceplane.componentLabels" (list . "operator") | nindent 8 }}
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ include "voiceplane.fullname" . }}-operator
       {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}

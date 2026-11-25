@@ -19,7 +19,24 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
   const [showLogin, setShowLogin] = useState(false);
+  const [authChecked, setAuthChecked] = useState(false);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
+
+  const syncAllowedNamespace = useCallback(
+    (me: AuthMeResponse | null) => {
+      if (!me) return;
+      const allowed = me.user.allowedNamespaces || ["*"];
+      const isSysAdmin = me.user.role === "system_admin";
+      const current = getActiveNamespace();
+      if (!isSysAdmin && !allowed.includes("*") && allowed.length > 0 && !allowed.includes(current)) {
+        const firstAllowed = allowed[0];
+        setActiveNamespace(firstAllowed);
+        setActiveNs(firstAllowed);
+        writeRouteToUrl(readRouteFromUrl().tab, firstAllowed, true);
+      }
+    },
+    [setActiveNs]
+  );
 
   const loadProjects = useCallback(
     async (me: AuthMeResponse | null) => {
@@ -33,6 +50,7 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
         const validNamespaces = new Set<string>([
           ...(isSysAdmin ? ["*"] : []),
           ...(isAll || allowed.includes(defaultNs) ? [defaultNs] : []),
+          ...allowed.filter((ns) => ns !== "*"),
           ...list.map((p) => p.namespace)
         ]);
         const current = getActiveNamespace();
@@ -59,6 +77,8 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
         const needsLogin = cfg.authRequired && !me.authenticated;
         setShowLogin(needsLogin);
         if (!needsLogin) {
+          // Switch activeNs before unlocking cluster polling so tenant users never hit a 403 flash.
+          syncAllowedNamespace(me);
           await loadProjects(me);
         }
       } catch {
@@ -67,8 +87,10 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
       }
     } catch {
       // Gateway temporarily unreachable
+    } finally {
+      setAuthChecked(true);
     }
-  }, [loadProjects]);
+  }, [loadProjects, syncAllowedNamespace]);
 
   useEffect(() => {
     void checkAuth();
@@ -88,5 +110,14 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
     setShowLogin(true);
   }, []);
 
-  return { authConfig, authMe, showLogin, setShowLogin, projects, checkAuth, markSignedOut };
+  return {
+    authConfig,
+    authMe,
+    authChecked,
+    showLogin,
+    setShowLogin,
+    projects,
+    checkAuth,
+    markSignedOut
+  };
 }

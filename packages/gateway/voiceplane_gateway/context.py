@@ -21,5 +21,5 @@ class GatewayContext:
     k8s: K8sControlPlane
     pool: PoolManager
     sessions: SessionStore
-    livekit: LiveKitProvisioner
+    livekit: LiveKitProvisioner | None
     daily: DailyProvisioner

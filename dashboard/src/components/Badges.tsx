@@ -23,6 +23,8 @@ const STATE_STYLES: Record<string, string> = {
   Healthy: "bg-emerald-50 text-emerald-700 border-emerald-200",
   Scaling: "bg-violet-50 text-violet-700 border-violet-200",
   Draining: "bg-amber-50 text-amber-800 border-amber-200",
+  Degraded: "bg-amber-50 text-amber-800 border-amber-200",
+  Blocked: "bg-rose-50 text-rose-700 border-rose-200",
   Pending: "bg-slate-100 text-slate-600 border-slate-200"
 };
 
@@ -49,6 +51,8 @@ const DOT_STYLES: Record<string, string> = {
   Healthy: "bg-emerald-500",
   Scaling: "bg-violet-500",
   Draining: "bg-amber-500",
+  Degraded: "bg-amber-500",
+  Blocked: "bg-rose-500",
   Pending: "bg-slate-400"
 };
 

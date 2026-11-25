@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import re
 import secrets
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import jwt
 from fastapi import HTTPException
+from voiceplane_common.auth import constant_time_compare
+from voiceplane_common.crd import VoiceAgentSpec
 
 from voiceplane_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
-from voiceplane_gateway.transports.session import SessionStart, collect_transport_config
+from voiceplane_gateway.transports.session import (
+    SessionStart,
+    collect_agent_secret_config,
+)
+
+if TYPE_CHECKING:
+    from voiceplane_gateway.context import GatewayContext
 
 logger = logging.getLogger("voiceplane_gateway.transports.livekit")
 
@@ -87,9 +98,60 @@ def mint_livekit_sip_token(api_key: str, api_secret: str, ttl_seconds: int = 300
     return _mint(api_key, api_secret, ttl_seconds, {"sip": {"admin": True, "call": True}})
 
 
-def _mint_room_admin_token(api_key: str, api_secret: str) -> str:
-    """Short-lived ``roomCreate`` token for the RoomService RPCs (no ``jti``)."""
-    return _mint(api_key, api_secret, 60, {"video": {"roomCreate": True}}, jti=False)
+def _mint_room_admin_token(
+    api_key: str, api_secret: str, room_name: str | None = None
+) -> str:
+    """Short-lived ``roomCreate``/``roomAdmin`` token for RoomService RPCs (no ``jti``)."""
+    video: dict[str, object] = {"roomCreate": True, "roomAdmin": True, "roomList": True}
+    if room_name:
+        video["room"] = room_name
+    return _mint(api_key, api_secret, 60, {"video": video}, jti=False)
+
+
+def verify_livekit_webhook_jwt(
+    raw_body: bytes,
+    authorization: str | None,
+    api_key: str,
+    api_secret: str,
+) -> dict[str, Any]:
+    """Verify LiveKit Webhook Authorization JWT + SHA-256 body digest (base64 or hex)."""
+    if not authorization or not authorization.strip():
+        raise HTTPException(status_code=401, detail="Missing LiveKit webhook Authorization header")
+    raw_tok = authorization.strip()
+    if raw_tok.lower().startswith("bearer "):
+        raw_tok = raw_tok.split(" ", 1)[1].strip()
+    try:
+        claims = jwt.decode(
+            raw_tok,
+            api_secret,
+            algorithms=["HS256"],
+            issuer=api_key,
+        )
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=401, detail="Invalid LiveKit webhook JWT signature"
+        ) from exc
+
+    claim_sha = str(claims.get("sha256") or "").strip()
+    if not claim_sha:
+        raise HTTPException(status_code=401, detail="Missing sha256 claim in LiveKit webhook JWT")
+
+    digest = hashlib.sha256(raw_body).digest()
+    b64_std = base64.b64encode(digest).decode("ascii")
+    b64_url = base64.urlsafe_b64encode(digest).decode("ascii")
+    hex_dig = digest.hex()
+    valid_forms = (
+        b64_std,
+        b64_std.rstrip("="),
+        b64_url,
+        b64_url.rstrip("="),
+    )
+    matched = any(constant_time_compare(claim_sha, cand) for cand in valid_forms) or (
+        constant_time_compare(claim_sha.lower(), hex_dig)
+    )
+    if not matched:
+        raise HTTPException(status_code=401, detail="LiveKit webhook sha256 body mismatch")
+    return dict(claims)
 
 
 def _ws_to_http(url: str) -> str:
@@ -199,6 +261,15 @@ class LiveKitProvisioner:
         """Best-effort Twirp DeleteRoom call to disconnect any lingering bot/client."""
         await self._room_rpc_best_effort("DeleteRoom", room_name, {"room": room_name})
 
+    async def list_participants(self, room_name: str) -> list[dict[str, object]]:
+        """List active participants in ``room_name`` via LiveKit RoomService."""
+        token = _mint_room_admin_token(self.api_key, self.api_secret, room_name=room_name)
+        res = await self._twirp(
+            "livekit.RoomService", "ListParticipants", token, {"room": room_name}, 5.0
+        )
+        items = res.get("participants")
+        return list(items) if isinstance(items, list) else []
+
     async def start_room_recording(
         self,
         room_name: str,
@@ -242,6 +313,7 @@ class LiveKitProvisioner:
         allowed_addresses: list[str] | None = None,
         auth_username: str | None = None,
         auth_password: str | None = None,
+        metadata: str | None = None,
     ) -> dict[str, object]:
         trunk: dict[str, object] = {"name": name, "numbers": numbers}
         if allowed_addresses:
@@ -250,7 +322,43 @@ class LiveKitProvisioner:
             trunk["auth_username"] = auth_username
         if auth_password:
             trunk["auth_password"] = auth_password
+        if metadata:
+            trunk["metadata"] = metadata
         return await self._sip_rpc("CreateSIPInboundTrunk", {"trunk": trunk})
+
+    async def list_sip_outbound_trunks(self) -> list[dict[str, object]]:
+        res = await self._sip_rpc("ListSIPOutboundTrunk", {})
+        items = res.get("items")
+        return list(items) if isinstance(items, list) else []
+
+    async def create_sip_outbound_trunk(
+        self,
+        name: str,
+        address: str,
+        numbers: list[str],
+        transport: str = "udp",
+        auth_username: str | None = None,
+        auth_password: str | None = None,
+        metadata: str | None = None,
+    ) -> dict[str, object]:
+        transport_enum = {
+            "udp": "SIP_TRANSPORT_UDP",
+            "tcp": "SIP_TRANSPORT_TCP",
+            "tls": "SIP_TRANSPORT_TLS",
+        }.get(transport.lower(), "SIP_TRANSPORT_AUTO")
+        trunk: dict[str, object] = {
+            "name": name,
+            "address": address,
+            "numbers": numbers,
+            "transport": transport_enum,
+        }
+        if auth_username:
+            trunk["auth_username"] = auth_username
+        if auth_password:
+            trunk["auth_password"] = auth_password
+        if metadata:
+            trunk["metadata"] = metadata
+        return await self._sip_rpc("CreateSIPOutboundTrunk", {"trunk": trunk})
 
     async def delete_sip_trunk(self, sip_trunk_id: str) -> dict[str, object]:
         return await self._sip_rpc("DeleteSIPTrunk", {"sip_trunk_id": sip_trunk_id})
@@ -266,6 +374,7 @@ class LiveKitProvisioner:
         room_prefix: str = "sip-",
         trunk_ids: list[str] | None = None,
         agent_name: str | None = None,
+        namespace: str | None = None,
         pin: str | None = None,
     ) -> dict[str, object]:
         individual: dict[str, object] = {"room_prefix": room_prefix}
@@ -276,14 +385,72 @@ class LiveKitProvisioner:
             "rule": {"dispatch_rule_individual": individual},
             "trunk_ids": trunk_ids or [],
         }
+        meta_obj: dict[str, str] = {}
         if agent_name:
-            payload["metadata"] = json.dumps({"agentName": agent_name}, separators=(",", ":"))
+            meta_obj["agentName"] = agent_name
+        if namespace:
+            meta_obj["namespace"] = namespace
+        if meta_obj:
+            payload["metadata"] = json.dumps(meta_obj, separators=(",", ":"))
         return await self._sip_rpc("CreateSIPDispatchRule", payload)
 
     async def delete_sip_dispatch_rule(self, sip_dispatch_rule_id: str) -> dict[str, object]:
         return await self._sip_rpc(
             "DeleteSIPDispatchRule", {"sip_dispatch_rule_id": sip_dispatch_rule_id}
         )
+
+    async def create_sip_participant(
+        self,
+        sip_trunk_id: str,
+        sip_call_to: str,
+        room_name: str,
+        *,
+        participant_identity: str | None = None,
+        participant_name: str | None = None,
+        sip_number: str | None = None,
+        dtmf: str | None = None,
+        play_dialtone: bool = False,
+        wait_until_answered: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "sip_trunk_id": sip_trunk_id,
+            "sip_call_to": sip_call_to,
+            "room_name": room_name,
+            "participant_identity": participant_identity or f"sip-{secrets.token_hex(4)}",
+            "participant_name": participant_name or sip_call_to,
+            "play_dialtone": play_dialtone,
+            "wait_until_answered": wait_until_answered,
+        }
+        if sip_number:
+            payload["sip_number"] = sip_number
+        if dtmf:
+            payload["dtmf"] = dtmf
+        if headers:
+            payload["headers"] = headers
+        return await self._sip_rpc("CreateSIPParticipant", payload)
+
+    async def transfer_sip_participant(
+        self,
+        room_name: str,
+        participant_identity: str,
+        transfer_to: str,
+        *,
+        play_dialtone: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        uri = transfer_to.strip()
+        if not uri.lower().startswith(("sip:", "sips:", "tel:")):
+            uri = f"sip:{uri}" if "@" in uri else f"tel:{uri}"
+        payload: dict[str, object] = {
+            "room_name": room_name,
+            "participant_identity": participant_identity,
+            "transfer_to": uri,
+            "play_dialtone": play_dialtone,
+        }
+        if headers:
+            payload["headers"] = headers
+        return await self._sip_rpc("TransferSIPParticipant", payload)
 
 
 # ---------- Session start ----------
@@ -302,11 +469,17 @@ def livekit_room_lock_key(room_name: str) -> str:
     return f"voiceplane:lkroom:{room_name}"
 
 
-async def _session_provisioner(start: SessionStart) -> LiveKitProvisioner:
-    """The platform provisioner, or one for the agent's own LiveKit server (H9: SSRF-checked)."""
-    ctx = start.ctx
-    lk_spec = start.spec.transports.livekit
-    lk_cfg = await collect_transport_config(start, explicit_secret_ref=lk_spec.secretRef)
+def livekit_sip_dispatched_key(room_name: str) -> str:
+    return f"voiceplane:lksip_dispatched:{room_name}"
+
+
+async def _build_custom_livekit_provisioner(
+    ctx: GatewayContext, spec: VoiceAgentSpec, namespace: str
+) -> LiveKitProvisioner | None:
+    lk_spec = spec.transports.livekit
+    lk_cfg = await collect_agent_secret_config(
+        ctx, spec, namespace, explicit_secret_ref=lk_spec.secretRef
+    )
     custom_lk_url = (lk_spec.url or lk_cfg.get("LIVEKIT_URL") or "").strip()
     if not (custom_lk_url or lk_spec.secretRef):
         return ctx.livekit
@@ -352,6 +525,30 @@ async def _session_provisioner(start: SessionStart) -> LiveKitProvisioner:
         restrict_outbound=True,
         allow_internal_hosts=allow_hosts,
     )
+
+
+async def resolve_agent_livekit_provisioner(
+    ctx: GatewayContext, agent_name: str, namespace: str
+) -> LiveKitProvisioner | None:
+    """Resolve the custom per-agent LiveKitProvisioner if configured, else platform LiveKit."""
+    if ctx.k8s.connected:
+        try:
+            agent = await ctx.k8s.get_agent(agent_name, namespace=namespace)
+            if agent is not None:
+                return await _build_custom_livekit_provisioner(ctx, agent.spec, namespace)
+        except HTTPException:
+            return ctx.livekit
+        except Exception:
+            logger.debug("Falling back to platform LiveKit for %s/%s", namespace, agent_name)
+    return ctx.livekit
+
+
+async def _session_provisioner(start: SessionStart) -> LiveKitProvisioner:
+    """The platform provisioner, or one for the agent's own LiveKit server (H9: SSRF-checked)."""
+    prov = await _build_custom_livekit_provisioner(start.ctx, start.spec, start.namespace)
+    if prov is None:
+        raise HTTPException(status_code=400, detail="LiveKit is not enabled on this cluster")
+    return prov
 
 
 async def prepare(start: SessionStart) -> None:

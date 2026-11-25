@@ -12,6 +12,7 @@ export interface RoleCapabilities {
   level: number;
   isViewer: boolean;
   canOperate: boolean;
+  canManageSip: boolean;
   canAdmin: boolean;
   isSystemAdmin: boolean;
   canManageRole: (targetRole: UserRole) => boolean;
@@ -31,6 +32,7 @@ export function getRoleCapabilities(role?: UserRole | null): RoleCapabilities {
     level,
     isViewer: level < ROLE_LEVEL.operator,
     canOperate,
+    canManageSip: canOperate,
     canAdmin,
     isSystemAdmin,
     canManageRole: (targetRole: UserRole) => (ROLE_LEVEL[targetRole] ?? 99) <= level,

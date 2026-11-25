@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 
+from voiceplane_gateway.ssrf import (
+    SSRFBlockedError,
+    _UnresolvableHostError,
+    validate_outbound_url,
+)
 from voiceplane_gateway.transports.session import SessionStart
 
 
@@ -19,6 +24,19 @@ async def prepare(start: SessionStart) -> None:
                 f"'{start.agent_name}' (spec.transports.moq.allowSessionOverrides)"
             ),
         )
+    if moq_overrides and req.moqRelayUrl:
+        try:
+            await validate_outbound_url(
+                req.moqRelayUrl,
+                allow_internal_hosts=settings.parsed_allowed_internal_hosts(),
+            )
+        except _UnresolvableHostError:
+            # Static host/scheme/IP policy already passed; offline DNS in airgapped setups is ok.
+            pass
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid moqRelayUrl: {exc}"
+            ) from exc
     client_relay = req.moqRelayUrl or moq_spec.relayUrl or settings.moq_relay_url
     internal_relay = (
         req.moqRelayUrl

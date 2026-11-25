@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from voiceplane_common.crd import EnvVarSpec
+from voiceplane_common.crd import EnvVarSpec, compute_revision
 from voiceplane_common.models import (
     ProviderConfigField,
     ProviderConfigureRequest,
@@ -19,6 +19,7 @@ from voiceplane_common.models import (
     ProviderSecretField,
 )
 
+from voiceplane_gateway.agent_spec_guard import enforce_agent_spec_write
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.deps import (
     Ctx,
@@ -26,6 +27,7 @@ from voiceplane_gateway.deps import (
     explicit_concrete_namespace,
     resolved_namespace_or_all,
 )
+from voiceplane_gateway.k8s_client import compute_secret_digest, roll_agents_using_secret
 from voiceplane_gateway.provider_registry import load_provider_catalog
 from voiceplane_gateway.routes.audit import record_audit
 from voiceplane_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
@@ -420,16 +422,51 @@ async def configure_provider(
         agent = await ctx.k8s.get_agent(req.attachToAgent, namespace=target_ns)
         if agent is None:
             raise HTTPException(status_code=404, detail=f"Agent '{req.attachToAgent}' not found")
-        spec = agent.spec
-        if req.secretSetName not in spec.secretRefs and merged_secret_data:
+        spec = agent.spec.model_copy(deep=True)
+        existing_secrets = (
+            await ctx.k8s.list_secrets(namespace=target_ns, include_external=True)
+            if ctx.k8s.connected
+            else []
+        )
+        secret_exists = bool(merged_secret_data) or any(
+            s.name == req.secretSetName for s in existing_secrets
+        )
+        if req.secretSetName not in spec.secretRefs and secret_exists:
             spec.secretRefs.append(req.secretSetName)
+
+        if ctx.k8s.connected and req.secretSetName in spec.secretRefs:
+            sec_data = await ctx.k8s.get_secret_data(
+                req.secretSetName, namespace=target_ns, allow_external=True
+            )
+            if sec_data is not None:
+                spec.secretDigests[req.secretSetName] = compute_secret_digest(sec_data)
 
         if cleaned_env:
             env_map = {e.name: e.value for e in spec.env}
             env_map.update(cleaned_env)
             spec.env = [EnvVarSpec(name=k, value=v) for k, v in sorted(env_map.items())]
 
+        await enforce_agent_spec_write(ctx, scope.principal, agent.name, target_ns, spec)
         attached_agent = await ctx.k8s.upsert_agent(name=agent.name, spec=spec, namespace=target_ns)
+        bot_code: str | None = None
+        if spec.codeConfigMap:
+            found_code = await ctx.k8s.get_agent_code(agent.name, namespace=target_ns)
+            if found_code is not None:
+                bot_code = found_code[1]
+        await ctx.sessions.record_agent_revision(
+            namespace=target_ns,
+            agent_name=agent.name,
+            revision=compute_revision(spec),
+            spec_dict=spec.model_dump(mode="json", exclude_none=True),
+            bot_code=bot_code,
+            created_by=scope.principal.email,
+            note=f"Configured provider secret '{req.secretSetName}'",
+        )
+
+    if merged_secret_data:
+        await roll_agents_using_secret(
+            ctx, target_ns, req.secretSetName, created_by=scope.principal.email
+        )
 
     await record_audit(
         ctx,

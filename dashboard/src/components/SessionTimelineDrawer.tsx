@@ -8,32 +8,48 @@ import {
   Clock,
   Download,
   Gauge,
+  Hash,
   MessageSquare,
+  PhoneForwarded,
   RefreshCw,
   Search,
+  Send,
   Terminal,
   User,
+  Volume2,
   Wrench,
   Zap
 } from "lucide-react";
 import {
   api,
   formatApiError,
+  getSessionRecordingAudioUrl,
   type SessionEventRecord,
   type SessionRecord,
+  type SessionRecordingInfoResponse,
   type SessionTimelineResponse
 } from "../api/client";
 import { StatusBadge } from "./Badges";
+import { useToast } from "./Toast";
 import { CopyChip, SlideOverDrawer } from "./ui";
 
 interface Props {
   session: SessionRecord | null;
+  canOperate?: boolean;
   onClose: () => void;
   onInspectPodLogs: (podName: string, podNamespace: string) => void;
+  onRefresh?: () => void;
 }
 
 type ViewTab = "timeline" | "turns" | "tools";
-type CategoryFilter = "all" | "transcript" | "tool" | "interruption" | "metric" | "error";
+type CategoryFilter =
+  | "all"
+  | "transcript"
+  | "tool"
+  | "interruption"
+  | "dtmf"
+  | "metric"
+  | "error";
 
 function formatOffset(ms: number): string {
   const clamped = Math.max(0, ms);
@@ -41,6 +57,13 @@ function formatOffset(ms: number): string {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec - mins * 60;
   return `${String(mins).padStart(2, "0")}:${secs.toFixed(1).padStart(4, "0")}`;
+}
+
+function formatBytes(bytes?: number | null): string {
+  if (bytes == null || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function formatJson(val: unknown): string {
@@ -60,8 +83,16 @@ interface SwimlaneSpan {
   isPoint?: boolean;
 }
 
-export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Props) {
+export function SessionTimelineDrawer({
+  session,
+  canOperate = true,
+  onClose,
+  onInspectPodLogs,
+  onRefresh
+}: Props) {
+  const toast = useToast();
   const [data, setData] = useState<SessionTimelineResponse | null>(null);
+  const [recording, setRecording] = useState<SessionRecordingInfoResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [viewTab, setViewTab] = useState<ViewTab>("timeline");
@@ -69,6 +100,17 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
   const [search, setSearch] = useState("");
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+
+  // Live call controls state
+  const [activeControlPanel, setActiveControlPanel] = useState<"none" | "transfer" | "dtmf">(
+    "none"
+  );
+  const [transferTo, setTransferTo] = useState("");
+  const [transferMode, setTransferMode] = useState<"cold" | "warm">("cold");
+  const [playDialtone, setPlayDialtone] = useState(false);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [dtmfDigits, setDtmfDigits] = useState("");
+  const [dtmfBusy, setDtmfBusy] = useState(false);
 
   const sessionId = session?.sessionId ?? null;
   const sessionStatus = session?.status ?? null;
@@ -78,8 +120,12 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
       if (!sessionId) return;
       if (!silent) setLoading(true);
       try {
-        const res = await api.getSessionTimeline(sessionId);
+        const [res, rec] = await Promise.all([
+          api.getSessionTimeline(sessionId),
+          api.getSessionRecording(sessionId).catch(() => null)
+        ]);
         setData(res);
+        setRecording(rec);
         setError(null);
       } catch (err) {
         setError(formatApiError(err));
@@ -93,14 +139,22 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
   useEffect(() => {
     if (!sessionId) {
       setData(null);
+      setRecording(null);
       setSelectedEventId(null);
       setExpandedTools({});
+      setActiveControlPanel("none");
       setError(null);
       return;
     }
     setData(null);
+    setRecording(null);
     setSelectedEventId(null);
     setExpandedTools({});
+    setActiveControlPanel("none");
+    setTransferTo("");
+    setTransferMode("cold");
+    setPlayDialtone(false);
+    setDtmfDigits("");
     setViewTab("timeline");
     setCategoryFilter("all");
     setSearch("");
@@ -113,6 +167,47 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
     const id = window.setInterval(() => void load(true), 3000);
     return () => window.clearInterval(id);
   }, [sessionId, data?.session.status, sessionStatus, load]);
+
+  async function handleTransferSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!sessionId || !transferTo.trim()) return;
+    setTransferBusy(true);
+    try {
+      const res = await api.transferSession(sessionId, {
+        transferTo: transferTo.trim(),
+        mode: transferMode,
+        playDialtone
+      });
+      toast.success(
+        `Initiated ${res.mode} call transfer`,
+        `Transferred to ${res.transferTo} via ${res.provider}.`
+      );
+      setActiveControlPanel("none");
+      setTransferTo("");
+      onRefresh?.();
+      await load(true);
+    } catch (err) {
+      toast.error("Call transfer failed", formatApiError(err));
+    } finally {
+      setTransferBusy(false);
+    }
+  }
+
+  async function handleSendDtmf(digits: string) {
+    const clean = digits.trim();
+    if (!sessionId || !clean) return;
+    setDtmfBusy(true);
+    try {
+      await api.sendSessionDtmf(sessionId, clean);
+      toast.success(`Sent DTMF '${clean}'`);
+      if (digits === dtmfDigits) setDtmfDigits("");
+      await load(true);
+    } catch (err) {
+      toast.error("Failed to send DTMF", formatApiError(err));
+    } finally {
+      setDtmfBusy(false);
+    }
+  }
 
   const events = data?.events ?? [];
   const summary = data?.summary;
@@ -152,6 +247,15 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
           tone: "bg-amber-500",
           isPoint: true
         });
+      } else if (ev.category === "dtmf") {
+        userSpans.push({
+          id: ev.id,
+          startMs: ev.offsetMs,
+          endMs: ev.offsetMs + 200,
+          label: ev.title || "DTMF tone",
+          tone: "bg-cyan-600",
+          isPoint: true
+        });
       } else if (ev.eventType === "llm.response") {
         llmSpans.push({
           id: ev.id,
@@ -160,10 +264,7 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
           label: ev.text ? `LLM: ${ev.text.slice(0, 48)}` : ev.title,
           tone: "bg-indigo-600"
         });
-      } else if (
-        ev.category === "tool" &&
-        ev.eventType !== "tool.started"
-      ) {
+      } else if (ev.category === "tool" && ev.eventType !== "tool.started") {
         const tName = String(ev.payload?.toolName || ev.title);
         toolSpans.push({
           id: ev.id,
@@ -197,10 +298,7 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
   }, [events]);
 
   const toolEvents = useMemo(
-    () =>
-      events.filter(
-        (ev) => ev.category === "tool" && ev.eventType !== "tool.started"
-      ),
+    () => events.filter((ev) => ev.category === "tool" && ev.eventType !== "tool.started"),
     [events]
   );
 
@@ -248,11 +346,16 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
 
   const activeSession = data?.session ?? session;
   const isLive = activeSession?.status === "active";
+  const audioSrc = activeSession
+    ? recording?.audioUrl || getSessionRecordingAudioUrl(activeSession.sessionId)
+    : "";
 
   return (
     <SlideOverDrawer
       open={Boolean(session)}
-      title={activeSession ? `Call Session Viewer · ${activeSession.agentName}` : "Call Session Viewer"}
+      title={
+        activeSession ? `Call Session Viewer · ${activeSession.agentName}` : "Call Session Viewer"
+      }
       subtitle={
         activeSession
           ? `${activeSession.namespace} · ${activeSession.transport.toUpperCase()} · rev-${activeSession.revision.slice(0, 7)}`
@@ -266,7 +369,10 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
         {activeSession && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              <CopyChip value={activeSession.sessionId} display={activeSession.sessionId.slice(0, 16)} />
+              <CopyChip
+                value={activeSession.sessionId}
+                display={activeSession.sessionId.slice(0, 16)}
+              />
               <StatusBadge status={activeSession.status} />
               {isLive && (
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
@@ -276,6 +382,36 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
+              {isLive && canOperate && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveControlPanel((p) => (p === "transfer" ? "none" : "transfer"))
+                    }
+                    className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      activeControlPanel === "transfer"
+                        ? "border-indigo-600 bg-indigo-600 text-white"
+                        : "border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                    }`}
+                  >
+                    <PhoneForwarded className="h-3.5 w-3.5" /> Transfer Call
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveControlPanel((p) => (p === "dtmf" ? "none" : "dtmf"))
+                    }
+                    className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      activeControlPanel === "dtmf"
+                        ? "border-cyan-600 bg-cyan-600 text-white"
+                        : "border-cyan-200 bg-cyan-50 text-cyan-800 hover:bg-cyan-100"
+                    }`}
+                  >
+                    <Hash className="h-3.5 w-3.5" /> Send DTMF
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => onInspectPodLogs(activeSession.podName, activeSession.namespace)}
@@ -299,6 +435,161 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Live Call Controls Popover/Panel (Transfer + DTMF) */}
+        {isLive && canOperate && activeControlPanel === "transfer" && (
+          <form
+            onSubmit={handleTransferSubmit}
+            className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-slate-900">
+                <PhoneForwarded className="h-4 w-4 text-indigo-600" />
+                Transfer Live Call
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveControlPanel("none")}
+                className="text-[11px] font-medium text-slate-500 hover:text-slate-800"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <label className="block sm:col-span-2">
+                <span className="font-semibold text-slate-700">
+                  Destination Phone (E.164) or SIP URI
+                </span>
+                <input
+                  value={transferTo}
+                  onChange={(e) => setTransferTo(e.target.value)}
+                  placeholder="+15551234567 or sip:human-support@pbx.example.com"
+                  required
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-semibold text-slate-700">Transfer Mode</span>
+                <select
+                  value={transferMode}
+                  onChange={(e) => setTransferMode(e.target.value as "cold" | "warm")}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white py-2 pl-2.5 text-xs text-slate-900"
+                >
+                  <option value="cold">Cold Transfer (REFER / Redirect)</option>
+                  <option value="warm">Warm Transfer (Consult / Bridge)</option>
+                </select>
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={playDialtone}
+                  onChange={(e) => setPlayDialtone(e.target.checked)}
+                  className="rounded border-slate-300 accent-indigo-600"
+                />
+                Play dialtone to caller during transfer handoff
+              </label>
+              <button
+                type="submit"
+                disabled={transferBusy || !transferTo.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+              >
+                <PhoneForwarded className="h-3.5 w-3.5" />
+                {transferBusy ? "Transferring..." : "Execute Transfer"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {isLive && canOperate && activeControlPanel === "dtmf" && (
+          <div className="space-y-3 rounded-xl border border-cyan-200 bg-cyan-50/40 p-4 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-slate-900">
+                <Hash className="h-4 w-4 text-cyan-700" />
+                Send Live DTMF Tones
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveControlPanel("none")}
+                className="text-[11px] font-medium text-slate-500 hover:text-slate-800"
+              >
+                Close
+              </button>
+            </div>
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+              <div className="grid w-48 shrink-0 grid-cols-3 gap-1.5">
+                {["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    disabled={dtmfBusy}
+                    onClick={() => void handleSendDtmf(d)}
+                    className="rounded-lg border border-slate-300 bg-white py-1.5 font-mono text-xs font-semibold text-slate-800 shadow-2xs hover:border-cyan-500 hover:bg-cyan-50 hover:text-cyan-800 disabled:opacity-40"
+                  >
+                    {d}
+                  </button>
+                ))}
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSendDtmf(dtmfDigits);
+                }}
+                className="flex flex-1 gap-2"
+              >
+                <input
+                  value={dtmfDigits}
+                  onChange={(e) => setDtmfDigits(e.target.value)}
+                  pattern="^[0-9A-D*#wW]+$"
+                  placeholder="Sequence e.g. 1w234#"
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                />
+                <button
+                  type="submit"
+                  disabled={dtmfBusy || !dtmfDigits.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-800 disabled:opacity-40"
+                >
+                  <Send className="h-3.5 w-3.5" /> Send
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Embedded Call Recording Audio Player */}
+        {recording?.available && activeSession && (
+          <div className="flex flex-col gap-3 rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-700">
+                <Volume2 className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-xs font-semibold text-slate-900">Call Audio Recording</div>
+                <div className="text-[11px] text-slate-500">
+                  {recording.contentType || "audio/wav"}
+                  {recording.sizeBytes ? ` · ${formatBytes(recording.sizeBytes)}` : ""}
+                  {recording.durationMs ? ` · ${(recording.durationMs / 1000).toFixed(1)}s` : ""}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <audio
+                controls
+                preload="metadata"
+                src={audioSrc}
+                className="h-9 w-full max-w-xs sm:w-64"
+              />
+              <a
+                href={audioSrc}
+                download={`session-${activeSession.sessionId.slice(0, 12)}.wav`}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-50"
+              >
+                <Download className="h-3.5 w-3.5" /> Download
+              </a>
             </div>
           </div>
         )}
@@ -351,7 +642,7 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
         </div>
 
         {/* Interactive Swimlane Waterfall */}
-        <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Activity className="h-4 w-4 text-indigo-600" />
@@ -373,11 +664,14 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
               <span className="inline-flex items-center gap-1">
                 <span className="h-2 w-2 rounded-full bg-amber-500" /> Barge-in
               </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-cyan-600" /> DTMF
+              </span>
             </div>
           </div>
 
           {/* Time axis */}
-          <div className="grid grid-cols-[92px_1fr] items-center gap-3 text-[10px] font-mono text-slate-400 tabular-nums">
+          <div className="grid grid-cols-[92px_1fr] items-center gap-3 font-mono text-[10px] text-slate-400 tabular-nums">
             <span>Track</span>
             <div className="flex items-center justify-between border-b border-slate-100 pb-1">
               <span>00:00.0</span>
@@ -397,7 +691,10 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
                     const leftPct = Math.min(96, (sp.startMs / totalSpanMs) * 100);
                     const widthPct = sp.isPoint
                       ? 0
-                      : Math.max(2, Math.min(100 - leftPct, ((sp.endMs - sp.startMs) / totalSpanMs) * 100));
+                      : Math.max(
+                          2,
+                          Math.min(100 - leftPct, ((sp.endMs - sp.startMs) / totalSpanMs) * 100)
+                        );
                     return sp.isPoint ? (
                       <button
                         key={sp.id}
@@ -405,10 +702,12 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
                         onClick={() => selectAndScrollEvent(sp.id)}
                         title={`${formatOffset(sp.startMs)} · ${sp.label}`}
                         style={{ left: `${leftPct}%` }}
-                        className="absolute top-0 bottom-0 z-10 w-6 -translate-x-1/2 flex items-center justify-center group"
+                        className="group absolute top-0 bottom-0 z-10 flex w-6 -translate-x-1/2 items-center justify-center"
                         aria-label={sp.label}
                       >
-                        <span className="h-5 w-1.5 rounded-full bg-amber-500 ring-2 ring-white group-hover:scale-125 transition" />
+                        <span
+                          className={`h-5 w-1.5 rounded-full ${sp.tone} ring-2 ring-white transition group-hover:scale-125`}
+                        />
                       </button>
                     ) : (
                       <button
@@ -463,7 +762,7 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search transcript, tool name, args..."
+                placeholder="Search transcript, tool name, DTMF..."
                 className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400"
               />
             </div>
@@ -480,6 +779,7 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
                   { id: "transcript", label: "Transcript & Speech" },
                   { id: "tool", label: "Tool Calls" },
                   { id: "interruption", label: "Interruptions" },
+                  { id: "dtmf", label: "DTMF" },
                   { id: "metric", label: "Latency & Usage" },
                   { id: "error", label: "Errors" }
                 ] as Array<{ id: CategoryFilter; label: string }>
@@ -502,7 +802,7 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
             {filteredEvents.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center text-xs text-slate-500">
                 {events.length <= 2
-                  ? "No pipeline turn/tool events captured yet. Attach runner_args.create_timeline_observer() to PipelineTask(observers=[...]) in your bot to stream transcripts, tool calls, and latencies here."
+                  ? "No pipeline turn/tool events captured yet. SessionTimelineObserver is attached automatically on PipelineTask pipelines (or call runner_args.create_timeline_observer())."
                   : "No events match this filter."}
               </div>
             ) : (
@@ -540,7 +840,7 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
                 return (
                   <div
                     key={t.turnIndex}
-                    className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5"
+                    className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -572,9 +872,15 @@ export function SessionTimelineDrawer({ session, onClose, onInspectPodLogs }: Pr
                       <div className="space-y-1">
                         <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
                           {sttPct > 0 && <div className="bg-sky-500" style={{ width: `${sttPct}%` }} />}
-                          {llmPct > 0 && <div className="bg-indigo-600" style={{ width: `${llmPct}%` }} />}
-                          {toolPct > 0 && <div className="bg-violet-600" style={{ width: `${toolPct}%` }} />}
-                          {ttsPct > 0 && <div className="bg-emerald-500" style={{ width: `${ttsPct}%` }} />}
+                          {llmPct > 0 && (
+                            <div className="bg-indigo-600" style={{ width: `${llmPct}%` }} />
+                          )}
+                          {toolPct > 0 && (
+                            <div className="bg-violet-600" style={{ width: `${toolPct}%` }} />
+                          )}
+                          {ttsPct > 0 && (
+                            <div className="bg-emerald-500" style={{ width: `${ttsPct}%` }} />
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-3 font-mono text-[10px] text-slate-500 tabular-nums">
                           {t.sttMs != null && <span className="text-sky-700">STT {t.sttMs}ms</span>}
@@ -660,8 +966,14 @@ function TimelineEventCard({
   const isTool = ev.category === "tool";
   const isError = ev.category === "error" || ev.status === "error";
   const isInterruption = ev.category === "interruption";
+  const isDtmf = ev.category === "dtmf";
   const isUserTranscript = ev.eventType === "user.transcript";
   const isBotResponse = ev.eventType === "llm.response";
+
+  const dtmfDigits =
+    isDtmf && (ev.payload?.digits || ev.payload?.digit)
+      ? String(ev.payload.digits ?? ev.payload.digit)
+      : null;
 
   const icon = isTool ? (
     <Wrench className={`h-3.5 w-3.5 ${isError ? "text-rose-600" : "text-violet-600"}`} />
@@ -669,6 +981,8 @@ function TimelineEventCard({
     <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
   ) : isInterruption ? (
     <Zap className="h-3.5 w-3.5 text-amber-600" />
+  ) : isDtmf ? (
+    <Hash className="h-3.5 w-3.5 text-cyan-700" />
   ) : isUserTranscript ? (
     <User className="h-3.5 w-3.5 text-sky-600" />
   ) : isBotResponse ? (
@@ -685,7 +999,9 @@ function TimelineEventCard({
         ? "border-violet-200/80 bg-violet-50/20"
         : isInterruption
           ? "border-amber-200 bg-amber-50/40"
-          : "border-slate-200 bg-white";
+          : isDtmf
+            ? "border-cyan-200 bg-cyan-50/30"
+            : "border-slate-200 bg-white";
 
   const hasToolDetails = Boolean(
     isTool &&
@@ -708,6 +1024,11 @@ function TimelineEventCard({
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-xs font-semibold text-slate-900">{ev.title}</span>
+              {isDtmf && (
+                <span className="rounded bg-cyan-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-800">
+                  DTMF{dtmfDigits ? `: ${dtmfDigits}` : ""}
+                </span>
+              )}
               {ev.turnIndex != null && ev.turnIndex > 0 && (
                 <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
                   T{ev.turnIndex}
@@ -730,7 +1051,9 @@ function TimelineEventCard({
               )}
             </div>
             {ev.text && (
-              <p className="text-xs leading-relaxed text-slate-700 whitespace-pre-wrap">{ev.text}</p>
+              <p className="whitespace-pre-wrap text-xs leading-relaxed text-slate-700">
+                {ev.text}
+              </p>
             )}
           </div>
         </div>

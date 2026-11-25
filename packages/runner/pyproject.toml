@@ -6,6 +6,17 @@ build-backend = "hatchling.build"
 name = "voiceplane-runner"
 version = "0.1.0"
 description = "Lightweight pre-warming container runner shim for Pipecat bots on Kubernetes"
+license = "MIT"
+authors = [{ name = "d-nyamkhuu" }]
+keywords = ["voiceplane", "pipecat", "voice-ai", "webrtc", "livekit", "sip"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 requires-python = ">=3.11"
 dependencies = [
   "voiceplane-common>=0.1.0",
@@ -15,6 +26,15 @@ dependencies = [
   "httpx>=0.27.0",
   "websockets>=13.0",
 ]
+
+[project.optional-dependencies]
+all = [
+  "pipecat-ai[livekit,silero,websocket,webrtc,daily,sip,moq,tracing,openai,google,anthropic,groq,deepgram,cartesia,elevenlabs,assemblyai]>=1.17.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/d-nyamkhuu/voiceplane"
+Repository = "https://github.com/d-nyamkhuu/voiceplane"
 
 [project.scripts]
 voiceplane-runner = "voiceplane_runner.cli:main"

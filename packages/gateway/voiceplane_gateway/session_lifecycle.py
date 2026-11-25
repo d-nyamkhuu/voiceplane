@@ -7,6 +7,7 @@ owns it.
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 from typing import Any
@@ -23,7 +24,12 @@ from voiceplane_common.models import SessionRecordResponse
 
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_COMPLETED
-from voiceplane_gateway.transports.livekit import livekit_room_lock_key
+from voiceplane_gateway.transports.daily import resolve_agent_daily_provisioner
+from voiceplane_gateway.transports.livekit import (
+    livekit_room_lock_key,
+    livekit_sip_dispatched_key,
+    resolve_agent_livekit_provisioner,
+)
 from voiceplane_gateway.webhooks import emit_event
 
 logger = logging.getLogger("voiceplane_gateway.session_lifecycle")
@@ -74,6 +80,22 @@ async def post_runner_stop(
             await client.post(f"{base_url}/stop", headers=headers, content=b"")
     except Exception:
         logger.debug("Best-effort /stop to pod %s failed", pod_name)
+
+
+async def post_runner_command(
+    ctx: GatewayContext,
+    namespace: str,
+    pod_name: str,
+    base_url: str,
+    path: str,
+    payload: dict[str, Any],
+) -> httpx.Response:
+    """Send a signed internal JSON POST command (e.g. /dtmf, /transfer) to an active runner pod."""
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    headers.update(runner_command_headers(ctx, namespace, pod_name, raw, path))
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        return await client.post(f"{base_url}{path}", headers=headers, content=raw)
 
 
 async def _reuse_settings(
@@ -136,11 +158,31 @@ async def finish_session(
     )
 
     # roomName is gateway-owned metadata (runner metrics live under runnerMetrics)
-    room_name = (session.metadata or {}).get("roomName")
+    meta = session.metadata or {}
+    room_name = meta.get("roomName")
     if isinstance(room_name, str) and room_name:
-        await ctx.redis.delete(livekit_room_lock_key(room_name))
-        if delete_livekit_room and ctx.livekit is not None and ctx.settings.livekit_enabled:
-            await ctx.livekit.delete_room_best_effort(room_name)
+        await ctx.redis.delete(
+            livekit_room_lock_key(room_name),
+            livekit_sip_dispatched_key(room_name),
+        )
+        if delete_livekit_room:
+            lk = await resolve_agent_livekit_provisioner(
+                ctx, session.agentName, session.namespace
+            )
+            if lk is not None:
+                await lk.delete_room_best_effort(room_name)
+
+    daily_room_name = meta.get("dailyRoomName")
+    if (
+        (delete_livekit_room or stop_runner)
+        and session.transport == "daily"
+        and isinstance(daily_room_name, str)
+        and daily_room_name
+    ):
+        daily_prov = await resolve_agent_daily_provisioner(
+            ctx, session.agentName, session.namespace
+        )
+        await daily_prov.delete_room_best_effort(daily_room_name)
 
     SESSIONS_ACTIVE.labels(agent=session.agentName).dec()
     SESSIONS_COMPLETED.labels(agent=session.agentName, status=status).inc()

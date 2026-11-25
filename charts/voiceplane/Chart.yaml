@@ -12,3 +12,10 @@ keywords:
   - livekit
   - kubernetes-operator
   - webrtc
+home: https://github.com/d-nyamkhuu/voiceplane
+sources:
+  - https://github.com/d-nyamkhuu/voiceplane
+maintainers:
+  - name: d-nyamkhuu
+annotations:
+  licenses: MIT

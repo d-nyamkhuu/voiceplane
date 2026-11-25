@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi import HTTPException
 
 from voiceplane_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
-from voiceplane_gateway.transports.session import SessionStart, collect_transport_config
+from voiceplane_gateway.transports.session import (
+    SessionStart,
+    collect_agent_secret_config,
+)
+
+if TYPE_CHECKING:
+    from voiceplane_gateway.context import GatewayContext
+
+logger = logging.getLogger("voiceplane_gateway.transports.daily")
 
 
 @dataclass
@@ -48,7 +57,7 @@ class DailyProvisioner:
 
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         exp = int(time.time()) + ttl_seconds
-        props = {"exp": exp, **(room_properties or {})}
+        props = {**(room_properties or {}), "exp": exp}
 
         client_cm = (
             safe_async_client(self.allow_internal_hosts, timeout=10.0)
@@ -86,13 +95,64 @@ class DailyProvisioner:
             bot_token=bot_tok_resp.json()["token"],
         )
 
+    async def delete_room_best_effort(self, room_name: str) -> None:
+        """Best-effort Daily REST room deletion when a session stops."""
+        if not self.api_key or not room_name:
+            return
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        client_cm = (
+            safe_async_client(self.allow_internal_hosts, timeout=5.0)
+            if self.restrict_outbound
+            else httpx.AsyncClient(timeout=5.0, follow_redirects=False)
+        )
+        try:
+            async with client_cm as client:
+                await client.delete(f"{self.api_url}/rooms/{room_name}", headers=headers)
+        except Exception as exc:
+            logger.debug("Daily delete_room best-effort skipped (%s): %s", room_name, exc)
+
+
+async def resolve_agent_daily_provisioner(
+    ctx: GatewayContext, agent_name: str, namespace: str
+) -> DailyProvisioner:
+    """Resolve a per-agent DailyProvisioner when configured, else the platform DailyProvisioner."""
+    if not ctx.k8s.connected:
+        return ctx.daily
+    try:
+        agent = await ctx.k8s.get_agent(agent_name, namespace=namespace)
+    except Exception:
+        return ctx.daily
+    if agent is None:
+        return ctx.daily
+    daily_spec = agent.spec.transports.daily
+    daily_cfg = await collect_agent_secret_config(
+        ctx, agent.spec, namespace, explicit_secret_ref=daily_spec.secretRef
+    )
+    custom_daily_key = (daily_cfg.get("DAILY_API_KEY") or "").strip()
+    custom_daily_url = (
+        (daily_spec.apiUrl or daily_cfg.get("DAILY_API_URL") or "").strip().rstrip("/")
+    )
+    platform_url = ctx.daily.api_url.rstrip("/")
+    if custom_daily_url and custom_daily_url != platform_url and custom_daily_key:
+        return DailyProvisioner(
+            api_key=custom_daily_key,
+            api_url=custom_daily_url,
+            restrict_outbound=True,
+            allow_internal_hosts=ctx.settings.parsed_allowed_internal_hosts(),
+        )
+    if custom_daily_key:
+        return DailyProvisioner(api_key=custom_daily_key, api_url=platform_url)
+    return ctx.daily
+
 
 async def prepare(start: SessionStart) -> None:
     """Create a Daily room (platform key, or the agent's own key/endpoint) and meeting tokens."""
     ctx = start.ctx
     daily_provisioner = ctx.daily
     daily_spec = start.spec.transports.daily
-    daily_cfg = await collect_transport_config(start, explicit_secret_ref=daily_spec.secretRef)
+    daily_cfg = await collect_agent_secret_config(
+        ctx, start.spec, start.namespace, explicit_secret_ref=daily_spec.secretRef
+    )
     custom_daily_key = (daily_cfg.get("DAILY_API_KEY") or "").strip()
     custom_daily_url = (
         (daily_spec.apiUrl or daily_cfg.get("DAILY_API_URL") or "").strip().rstrip("/")
@@ -127,6 +187,7 @@ async def prepare(start: SessionStart) -> None:
         room_properties=start.req.dailyRoomProperties,
         ttl_seconds=start.spec.session.maxDurationSeconds + 300,
     )
+    start.daily_room_name = creds.room_name
     start.activate.dailyRoom = creds.room_url
     start.activate.dailyToken = creds.bot_token
     start.response.dailyRoom = creds.room_url

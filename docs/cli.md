@@ -52,6 +52,7 @@ Scaffold a starter file with `voiceplane init`:
 ```toml
 agent_name = "my-voice-agent"
 image = "ghcr.io/your-org/my-voice-agent:1.0.0"
+bot_file = "bot.py"                 # Optional: mount local bot.py via ConfigMap (no Docker build needed)
 agent_profile = "agent-1x"          # agent-1x | agent-2x | agent-3x | agent-gpu-small
 image_pull_policy = "Always"        # Optional: Always | IfNotPresent | Never
 secret_sets = ["ai-provider-keys"]  # List of K8s Secret names (single string also accepted)
@@ -121,18 +122,21 @@ voiceplane projects select --clear
 voiceplane projects delete <project-id>
 ```
 
-### Scaffolding & Deploying (`init`, `deploy`)
+### Local Development (`dev`) & Deploying (`init`, `deploy`)
 
 ```bash
+# Run a bot locally with hot-reload & local WebRTC/WebSocket runner (no Docker or K8s needed)
+voiceplane dev examples/livekit-agent/bot.py --port 8080
+
 # Generate voiceplane.toml interactively or with flags
 voiceplane init --name support-bot --image ghcr.io/acme/support-bot:1.0.0
 
-# Deploy from voiceplane.toml in the current directory
+# Deploy from voiceplane.toml in the current directory (automatically uploads bot_file if set)
 voiceplane deploy
 
-# Deploy with CLI overrides
+# Deploy with CLI overrides (including --bot-file for zero-Docker inline bot.py rollouts)
 voiceplane deploy -f voiceplane.toml \
-  --image ghcr.io/acme/support-bot:1.1.0 \
+  --bot-file ./bot.py \
   --min-agents 2 --max-agents 20 \
   --profile agent-2x \
   --secrets ai-keys --secrets crm-keys \
@@ -152,11 +156,20 @@ voiceplane deploy --dry-run
 # List deployed VoiceAgents and pool counts
 voiceplane agent list [-n <namespace>]
 
-# Inspect phase, revision, pod pool counts, scaling, and canary state
+# Inspect phase, statusMessage, revision, pod pool counts, scaling, and canary state
 voiceplane agent status <agent-name> [-n <namespace>]
+
+# Trigger a zero-downtime warm-pool rolling restart while active calls drain
+voiceplane agent restart <agent-name> [-n <namespace>]
 
 # View immutable deployment revision history
 voiceplane agent revisions <agent-name> [--limit 20] [-n <namespace>]
+
+# Configure, stage, promote, or abort a weighted canary rollout
+voiceplane agent canary <agent-name> --weight 10 --bot-file ./bot_v2.py --note "Canary v2"
+voiceplane agent canary <agent-name> --weight 25 --revision <rev>
+voiceplane agent canary <agent-name> --promote
+voiceplane agent canary <agent-name> --abort
 
 # Roll back an agent to a previous revision hash
 voiceplane agent rollback <agent-name> --revision <rev> [--note "Revert regression"]
@@ -218,6 +231,12 @@ voiceplane sessions get <session-id>
 
 # Inspect a session with call timeline summary and events
 voiceplane sessions get <session-id> --timeline
+
+# Place an outbound PSTN/SIP call handled by an agent
+voiceplane sessions dialout <agent-name> --to +15551234567 [--from +15559876543] [--provider livekit_sip|twilio|telnyx|sip]
+
+# Cold or warm transfer a live session to another phone number or SIP URI
+voiceplane sessions transfer <session-id> --to +15557654321 [--mode cold|warm] [--dialtone]
 
 # Gracefully terminate an active session
 voiceplane sessions stop <session-id>

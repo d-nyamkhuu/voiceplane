@@ -24,8 +24,14 @@ stringData:
     no-tcp-relay
     {{- end }}
     fingerprint
+    {{- if .Values.coturn.tls.enabled }}
+    tls-listening-port={{ .Values.coturn.tls.port | default 5349 }}
+    cert=/etc/coturn-tls/tls.crt
+    pkey=/etc/coturn-tls/tls.key
+    {{- else }}
     # No certificates are mounted: plain UDP/TCP TURN only.
     no-tls
+    {{- end }}
     pidfile=/tmp/turnserver.pid
     # no-loopback-peers is the coturn default (allow-loopback-peers is never set); the option
     # itself is deprecated, so loopback is denied explicitly below instead.
@@ -67,6 +73,18 @@ spec:
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- if .Values.coturn.hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      {{- with .Values.coturn.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.coturn.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
       {{- include "voiceplane.podSecurityContext" (dict "user" 65534 "group" 65534) | nindent 6 }}
       containers:
@@ -82,6 +100,7 @@ spec:
           args:
             - "-c"
             - "/etc/coturn/turnserver.conf"
+            - "--turndb=/var/lib/coturn/turndb"
             - "--static-auth-secret=$(TURN_SHARED_SECRET)"
             - "--log-file=stdout"
           ports:
@@ -91,10 +110,37 @@ spec:
             - name: turn-tcp
               containerPort: 3478
               protocol: TCP
+            {{- if .Values.coturn.tls.enabled }}
+            - name: turns-tcp
+              containerPort: {{ .Values.coturn.tls.port | default 5349 }}
+              protocol: TCP
+            - name: turns-udp
+              containerPort: {{ .Values.coturn.tls.port | default 5349 }}
+              protocol: UDP
+            {{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: 3478
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 3478
+            initialDelaySeconds: 5
+            periodSeconds: 10
           volumeMounts:
             - name: config
               mountPath: /etc/coturn
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: turndb
+              mountPath: /var/lib/coturn
+            {{- if .Values.coturn.tls.enabled }}
+            - name: tls
+              mountPath: /etc/coturn-tls
+              readOnly: true
+            {{- end }}
           # The image's turnserver binary carries file capabilities; exec fails with EPERM
           # unless NET_BIND_SERVICE is in the bounding set.
           {{- include "voiceplane.containerSecurityContext" (dict "add" (list "NET_BIND_SERVICE")) | nindent 10 }}
@@ -105,6 +151,18 @@ spec:
           secret:
             secretName: {{ include "voiceplane.fullname" . }}-coturn-config
             defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: turndb
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if .Values.coturn.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.coturn.tls.secretName }}
+            defaultMode: 0440
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -132,4 +190,20 @@ spec:
       {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
       nodePort: {{ .Values.coturn.service.nodePort | default 30478 }}
       {{- end }}
+    {{- if .Values.coturn.tls.enabled }}
+    - name: turns-tcp
+      port: {{ .Values.coturn.tls.port | default 5349 }}
+      targetPort: {{ .Values.coturn.tls.port | default 5349 }}
+      protocol: TCP
+      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
+      nodePort: {{ .Values.coturn.tls.nodePort | default 30349 }}
+      {{- end }}
+    - name: turns-udp
+      port: {{ .Values.coturn.tls.port | default 5349 }}
+      targetPort: {{ .Values.coturn.tls.port | default 5349 }}
+      protocol: UDP
+      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
+      nodePort: {{ .Values.coturn.tls.nodePort | default 30349 }}
+      {{- end }}
+    {{- end }}
 {{- end }}

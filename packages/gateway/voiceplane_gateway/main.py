@@ -41,14 +41,24 @@ logger = logging.getLogger("voiceplane_gateway")
 _RETENTION_SWEEP_SECONDS = 3600
 
 
-async def _purge_expired_timelines(db: SessionStore, retention_days: int) -> None:
-    """C1: delete call timeline events past the retention period, once an hour."""
+async def _purge_expired_timelines(
+    db: SessionStore, retention_days: int, *, startup_jitter: bool = True
+) -> None:
+    """C1: delete call timeline events & recordings past retention period, once an hour."""
+    if startup_jitter:
+        await asyncio.sleep(secrets.SystemRandom().uniform(0.1, 15.0))
     while True:
         try:
             cutoff = datetime.now(UTC) - timedelta(days=retention_days)
             purged = await db.purge_session_events(cutoff)
-            if purged:
-                logger.info("Purged %d call timeline events older than %s", purged, cutoff)
+            purged_recs = await db.purge_session_recordings(cutoff)
+            if purged or purged_recs:
+                logger.info(
+                    "Purged %d call timeline events and %d recordings older than %s",
+                    purged,
+                    purged_recs,
+                    cutoff,
+                )
         except Exception:
             logger.warning("Call timeline retention sweep failed", exc_info=True)
         await asyncio.sleep(_RETENTION_SWEEP_SECONDS)
@@ -108,11 +118,15 @@ def create_gateway_app(
             k8s=k8s,
             pool=PoolManager(redis=redis, k8s=k8s),
             sessions=db,
-            livekit=LiveKitProvisioner(
-                client_url=cfg.livekit_url,
-                internal_url=cfg.livekit_internal_url,
-                api_key=cfg.livekit_api_key,
-                api_secret=cfg.livekit_api_secret,
+            livekit=(
+                LiveKitProvisioner(
+                    client_url=cfg.livekit_url,
+                    internal_url=cfg.livekit_internal_url,
+                    api_key=cfg.livekit_api_key,
+                    api_secret=cfg.livekit_api_secret,
+                )
+                if cfg.livekit_enabled
+                else None
             ),
             daily=DailyProvisioner(api_key=cfg.daily_api_key, api_url=cfg.daily_api_url),
         )

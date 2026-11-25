@@ -8,6 +8,7 @@ payloads when an agent opts in (``spec.observability.captureTranscripts`` /
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -18,16 +19,20 @@ from sqlalchemy import (
     DateTime,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
+    case,
     delete,
+    event,
     func,
     select,
     text,
     update,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, defer, mapped_column
 from voiceplane_common.auth import generate_api_key, hash_api_key, hash_password
 from voiceplane_common.constants import DEFAULT_AGENTS_NAMESPACE, ROLE_LEVEL
 from voiceplane_common.models import (
@@ -82,8 +87,26 @@ def _as_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+def _percentile(sorted_vals: list[float], pct: float) -> float | None:
+    """Linearly interpolated percentile (0..100) over an already-sorted list of floats."""
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 1)
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return round(sorted_vals[f], 1)
+    return round(sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f), 1)
+
+
 class SessionRow(Base):
     __tablename__ = "sessions"
+    __table_args__ = (
+        Index("ix_sessions_ns_started_at", "namespace", "started_at"),
+        Index("ix_sessions_ns_status", "namespace", "status"),
+    )
 
     session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     agent_name: Mapped[str] = mapped_column(String(128), index=True)
@@ -173,7 +196,20 @@ class SessionStore:
 
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
-        self.engine: AsyncEngine = create_async_engine(database_url, future=True)
+        is_sqlite = database_url.startswith("sqlite")
+        engine_kwargs: dict[str, Any] = {"future": True, "pool_pre_ping": True}
+        if not is_sqlite:
+            engine_kwargs["pool_recycle"] = 1800
+        self.engine: AsyncEngine = create_async_engine(database_url, **engine_kwargs)
+        if is_sqlite and ":memory:" not in database_url:
+
+            @event.listens_for(self.engine.sync_engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA journal_mode=WAL;")
+                cursor.execute("PRAGMA busy_timeout=5000;")
+                cursor.close()
+
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def init_db(self) -> None:
@@ -359,6 +395,36 @@ class SessionStore:
             row.metadata_json = json.dumps(existing)
             await db.commit()
 
+    async def update_session_pod(
+        self,
+        session_id: str,
+        pod_name: str,
+        revision: str,
+        *,
+        claim_type: str | None = None,
+    ) -> None:
+        async with self.session_factory() as db:
+            row = await db.get(SessionRow, session_id)
+            if row is None:
+                return
+            row.pod_name = pod_name
+            row.revision = revision
+            if claim_type is not None:
+                existing = json.loads(row.metadata_json or "{}")
+                existing["claimType"] = claim_type
+                row.metadata_json = json.dumps(existing)
+            await db.commit()
+
+    async def delete_session(self, session_id: str) -> bool:
+        """Delete an aborted pre-activation session row and its initial timeline event."""
+        async with self.session_factory() as db:
+            await db.execute(
+                delete(SessionEventRow).where(SessionEventRow.session_id == session_id)
+            )
+            res = await db.execute(delete(SessionRow).where(SessionRow.session_id == session_id))
+            await db.commit()
+            return int(res.rowcount or 0) > 0
+
     async def list_sessions(
         self,
         agent_name: str | None = None,
@@ -416,7 +482,11 @@ class SessionStore:
                 created_at=datetime.now(UTC),
             )
             db.add(row)
-            await db.commit()
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                return None
             await db.refresh(row)
             return row.to_response()
 
@@ -764,6 +834,11 @@ class SessionStore:
             res = await db.execute(select(ProjectRow).order_by(ProjectRow.created_at.asc()))
             return [r.to_response() for r in res.scalars().all()]
 
+    async def get_project(self, project_id: str) -> ProjectResponse | None:
+        async with self.session_factory() as db:
+            row = await db.get(ProjectRow, project_id)
+            return row.to_response() if row else None
+
     async def get_project_by_org(self, org: str) -> ProjectResponse | None:
         """Resolve an organization slug/name OR Kubernetes namespace to a Project record."""
         async with self.session_factory() as db:
@@ -879,6 +954,10 @@ class SessionStore:
         status_code: int | None,
         success: bool,
         error: str | None = None,
+        *,
+        attempts: int = 1,
+        payload_json: str | None = None,
+        next_retry_at: datetime | None = None,
     ) -> WebhookDeliveryResponse:
         row = WebhookDeliveryRow(
             id=str(uuid.uuid4()),
@@ -887,9 +966,40 @@ class SessionStore:
             status_code=status_code,
             success=success,
             error=error,
+            attempts=attempts,
+            payload_json=payload_json,
+            next_retry_at=next_retry_at,
             created_at=datetime.now(UTC),
         )
         return (await self._insert(row)).to_response()
+
+    async def get_webhook_delivery(self, delivery_id: str) -> WebhookDeliveryRow | None:
+        async with self.session_factory() as db:
+            return await db.get(WebhookDeliveryRow, delivery_id)
+
+    async def update_webhook_delivery(
+        self,
+        delivery_id: str,
+        *,
+        status_code: int | None,
+        success: bool,
+        error: str | None = None,
+        attempts: int | None = None,
+        next_retry_at: datetime | None = None,
+    ) -> WebhookDeliveryResponse | None:
+        async with self.session_factory() as db:
+            row = await db.get(WebhookDeliveryRow, delivery_id)
+            if row is None:
+                return None
+            row.status_code = status_code
+            row.success = success
+            row.error = error
+            if attempts is not None:
+                row.attempts = attempts
+            row.next_retry_at = next_retry_at
+            await db.commit()
+            await db.refresh(row)
+            return row.to_response()
 
     async def list_webhook_deliveries(
         self, webhook_id: str, limit: int = 50
@@ -911,21 +1021,49 @@ class SessionStore:
         namespace: str | None = None,
         namespaces: list[str] | None = None,
     ) -> SessionAnalyticsResponse:
-        stmt = select(SessionRow)
-        if namespace and namespace != "*":
-            stmt = stmt.where(SessionRow.namespace == namespace)
-        elif namespaces is not None:
-            stmt = stmt.where(SessionRow.namespace.in_(namespaces))
-        async with self.session_factory() as db:
-            rows = list((await db.execute(stmt)).scalars().all())
+        if namespaces is not None and not namespaces and not namespace:
+            return SessionAnalyticsResponse(
+                totalSessions=0,
+                activeSessions=0,
+                completedSessions=0,
+                errorSessions=0,
+                avgDurationMs=0.0,
+            )
 
-        durations = [r.duration_ms for r in rows if r.duration_ms is not None]
+        agg_stmt = select(
+            func.count(SessionRow.session_id),
+            func.coalesce(func.sum(case((SessionRow.status == "active", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((SessionRow.status == "completed", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((SessionRow.status == "error", 1), else_=0)), 0),
+            func.avg(SessionRow.duration_ms),
+        )
+        meta_stmt = (
+            select(SessionRow.metadata_json)
+            .where(
+                SessionRow.metadata_json.is_not(None),
+                SessionRow.metadata_json != "{}",
+                SessionRow.metadata_json != "",
+            )
+            .order_by(SessionRow.started_at.desc())
+            .limit(5000)
+        )
+        if namespace and namespace != "*":
+            agg_stmt = agg_stmt.where(SessionRow.namespace == namespace)
+            meta_stmt = meta_stmt.where(SessionRow.namespace == namespace)
+        elif namespaces is not None:
+            agg_stmt = agg_stmt.where(SessionRow.namespace.in_(namespaces))
+            meta_stmt = meta_stmt.where(SessionRow.namespace.in_(namespaces))
+
+        async with self.session_factory() as db:
+            total, active, completed, errors, avg_dur = (await db.execute(agg_stmt)).one()
+            meta_rows = list((await db.execute(meta_stmt)).scalars().all())
+
         ttfbs: list[float] = []
         ttfas: list[float] = []
         llm_tokens = 0
         tts_chars = 0
-        for r in rows:
-            meta = _json_field(r.metadata_json, {})
+        for raw_meta in meta_rows:
+            meta = _json_field(raw_meta, {})
             # Runner metrics live under runnerMetrics (H5).
             nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
             m = nested if isinstance(nested, dict) else {}
@@ -941,14 +1079,20 @@ class SessionStore:
             llm_tokens += int(m.get("llmTokens", 0) or 0)
             tts_chars += int(m.get("ttsChars", 0) or 0)
 
+        ttfbs_sorted = sorted(ttfbs)
+        ttfas_sorted = sorted(ttfas)
         return SessionAnalyticsResponse(
-            totalSessions=len(rows),
-            activeSessions=sum(1 for r in rows if r.status == "active"),
-            completedSessions=sum(1 for r in rows if r.status == "completed"),
-            errorSessions=sum(1 for r in rows if r.status == "error"),
-            avgDurationMs=round(sum(durations) / len(durations), 1) if durations else 0.0,
+            totalSessions=int(total or 0),
+            activeSessions=int(active or 0),
+            completedSessions=int(completed or 0),
+            errorSessions=int(errors or 0),
+            avgDurationMs=round(float(avg_dur), 1) if avg_dur is not None else 0.0,
             avgTtfbMs=round(sum(ttfbs) / len(ttfbs), 1) if ttfbs else None,
+            p50TtfbMs=_percentile(ttfbs_sorted, 50.0),
+            p95TtfbMs=_percentile(ttfbs_sorted, 95.0),
             avgTtfaMs=round(sum(ttfas) / len(ttfas), 1) if ttfas else None,
+            p50TtfaMs=_percentile(ttfas_sorted, 50.0),
+            p95TtfaMs=_percentile(ttfas_sorted, 95.0),
             totalLlmTokens=llm_tokens,
             totalTtsChars=tts_chars,
         )
@@ -1052,33 +1196,59 @@ class SessionStore:
     async def compute_revision_metrics(
         self, namespace: str, agent_name: str, revisions: list[str] | None = None
     ) -> dict[str, RevisionMetricsSummary]:
-        stmt = select(SessionRow).where(
-            SessionRow.namespace == namespace,
-            SessionRow.agent_name == agent_name,
+        if revisions is not None and not revisions:
+            return {}
+
+        agg_stmt = (
+            select(
+                SessionRow.revision,
+                func.count(SessionRow.session_id),
+                func.coalesce(func.sum(case((SessionRow.status == "active", 1), else_=0)), 0),
+                func.coalesce(func.sum(case((SessionRow.status == "completed", 1), else_=0)), 0),
+                func.coalesce(func.sum(case((SessionRow.status == "error", 1), else_=0)), 0),
+                func.avg(SessionRow.duration_ms),
+            )
+            .where(
+                SessionRow.namespace == namespace,
+                SessionRow.agent_name == agent_name,
+            )
+            .group_by(SessionRow.revision)
+        )
+        meta_stmt = (
+            select(SessionRow.revision, SessionRow.metadata_json)
+            .where(
+                SessionRow.namespace == namespace,
+                SessionRow.agent_name == agent_name,
+                SessionRow.metadata_json.is_not(None),
+                SessionRow.metadata_json != "{}",
+                SessionRow.metadata_json != "",
+            )
+            .order_by(SessionRow.started_at.desc())
+            .limit(5000)
         )
         if revisions:
-            stmt = stmt.where(SessionRow.revision.in_(revisions))
-        async with self.session_factory() as db:
-            rows = list((await db.execute(stmt)).scalars().all())
+            agg_stmt = agg_stmt.where(SessionRow.revision.in_(revisions))
+            meta_stmt = meta_stmt.where(SessionRow.revision.in_(revisions))
 
-        grouped: dict[str, list[SessionRow]] = {}
-        for r in rows:
-            grouped.setdefault(r.revision, []).append(r)
+        async with self.session_factory() as db:
+            agg_rows = list((await db.execute(agg_stmt)).all())
+            meta_rows = list((await db.execute(meta_stmt)).all())
+
+        ttfbs_by_rev: dict[str, list[float]] = {}
+        for rev, raw_meta in meta_rows:
+            meta = _json_field(raw_meta, {})
+            nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
+            m = nested if isinstance(nested, dict) else {}
+            if isinstance(m.get("ttfbMs"), (int, float)):
+                ttfbs_by_rev.setdefault(rev, []).append(float(m["ttfbMs"]))
 
         out: dict[str, RevisionMetricsSummary] = {}
-        for rev, rev_rows in grouped.items():
-            total = len(rev_rows)
-            active = sum(1 for r in rev_rows if r.status == "active")
-            completed = sum(1 for r in rev_rows if r.status == "completed")
-            errors = sum(1 for r in rev_rows if r.status == "error")
-            durations = [r.duration_ms for r in rev_rows if r.duration_ms is not None]
-            ttfbs: list[float] = []
-            for r in rev_rows:
-                meta = _json_field(r.metadata_json, {})
-                nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
-                m = nested if isinstance(nested, dict) else {}
-                if isinstance(m.get("ttfbMs"), (int, float)):
-                    ttfbs.append(float(m["ttfbMs"]))
+        for rev, total_r, active_r, completed_r, errors_r, avg_dur in agg_rows:
+            total = int(total_r or 0)
+            active = int(active_r or 0)
+            completed = int(completed_r or 0)
+            errors = int(errors_r or 0)
+            ttfbs = ttfbs_by_rev.get(rev, [])
             finished = completed + errors
             err_rate = round((errors / finished) * 100.0, 2) if finished > 0 else 0.0
             out[rev] = RevisionMetricsSummary(
@@ -1087,7 +1257,7 @@ class SessionStore:
                 completedSessions=completed,
                 errorSessions=errors,
                 errorRate=err_rate,
-                avgDurationMs=round(sum(durations) / len(durations), 1) if durations else 0.0,
+                avgDurationMs=round(float(avg_dur), 1) if avg_dur is not None else 0.0,
                 avgTtfbMs=round(sum(ttfbs) / len(ttfbs), 1) if ttfbs else None,
             )
         return out
@@ -1137,33 +1307,57 @@ class SessionStore:
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         month_str = month_start.strftime("%Y-%m")
         async with self.session_factory() as db:
-            active_res = await db.execute(
-                select(SessionRow).where(
-                    SessionRow.namespace == namespace,
-                    SessionRow.status == "active",
-                )
+            active_count = int(
+                (
+                    await db.execute(
+                        select(func.count(SessionRow.session_id)).where(
+                            SessionRow.namespace == namespace,
+                            SessionRow.status == "active",
+                        )
+                    )
+                ).scalar_one()
+                or 0
             )
-            active_rows = list(active_res.scalars().all())
-            month_res = await db.execute(
-                select(SessionRow).where(
-                    SessionRow.namespace == namespace,
-                    SessionRow.started_at >= month_start,
+            month_count, settled_ms = (
+                await db.execute(
+                    select(
+                        func.count(SessionRow.session_id),
+                        func.coalesce(
+                            func.sum(
+                                case((SessionRow.duration_ms > 0, SessionRow.duration_ms), else_=0)
+                            ),
+                            0,
+                        ),
+                    ).where(
+                        SessionRow.namespace == namespace,
+                        SessionRow.started_at >= month_start,
+                    )
                 )
+            ).one()
+            live_started_rows = list(
+                (
+                    await db.execute(
+                        select(SessionRow.started_at).where(
+                            SessionRow.namespace == namespace,
+                            SessionRow.status == "active",
+                            SessionRow.started_at >= month_start,
+                            SessionRow.duration_ms.is_(None),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
             )
-            month_rows = list(month_res.scalars().all())
 
-        total_ms = 0
-        for r in month_rows:
-            if r.duration_ms is not None:
-                total_ms += max(0, r.duration_ms)
-            elif r.status == "active":
-                total_ms += max(0, int((now - _as_utc(r.started_at)).total_seconds() * 1000))
+        total_ms = int(settled_ms or 0)
+        for started_at in live_started_rows:
+            total_ms += max(0, int((now - _as_utc(started_at)).total_seconds() * 1000))
 
         return OrgUsageSummary(
             month=month_str,
-            activeSessions=len(active_rows),
+            activeSessions=active_count,
             monthlyMinutes=round(total_ms / 60000.0, 2),
-            monthlySessions=len(month_rows),
+            monthlySessions=int(month_count or 0),
             agentCount=agent_count,
         )
 
@@ -1338,6 +1532,72 @@ class SessionStore:
         async with self.session_factory() as db:
             res = await db.execute(
                 delete(SessionEventRow).where(SessionEventRow.session_id.in_(old_sessions))
+            )
+            await db.commit()
+            return int(res.rowcount or 0)
+
+    # ---------- Call Audio Recordings ----------
+
+    async def save_session_recording(
+        self,
+        *,
+        session_id: str,
+        namespace: str,
+        agent_name: str,
+        content_type: str,
+        audio_bytes: bytes | None,
+        duration_ms: int | None = None,
+        storage_uri: str | None = None,
+    ) -> SessionRecordingRow:
+        now = datetime.now(UTC)
+        size = len(audio_bytes) if audio_bytes is not None else 0
+        async with self.session_factory() as db:
+            row = await db.get(SessionRecordingRow, session_id)
+            if row is None:
+                row = SessionRecordingRow(
+                    session_id=session_id,
+                    namespace=namespace,
+                    agent_name=agent_name,
+                    content_type=content_type,
+                    size_bytes=size,
+                    duration_ms=duration_ms,
+                    storage_uri=storage_uri,
+                    audio_blob=audio_bytes,
+                    created_at=now,
+                )
+                db.add(row)
+            else:
+                row.content_type = content_type
+                row.size_bytes = size
+                if duration_ms is not None:
+                    row.duration_ms = duration_ms
+                if storage_uri is not None:
+                    row.storage_uri = storage_uri
+                row.audio_blob = audio_bytes
+                row.created_at = now
+            await db.commit()
+            await db.refresh(row)
+            return row
+
+    async def get_session_recording(
+        self, session_id: str, *, include_blob: bool = False
+    ) -> SessionRecordingRow | None:
+        stmt = select(SessionRecordingRow).where(SessionRecordingRow.session_id == session_id)
+        if not include_blob:
+            stmt = stmt.options(defer(SessionRecordingRow.audio_blob))
+        async with self.session_factory() as db:
+            res = await db.execute(stmt)
+            return res.scalar_one_or_none()
+
+    async def purge_session_recordings(self, older_than: datetime) -> int:
+        """Delete stored call recordings older than ``older_than``."""
+        old_sessions = select(SessionRow.session_id).where(SessionRow.started_at < older_than)
+        async with self.session_factory() as db:
+            res = await db.execute(
+                delete(SessionRecordingRow).where(
+                    SessionRecordingRow.session_id.in_(old_sessions)
+                    | (SessionRecordingRow.created_at < older_than)
+                )
             )
             await db.commit()
             return int(res.rowcount or 0)
@@ -1681,6 +1941,9 @@ class WebhookDeliveryRow(Base):
     status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     success: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=1)
+    payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
@@ -1693,8 +1956,25 @@ class WebhookDeliveryRow(Base):
             statusCode=self.status_code,
             success=self.success,
             error=self.error,
+            attempts=self.attempts or 1,
             createdAt=self.created_at,
         )
+
+
+class SessionRecordingRow(Base):
+    __tablename__ = "session_recordings"
+
+    session_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    namespace: Mapped[str] = mapped_column(String(128), index=True)
+    agent_name: Mapped[str] = mapped_column(String(128))
+    content_type: Mapped[str] = mapped_column(String(64), default="audio/wav")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    storage_uri: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    audio_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
 
 
 class AgentRevisionRow(Base):

@@ -37,6 +37,7 @@ class StartSessionRequest(BaseModel):
     # Generic WebRTC / SmallWebRTC per-session STUN/TURN override
     iceServers: list[dict[str, Any]] | None = None
     transport: TransportType | None = None
+    recordSession: bool | None = None
     body: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("transport", mode="before")
@@ -94,6 +95,7 @@ class ActivatePodRequest(BaseModel):
     # Call Session Viewer capture opt-ins from spec.observability (C1)
     captureTranscripts: bool = False
     captureToolPayloads: bool = False
+    recordAudio: bool = False
     # LiveKit
     livekitUrl: str | None = None
     livekitToken: str | None = None
@@ -156,6 +158,7 @@ SessionEventCategory = Literal[
     "tool",
     "metric",
     "interruption",
+    "dtmf",
     "error",
 ]
 
@@ -359,13 +362,17 @@ class PodSummary(BaseModel):
     # The pod has a deletionTimestamp: Kubernetes is shutting it down (its `state` label keeps
     # the last pool state, e.g. a draining pod finishing its call).
     terminating: bool = False
+    waitingReason: str | None = None
+    waitingMessage: str | None = None
 
 
 class AgentResponse(BaseModel):
     name: str
     namespace: str
     revision: str
+    canaryRevision: str | None = None
     phase: str
+    statusMessage: str | None = None
     spec: VoiceAgentSpec
     counts: PoolCounts
     createdAt: str | None = None
@@ -605,6 +612,17 @@ class SipTrunkCreateRequest(BaseModel):
     allowedAddresses: list[str] = Field(default_factory=list)
     authUsername: str | None = None
     authPassword: str | None = None
+    namespace: str | None = None
+
+
+class SipOutboundTrunkCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    address: str = Field(..., min_length=1, max_length=255)
+    numbers: list[str] = Field(default_factory=list)
+    transport: str = Field(default="udp", pattern=r"^(udp|tcp|tls)$")
+    authUsername: str | None = None
+    authPassword: str | None = None
+    namespace: str | None = None
 
 
 class SipDispatchRuleCreateRequest(BaseModel):
@@ -612,7 +630,60 @@ class SipDispatchRuleCreateRequest(BaseModel):
     roomPrefix: str = Field(default="sip-")
     trunkIds: list[str] = Field(default_factory=list)
     agentName: str | None = None
+    namespace: str | None = None
     pin: str | None = None
+
+
+class OutboundDialRequest(BaseModel):
+    toNumber: str = Field(..., min_length=2, max_length=128)
+    fromNumber: str | None = Field(default=None, max_length=64)
+    provider: Literal["livekit_sip", "twilio", "telnyx", "sip"] = "livekit_sip"
+    sipTrunkId: str | None = None
+    secretRef: str | None = None
+    recordSession: bool | None = None
+    body: dict[str, Any] = Field(default_factory=dict)
+
+
+class OutboundDialResponse(BaseModel):
+    sessionId: str | None = None
+    agentName: str
+    namespace: str
+    provider: str
+    toNumber: str
+    fromNumber: str | None = None
+    callId: str | None = None
+    roomName: str | None = None
+    status: str = "dialing"
+
+
+class SessionTransferRequest(BaseModel):
+    transferTo: str = Field(..., min_length=2, max_length=256)
+    mode: Literal["cold", "warm"] = "cold"
+    playDialtone: bool = False
+    participantIdentity: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+
+
+class SessionTransferResponse(BaseModel):
+    sessionId: str
+    transferred: bool = True
+    mode: str = "cold"
+    transferTo: str
+    provider: str
+
+
+class SessionDtmfRequest(BaseModel):
+    digits: str = Field(..., min_length=1, max_length=32, pattern=r"^[0-9A-D*#wW]+$")
+
+
+class SessionRecordingInfoResponse(BaseModel):
+    sessionId: str
+    available: bool = False
+    contentType: str | None = None
+    sizeBytes: int | None = None
+    durationMs: int | None = None
+    audioUrl: str | None = None
+    egressIds: list[str] = Field(default_factory=list)
 
 
 class AuditLogResponse(BaseModel):
@@ -681,6 +752,7 @@ class WebhookDeliveryResponse(BaseModel):
     statusCode: int | None = None
     success: bool
     error: str | None = None
+    attempts: int = 1
     createdAt: datetime
 
 
@@ -691,7 +763,11 @@ class SessionAnalyticsResponse(BaseModel):
     errorSessions: int
     avgDurationMs: float
     avgTtfbMs: float | None = None
+    p50TtfbMs: float | None = None
+    p95TtfbMs: float | None = None
     avgTtfaMs: float | None = None
+    p50TtfaMs: float | None = None
+    p95TtfaMs: float | None = None
     totalLlmTokens: int = 0
     totalTtsChars: int = 0
 

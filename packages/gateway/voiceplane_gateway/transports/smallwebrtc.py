@@ -303,17 +303,17 @@ async def resolve_session_ice_servers(
     """
     cfg = secret_config or {}
     sw = spec.transports.smallwebrtc
+    allow_overrides = bool(getattr(sw, "allowSessionOverrides", False))
+    req_norm = normalize_ice_servers(request_ice_servers) if request_ice_servers else []
 
-    # 1. Per-session override
-    if request_ice_servers:
-        req_norm = normalize_ice_servers(request_ice_servers)
-        if req_norm:
-            pod_override = (
-                normalize_ice_servers(sw.internalIceServers)
-                if sw.internalIceServers
-                else req_norm
-            )
-            return req_norm, pod_override
+    # 1. Per-session override when explicitly permitted for pod & client
+    if req_norm and allow_overrides:
+        pod_override = (
+            normalize_ice_servers(sw.internalIceServers)
+            if sw.internalIceServers
+            else req_norm
+        )
+        return req_norm, pod_override
 
     secret_client, secret_internal = parse_ice_servers_from_mapping(cfg)
 
@@ -339,26 +339,27 @@ async def resolve_session_ice_servers(
             if not (secret_client or sw.iceServers or default_ice_servers):
                 raise
 
-    # Merge client ICE servers by precedence
+    # Merge server-configured ICE servers by precedence
     if dynamic_servers:
-        client_ice = dynamic_servers + secret_client
+        server_client_ice = dynamic_servers + secret_client
     elif secret_client:
-        client_ice = secret_client
+        server_client_ice = secret_client
     elif sw.iceServers:
-        client_ice = normalize_ice_servers(sw.iceServers) or sw.iceServers
+        server_client_ice = normalize_ice_servers(sw.iceServers) or sw.iceServers
     else:
-        client_ice = default_ice_servers
+        server_client_ice = default_ice_servers
 
-    # Resolve pod-facing ICE servers (preserves split-horizon Coturn in kind/NAT)
+    # Resolve pod-facing ICE servers (never caller-supplied when allowSessionOverrides is False)
     if sw.internalIceServers:
         pod_ice = normalize_ice_servers(sw.internalIceServers) or sw.internalIceServers
     elif secret_internal:
         pod_ice = secret_internal
     elif dynamic_servers or secret_client or sw.iceServers:
-        pod_ice = client_ice
+        pod_ice = server_client_ice
     else:
         pod_ice = default_internal_ice_servers
 
+    client_ice = req_norm if req_norm else server_client_ice
     return client_ice, pod_ice
 
 

@@ -10,11 +10,11 @@ Voiceplane is a self-hosted Kubernetes control plane and data plane for real-tim
 
 | Component | Package | Responsibility |
 |---|---|---|
-| **Session Gateway** | `voiceplane-gateway` | Public `/v1/public/*` data plane, native `/v1/*` control plane, `/auth/*` + `/scim/v2/*` identity, warm-pod claiming, per-session HTTP/WS/WebRTC proxy, LiveKit/Daily/SIP/MOQ provisioning, signed webhooks, audit logs, and session analytics. |
-| **Kubernetes Operator** | `voiceplane-operator` | Watches `VoiceAgent` (`voiceagents.voiceplane.io/v1alpha1`) CRDs and managed Pods across namespaces, maintains warm buffers (`minAgents`), handles cold-start demand, executes zero-downtime rolling drains, and exports pool Prometheus metrics. |
-| **Agent Runner** | `voiceplane-runner` | Lightweight FastAPI shim inside each agent pod (`voiceplane-runner`). Runs `prewarm()` before marking Kubernetes readiness, accepts signed `/activate` and `/stop` commands, hosts WebSocket / SmallWebRTC / WHIP handoffs, streams call timeline events, and reports completion back to the Gateway. |
-| **CLI** | `voiceplane-cli` | `voiceplane` Typer CLI backed exclusively by native `/v1/*` and `/auth/*` routes, supporting `voiceplane.toml`, persistent `0600` context config, and `rich` / `plain` / `json` output. |
-| **Dashboard** | `dashboard/` | React + Vite control plane UI with a live Voice Playground (LiveKit, WebSocket, SmallWebRTC, SIP), Agents & Pools, Sessions & Call Timeline viewer, AI Providers & Secrets, Webhooks, Organizations, API Keys, Users/RBAC, and Audit Logs. |
+| **Session Gateway** | `voiceplane-gateway` | Public `/v1/public/*` data plane, native `/v1/*` control plane, `/auth/*` + `/scim/v2/*` identity, warm-pod claiming, per-session HTTP/WS/WebRTC proxy, LiveKit/Daily/SIP/MOQ provisioning, inbound SIP webhook dispatch, outbound PSTN/SIP dialing, live call transfers/DTMF, WAV recording playback, durable signed webhooks, audit logs, and SQL-aggregated session analytics. |
+| **Kubernetes Operator** | `voiceplane-operator` | Watches `VoiceAgent` (`voiceagents.voiceplane.io/v1alpha1`) CRDs and managed Pods across namespaces, maintains warm buffers (`minAgents`), handles per-revision cold-start demand, garbage-collects crashed `active_set` slots, executes zero-downtime rolling drains, surfaces pod/quota errors in CRD status, and exports pool Prometheus metrics. |
+| **Agent Runner** | `voiceplane-runner` | Lightweight FastAPI shim inside each agent pod (`voiceplane-runner`, plus `voiceplane-runner --dev` for zero-K8s laptop testing). Runs `prewarm()` before marking Kubernetes readiness, accepts signed `/activate`, `/stop`, and `/dtmf` commands, hosts WebSocket / SmallWebRTC / WHIP handoffs, auto-attaches `SessionTimelineObserver` & optional 16kHz WAV call recording, drains active sockets cleanly on `SIGTERM`, and reports completion back to the Gateway. |
+| **CLI** | `voiceplane-cli` | `voiceplane` Typer CLI backed exclusively by native `/v1/*` and `/auth/*` routes, supporting `voiceplane dev`, `voiceplane.toml` (`bot_file` zero-Docker deploys), persistent `0600` context config, canary rollouts, outbound `dialout`/`transfer`, and `rich` / `plain` / `json` output. |
+| **Dashboard** | `dashboard/` | React + Vite control plane UI with a live Voice Playground (LiveKit, WebSocket, SmallWebRTC, 8kHz μ-law PSTN simulator, SIP), Agents & Pools, Sessions & Call Timeline viewer (with embedded audio player & live transfer/DTMF), AI Providers & Secrets, Webhooks, Organizations, API Keys, Users/RBAC, and Audit Logs. |
 | **Common Library** | `voiceplane-common` | Shared Pydantic v2 CRD/API models, Kubernetes label/annotation constants, compute profiles, HMAC signing & KDF helpers, and Redis Lua scripts. |
 
 ## Pod Lifecycle Finite State Machine
@@ -24,18 +24,18 @@ Every agent pod carries a `voiceplane.io/state` label managed through an explici
 ![Pod Lifecycle Finite State Machine](assets/pod-fsm.svg)
 
 ### Warm-Pool Claiming (Sub-200ms Start)
-1. The Operator ensures at least `spec.scaling.minAgents` pods of the current revision are booted and in the `warm` state, indexing their metadata in Redis (`voiceplane:warm:{ns}:{agent}:{rev}` and `voiceplane:pod:{ns}:{pod}`).
-2. When a caller invokes `POST /v1/public/{agent}/start`, the Gateway executes an **atomic Redis Lua script** (`CLAIM_WARM_POD_LUA`) that:
+1. The Operator ensures at least `spec.scaling.minAgents` pods of the current revision are booted and in the `warm` state, indexing their metadata in Redis via `REGISTER_WARM_POD_LUA` (which atomically refuses to re-add any pod already claimed in `voiceplane:podowner:{ns}:{pod}` or `voiceplane:active_set:{ns}:{agent}`).
+2. When a caller invokes `POST /v1/public/{agent}/start` (or an inbound SIP call hits `/internal/livekit/webhook`), the Gateway executes an **atomic Redis Lua script** (`CLAIM_WARM_POD_LUA`) that:
    - Enforces `spec.scaling.maxAgents` (returning HTTP `429` if saturated).
-   - Atomically `SPOP`s one warm pod, records session ownership (`voiceplane:podowner:{ns}:{pod}`), and adds the pod to `voiceplane:active_set:{ns}:{agent}`.
-3. If the warm pool is empty (for example, `minAgents = 0` scale-to-zero or burst traffic), the Gateway increments demand in Redis and publishes to `voiceplane:demand`. The Operator spawns a cold-start pod and notifies `voiceplane:ready:{ns}:{agent}` as soon as `prewarm()` completes (bounded by `coldStartTimeoutSeconds`).
-4. The Gateway sends a per-pod HMAC-SHA256 signed `POST /activate` to the claimed pod with the session's transport credentials, body payload, and a session-scoped callback token.
+   - Atomically `SPOP`s a valid warm pod, records session ownership + claim timestamp, and adds the pod to `voiceplane:active_set:{ns}:{agent}`.
+3. If the warm pool is empty (for example, `minAgents = 0` scale-to-zero or burst traffic), the Gateway increments per-revision demand (`voiceplane:demand_rev:{ns}:{agent}:{rev}`) and publishes to `voiceplane:demand`. The Operator spawns a cold-start pod for that exact revision (stable or canary) and notifies `voiceplane:ready:{ns}:{agent}` as soon as `prewarm()` completes (bounded by `coldStartTimeoutSeconds`).
+4. The Gateway persists the `SessionRecord` and sends a per-pod HMAC-SHA256 signed `POST /activate` to the claimed pod with the session's transport credentials, body payload, recording flag, and session-scoped callback token.
 
-### Zero-Downtime Rolling Draining
-- `compute_revision(spec)` hashes only pod-template fields (`image`, `env`, `secretRefs`, `resources`, `command`/`args`, `agentProfile`, `codeConfigMap`/`codeSha256`, `nodeSelector`, `tolerations`, `serviceAccountName`, `observability`). Scaling `minAgents`/`maxAgents` never churns running pods.
-- When a new revision is deployed:
+### Zero-Downtime Rolling Draining & Secret Rotation
+- `compute_revision(spec)` hashes only pod-template fields (`image`, `env`, `secretRefs`, `secretDigests`, `rolloutNonce`, `resources`, `command`/`args`, `agentProfile`, `codeConfigMap`/`codeSha256`, `nodeSelector`, `tolerations`, `serviceAccountName`, `observability`). Scaling `minAgents`/`maxAgents` never churns running pods, while updating a referenced Kubernetes Secret via the Gateway/CLI (`secretDigests`) or invoking `POST /v1/agents/{name}/restart` (`rolloutNonce`) automatically triggers a zero-downtime warm-pool rollout.
+- When a new revision is deployed (or `SIGTERM` arrives on a pod):
   - **Warm pods** on the old revision are terminated immediately and replaced by warm pods on the new revision.
-  - **Active pods** on the old revision transition to `draining` (protected by `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`). They are removed from the warm pool and allowed to finish their live call cleanly before terminating.
+  - **Active pods** on the old revision transition to `draining` (protected by `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` and a `maxUnavailable: 0` `PodDisruptionBudget` covering both `active` and `draining` pods). Inside the pod, `_DrainAwareUvicornServer` flips `/healthz/ready` to `503` while keeping active WebSocket, telephony, and WebRTC sockets open until the call finishes cleanly.
 
 ### Canary Traffic Splitting
 - A `VoiceAgent` may define `spec.canary` with a candidate `revision`, `weight` (`0`–`100`), image/config overrides, and optional separate `bot.py` ConfigMap (`voiceplane-code-{agent}-canary`).

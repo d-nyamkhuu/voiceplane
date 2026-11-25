@@ -9,8 +9,8 @@ packages/
   common/     # voiceplane-common: CRD models, constants, compute profiles, auth/HMAC, Redis Lua
   gateway/    # voiceplane-gateway: FastAPI control plane, data plane, DB/Alembic migrations
   operator/   # voiceplane-operator: Kopf Kubernetes controller & reconciler
-  runner/     # voiceplane-runner: In-pod FastAPI runner shim for pipecat-ai bots
-  cli/        # voiceplane-cli: `voiceplane` Typer CLI
+  runner/     # voiceplane-runner: In-pod FastAPI runner shim, WAV recorder & `--dev` playground
+  cli/        # voiceplane-cli: `voiceplane` Typer CLI (`dev`, `deploy`, `agent`, `sessions`, ...)
 dashboard/    # React 19 + TypeScript + Vite + Tailwind CSS v4 SPA + Nginx config
 charts/
   voiceplane/ # Helm chart + VoiceAgent CRD + productionGuard + NetworkPolicies

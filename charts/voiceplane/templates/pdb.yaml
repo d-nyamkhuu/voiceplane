@@ -28,5 +28,10 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/managed-by: voiceplane-operator
-      voiceplane.io/state: active
+    matchExpressions:
+      - key: voiceplane.io/state
+        operator: In
+        values:
+          - active
+          - draining
 {{- end }}

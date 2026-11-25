@@ -6,11 +6,27 @@ build-backend = "hatchling.build"
 name = "voiceplane-common"
 version = "0.1.0"
 description = "Shared schemas, CRD models, auth, and Redis state primitives for voiceplane"
+license = "MIT"
+authors = [{ name = "d-nyamkhuu" }]
+keywords = ["voiceplane", "pipecat", "kubernetes", "voice-ai", "webrtc", "livekit"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 requires-python = ">=3.11"
 dependencies = [
   "pydantic>=2.7.0",
   "pydantic-settings>=2.2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/d-nyamkhuu/voiceplane"
+Repository = "https://github.com/d-nyamkhuu/voiceplane"
+Issues = "https://github.com/d-nyamkhuu/voiceplane/issues"
 
 [project.optional-dependencies]
 # Needed only by voiceplane_common.k8s (used by the operator and the gateway).

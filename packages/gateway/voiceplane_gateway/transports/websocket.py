@@ -235,6 +235,18 @@ def build_telephony_webhook_response(
         )
         return body, "application/xml"
 
+    if provider == "exotel":
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response><Connect>"
+            f'<Stream url="{xml_url}">'
+            f'<Parameter name="_pipecatCloudServiceHost" value="{xml_service_host}"/>'
+            f'<Parameter name="agent" value="{xml_agent}"/>'
+            "</Stream>"
+            "</Connect></Response>"
+        )
+        return body, "application/xml"
+
     if provider == "jambonz":
         meta: dict[str, Any] = {
             "_pipecatCloudServiceHost": service_host,
@@ -278,13 +290,31 @@ def build_telephony_webhook_response(
         ]
         return json.dumps(payload), "application/json"
 
-    # Exotel & Genesys AudioHook return structured JSON connection info
+    # Genesys Cloud AudioHook WebSocket connection descriptor
+    custom_params: dict[str, Any] = {
+        "_pipecatCloudServiceHost": service_host,
+        "agent": agent_name,
+    }
+    if namespace:
+        custom_params["namespace"] = namespace
     out: dict[str, Any] = {
+        "version": "2",
+        "type": "audiohook",
         "provider": provider,
         "agent": agent_name,
         "serviceHost": service_host,
+        "uri": full_ws_url,
         "websocketUrl": full_ws_url,
-        "audioFormat": "mulaw/8000" if provider in ("exotel", "genesys") else "l16/16000",
+        "channel": "both",
+        "media": [
+            {
+                "type": "audio",
+                "format": "PCMU",
+                "rate": 8000,
+                "channels": ["external", "internal"],
+            }
+        ],
+        "customParameters": custom_params,
     }
     if namespace:
         out["namespace"] = namespace
@@ -296,21 +326,46 @@ async def read_telephony_handshake(
     provider: str,
     query_agent: str | None = None,
     query_namespace: str | None = None,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = 5.0,
     max_frames: int = 10,
     max_frame_bytes: int = 65536,
-) -> tuple[str | None, dict[str, Any], list[str]]:
-    """Buffer initial telephony JSON events until handshake arrives (or agent is resolved)."""
-    buffered: list[str] = []
-    if query_agent:
-        return query_agent, {"provider": provider, "namespace": query_namespace}, buffered
+) -> tuple[str | None, dict[str, Any], list[str | bytes]]:
+    """Buffer initial telephony frames so call_data is extracted even when query_agent is set."""
+    buffered: list[str | bytes] = []
+    default_call_data: dict[str, Any] = {"provider": provider, "namespace": query_namespace}
+    frame_limit = min(max_frames, 3) if query_agent else max_frames
+    wait_budget = min(timeout_seconds, 5.0) if query_agent else timeout_seconds
 
-    deadline = asyncio.get_running_loop().time() + timeout_seconds
-    while asyncio.get_running_loop().time() < deadline:
-        if len(buffered) >= max_frames:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_budget
+    while loop.time() < deadline:
+        if len(buffered) >= frame_limit:
+            if query_agent:
+                return query_agent, default_call_data, buffered
             raise ValueError("Exceeded maximum telephony handshake frame count")
-        remaining = max(0.1, deadline - asyncio.get_running_loop().time())
-        raw = await asyncio.wait_for(client_ws.receive_text(), timeout=remaining)
+        remaining = max(0.05, deadline - loop.time())
+        try:
+            msg = await asyncio.wait_for(client_ws.receive(), timeout=remaining)
+        except WebSocketDisconnect:
+            return query_agent, default_call_data, buffered
+        except TimeoutError:
+            if query_agent:
+                return query_agent, default_call_data, buffered
+            raise
+
+        if msg.get("type") == "websocket.disconnect":
+            return query_agent, default_call_data, buffered
+
+        raw_bytes = msg.get("bytes")
+        if raw_bytes is not None:
+            if len(raw_bytes) > max_frame_bytes:
+                raise ValueError("Telephony handshake frame exceeded maximum allowed size")
+            buffered.append(raw_bytes)
+            continue
+
+        raw = msg.get("text")
+        if raw is None:
+            continue
         if len(raw.encode("utf-8")) > max_frame_bytes:
             raise ValueError("Telephony handshake frame exceeded maximum allowed size")
         buffered.append(raw)
@@ -319,7 +374,7 @@ async def read_telephony_handshake(
         except json.JSONDecodeError:
             continue
         if isinstance(data, dict):
-            agent_name, call_data = extract_agent_from_telephony_frame(provider, data)
+            frame_agent, call_data = extract_agent_from_telephony_frame(provider, data)
             if query_namespace and not call_data.get("namespace"):
                 call_data["namespace"] = query_namespace
             is_handshake = (
@@ -327,16 +382,18 @@ async def read_telephony_handshake(
                 or data.get("type") in ("session:new", "open")
                 or (provider == "vonage" and "content-type" in data)
             )
-            if agent_name or is_handshake:
-                return agent_name, call_data, buffered
+            resolved = query_agent or frame_agent
+            if is_handshake or (not query_agent and frame_agent):
+                merged = call_data if call_data else default_call_data
+                return resolved, merged, buffered
 
-    return None, {"provider": provider, "namespace": query_namespace}, buffered
+    return query_agent, default_call_data, buffered
 
 
 async def proxy_websocket_to_pod(
     client_ws: WebSocket,
     pod_ws_url: str,
-    initial_frames: list[str] | None = None,
+    initial_frames: list[str | bytes] | None = None,
     pod_headers: dict[str, str] | None = None,
 ) -> None:
     """Bidirectionally proxy text & binary WebSocket frames between client and agent pod."""

@@ -75,8 +75,10 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
   const [deliveries, setDeliveries] = useState<WebhookDeliveryRecord[]>([]);
   const deliveriesReqIdRef = useRef(0);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WebhookRecord | null>(null);
   const [busy, setBusy] = useState(false);
+  const addDisabled = isAllOrgs && !isSystemAdmin;
 
   function toggleEvent(ev: string) {
     setWhEvents((prev) => (prev.includes(ev) ? prev.filter((x) => x !== ev) : [...prev, ev]));
@@ -140,6 +142,24 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
     }
   }
 
+  async function handleRetryDelivery(webhookId: string, deliveryId: string) {
+    setRetryingDeliveryId(deliveryId);
+    try {
+      const updated = await api.retryWebhookDelivery(webhookId, deliveryId);
+      setDeliveries((prev) => prev.map((d) => (d.id === deliveryId ? updated : d)));
+      if (updated.success) {
+        toast.success("Delivery retry succeeded", `HTTP ${updated.statusCode || 200}`);
+      } else {
+        toast.error("Delivery retry failed", updated.error || `HTTP ${updated.statusCode || "ERR"}`);
+      }
+      setDeliveries(await api.listWebhookDeliveries(webhookId).catch(() => []));
+    } catch (err) {
+      toast.error("Retry failed", formatApiError(err));
+    } finally {
+      setRetryingDeliveryId(null);
+    }
+  }
+
   async function confirmDelete() {
     if (!deleteTarget) return;
     setBusy(true);
@@ -178,12 +198,15 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
         {canOperate && (
           <button
             type="button"
+            disabled={addDisabled}
+            title={addDisabled ? "Select a specific organization to add a webhook" : undefined}
             onClick={() => {
+              if (addDisabled) return;
               setError(null);
               setWhNamespace(activeNs);
               setDrawerOpen(true);
             }}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-700"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Plus className="h-4 w-4" /> Add Webhook
           </button>
@@ -205,7 +228,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
           title="No event webhooks configured yet"
           description="Subscribe an HTTPS endpoint to receive HMAC-SHA256 signed session and pool lifecycle events."
           action={
-            canOperate ? (
+            canOperate && !addDisabled ? (
               <button
                 type="button"
                 onClick={() => {
@@ -343,30 +366,57 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
                                     <tr>
                                       <th className="px-4 py-2 font-medium">HTTP Status</th>
                                       <th className="px-4 py-2 font-medium">Event Type</th>
+                                      <th className="px-4 py-2 font-medium">Attempts</th>
                                       <th className="px-4 py-2 font-medium">Details</th>
                                       <th className="px-4 py-2 font-medium">Timestamp</th>
+                                      {canOperate && (
+                                        <th className="px-4 py-2 text-right font-medium">Action</th>
+                                      )}
                                     </tr>
                                   </thead>
                                   <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
-                                    {deliveries.map((d) => (
-                                      <tr key={d.id}>
-                                        <td className="whitespace-nowrap px-4 py-2">
-                                          <StatusBadge
-                                            status={d.success ? "success" : "error"}
-                                            label={`${d.statusCode || "ERR"} ${d.success ? "OK" : "FAIL"}`}
-                                          />
-                                        </td>
-                                        <td className="whitespace-nowrap px-4 py-2 text-slate-800">
-                                          {d.eventType}
-                                        </td>
-                                        <td className="px-4 py-2 text-slate-500">
-                                          {d.error || "Delivered"}
-                                        </td>
-                                        <td className="whitespace-nowrap px-4 py-2 text-slate-500 tabular-nums">
-                                          {formatShortDateTime(d.createdAt)}
-                                        </td>
-                                      </tr>
-                                    ))}
+                                    {deliveries.map((d) => {
+                                      const isRetrying = retryingDeliveryId === d.id;
+                                      return (
+                                        <tr key={d.id}>
+                                          <td className="whitespace-nowrap px-4 py-2">
+                                            <StatusBadge
+                                              status={d.success ? "success" : "error"}
+                                              label={`${d.statusCode || "ERR"} ${d.success ? "OK" : "FAIL"}`}
+                                            />
+                                          </td>
+                                          <td className="whitespace-nowrap px-4 py-2 text-slate-800">
+                                            {d.eventType}
+                                          </td>
+                                          <td className="whitespace-nowrap px-4 py-2 text-slate-600 tabular-nums">
+                                            {d.attempts ?? 1}
+                                          </td>
+                                          <td className="px-4 py-2 text-slate-500">
+                                            {d.error || "Delivered"}
+                                          </td>
+                                          <td className="whitespace-nowrap px-4 py-2 text-slate-500 tabular-nums">
+                                            {formatShortDateTime(d.createdAt)}
+                                          </td>
+                                          {canOperate && (
+                                            <td className="whitespace-nowrap px-4 py-2 text-right font-sans">
+                                              {!d.success && (
+                                                <button
+                                                  type="button"
+                                                  disabled={isRetrying}
+                                                  onClick={() => void handleRetryDelivery(w.id, d.id)}
+                                                  className="inline-flex h-6 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-50"
+                                                >
+                                                  <RefreshCw
+                                                    className={`h-3 w-3 ${isRetrying ? "animate-spin" : ""}`}
+                                                  />
+                                                  {isRetrying ? "Retrying" : "Retry"}
+                                                </button>
+                                              )}
+                                            </td>
+                                          )}
+                                        </tr>
+                                      );
+                                    })}
                                   </tbody>
                                 </table>
                               )}

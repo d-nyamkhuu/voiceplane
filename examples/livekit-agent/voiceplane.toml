@@ -1,4 +1,9 @@
 agent_name = "example-livekit-agent"
+# Local `kind` quickstart image built and loaded by `make kind-up`.
+# For production clusters, override with:
+#   voiceplane deploy -f examples/livekit-agent/voiceplane.toml --image ghcr.io/d-nyamkhuu/voiceplane/example-livekit-agent:0.1.0
+# Or deploy `bot.py` directly onto `runner-base` without building an image:
+#   bot_file = "bot.py"
 image = "voiceplane/example-livekit-agent:dev"
 agent_profile = "agent-1x"
 

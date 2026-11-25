@@ -73,11 +73,68 @@ function base64ToUint8Array(b64: string): Uint8Array {
   return out;
 }
 
+function encodeMulawSample(sample: number): number {
+  const BIAS = 0x84;
+  const CLIP = 32635;
+  let sign = 0;
+  let pcm = sample;
+  if (pcm < 0) {
+    sign = 0x80;
+    pcm = -pcm;
+  }
+  if (pcm > CLIP) pcm = CLIP;
+  pcm += BIAS;
+  let exponent = 7;
+  for (let expMask = 0x4000; (pcm & expMask) === 0 && exponent > 0; exponent--, expMask >>= 1) {
+    // locate μ-law segment
+  }
+  const mantissa = (pcm >> (exponent + 3)) & 0x0f;
+  return ~(sign | (exponent << 4) | mantissa) & 0xff;
+}
+
+function pcm16ToMulawBytes(samples: Int16Array): Uint8Array {
+  const out = new Uint8Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    out[i] = encodeMulawSample(samples[i]);
+  }
+  return out;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function resolveGatewayWsUrl(rawUrl: string): string {
+  const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  if (rawUrl.startsWith("/")) {
+    return `${wsProto}//${window.location.host}${rawUrl}`;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "0.0.0.0" ||
+      parsed.pathname.startsWith("/ws/")
+    ) {
+      return `${wsProto}//${window.location.host}${parsed.pathname}${parsed.search}`;
+    }
+  } catch {
+    // keep rawUrl if not parseable
+  }
+  return rawUrl;
+}
+
 interface Props {
   agents: AgentResponse[];
   organizations: OrgOption[];
   initialAgent?: string | null;
   onConsumeInitialAgent?: () => void;
+  onSelectedAgentChange?: (agentName: string) => void;
   onActiveCallChange?: (active: boolean) => void;
   onSwitchOrg: (ns: string) => void;
   onNavigate?: (tab: string, opts?: { openDeploy?: boolean }) => void;
@@ -139,6 +196,7 @@ export function Playground({
   organizations,
   initialAgent,
   onConsumeInitialAgent,
+  onSelectedAgentChange,
   onActiveCallChange,
   onSwitchOrg,
   onNavigate,
@@ -184,7 +242,10 @@ export function Playground({
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
+  const swTransceiverRef = useRef<RTCRtpTransceiver | null>(null);
   const swMicStreamRef = useRef<MediaStream | null>(null);
+  const telephonyStreamIdRef = useRef<string>("");
+  const telephonyChunkSeqRef = useRef<number>(0);
   const sessionRef = useRef<StartSessionResponse | null>(null);
   const stoppedIdsRef = useRef<Set<string>>(new Set());
   const audioContainerRef = useRef<HTMLDivElement | null>(null);
@@ -216,7 +277,14 @@ export function Playground({
   }, [speakerMuted, speakerVolume]);
 
   useEffect(() => {
+    onSelectedAgentChange?.(selectedAgent);
+  }, [selectedAgent, onSelectedAgentChange]);
+
+  useEffect(() => {
     if (initialAgent) {
+      if ((connected || session !== null) && initialAgent !== selectedAgent) {
+        void handleDisconnect();
+      }
       setSelectedAgent(initialAgent);
       const found = agents.find((a) => a.name === initialAgent);
       if (found) setTransport(found.spec.transports.default);
@@ -228,6 +296,7 @@ export function Playground({
         setSelectedAgent(agents[0].name);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agents, selectedAgent, initialAgent, onConsumeInitialAgent, session, connecting]);
 
   useEffect(() => {
@@ -416,6 +485,7 @@ export function Playground({
       dcRef.current.close();
       dcRef.current = null;
     }
+    swTransceiverRef.current = null;
     if (pcRef.current) {
       pcRef.current.close();
       pcRef.current = null;
@@ -639,6 +709,126 @@ export function Playground({
     [attachMicMeter, ensureAudioContext, log, refreshDevices, selectedMicId, stopWsMic]
   );
 
+  const toggleTelephonyMic = useCallback(
+    async (enable: boolean, carrierOverride?: TelephonyProviderName) => {
+      const carrier = carrierOverride ?? telephonyCarrier;
+      if (!enable) {
+        stopWsMic();
+        setMicEnabled(false);
+        log(`Telephony (${carrier}) microphone muted`);
+        return;
+      }
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+      try {
+        const ctx = await ensureAudioContext();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
+          }
+        });
+        wsMicStreamRef.current = stream;
+        void refreshDevices();
+        const micTrack = stream.getAudioTracks()[0];
+        if (micTrack) void attachMicMeter(micTrack);
+
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(2048, 1, 1);
+        const silentSink = ctx.createGain();
+        silentSink.gain.value = 0;
+        proc.onaudioprocess = (ev) => {
+          const ws = wsRef.current;
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const input = ev.inputBuffer.getChannelData(0);
+          const seq = ++telephonyChunkSeqRef.current;
+          const streamId = telephonyStreamIdRef.current || `pg-${carrier}`;
+
+          if (carrier === "vonage") {
+            const pcm16 = downsampleToInt16(input, ctx.sampleRate, 16000);
+            ws.send(pcm16.buffer as ArrayBuffer);
+            return;
+          }
+          if (carrier === "jambonz") {
+            const pcm16 = downsampleToInt16(input, ctx.sampleRate, 8000);
+            ws.send(pcm16.buffer as ArrayBuffer);
+            return;
+          }
+          const pcm8k = downsampleToInt16(input, ctx.sampleRate, 8000);
+          const mulaw = pcm16ToMulawBytes(pcm8k);
+          if (carrier === "genesys") {
+            ws.send(mulaw.buffer as ArrayBuffer);
+            return;
+          }
+          const payload = uint8ArrayToBase64(mulaw);
+          if (carrier === "telnyx") {
+            ws.send(
+              JSON.stringify({
+                event: "media",
+                stream_id: streamId,
+                media: { track: "inbound", chunk: String(seq), payload }
+              })
+            );
+          } else if (carrier === "plivo") {
+            ws.send(
+              JSON.stringify({
+                event: "media",
+                streamId,
+                media: { track: "inbound", timestamp: String(Date.now()), payload }
+              })
+            );
+          } else if (carrier === "exotel") {
+            ws.send(
+              JSON.stringify({
+                event: "media",
+                stream_sid: streamId,
+                media: { chunk: seq, timestamp: String(Date.now()), payload }
+              })
+            );
+          } else {
+            ws.send(
+              JSON.stringify({
+                event: "media",
+                streamSid: streamId,
+                media: {
+                  track: "inbound",
+                  chunk: String(seq),
+                  timestamp: String(Date.now()),
+                  payload
+                }
+              })
+            );
+          }
+        };
+        src.connect(proc);
+        proc.connect(silentSink);
+        silentSink.connect(ctx.destination);
+        wsProcessorRef.current = proc;
+        setMicEnabled(true);
+        log(
+          carrier === "vonage"
+            ? "Microphone streaming 16kHz L16 PCM to Vonage Media Stream"
+            : carrier === "jambonz"
+              ? "Microphone streaming 8kHz L16 PCM to Jambonz Media Stream"
+              : `Microphone streaming 8kHz G.711 μ-law frames (${carrier})`
+        );
+      } catch (err) {
+        setMicEnabled(false);
+        log(`Microphone error: ${String(err)}`);
+      }
+    },
+    [
+      attachMicMeter,
+      ensureAudioContext,
+      log,
+      refreshDevices,
+      selectedMicId,
+      stopWsMic,
+      telephonyCarrier
+    ]
+  );
+
   async function handleConnect() {
     if (!selectedAgent || isAllOrgs) return;
     const targetAgent = agents.find((a) => a.name === selectedAgent);
@@ -673,6 +863,8 @@ export function Playground({
         wsRef.current = ws;
         wsNextPlayTimeRef.current = 0;
         const streamId = `pg-${telephonyCarrier}-${Date.now().toString(36)}`;
+        telephonyStreamIdRef.current = streamId;
+        telephonyChunkSeqRef.current = 0;
 
         ws.onopen = () => {
           log(`Connected to /ws/${telephonyCarrier} as simulated carrier`);
@@ -764,6 +956,9 @@ export function Playground({
             );
           }
           log(`Sent ${telephonyCarrier} start handshake (stream=${streamId})`);
+          if (autoEnableMic) {
+            void toggleTelephonyMic(true, telephonyCarrier);
+          }
         };
 
         ws.onmessage = (ev) => {
@@ -797,6 +992,7 @@ export function Playground({
 
         ws.onclose = () => {
           log(`Telephony (${telephonyCarrier}) WebSocket closed`);
+          stopWsMic();
           setConnected(false);
           setMicEnabled(false);
           onRefresh();
@@ -923,7 +1119,8 @@ export function Playground({
           await enableLiveKitMic(room, true);
         }
       } else if (transport === "websocket" && startResp.wsUrl) {
-        const ws = new WebSocket(startResp.wsUrl);
+        const resolvedWsUrl = resolveGatewayWsUrl(startResp.wsUrl);
+        const ws = new WebSocket(resolvedWsUrl);
         ws.binaryType = "arraybuffer";
         wsRef.current = ws;
         wsNextPlayTimeRef.current = 0;
@@ -1003,6 +1200,16 @@ export function Playground({
           el.muted = speakerMutedRef.current;
           el.volume = speakerVolumeRef.current;
           el.setAttribute("playsinline", "true");
+          if (
+            selectedSpeakerId &&
+            "setSinkId" in el &&
+            typeof (el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
+              .setSinkId === "function"
+          ) {
+            void (el as HTMLAudioElement & { setSinkId: (id: string) => Promise<void> })
+              .setSinkId(selectedSpeakerId)
+              .catch(() => {});
+          }
           audioContainerRef.current.appendChild(el);
           attachedElementsRef.current.set("smallwebrtc-audio", el);
           el.play().catch(() => setAudioBlocked(true));
@@ -1014,8 +1221,19 @@ export function Playground({
           log(`SmallWebRTC state: ${pc.connectionState}`);
           if (pc.connectionState === "connected") {
             setConnected(true);
-          } else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
+          } else if (pc.connectionState === "disconnected") {
             setConnected(false);
+          } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+            setConnected(false);
+            setMicEnabled(false);
+            clearAudioElements();
+            const current = sessionRef.current;
+            if (current && current.sessionId === startResp.sessionId) {
+              sessionRef.current = null;
+              setSession(null);
+              stopSmallWebRtc();
+              void stopBackendSession(current.sessionId).then(() => onRefresh());
+            }
           }
         };
 
@@ -1033,7 +1251,7 @@ export function Playground({
           }
         };
 
-        // Attach local microphone or recvonly transceiver
+        // Attach local microphone or bidirectional transceiver (so late mic enable works without renegotiation)
         if (autoEnableMic && navigator.mediaDevices?.getUserMedia) {
           try {
             const stream = await navigator.mediaDevices.getUserMedia({
@@ -1047,17 +1265,22 @@ export function Playground({
             swMicStreamRef.current = stream;
             const micTrack = stream.getAudioTracks()[0];
             if (micTrack) {
-              pc.addTrack(micTrack, stream);
+              swTransceiverRef.current = pc.addTransceiver(micTrack, {
+                direction: "sendrecv",
+                streams: [stream]
+              });
               void attachMicMeter(micTrack);
               setMicEnabled(true);
               void refreshDevices();
+            } else {
+              swTransceiverRef.current = pc.addTransceiver("audio", { direction: "sendrecv" });
             }
           } catch (micErr) {
-            log(`Mic unavailable (${String(micErr)}); connecting receive-only`);
-            pc.addTransceiver("audio", { direction: "recvonly" });
+            log(`Mic unavailable (${String(micErr)}); connecting with muted uplink`);
+            swTransceiverRef.current = pc.addTransceiver("audio", { direction: "sendrecv" });
           }
         } else {
-          pc.addTransceiver("audio", { direction: "recvonly" });
+          swTransceiverRef.current = pc.addTransceiver("audio", { direction: "sendrecv" });
         }
 
         const offer = await pc.createOffer();
@@ -1121,13 +1344,49 @@ export function Playground({
       await enableLiveKitMic(roomRef.current, !micEnabled);
     } else if (transport === "websocket") {
       await toggleWsMic(!micEnabled);
-    } else if (transport === "smallwebrtc" && swMicStreamRef.current) {
-      const next = !micEnabled;
-      swMicStreamRef.current.getAudioTracks().forEach((t) => {
-        t.enabled = next;
-      });
-      setMicEnabled(next);
-      log(next ? "SmallWebRTC microphone unmuted" : "SmallWebRTC microphone muted");
+    } else if (transport === "telephony") {
+      await toggleTelephonyMic(!micEnabled);
+    } else if (transport === "smallwebrtc" && pcRef.current) {
+      if (swMicStreamRef.current) {
+        const next = !micEnabled;
+        swMicStreamRef.current.getAudioTracks().forEach((t) => {
+          t.enabled = next;
+        });
+        setMicEnabled(next);
+        if (next) {
+          const track = swMicStreamRef.current.getAudioTracks()[0] || null;
+          void attachMicMeter(track);
+        } else {
+          void attachMicMeter(null);
+        }
+        log(next ? "SmallWebRTC microphone unmuted" : "SmallWebRTC microphone muted");
+      } else if (!micEnabled && navigator.mediaDevices?.getUserMedia) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
+            }
+          });
+          swMicStreamRef.current = stream;
+          const micTrack = stream.getAudioTracks()[0];
+          if (micTrack) {
+            if (swTransceiverRef.current?.sender) {
+              await swTransceiverRef.current.sender.replaceTrack(micTrack);
+            } else {
+              pcRef.current.addTrack(micTrack, stream);
+            }
+            void attachMicMeter(micTrack);
+            setMicEnabled(true);
+            void refreshDevices();
+            log("SmallWebRTC microphone enabled and attached");
+          }
+        } catch (err) {
+          log(`SmallWebRTC microphone error: ${String(err)}`);
+        }
+      }
     }
   }
 
@@ -1252,6 +1511,11 @@ export function Playground({
   }
 
   const hasActiveSession = connected || session !== null;
+  const supportsBrowserAudio =
+    transport === "livekit" ||
+    transport === "smallwebrtc" ||
+    transport === "websocket" ||
+    transport === "telephony";
 
   return (
     <div className="space-y-6">
@@ -1524,87 +1788,89 @@ export function Playground({
               </div>
             )}
 
-            {/* Audio Devices & Speaker Volume */}
-            <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
-              {micDevices.length > 0 && (
-                <label className="block">
-                  <span className="text-[11px] font-semibold text-slate-600">Microphone</span>
-                  <select
-                    value={selectedMicId}
-                    onChange={(e) => void handleSwitchMicDevice(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+            {/* Audio Devices & Speaker Volume (shown only for browser-audio transports) */}
+            {supportsBrowserAudio && (
+              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+                {micDevices.length > 0 && (
+                  <label className="block">
+                    <span className="text-[11px] font-semibold text-slate-600">Microphone</span>
+                    <select
+                      value={selectedMicId}
+                      onChange={(e) => void handleSwitchMicDevice(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                    >
+                      <option value="">System Default Microphone</option>
+                      {micDevices.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {speakerDevices.length > 0 && (
+                  <label className="block">
+                    <span className="text-[11px] font-semibold text-slate-600">Speaker Output</span>
+                    <select
+                      value={selectedSpeakerId}
+                      onChange={(e) => void handleSwitchSpeakerDevice(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                    >
+                      <option value="">System Default Speaker</option>
+                      {speakerDevices.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                <div className="flex items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setSpeakerMuted((m) => !m)}
+                    className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:text-indigo-600"
+                    title={speakerMuted ? "Unmute speaker" : "Mute speaker"}
                   >
-                    <option value="">System Default Microphone</option>
-                    {micDevices.map((d) => (
-                      <option key={d.deviceId} value={d.deviceId}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              {speakerDevices.length > 0 && (
-                <label className="block">
-                  <span className="text-[11px] font-semibold text-slate-600">Speaker Output</span>
-                  <select
-                    value={selectedSpeakerId}
-                    onChange={(e) => void handleSwitchSpeakerDevice(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-                  >
-                    <option value="">System Default Speaker</option>
-                    {speakerDevices.map((d) => (
-                      <option key={d.deviceId} value={d.deviceId}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              <div className="flex items-center gap-2 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setSpeakerMuted((m) => !m)}
-                  className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:text-indigo-600"
-                  title={speakerMuted ? "Unmute speaker" : "Mute speaker"}
-                >
-                  {speakerMuted ? (
-                    <VolumeX className="h-3.5 w-3.5 text-rose-500" />
-                  ) : (
-                    <Volume2 className="h-3.5 w-3.5" />
-                  )}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={speakerMuted ? 0 : speakerVolume}
-                  onChange={(e) => {
-                    setSpeakerMuted(false);
-                    setSpeakerVolume(Number(e.target.value));
-                  }}
-                  aria-label="Speaker volume"
-                  className="h-1.5 flex-1 accent-indigo-600"
-                />
-                <span className="w-8 text-right font-mono text-[11px] text-slate-500 tabular-nums">
-                  {speakerMuted ? "0%" : `${Math.round(speakerVolume * 100)}%`}
-                </span>
-              </div>
-
-              {!hasActiveSession && (
-                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[11px] text-slate-600">
+                    {speakerMuted ? (
+                      <VolumeX className="h-3.5 w-3.5 text-rose-500" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
                   <input
-                    type="checkbox"
-                    checked={autoEnableMic}
-                    onChange={(e) => setAutoEnableMic(e.target.checked)}
-                    className="rounded border-slate-300 accent-indigo-600"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={speakerMuted ? 0 : speakerVolume}
+                    onChange={(e) => {
+                      setSpeakerMuted(false);
+                      setSpeakerVolume(Number(e.target.value));
+                    }}
+                    aria-label="Speaker volume"
+                    className="h-1.5 flex-1 accent-indigo-600"
                   />
-                  Auto-enable microphone on connect
-                </label>
-              )}
-            </div>
+                  <span className="w-8 text-right font-mono text-[11px] text-slate-500 tabular-nums">
+                    {speakerMuted ? "0%" : `${Math.round(speakerVolume * 100)}%`}
+                  </span>
+                </div>
+
+                {!hasActiveSession && (
+                  <label className="flex cursor-pointer items-center gap-2 pt-1 text-[11px] text-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={autoEnableMic}
+                      onChange={(e) => setAutoEnableMic(e.target.checked)}
+                      className="rounded border-slate-300 accent-indigo-600"
+                    />
+                    Auto-enable microphone on connect
+                  </label>
+                )}
+              </div>
+            )}
 
             <div className="flex gap-2.5 pt-1">
               {!hasActiveSession ? (
@@ -1615,11 +1881,15 @@ export function Playground({
                   className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <PhoneCall className="h-4 w-4" />
-                  {connecting ? "Claiming Pod..." : "Start & Connect"}
+                  {connecting
+                    ? "Claiming Pod..."
+                    : supportsBrowserAudio
+                      ? "Start & Connect"
+                      : "Provision Session"}
                 </button>
               ) : (
                 <>
-                  {connected && (
+                  {connected && supportsBrowserAudio && (
                     <button
                       type="button"
                       onClick={handleToggleMic}
@@ -1644,15 +1914,18 @@ export function Playground({
               )}
             </div>
 
-            {connected && (
-              <button
-                type="button"
-                onClick={handleTestAudioChime}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:text-indigo-700"
-              >
-                <Bell className="h-3.5 w-3.5" /> Play Agent Test Chime
-              </button>
-            )}
+            {connected &&
+              (transport === "livekit" ||
+                transport === "websocket" ||
+                transport === "smallwebrtc") && (
+                <button
+                  type="button"
+                  onClick={handleTestAudioChime}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:text-indigo-700"
+                >
+                  <Bell className="h-3.5 w-3.5" /> Play Agent Test Chime
+                </button>
+              )}
 
             {/* Session Metadata Strip */}
             <div className="divide-y divide-slate-100 border-t border-slate-200 pt-2 text-xs">
@@ -1725,39 +1998,137 @@ export function Playground({
 
         {/* Right 2/3: Live Audio & Latency + Session Event Console */}
         <div className="flex flex-col gap-5 lg:col-span-2">
-          {/* Live Audio & Latency */}
+          {/* Live Audio & Latency OR External Client Handoff Instructions */}
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-semibold text-slate-900">Live Audio &amp; Latency</h2>
-              <div className="flex items-center gap-3 text-[11px] font-medium">
-                <span className="inline-flex items-center gap-1.5 text-indigo-700">
-                  <span className="h-2 w-2 rounded-full bg-indigo-600" />
-                  Your Mic ({micLevelPct}%)
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-emerald-700">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  Agent Audio ({agentLevelPct}%)
-                </span>
+              <h2 className="text-base font-semibold text-slate-900">
+                {supportsBrowserAudio ? "Live Audio & Latency" : "External Client Handoff"}
+              </h2>
+              {supportsBrowserAudio && (
+                <div className="flex items-center gap-3 text-[11px] font-medium">
+                  <span className="inline-flex items-center gap-1.5 text-indigo-700">
+                    <span className="h-2 w-2 rounded-full bg-indigo-600" />
+                    Your Mic ({micLevelPct}%)
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-emerald-700">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    Agent Audio ({agentLevelPct}%)
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {supportsBrowserAudio ? (
+              <div className="mt-3 flex h-32 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:14px_14px] px-4">
+                {bars.map((heightPct, idx) => {
+                  const isAgentHalf = idx >= HALF_BARS;
+                  return (
+                    <span
+                      key={idx}
+                      style={{ height: `${heightPct}%` }}
+                      className={`w-1 rounded-full transition-[height] duration-75 ${
+                        !connected
+                          ? "bg-slate-300/90"
+                          : isAgentHalf
+                            ? "bg-emerald-500"
+                            : "bg-indigo-600"
+                      }`}
+                    />
+                  );
+                })}
               </div>
-            </div>
-            <div className="mt-3 flex h-32 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:14px_14px] px-4">
-              {bars.map((heightPct, idx) => {
-                const isAgentHalf = idx >= HALF_BARS;
-                return (
-                  <span
-                    key={idx}
-                    style={{ height: `${heightPct}%` }}
-                    className={`w-1 rounded-full transition-[height] duration-75 ${
-                      !connected
-                        ? "bg-slate-300/90"
-                        : isAgentHalf
-                          ? "bg-emerald-500"
-                          : "bg-indigo-600"
-                    }`}
-                  />
-                );
-              })}
-            </div>
+            ) : (
+              <div className="mt-3 space-y-2.5 rounded-xl border border-indigo-100 bg-indigo-50/40 p-4 text-xs text-slate-700">
+                {transport === "daily" && (
+                  <>
+                    <div className="font-semibold text-slate-900">
+                      Daily WebRTC Room Handoff
+                    </div>
+                    <p className="leading-relaxed text-slate-600">
+                      Provisioning claims a warm agent pod and creates a Daily room. Join the
+                      provisioned room in Daily Prebuilt or pass <code className="font-mono">dailyRoom</code>{" "}
+                      + <code className="font-mono">dailyToken</code> to{" "}
+                      <code className="font-mono">@pipecat-ai/daily-transport</code>.
+                    </p>
+                    {session?.dailyRoom && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <a
+                          href={session.dailyRoom}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                        >
+                          Open Daily Room ↗
+                        </a>
+                        <CopyChip value={session.dailyRoom} display="Copy Room URL" />
+                        {session.dailyToken && (
+                          <CopyChip value={session.dailyToken} display="Copy Daily Token" />
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+                {transport === "sip" && (
+                  <>
+                    <div className="font-semibold text-slate-900">
+                      Direct SIP / RTP Session Handoff
+                    </div>
+                    <p className="leading-relaxed text-slate-600">
+                      Browsers do not speak native SIP/RTP directly. Provisioning activates{" "}
+                      <code className="font-mono">SIPTransport</code> (baresip) on the claimed pod —
+                      connect from a SIP softphone (Linphone, Zoiper, baresip) or use{" "}
+                      <strong>SIP &amp; Telephony → Place Outbound Call</strong> (or the{" "}
+                      <strong>PSTN</strong> simulator tab for browser audio).
+                    </p>
+                    {session?.sipUri && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <CopyChip value={session.sipUri} display={`SIP URI: ${session.sipUri}`} />
+                        {session.sipDomain && (
+                          <CopyChip
+                            value={session.sipDomain}
+                            display={`Domain: ${session.sipDomain}`}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+                {transport === "moq" && (
+                  <>
+                    <div className="font-semibold text-slate-900">
+                      Media over QUIC (MOQ / WebTransport) Handoff
+                    </div>
+                    <p className="leading-relaxed text-slate-600">
+                      Provisioning connects the claimed bot pod to your configured MOQ relay. Attach
+                      a WebTransport / MOQ subscriber client using the namespace and track IDs
+                      returned below.
+                    </p>
+                    {session && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {session.moqRelayUrl && (
+                          <CopyChip
+                            value={session.moqRelayUrl}
+                            display={`Relay: ${session.moqRelayUrl}`}
+                          />
+                        )}
+                        {session.moqNamespace && (
+                          <CopyChip
+                            value={session.moqNamespace}
+                            display={`Namespace: ${session.moqNamespace}`}
+                          />
+                        )}
+                        {session.moqParticipantId && (
+                          <CopyChip
+                            value={session.moqParticipantId}
+                            display={`Participant: ${session.moqParticipantId}`}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
 
             <div className="mt-4 grid grid-cols-3 divide-x divide-slate-200 rounded-xl border border-slate-200 bg-slate-50/60">
               <div className="px-4 py-3">

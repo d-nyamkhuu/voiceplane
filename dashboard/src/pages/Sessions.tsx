@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDot,
+  Disc,
   Play,
   Search,
   Square,
@@ -62,6 +63,7 @@ export function Sessions({
   const [analytics, setAnalytics] = useState<SessionAnalytics | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [recordings, setRecordings] = useState<Record<string, string>>({});
+  const [stoppedRecordingIds, setStoppedRecordingIds] = useState<Record<string, boolean>>({});
   const [statusFilter, setStatusFilter] = useState<string>(initialStatusFilter || "all");
   const [query, setQuery] = useState("");
   const [stopTarget, setStopTarget] = useState<SessionRecord | null>(null);
@@ -75,6 +77,37 @@ export function Sessions({
       onConsumeStatusFilter?.();
     }
   }, [initialStatusFilter, onConsumeStatusFilter]);
+
+  // Initialize/persist active recording state from session metadata (`egressIds` / `activeEgressId`).
+  useEffect(() => {
+    setRecordings((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const s of sessions) {
+        if (s.status !== "active") {
+          if (next[s.sessionId]) {
+            delete next[s.sessionId];
+            changed = true;
+          }
+          continue;
+        }
+        if (stoppedRecordingIds[s.sessionId] || next[s.sessionId]) continue;
+        const meta = s.metadata || {};
+        const egressIds = Array.isArray(meta.egressIds) ? (meta.egressIds as unknown[]) : [];
+        const activeEgress =
+          typeof meta.activeEgressId === "string" && meta.activeEgressId
+            ? meta.activeEgressId
+            : egressIds.length > 0
+              ? String(egressIds[egressIds.length - 1] || "")
+              : "";
+        if (activeEgress) {
+          next[s.sessionId] = activeEgress;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [sessions, stoppedRecordingIds]);
 
   useEffect(() => {
     const hasActive = sessions.some((s) => s.status === "active");
@@ -121,22 +154,30 @@ export function Sessions({
     try {
       if (activeEgress) {
         await api.stopSessionRecording(s.sessionId, activeEgress);
+        setStoppedRecordingIds((prev) => ({ ...prev, [s.sessionId]: true }));
         setRecordings((prev) => {
           const copy = { ...prev };
           delete copy[s.sessionId];
           return copy;
         });
         toast.info("Recording stopped", `Egress ${activeEgress} saved.`);
+        onRefresh();
       } else {
         const res = await api.startSessionRecording(s.sessionId, true);
-        const egressId = String(res.egress_id || "active");
+        const egressId = String(res.egress_id || res.egressId || "active");
+        setStoppedRecordingIds((prev) => {
+          const copy = { ...prev };
+          delete copy[s.sessionId];
+          return copy;
+        });
         setRecordings((prev) => ({ ...prev, [s.sessionId]: egressId }));
-        toast.success("Recording started", `LiveKit Egress (${egressId}) active.`);
+        toast.success("Recording started", `Call recording (${egressId}) active.`);
+        onRefresh();
       }
     } catch (err) {
       toast.error(
         "Recording failed",
-        `${formatApiError(err)} (ensure livekitEgress.enabled=true)`
+        `${formatApiError(err)} (ensure autoRecord or livekitEgress.enabled=true)`
       );
     }
   }
@@ -159,6 +200,14 @@ export function Sessions({
       ? `${(((analytics?.completedSessions ?? 0) / finishedCount) * 100).toFixed(1)}%`
       : "—";
 
+  const hasPercentiles = Boolean(
+    analytics &&
+      (analytics.p50TtfbMs != null ||
+        analytics.p95TtfbMs != null ||
+        analytics.p50TtfaMs != null ||
+        analytics.p95TtfaMs != null)
+  );
+
   return (
     <div className="space-y-6">
       <div>
@@ -166,8 +215,8 @@ export function Sessions({
           Sessions &amp; Voice Telemetry
         </h1>
         <p className="mt-0.5 text-xs text-slate-500">
-          Metadata-only session ledger and latency rollups (no conversational audio or PII stored
-          unless opt-in LiveKit Egress recording is triggered).
+          Metadata-only session ledger, p50/p95 latency rollups, live call controls, and opt-in
+          call audio recording playback.
         </p>
       </div>
 
@@ -192,13 +241,28 @@ export function Sessions({
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
               <div className="text-xs font-medium text-slate-500">Avg TTFB / TTFA</div>
               <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-                {analytics.avgTtfbMs != null ? `${analytics.avgTtfbMs}ms` : "—"}
+                {analytics.avgTtfbMs != null ? `${Math.round(analytics.avgTtfbMs)}ms` : "—"}
                 <span className="mx-1 font-normal text-slate-300">/</span>
-                {analytics.avgTtfaMs != null ? `${analytics.avgTtfaMs}ms` : "—"}
+                {analytics.avgTtfaMs != null ? `${Math.round(analytics.avgTtfaMs)}ms` : "—"}
               </div>
-              <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
-                Avg duration {(analytics.avgDurationMs / 1000).toFixed(1)}s
-              </div>
+              {hasPercentiles ? (
+                <div className="mt-1 font-mono text-[11px] text-slate-500 tabular-nums">
+                  p50/p95 TTFB{" "}
+                  {analytics.p50TtfbMs != null ? `${Math.round(analytics.p50TtfbMs)}` : "—"}/
+                  {analytics.p95TtfbMs != null ? `${Math.round(analytics.p95TtfbMs)}ms` : "—"}
+                  {(analytics.p50TtfaMs != null || analytics.p95TtfaMs != null) && (
+                    <>
+                      {" · "}TTFA{" "}
+                      {analytics.p50TtfaMs != null ? `${Math.round(analytics.p50TtfaMs)}` : "—"}/
+                      {analytics.p95TtfaMs != null ? `${Math.round(analytics.p95TtfaMs)}ms` : "—"}
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                  Avg duration {(analytics.avgDurationMs / 1000).toFixed(1)}s
+                </div>
+              )}
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
               <div className="text-xs font-medium text-slate-500">LLM Tokens</div>
@@ -206,7 +270,8 @@ export function Sessions({
                 {analytics.totalLlmTokens.toLocaleString()}
               </div>
               <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
-                Across {analytics.totalSessions.toLocaleString()} sessions
+                Across {analytics.totalSessions.toLocaleString()} sessions · avg{" "}
+                {(analytics.avgDurationMs / 1000).toFixed(1)}s
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -289,11 +354,22 @@ export function Sessions({
                   const isOpen = expanded === s.sessionId;
                   const isRec = Boolean(recordings[s.sessionId]);
                   const meta = s.metadata || {};
+                  const rm = (meta.runnerMetrics as Record<string, unknown> | undefined) ?? meta;
+                  const egressIds = Array.isArray(meta.egressIds)
+                    ? (meta.egressIds as unknown[])
+                    : [];
+                  const hasRecording = Boolean(
+                    meta.hasRecording ||
+                      meta.recordingPath ||
+                      meta.recordingAvailable ||
+                      egressIds.length > 0 ||
+                      isRec
+                  );
                   return (
                     <React.Fragment key={s.sessionId}>
                       <tr className="transition hover:bg-slate-50/70">
                         <td className="whitespace-nowrap px-2.5 py-3 font-mono text-slate-800">
-                          <div className="inline-flex items-center gap-1">
+                          <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => setExpanded(isOpen ? null : s.sessionId)}
@@ -308,6 +384,16 @@ export function Sessions({
                               )}
                               {s.sessionId.slice(0, 12)}
                             </button>
+                            {hasRecording && (
+                              <button
+                                type="button"
+                                onClick={() => setTimelineSession(s)}
+                                title="Call audio recording available — open viewer to listen"
+                                className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-sans text-[10px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                              >
+                                <Disc className="h-2.5 w-2.5" /> Recorded
+                              </button>
+                            )}
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-2.5 py-3">
@@ -352,7 +438,7 @@ export function Sessions({
                               onClick={() => setTimelineSession(s)}
                               aria-label={`Open call timeline for ${s.sessionId.slice(0, 12)}`}
                               className="inline-flex h-7 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
-                              title="Open Call Session Viewer (timeline, transcripts, tool calls)"
+                              title="Open Call Session Viewer (timeline, recording, live controls)"
                             >
                               <Activity className="h-3.5 w-3.5" /> Trace
                             </button>
@@ -427,20 +513,20 @@ export function Sessions({
                               <div>
                                 <div className="text-[11px] text-slate-400">TTFB / TTFA</div>
                                 <div className="mt-0.5 font-mono font-medium text-indigo-700">
-                                  {meta.ttfbMs != null ? `${meta.ttfbMs}ms` : "—"} /{" "}
-                                  {meta.ttfaMs != null ? `${meta.ttfaMs}ms` : "—"}
+                                  {rm.ttfbMs != null ? `${rm.ttfbMs}ms` : "—"} /{" "}
+                                  {rm.ttfaMs != null ? `${rm.ttfaMs}ms` : "—"}
                                 </div>
                               </div>
                               <div>
                                 <div className="text-[11px] text-slate-400">LLM Tokens</div>
                                 <div className="mt-0.5 font-mono text-slate-800">
-                                  {meta.llmTokens != null ? String(meta.llmTokens) : "—"}
+                                  {rm.llmTokens != null ? String(rm.llmTokens) : "—"}
                                 </div>
                               </div>
                               <div>
                                 <div className="text-[11px] text-slate-400">TTS Chars</div>
                                 <div className="mt-0.5 font-mono text-slate-800">
-                                  {meta.ttsChars != null ? String(meta.ttsChars) : "—"}
+                                  {rm.ttsChars != null ? String(rm.ttsChars) : "—"}
                                 </div>
                               </div>
                               <div>
@@ -478,8 +564,10 @@ export function Sessions({
             ? sessions.find((s) => s.sessionId === timelineSession.sessionId) || timelineSession
             : null
         }
+        canOperate={canOperate}
         onClose={() => setTimelineSession(null)}
         onInspectPodLogs={onInspectPodLogs}
+        onRefresh={onRefresh}
       />
     </div>
   );

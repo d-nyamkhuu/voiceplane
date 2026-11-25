@@ -2,7 +2,8 @@
 
 Captures timestamped conversational turns, speech/VAD spans, transcriptions, LLM responses,
 function/tool calls (arguments, results, durations, errors), user barge-in interruptions,
-per-stage latency & token metrics, and pipeline errors without blocking real-time audio.
+DTMF keypad events, optional 16kHz WAV call audio, per-stage latency & token metrics,
+and pipeline errors without blocking real-time audio.
 """
 
 from __future__ import annotations
@@ -21,7 +22,11 @@ from pipecat.observers.base_observer import BaseObserver, FramePushed
 from voiceplane_common.auth import sign_internal_request
 from voiceplane_common.models import SessionEventInput, SessionEventsBatchRequest
 
+from voiceplane_runner.recording import SessionAudioRecorder, derive_recording_url
+
 logger = logging.getLogger("voiceplane_runner.timeline")
+
+MAX_BUFFERED_EVENTS = 2000
 
 
 def _safe_json_value(value: Any, *, max_str: int = 2048) -> Any:
@@ -55,6 +60,31 @@ def _classify_stage(processor_name: str) -> str:
     return "pipeline"
 
 
+def _extract_dtmf_digits(frame: Any) -> list[str]:
+    """Extract string digit(s) from Pipecat InputDTMFFrame / OutputDTMFFrame."""
+    digits: list[str] = []
+    buttons = getattr(frame, "buttons", None)
+    if buttons:
+        for item in buttons:
+            if item is None:
+                continue
+            val = getattr(item, "value", item)
+            if val is not None and str(val):
+                digits.append(str(val))
+        if digits:
+            return digits
+    button = getattr(frame, "button", None)
+    if button is not None:
+        val = getattr(button, "value", button)
+        if val is not None and str(val):
+            digits.append(str(val))
+            return digits
+    raw_digit = getattr(frame, "digit", None)
+    if raw_digit is not None and str(raw_digit):
+        digits.append(str(raw_digit))
+    return digits
+
+
 def derive_events_url(gateway_callback_url: str | None) -> str | None:
     if not gateway_callback_url:
         return None
@@ -64,19 +94,24 @@ def derive_events_url(gateway_callback_url: str | None) -> str | None:
 
 
 async def post_signed_callback(
-    url: str, raw_body: bytes, *, callback_token: str | None, callback_key: str
+    url: str,
+    raw_body: bytes,
+    *,
+    callback_token: str | None,
+    callback_key: str,
+    content_type: str = "application/json",
 ) -> httpx.Response:
-    """POST a JSON body to a gateway callback URL with the session token and HMAC signature.
+    """POST a payload to a gateway callback URL with the session token and v2 HMAC signature.
 
     The signature covers ``raw_body`` and the URL path. Exceptions propagate to the caller.
     """
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": content_type}
     if callback_token:
         headers["X-Voiceplane-Callback-Token"] = callback_token
     if callback_key:
         path = urlparse(url).path
         headers.update(sign_internal_request(callback_key, raw_body, method="POST", path=path))
-    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
         return await client.post(url, content=raw_body, headers=headers)
 
 
@@ -95,11 +130,16 @@ class SessionTimelineCollector:
         max_batch_size: int = 40,
         capture_transcripts: bool = False,
         capture_tool_payloads: bool = False,
+        record_audio: bool = False,
     ) -> None:
         self.session_id = session_id
         # What the agent opted into (spec.observability); the gateway redacts anything else.
         self.capture_transcripts = capture_transcripts
         self.capture_tool_payloads = capture_tool_payloads
+        self.record_audio = record_audio
+        self.audio_recorder: SessionAudioRecorder | None = (
+            SessionAudioRecorder() if record_audio else None
+        )
         self.pod_name = pod_name
         self.events_url = events_url
         self.callback_token = callback_token
@@ -111,6 +151,7 @@ class SessionTimelineCollector:
         self._seq = 0
         self._buffer: list[SessionEventInput] = []
         self._all_events: list[SessionEventInput] = []
+        self._flush_lock = asyncio.Lock()
         self._flush_task: asyncio.Task[Any] | None = None
         self._closed = False
 
@@ -175,7 +216,11 @@ class SessionTimelineCollector:
             payload=_safe_json_value(payload or {}),
         )
         self._buffer.append(ev)
+        if len(self._buffer) > MAX_BUFFERED_EVENTS:
+            del self._buffer[: len(self._buffer) - MAX_BUFFERED_EVENTS]
         self._all_events.append(ev)
+        if len(self._all_events) > MAX_BUFFERED_EVENTS:
+            del self._all_events[: len(self._all_events) - MAX_BUFFERED_EVENTS]
         if len(self._buffer) >= self.max_batch_size and self.events_url:
             with suppress(RuntimeError):
                 asyncio.get_running_loop().create_task(self.flush())
@@ -189,31 +234,55 @@ class SessionTimelineCollector:
         except asyncio.CancelledError:
             pass
 
+    def _drop_flushed_through(self, batch: list[SessionEventInput]) -> None:
+        if not batch:
+            return
+        last_seq = batch[-1].seq
+        if last_seq is not None:
+            self._buffer = [
+                ev for ev in self._buffer if ev.seq is None or ev.seq > last_seq
+            ]
+        else:
+            del self._buffer[: len(batch)]
+
     async def flush(self) -> int:
-        if not self._buffer or not self.events_url:
-            return 0
-        batch = self._buffer[: self.max_batch_size]
-        del self._buffer[: len(batch)]
-        payload = SessionEventsBatchRequest(podName=self.pod_name, events=batch)
-        raw_body = payload.model_dump_json().encode("utf-8")
-        try:
-            resp = await post_signed_callback(
-                self.events_url,
-                raw_body,
-                callback_token=self.callback_token,
-                callback_key=self.callback_key,
-            )
-            if resp.status_code >= 400:
+        async with self._flush_lock:
+            if not self._buffer or not self.events_url:
+                return 0
+            batch = list(self._buffer[: self.max_batch_size])
+            payload = SessionEventsBatchRequest(podName=self.pod_name, events=batch)
+            raw_body = payload.model_dump_json().encode("utf-8")
+            try:
+                resp = await post_signed_callback(
+                    self.events_url,
+                    raw_body,
+                    callback_token=self.callback_token,
+                    callback_key=self.callback_key,
+                )
+                if 200 <= resp.status_code < 300:
+                    self._drop_flushed_through(batch)
+                    return len(batch)
+                if resp.status_code in (400, 409, 422):
+                    logger.debug(
+                        "Gateway permanently rejected timeline batch for %s (%s); dropping batch",
+                        self.session_id,
+                        resp.status_code,
+                    )
+                    self._drop_flushed_through(batch)
+                    return 0
                 logger.debug(
-                    "Gateway rejected timeline batch for %s (%s)",
+                    "Gateway temporarily rejected timeline batch for %s (%s); retaining in buffer",
                     self.session_id,
                     resp.status_code,
                 )
                 return 0
-            return len(batch)
-        except Exception:
-            logger.debug("Failed flushing timeline batch for %s", self.session_id, exc_info=True)
-            return 0
+            except Exception:
+                logger.debug(
+                    "Failed flushing timeline batch for %s; retaining in buffer",
+                    self.session_id,
+                    exc_info=True,
+                )
+                return 0
 
     async def close(self) -> None:
         self._closed = True
@@ -223,13 +292,14 @@ class SessionTimelineCollector:
                 await self._flush_task
             self._flush_task = None
         while self._buffer and self.events_url:
+            before_len = len(self._buffer)
             sent = await self.flush()
-            if sent == 0:
+            if sent == 0 and len(self._buffer) >= before_len:
                 break
 
 
 class SessionTimelineObserver(BaseObserver):
-    """Pipecat BaseObserver capturing turns, transcripts, tool calls, barge-ins, and latencies."""
+    """Pipecat BaseObserver capturing turns, transcripts, tool calls, DTMF, audio, and latencies."""
 
     def __init__(
         self,
@@ -272,6 +342,25 @@ class SessionTimelineObserver(BaseObserver):
 
         cls_name = type(frame).__name__
         now_ms = self.collector.offset_ms()
+
+        # 0. Opt-in transport-agnostic raw PCM audio capture (16kHz 16-bit mono WAV)
+        if cls_name in ("InputAudioRawFrame", "OutputAudioRawFrame", "TTSAudioRawFrame"):
+            recorder = self.collector.audio_recorder
+            if self.collector.record_audio and recorder is not None:
+                raw_audio = getattr(frame, "audio", None)
+                if isinstance(raw_audio, (bytes, bytearray)) and raw_audio:
+                    sr = int(getattr(frame, "sample_rate", 16000) or 16000)
+                    ch = int(getattr(frame, "num_channels", 1) or 1)
+                    track = "user" if cls_name == "InputAudioRawFrame" else "bot"
+                    recorder.append_frame(
+                        bytes(raw_audio),
+                        sample_rate=sr,
+                        num_channels=ch,
+                        track=track,
+                        offset_ms=now_ms,
+                    )
+            return
+
         source_name = getattr(data.source, "name", None) or type(data.source).__name__
 
         # 1. User speech boundaries (starts a new turn)
@@ -314,7 +403,24 @@ class SessionTimelineObserver(BaseObserver):
             )
             return
 
-        # 3. LLM streaming response buffering -> single clean response span
+        # 3. DTMF keypad input/output
+        if cls_name in ("InputDTMFFrame", "OutputDTMFFrame"):
+            if getattr(frame, "_voiceplane_dtmf_recorded", False):
+                return
+            is_user = cls_name == "InputDTMFFrame"
+            for digit in _extract_dtmf_digits(frame):
+                self.collector.record(
+                    category="dtmf",
+                    event_type="user.dtmf" if is_user else "bot.dtmf",
+                    actor="user" if is_user else "bot",
+                    title=f"DTMF keypad: {digit}",
+                    offset_ms=now_ms,
+                    turn_index=self._turn_index or 1,
+                    payload={"digit": digit},
+                )
+            return
+
+        # 4. LLM streaming response buffering -> single clean response span
         if cls_name == "LLMFullResponseStartFrame":
             self._llm_response_start_ms = now_ms
             self._llm_chunks = []
@@ -346,7 +452,7 @@ class SessionTimelineObserver(BaseObserver):
                 )
             return
 
-        # 4. Bot audio output boundaries
+        # 5. Bot audio output boundaries
         if cls_name == "BotStartedSpeakingFrame":
             self._bot_speaking_start_ms = now_ms
             return
@@ -366,7 +472,7 @@ class SessionTimelineObserver(BaseObserver):
             )
             return
 
-        # 5. Barge-in / interruption
+        # 6. Barge-in / interruption
         if cls_name in ("InterruptionFrame", "StartInterruptionFrame"):
             self.collector.record(
                 category="interruption",
@@ -378,7 +484,7 @@ class SessionTimelineObserver(BaseObserver):
             )
             return
 
-        # 6. Tool / Function Calls (Start -> Result / Error / Cancel)
+        # 7. Tool / Function Calls (Start -> Result / Error / Cancel)
         if cls_name == "FunctionCallInProgressFrame":
             fn_name = str(getattr(frame, "function_name", "unknown_tool"))
             call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
@@ -455,7 +561,7 @@ class SessionTimelineObserver(BaseObserver):
             )
             return
 
-        # 7. Latency & Token/Character Metrics
+        # 8. Latency & Token/Character Metrics
         if cls_name == "MetricsFrame":
             for item in getattr(frame, "data", None) or []:
                 item_cls = type(item).__name__
@@ -510,7 +616,7 @@ class SessionTimelineObserver(BaseObserver):
                     )
             return
 
-        # 8. Pipeline Errors
+        # 9. Pipeline Errors
         if cls_name == "ErrorFrame":
             err_msg = str(getattr(frame, "error", "Pipeline error"))
             fatal = bool(getattr(frame, "fatal", False))
@@ -527,3 +633,13 @@ class SessionTimelineObserver(BaseObserver):
                 turn_index=self._turn_index or 1,
                 payload={"processor": proc_name, "fatal": fatal},
             )
+
+
+__all__ = [
+    "MAX_BUFFERED_EVENTS",
+    "SessionTimelineCollector",
+    "SessionTimelineObserver",
+    "derive_events_url",
+    "derive_recording_url",
+    "post_signed_callback",
+]

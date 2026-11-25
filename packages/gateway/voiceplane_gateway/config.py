@@ -176,6 +176,7 @@ class GatewaySettings(BaseSettings):
 
     # LiveKit (separate client-facing and in-cluster URLs for kind/VPC support)
     livekit_enabled: bool = True
+    livekit_egress_enabled: bool = False
     livekit_url: str = "ws://localhost:7880"
     livekit_internal_url: str = "ws://voiceplane-livekit.voiceplane-system.svc.cluster.local:7880"
     livekit_api_key: str = ""

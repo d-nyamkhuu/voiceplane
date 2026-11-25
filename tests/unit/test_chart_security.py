@@ -350,7 +350,8 @@ def test_agent_network_policy_contents() -> None:
     }
     assert by_component["gateway"]["ports"] == [{"protocol": "TCP", "port": 8000}]
     lk_ports = by_component["livekit"]["ports"]
-    assert {"protocol": "UDP", "port": 50000, "endPort": 50020} in lk_ports
+    assert {"protocol": "UDP", "port": 7882} in lk_ports
+    assert {"protocol": "UDP", "port": 50000, "endPort": 50100} in lk_ports
     turn_ports = by_component["coturn"]["ports"]
     assert {"protocol": "UDP", "port": 49152, "endPort": 65535} in turn_ports
 
@@ -524,7 +525,9 @@ def test_dashboard_and_gateway_share_proxy_secret() -> None:
             "name": "voiceplane-secrets",
             "key": "proxySharedSecret",
         }
-    assert dash["VOICEPLANE_CSP_CONNECT_SRC"]["value"] == "ws://localhost:7880"
+    assert dash["VOICEPLANE_CSP_CONNECT_SRC"]["value"] == (
+        "ws://localhost:7880 http://localhost:7880"
+    )
 
 
 # ---------------------------------------------------------------- images / kind

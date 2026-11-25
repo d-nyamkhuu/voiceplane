@@ -96,12 +96,19 @@ def client_ip(request: Request | WebSocket, trusted_proxies: list[str] | None = 
         presented = request.headers.get("x-voiceplane-proxy-secret", "")
         if presented:
             if hmac.compare_digest(presented.encode(), proxy_secret.encode()):
-                hops = [
-                    h for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()
-                ]
+                raw_hdr = (
+                    request.headers.get("x-original-forwarded-for")
+                    or request.headers.get("x-forwarded-for")
+                    or ""
+                )
+                hops = [h for h in raw_hdr.split(",") if h.strip()]
                 if hops:
                     normalized = _normalize_ip(hops[-1])
                     if normalized:
+                        if proxies and _ip_in_trusted(normalized, proxies):
+                            picked = _pick_rightmost_untrusted(hops, proxies)
+                            if picked:
+                                return picked
                         return normalized[:64]
             return peer[:64]
 

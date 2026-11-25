@@ -177,6 +177,12 @@ async def auth_me(
 ) -> dict[str, Any]:
     ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
+    user_row = (
+        await ctx.sessions.get_user_by_id(principal.subject)
+        if principal.auth_type == "user_jwt"
+        else None
+    )
+    auth_provider = (user_row.auth_provider or "local") if user_row else principal.auth_type
     return {
         "authenticated": principal.auth_type != "dev_open",
         "authMode": ctx.settings.auth_mode,
@@ -187,6 +193,7 @@ async def auth_me(
             "name": principal.name,
             "role": principal.role,
             "authType": principal.auth_type,
+            "authProvider": auth_provider,
             "allowedNamespaces": principal.allowed_namespaces,
         },
     }

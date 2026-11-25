@@ -164,10 +164,11 @@ def test_telephony_webhook_generation(provider: str) -> None:
     assert "team-sales" in body
     assert "support-agent.team-sales" in body
     assert "tok-123" in body
-    if provider in ("twilio", "telnyx", "plivo"):
+    if provider in ("twilio", "telnyx", "plivo", "exotel"):
         assert media_type == "application/xml"
         assert "<Response>" in body
-        assert "_pipecatCloudServiceHost" in body
+        if provider != "exotel":
+            assert "_pipecatCloudServiceHost" in body
     else:
         assert media_type == "application/json"
         parsed = json.loads(body)

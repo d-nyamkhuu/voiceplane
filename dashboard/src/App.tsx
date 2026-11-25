@@ -30,6 +30,7 @@ export default function App() {
   const [tab, setTabState] = useState(() => readRouteFromUrl().tab);
   const [openDeployFlag, setOpenDeployFlag] = useState(false);
   const [playgroundAgent, setPlaygroundAgent] = useState<string | null>(null);
+  const [currentPlaygroundAgent, setCurrentPlaygroundAgent] = useState<string | null>(null);
   const [sessionsStatusFilter, setSessionsStatusFilter] = useState<string | null>(null);
 
   const [activeNs, setActiveNs] = useState<string>(() => {
@@ -54,8 +55,16 @@ export default function App() {
   const [cmdOpen, setCmdOpen] = useState(false);
   const [showChangePw, setShowChangePw] = useState(false);
 
-  const { authConfig, authMe, showLogin, setShowLogin, projects, checkAuth, markSignedOut } =
-    useAuthSession(setActiveNs);
+  const {
+    authConfig,
+    authMe,
+    authChecked,
+    showLogin,
+    setShowLogin,
+    projects,
+    checkAuth,
+    markSignedOut
+  } = useAuthSession(setActiveNs);
 
   const caps = getRoleCapabilities(authMe?.user.role);
   const { isSystemAdmin, canAdmin: isAdmin, canOperate } = caps;
@@ -74,6 +83,7 @@ export default function App() {
     liveSyncPaused,
     setLiveSyncPaused
   } = useClusterData({
+    authChecked,
     showLogin,
     canOperate,
     activeNs,
@@ -101,13 +111,22 @@ export default function App() {
         if (opts?.statusFilter) setSessionsStatusFilter(opts.statusFilter);
         if (opts?.agentName) setPlaygroundAgent(opts.agentName);
       };
-      if (nextTab !== tab) {
-        guardActiveCall(`Leave Voice Playground`, exec);
+      const switchingPlaygroundAgent =
+        tab === "playground" &&
+        nextTab === "playground" &&
+        Boolean(opts?.agentName && opts.agentName !== currentPlaygroundAgent);
+      if (nextTab !== tab || switchingPlaygroundAgent) {
+        guardActiveCall(
+          switchingPlaygroundAgent
+            ? `Switch agent to '${opts?.agentName}'`
+            : `Leave Voice Playground`,
+          exec
+        );
       } else {
         exec();
       }
     },
-    [tab, guardActiveCall]
+    [tab, currentPlaygroundAgent, guardActiveCall]
   );
 
   const handleNamespaceChange = useCallback(
@@ -446,7 +465,15 @@ export default function App() {
                 />
               )}
               {tab === "sip" && canOperate && (
-                <Sip agents={agents} isSystemAdmin={isSystemAdmin} />
+                <Sip
+                  agents={agents}
+                  secrets={secrets}
+                  isSystemAdmin={isSystemAdmin}
+                  canOperate={canOperate}
+                  organizations={concreteOrgs}
+                  onSwitchOrg={handleNamespaceChange}
+                  onRefresh={() => void refresh()}
+                />
               )}
               {tab === "organizations" && (
                 <Organizations
@@ -472,6 +499,7 @@ export default function App() {
                   organizations={concreteOrgs}
                   initialAgent={playgroundAgent}
                   onConsumeInitialAgent={() => setPlaygroundAgent(null)}
+                  onSelectedAgentChange={setCurrentPlaygroundAgent}
                   onActiveCallChange={setPlaygroundCallActive}
                   onSwitchOrg={handleNamespaceChange}
                   onNavigate={navigateTab}
@@ -485,7 +513,7 @@ export default function App() {
       </div>
 
       {/* Shared Interactive Pod Logs Drawer */}
-      <PodLogDrawer target={logTarget} onClose={() => setLogTarget(null)} />
+      <PodLogDrawer target={logTarget} pods={pods} onClose={() => setLogTarget(null)} />
 
       {/* Spotlight Cmd+K / Ctrl+K Command Palette (mounted only while open) */}
       {cmdOpen && <CommandPalette entries={paletteEntries} onClose={() => setCmdOpen(false)} />}

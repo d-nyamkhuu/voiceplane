@@ -19,11 +19,13 @@ from voiceplane_common.state import (
     RELEASE_POD_LUA,
     active_session_key,
     agent_active_set_key,
+    agent_canary_revision_key,
     agent_revision_key,
     demand_counter_key,
     pod_meta_key,
     pod_owner_key,
     pod_ready_channel,
+    revision_demand_counter_key,
     warm_pool_key,
 )
 
@@ -91,6 +93,7 @@ class PoolManager:
                 namespace,
                 agent,
                 revision,
+                str(int(time.time())),
             ],
         )
         status = res[0]
@@ -176,8 +179,12 @@ class PoolManager:
             revision,
         )
         demand_key = demand_counter_key(namespace, agent)
+        rev_demand_key = revision_demand_counter_key(namespace, agent, revision)
+        demand_ttl = spec.scaling.coldStartTimeoutSeconds + 30
         await self.redis.incr(demand_key)
-        await self.redis.expire(demand_key, spec.scaling.coldStartTimeoutSeconds + 30)
+        await self.redis.expire(demand_key, demand_ttl)
+        await self.redis.incr(rev_demand_key)
+        await self.redis.expire(rev_demand_key, demand_ttl)
         await self.redis.publish(
             DEMAND_CHANNEL,
             json.dumps(
@@ -224,6 +231,9 @@ class PoolManager:
             new_val = await self.redis.decr(demand_key)
             if new_val < 0:
                 await self.redis.set(demand_key, 0)
+            rev_val = await self.redis.decr(rev_demand_key)
+            if rev_val <= 0:
+                await self.redis.delete(rev_demand_key)
 
     async def get_session_pod(self, session_id: str) -> ClaimedPod | None:
         raw = await self.redis.get(active_session_key(session_id))
@@ -261,7 +271,7 @@ class PoolManager:
                 agent_active_set_key(namespace, agent),
                 pod_owner_key(namespace, pod_name),
             ],
-            args=[pod_name, session_id],
+            args=[pod_name, session_id, namespace],
         )
         if not int(released or 0):
             logger.warning(
@@ -273,7 +283,11 @@ class PoolManager:
             return False
 
         current_rev = await self.redis.get(agent_revision_key(namespace, agent))
-        if reuse_policy == ReusePolicy.COOLDOWN and current_rev == revision:
+        canary_rev = await self.redis.get(agent_canary_revision_key(namespace, agent))
+        if reuse_policy == ReusePolicy.COOLDOWN and revision and revision in (
+            current_rev,
+            canary_rev,
+        ):
             meta_raw = await self.redis.get(pod_meta_key(namespace, pod_name))
             if meta_raw:
                 await self.redis.sadd(warm_pool_key(namespace, agent, revision), pod_name)

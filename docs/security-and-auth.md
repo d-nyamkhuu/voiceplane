@@ -62,10 +62,10 @@ Two key types (stored as SHA-256 hashes; plaintext shown once on creation):
 
 | Role | Scope | Capabilities |
 |---|---|---|
-| `viewer` | Assigned namespaces | Read agents, pods, logs, revisions, canary status, sessions (timeline transcripts/tool payloads redacted), analytics, quotas, webhooks, and projects. Blocked from `/v1/secrets` and `/v1/providers`. |
-| `operator` | Assigned namespaces | All `viewer` permissions plus deploy/scale/rollback/canary/delete agents, read/write/unset/delete secrets & AI providers, view unredacted session timelines, start/stop sessions & recordings, manage webhooks, and mint scoped API keys up to `operator`. |
-| `admin` | Assigned namespaces | All `operator` permissions plus manage users and API keys within their own allowed namespaces (cannot create `system_admin` or grant `*`). |
-| `system_admin` | Cluster-wide (`*`) | Full cluster governance: create/delete multi-tenant projects (`/v1/projects`), set org quotas (`/v1/quotas/{ns}`), manage SCIM tokens, manage cluster-global SIP trunks/dispatch rules, query `?namespace=*`, and view/export immutable audit logs (`/v1/audit-logs`). |
+| `viewer` | Assigned namespaces | Read agents, pods, logs, revisions, canary status, sessions (timeline transcripts/tool payloads redacted; recording audio blocked), analytics, quotas, webhooks, and projects. Blocked from `/v1/secrets` and `/v1/providers`. |
+| `operator` | Assigned namespaces | All `viewer` permissions plus deploy/scale/restart/rollback/canary/delete agents, read/write/unset/delete secrets & AI providers, view unredacted session timelines & stream call recording audio, start/stop/transfer/DTMF/dialout sessions, manage namespace-scoped SIP dispatch rules, manage/replay webhooks, and mint scoped API keys up to `operator`. |
+| `admin` | Assigned namespaces | All `operator` permissions plus manage users, API keys, and namespace-scoped inbound/outbound SIP trunks within their own allowed namespaces (cannot create `system_admin` or grant `*`). |
+| `system_admin` | Cluster-wide (`*`) | Full cluster governance: create/delete multi-tenant projects (`/v1/projects`), set org quotas (`/v1/quotas/{ns}`), manage SCIM tokens, manage SIP resources across all namespaces, query `?namespace=*`, and view/export immutable audit logs (`/v1/audit-logs`). |
 
 ---
 
@@ -78,9 +78,10 @@ When a `system_admin` creates a project (`POST /v1/projects` or `voiceplane proj
    - `pod-security.kubernetes.io/enforce: restricted`
 2. **ValidatingAdmissionPolicy (`K8s >= 1.30`):** Prevents the Gateway `ServiceAccount` from creating `RoleBinding`s or operating in any namespace lacking `voiceplane.io/tenant=true`. Reserved namespaces (`kube-system`, `kube-public`, `kube-node-lease`, `voiceplane-system`) are always blocked.
 3. **Tenant RBAC:** Binds least-privilege `voiceplane-gateway-tenant` and `voiceplane-operator-tenant` ClusterRoles into the tenant namespace.
-4. **Tenant `NetworkPolicy` (`voiceplane-agents-isolation`):**
+4. **Tenant `NetworkPolicy` (`voiceplane-agents-isolation`) & Active-Call `PodDisruptionBudget` (`voiceplane-active-calls-pdb`):**
    - **Ingress:** Only Gateway pods on `runnerPort` (`8080`).
-   - **Egress:** Cluster DNS (port `53`), LiveKit/Coturn/MOQ control-plane services, Gateway internal callback port, and public internet **excluding** RFC1918, link-local (`169.254.0.0/16` cloud IMDS), Kubernetes API server, and node/kubelet CIDRs.
+   - **Egress:** Cluster DNS (port `53` + optional `dns.nodeLocalCidrs`), LiveKit (`7880`/`7881` TCP + `7882` single-port UDP mux + `50000-50100` UDP)/Coturn/MOQ control-plane services, Gateway internal callback port, and public internet **excluding** RFC1918, link-local (`169.254.0.0/16` cloud IMDS), Kubernetes API server, and node/kubelet CIDRs.
+   - **Disruption Protection:** Provisions a `maxUnavailable: 0` `PodDisruptionBudget` protecting both `active` and `draining` call pods in every tenant namespace.
 5. **Resource Quotas & LimitRanges:** Applies `tenantDefaults.resourceQuota` (CPU, RAM, ephemeral storage, `requests.nvidia.com/gpu: "0"`, `count/voiceagents.voiceplane.io: "50"`, zero LoadBalancers/NodePorts/PVCs) and `tenantDefaults.limitRange`.
 6. **Tenant Pod Guardrails:** Agent specs cannot set custom `serviceAccountName`, `nodeSelector`, or `tolerations` unless explicitly allowlisted (`agents.allowedServiceAccounts`, `allowedNodeSelectorKeys`, `allowedTolerationKeys`). `secretRefs` must be `Opaque` Secrets; `imagePullSecrets` must be `kubernetes.io/dockerconfigjson`.
 
@@ -89,7 +90,7 @@ When a `system_admin` creates a project (`POST /v1/projects` or `voiceplane proj
 ## Internal Signing, Webhooks & Audit Logs
 
 ### Gateway ↔ Runner HMAC-SHA256 Signing (v2)
-Every `/activate`, `/stop`, `/internal/sessions/{id}/events`, and `/internal/sessions/{id}/complete` call is signed with a **pod-specific derived key** (derived from `VOICEPLANE_INTERNAL_AUTH_SECRET` using `voiceplane-runner-command-v1` or `voiceplane-runner-callback-v1`):
+Every `/activate`, `/stop`, `/dtmf`, `/internal/sessions/{id}/events`, `/internal/sessions/{id}/recording`, and `/internal/sessions/{id}/complete` call is signed with a **pod-specific derived key** (derived from `VOICEPLANE_INTERNAL_AUTH_SECRET` using `voiceplane-runner-command-v1` or `voiceplane-runner-callback-v1`):
 - Headers: `X-Voiceplane-Timestamp`, `X-Voiceplane-Nonce`, `X-Voiceplane-Sig-Version: v2`, `X-Voiceplane-Signature`
 - Signed message: `{timestamp}.{nonce}.{METHOD}.{path}.{sha256(body)}`
 - Enforces a 60-second clock-skew window and Redis nonce deduplication (`voiceplane:intnonce:*`).

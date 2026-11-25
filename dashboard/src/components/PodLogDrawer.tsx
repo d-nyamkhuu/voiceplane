@@ -1,19 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, Download, Pause, Play, RefreshCw, Search, WrapText } from "lucide-react";
-import { api, formatApiError } from "../api/client";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  WrapText
+} from "lucide-react";
+import { api, formatApiError, type PodSummary } from "../api/client";
 import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { SlideOverDrawer } from "./ui";
 
 export interface LogTarget {
   name: string;
   namespace: string;
+  waitingReason?: string | null;
+  waitingMessage?: string | null;
 }
 
 export function PodLogDrawer({
   target,
+  pods,
   onClose
 }: {
   target: LogTarget | null;
+  pods?: PodSummary[];
   onClose: () => void;
 }) {
   const [rawText, setRawText] = useState("");
@@ -27,6 +41,15 @@ export function PodLogDrawer({
   const reqIdRef = useRef(0);
   const targetName = target?.name ?? null;
   const targetNamespace = target?.namespace ?? null;
+  const matchedPod = useMemo(
+    () =>
+      targetName && targetNamespace
+        ? pods?.find((p) => p.name === targetName && p.namespace === targetNamespace) ?? null
+        : null,
+    [pods, targetName, targetNamespace]
+  );
+  const waitingReason = matchedPod?.waitingReason ?? target?.waitingReason ?? null;
+  const waitingMessage = matchedPod?.waitingMessage ?? target?.waitingMessage ?? null;
 
   const fetchLogs = useCallback(
     async (silent = false) => {
@@ -146,6 +169,22 @@ export function PodLogDrawer({
       }
     >
       <div className="flex h-full min-h-[460px] flex-col gap-3">
+        {waitingReason && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-semibold text-rose-800">
+                Container Waiting: <code className="font-mono">{waitingReason}</code>
+              </div>
+              {waitingMessage && (
+                <div className="break-words font-mono text-[11px] text-rose-700">
+                  {waitingMessage}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Interactive Log Controls */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative min-w-[200px] flex-1">
