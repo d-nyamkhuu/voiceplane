@@ -4,18 +4,18 @@ ServiceAccount rules, air-gapped registries; and the operator refusing reserved 
 from __future__ import annotations
 
 import pytest
-from pipecat_k8s_common.auth import runner_callback_key, runner_command_key
-from pipecat_k8s_common.crd import EnvVarSpec, PipecatAgentSpec
-from pipecat_k8s_operator.main import reconcile_agent
-from pipecat_k8s_operator.pod_builder import build_agent_pod_manifest, rewrite_image_registry
+from voiceplane_common.auth import runner_callback_key, runner_command_key
+from voiceplane_common.crd import EnvVarSpec, VoiceAgentSpec
+from voiceplane_operator.main import reconcile_agent
+from voiceplane_operator.pod_builder import build_agent_pod_manifest, rewrite_image_registry
 
 
 def test_agent_pod_builder_sets_run_as_non_root() -> None:
     pod = build_agent_pod_manifest(
         agent_name="voice-bot",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision="abc12345",
-        spec=PipecatAgentSpec(image="repo/bot:v1"),
+        spec=VoiceAgentSpec(image="repo/bot:v1"),
     )
     assert pod["spec"]["securityContext"]["runAsNonRoot"] is True
     assert pod["spec"]["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
@@ -39,9 +39,9 @@ def test_pod_builder_resolves_image_pull_policy(spec_policy, force, expected) ->
     """forceImagePullAlways wins; otherwise the spec's policy, and IfNotPresent when unset."""
     pod = build_agent_pod_manifest(
         agent_name="voice-bot",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision="abc12345",
-        spec=PipecatAgentSpec(image="repo/bot:v1", imagePullPolicy=spec_policy),
+        spec=VoiceAgentSpec(image="repo/bot:v1", imagePullPolicy=spec_policy),
         force_image_pull_always=force,
     )
     assert pod["spec"]["containers"][0]["imagePullPolicy"] == expected
@@ -50,25 +50,25 @@ def test_pod_builder_resolves_image_pull_policy(spec_policy, force, expected) ->
 def test_pod_builder_injects_only_derived_pod_keys() -> None:
     manifest = build_agent_pod_manifest(
         agent_name="voice",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision="abc1234567",
-        spec=PipecatAgentSpec(image="repo/bot:v1"),
+        spec=VoiceAgentSpec(image="repo/bot:v1"),
         internal_auth_secret="hmac-top-secret",
     )
     env_map = {e["name"]: e.get("value") for e in manifest["spec"]["containers"][0]["env"]}
     assert "hmac-top-secret" not in env_map.values()
-    assert env_map["PIPECAT_RUNNER_COMMAND_KEY"]
-    assert env_map["PIPECAT_RUNNER_CALLBACK_KEY"]
-    assert env_map["PIPECAT_RUNNER_COMMAND_KEY"] != env_map["PIPECAT_RUNNER_CALLBACK_KEY"]
+    assert env_map["VOICEPLANE_RUNNER_COMMAND_KEY"]
+    assert env_map["VOICEPLANE_RUNNER_CALLBACK_KEY"]
+    assert env_map["VOICEPLANE_RUNNER_COMMAND_KEY"] != env_map["VOICEPLANE_RUNNER_CALLBACK_KEY"]
 
 
 # Security remediation, finding C-2.
 async def test_pod_builder_and_reserved_namespaces() -> None:
-    spec = PipecatAgentSpec(
+    spec = VoiceAgentSpec(
         image="repo/bot:v1",
-        serviceAccountName="pipecat-controller",
+        serviceAccountName="voiceplane-controller",
         env=[
-            EnvVarSpec(name="PIPECAT_INTERNAL_AUTH_SECRET", value="overridden"),
+            EnvVarSpec(name="VOICEPLANE_INTERNAL_AUTH_SECRET", value="overridden"),
             EnvVarSpec(name="POD_NAMESPACE", value="kube-system"),
             EnvVarSpec(name="MY_APP_VAR", value="safe"),
         ],
@@ -77,14 +77,14 @@ async def test_pod_builder_and_reserved_namespaces() -> None:
     with pytest.raises(ValueError, match="allowlist"):
         build_agent_pod_manifest(
             agent_name="voice",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision="rev1234567",
             spec=spec,
             internal_auth_secret="real-secret",
         )
     manifest = build_agent_pod_manifest(
         agent_name="voice",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision="rev1234567",
         spec=spec.model_copy(update={"serviceAccountName": None}),
         internal_auth_secret="real-secret",
@@ -96,54 +96,54 @@ async def test_pod_builder_and_reserved_namespaces() -> None:
     env_map = {e["name"]: e.get("value") for e in pod_spec["containers"][0]["env"]}
     # C1: the master secret never reaches the pod (and tenants can't inject it either);
     # only keys derived for this exact pod are present.
-    assert "PIPECAT_INTERNAL_AUTH_SECRET" not in env_map
+    assert "VOICEPLANE_INTERNAL_AUTH_SECRET" not in env_map
     assert "real-secret" not in env_map.values()
-    assert env_map["PIPECAT_RUNNER_COMMAND_KEY"] == runner_command_key(
-        "real-secret", "pipecat-agents", pod_name
+    assert env_map["VOICEPLANE_RUNNER_COMMAND_KEY"] == runner_command_key(
+        "real-secret", "voiceplane-agents", pod_name
     )
-    assert env_map["PIPECAT_RUNNER_CALLBACK_KEY"] == runner_callback_key(
-        "real-secret", "pipecat-agents", pod_name
+    assert env_map["VOICEPLANE_RUNNER_CALLBACK_KEY"] == runner_callback_key(
+        "real-secret", "voiceplane-agents", pod_name
     )
     assert env_map["MY_APP_VAR"] == "safe"
     allowed = build_agent_pod_manifest(
         agent_name="voice",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision="rev1234567",
         spec=spec,
         internal_auth_secret="real-secret",
-        allowed_service_accounts=frozenset({"pipecat-controller"}),
+        allowed_service_accounts=frozenset({"voiceplane-controller"}),
     )
-    assert allowed["spec"]["serviceAccountName"] == "pipecat-controller"
+    assert allowed["spec"]["serviceAccountName"] == "voiceplane-controller"
 
-    # Operator refuses reconciling PipecatAgent in reserved control-plane namespaces
+    # Operator refuses reconciling VoiceAgent in reserved control-plane namespaces
     res = await reconcile_agent(
-        name="evil", namespace="pipecat-system", spec_dict={"image": "repo/evil:v1"}
+        name="evil", namespace="voiceplane-system", spec_dict={"image": "repo/evil:v1"}
     )
     assert res is not None and res["phase"] == "Rejected"
 
 
 def test_air_gapped_image_registry_rewriting() -> None:
-    reg = "registry.internal.corp/pipecat-mirror"
-    assert rewrite_image_registry("pipecat-k8s/agent:v1", reg) == (
-        "registry.internal.corp/pipecat-mirror/pipecat-k8s/agent:v1"
+    reg = "registry.internal.corp/voiceplane-mirror"
+    assert rewrite_image_registry("voiceplane/agent:v1", reg) == (
+        "registry.internal.corp/voiceplane-mirror/voiceplane/agent:v1"
     )
     assert rewrite_image_registry("ghcr.io/org/my-bot:2.0", reg) == (
-        "registry.internal.corp/pipecat-mirror/org/my-bot:2.0"
+        "registry.internal.corp/voiceplane-mirror/org/my-bot:2.0"
     )
     assert rewrite_image_registry("redis:7-alpine", reg) == (
-        "registry.internal.corp/pipecat-mirror/redis:7-alpine"
+        "registry.internal.corp/voiceplane-mirror/redis:7-alpine"
     )
     assert rewrite_image_registry("ghcr.io/org/my-bot:2.0", None) == "ghcr.io/org/my-bot:2.0"
 
 
 def test_pod_builder_air_gap_registry_and_pull_secrets() -> None:
-    spec = PipecatAgentSpec(
+    spec = VoiceAgentSpec(
         image="ghcr.io/acme/voice-bot:1.0.0",
         imagePullSecrets=["agent-pull-secret"],
     )
     manifest = build_agent_pod_manifest(
         agent_name="voice-bot",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision="abcdef123456",
         spec=spec,
         default_image_registry="registry.internal.corp/mirror/",

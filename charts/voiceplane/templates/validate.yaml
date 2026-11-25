@@ -1,0 +1,216 @@
+{{- /* Render-time validation. Produces no manifests. */ -}}
+{{- $g := .Values.gateway -}}
+{{- $roles := list "viewer" "operator" "admin" -}}
+
+{{- /* Contract with the gateway: only these values are accepted at startup. */ -}}
+{{- if not (has (toString $g.auth.mode) (list "enforced" "optional")) }}
+{{- fail (printf "gateway.auth.mode must be \"enforced\" or \"optional\" (got %q)" (toString $g.auth.mode)) }}
+{{- end }}
+{{- range $name, $role := dict "oauth2" $g.auth.oauth2.defaultRole "saml" $g.auth.saml.defaultRole "scim" $g.auth.scim.defaultRole }}
+{{- if not (has (toString $role) $roles) }}
+{{- fail (printf "gateway.auth.%s.defaultRole must be viewer, operator or admin (got %q)" $name (toString $role)) }}
+{{- end }}
+{{- end }}
+
+{{- /* H11: SQLite lives on a ReadWriteOnce PVC; only one gateway replica can use it. */ -}}
+{{- if and (include "voiceplane.gatewayUsesSqlite" .) (gt (int $g.replicas) 1) }}
+{{- fail "gateway.replicas > 1 requires an external database (gateway.databaseUrl or gateway.databaseFromSecret); SQLite on a ReadWriteOnce volume supports a single replica" }}
+{{- end }}
+{{- if and $g.databaseFromSecret (not $g.existingSecret) }}
+{{- fail "gateway.databaseFromSecret=true requires gateway.existingSecret (with a databaseUrl key); otherwise set gateway.databaseUrl" }}
+{{- end }}
+
+{{- /* H3: OAuth / SAML must not allow open self-registration unless explicitly requested. */ -}}
+{{- if and $g.auth.oauth2.enabled (not $g.auth.oauth2.allowOpenRegistration) }}
+{{- $groupMap := fromJson (toString ($g.auth.oauth2.groupRoleMapJson | default "{}")) }}
+{{- if and (not $g.auth.oauth2.allowedDomains) (not $groupMap) (not $g.auth.oauth2.adminEmails) }}
+{{- fail "gateway.auth.oauth2.enabled requires gateway.auth.oauth2.allowedDomains, groupRoleMapJson or adminEmails (or allowOpenRegistration=true to accept any identity from the provider)" }}
+{{- end }}
+{{- end }}
+{{- if and $g.auth.saml.enabled (not $g.auth.saml.allowOpenRegistration) }}
+{{- $groupMap := fromJson (toString ($g.auth.saml.groupRoleMapJson | default "{}")) }}
+{{- if and (not $g.auth.saml.allowedDomains) (not $groupMap) (not $g.auth.saml.adminEmails) }}
+{{- fail "gateway.auth.saml.enabled requires gateway.auth.saml.allowedDomains, groupRoleMapJson or adminEmails (or allowOpenRegistration=true to accept any identity from the IdP)" }}
+{{- end }}
+{{- end }}
+
+{{- if .Values.global.productionGuard }}
+{{- $clusterAccess := include "voiceplane.clusterAccess" . }}
+{{- $clientSide := .Values.global.clientSideRender }}
+
+{{- /* E2: switches that grant the most. */ -}}
+{{- if eq (toString $g.auth.mode) "optional" }}
+{{- fail "productionGuard: gateway.auth.mode=optional serves anonymous requests as system_admin; use \"enforced\" (or set global.productionGuard=false for a throwaway cluster)" }}
+{{- end }}
+{{- if .Values.global.allowInsecureDefaults }}
+{{- fail "productionGuard: global.allowInsecureDefaults=true turns every gateway startup security check into a warning; it cannot be combined with productionGuard" }}
+{{- end }}
+{{- if not .Values.rbac.admissionPolicy.enabled }}
+{{- fail "productionGuard: rbac.admissionPolicy.enabled=false removes the only limit on where the gateway can bind its tenant role (Kubernetes >= 1.30 is required)" }}
+{{- end }}
+{{- if and $clusterAccess (not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")) }}
+{{- fail "productionGuard: the cluster does not serve admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy (Kubernetes >= 1.30 is required)" }}
+{{- end }}
+{{- $agentsNs := toString .Values.global.agentsNamespace }}
+{{- if or (has $agentsNs (list "kube-system" "kube-public" "kube-node-lease" "default")) (eq $agentsNs .Release.Namespace) }}
+{{- fail (printf "productionGuard: global.agentsNamespace %q is reserved (kube-system, kube-public, kube-node-lease, default and the release namespace cannot host tenant agents)" $agentsNs) }}
+{{- end }}
+{{- range $name, $sso := dict "oauth2" $g.auth.oauth2 "saml" $g.auth.saml }}
+{{- if and $sso.enabled $sso.allowOpenRegistration (ne (toString $sso.defaultRole) "viewer") }}
+{{- fail (printf "productionGuard: gateway.auth.%s.allowOpenRegistration=true gives every IdP account the %q role; use defaultRole=viewer or restrict sign-in" $name (toString $sso.defaultRole)) }}
+{{- end }}
+{{- end }}
+{{- if $g.auth.saml.enabled }}
+{{- if or (not $g.auth.saml.idpSsoUrl) (not $g.auth.saml.idpEntityId) (not (trim (toString $g.auth.saml.idpX509Cert))) }}
+{{- fail "productionGuard: gateway.auth.saml.enabled requires gateway.auth.saml.idpSsoUrl, idpEntityId and a pinned idpX509Cert" }}
+{{- end }}
+{{- end }}
+
+{{- /* E1: first-party images must name a registry and must not use a mutable dev/latest tag without a digest. */ -}}
+{{- if not .Values.global.allowLocalDevImages }}
+{{- $images := list
+  (list "operator.image" (include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.operator.image)))
+  (list "gateway.image" (include "voiceplane.firstPartyImage" (dict "ctx" . "image" $g.image)))
+  (list "gateway.runnerImage / gateway.defaultRunnerImage" (include "voiceplane.runnerImage" .))
+-}}
+{{- if .Values.dashboard.enabled }}
+{{- $images = append $images (list "dashboard.image" (include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.dashboard.image))) }}
+{{- end }}
+{{- range $images }}
+{{- $problem := include "voiceplane.imageRefProblem" (index . 1) }}
+{{- if $problem }}
+{{- fail (printf "productionGuard: %s %q %s; set global.imageRegistry and a release tag or digest (global.allowLocalDevImages=true only for locally loaded kind images)" (index . 0) (index . 1) $problem) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /* Explicit credential values (chart-managed or gateway application secrets). */ -}}
+{{- $checks := list
+  (list "gateway.auth.jwtSecret" $g.auth.jwtSecret 32)
+  (list "gateway.sessionTokenSecret" $g.sessionTokenSecret 32)
+  (list "gateway.internalAuthSecret" $g.internalAuthSecret 32)
+  (list "gateway.proxySharedSecret" $g.proxySharedSecret 32)
+  (list "gateway.telephonyAuthSecret" $g.telephonyAuthSecret 32)
+  (list "gateway.auth.adminPassword" $g.auth.adminPassword 12)
+  (list "gateway.auth.scim.bearerToken" $g.auth.scim.bearerToken 32)
+  (list "gateway.auth.oauth2.clientSecret" $g.auth.oauth2.clientSecret 16)
+-}}
+{{- /* Static API keys: every comma-separated entry is a bearer credential (private keys are system_admin). */ -}}
+{{- range $field := list "privateApiKeys" "publicApiKeys" }}
+{{- range $i, $key := splitList "," (toString (index $g $field | default "")) }}
+{{- if trim $key }}
+{{- $checks = append $checks (list (printf "gateway.%s[%d]" $field $i) (trim $key) 32) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if include "voiceplane.redisPasswordEnabled" . }}
+{{- $checks = append $checks (list "redis.password" .Values.redis.password 32) }}
+{{- end }}
+{{- if .Values.livekit.enabled }}
+{{- $checks = append $checks (list "livekit.apiSecret" .Values.livekit.apiSecret 32) }}
+{{- $checks = append $checks (list "livekit.apiKey" .Values.livekit.apiKey 3) }}
+{{- end }}
+{{- if .Values.coturn.enabled }}
+{{- $checks = append $checks (list "coturn.sharedSecret" .Values.coturn.sharedSecret 32) }}
+{{- end }}
+{{- range $checks }}
+{{- $name := index . 0 }}
+{{- $val := index . 1 | default "" | toString }}
+{{- if $val }}
+{{- if include "voiceplane.isKnownDefault" $val }}
+{{- fail (printf "productionGuard: %s is a published development default; leave it empty to generate one" $name) }}
+{{- end }}
+{{- if lt (len $val) (int (index . 2)) }}
+{{- fail (printf "productionGuard: %s must be at least %d characters (leave it empty to generate one)" $name (int (index . 2))) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* Removed static TURN user (M5): refuse the old password instead of silently ignoring it. */ -}}
+{{- if and .Values.coturn.enabled (dig "password" "" .Values.coturn) }}
+{{- fail "productionGuard: coturn.password is no longer supported; coturn uses use-auth-secret with coturn.sharedSecret (generated when empty)" }}
+{{- end }}
+
+{{- /* E3: renders without cluster access (helm template, GitOps) must not weaken egress or rotate secrets. */ -}}
+{{- if not $clusterAccess }}
+{{- if not $clientSide }}
+{{- fail "productionGuard: rendering without cluster access (helm template, helm lint, client-side --dry-run, GitOps). Generated secrets would change on every render. Install with helm install/upgrade, or set global.clientSideRender=true with gateway.existingSecret, networkPolicy.apiServerCidrs and explicit infrastructure secrets" }}
+{{- end }}
+{{- if not $g.existingSecret }}
+{{- fail "productionGuard: global.clientSideRender=true requires gateway.existingSecret (generated application secrets would change on every render)" }}
+{{- end }}
+{{- include "voiceplane.resolveSecrets" . }}
+{{- $rendered := list "proxySharedSecret" "livekitApiKey" "livekitApiSecret" }}
+{{- if or .Values.redis.enabled (include "voiceplane.redisPasswordEnabled" .) }}
+{{- $rendered = append $rendered "redisPassword" }}
+{{- end }}
+{{- if .Values.coturn.enabled }}
+{{- $rendered = append $rendered "turnSharedSecret" }}
+{{- end }}
+{{- $missing := list }}
+{{- range $rendered }}
+{{- if has . $.Values.global.__voiceplaneGenerated }}
+{{- $missing = append $missing . }}
+{{- end }}
+{{- end }}
+{{- if $missing }}
+{{- $paths := dict "proxySharedSecret" "gateway.proxySharedSecret" "livekitApiKey" "livekit.apiKey" "livekitApiSecret" "livekit.apiSecret" "redisPassword" "redis.password" "turnSharedSecret" "coturn.sharedSecret" }}
+{{- $names := list }}
+{{- range $missing }}{{ $names = append $names (get $paths .) }}{{ end }}
+{{- fail (printf "productionGuard: global.clientSideRender=true cannot keep generated infrastructure secrets stable; set %s explicitly (e.g. from an encrypted values file)" (join ", " $names)) }}
+{{- end }}
+{{- end }}
+
+{{- if .Values.networkPolicy.enabled }}
+{{- $api := include "voiceplane.apiServerEndpoints" . | fromJson }}
+{{- if not $api.cidrs }}
+{{- fail "productionGuard: the Kubernetes API endpoints could not be discovered (no cluster access, or no default/kubernetes EndpointSlice); set networkPolicy.apiServerCidrs (e.g. the IPs of `kubectl get endpointslice -n default kubernetes`)" }}
+{{- end }}
+{{- end }}
+
+{{- /* gateway.existingSecret: validate the keys the gateway actually consumes. */ -}}
+{{- if and $g.existingSecret $clusterAccess }}
+{{- $ext := lookup "v1" "Secret" .Release.Namespace $g.existingSecret }}
+{{- if not $ext }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q was not found in namespace %q (create it before installing)" $g.existingSecret .Release.Namespace) }}
+{{- end }}
+{{- $data := (get $ext "data") | default dict }}
+{{- $required := list (list "jwtSecret" 32) (list "sessionTokenSecret" 32) (list "internalAuthSecret" 32) }}
+{{- if $g.auth.localEnabled }}
+{{- $required = append $required (list "adminPassword" 12) }}
+{{- end }}
+{{- if $g.databaseFromSecret }}
+{{- $required = append $required (list "databaseUrl" 1) }}
+{{- end }}
+{{- range $required }}
+{{- $key := index . 0 }}
+{{- $val := "" }}
+{{- if hasKey $data $key }}{{ $val = index $data $key | b64dec }}{{ end }}
+{{- if not $val }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q is missing key %q" $g.existingSecret $key) }}
+{{- end }}
+{{- if include "voiceplane.isKnownDefault" $val }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q key %q holds a published development default" $g.existingSecret $key) }}
+{{- end }}
+{{- if lt (len $val) (int (index . 1)) }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q key %q must be at least %d characters" $g.existingSecret $key (int (index . 1))) }}
+{{- end }}
+{{- end }}
+{{- /* Optional keys: validated when present. API keys are comma-separated lists. */ -}}
+{{- range $opt := list (list "telephonyAuthSecret" 32) (list "scimBearerToken" 32) (list "oauth2ClientSecret" 16) (list "privateApiKeys" 32) (list "publicApiKeys" 32) }}
+{{- $key := index $opt 0 }}
+{{- if hasKey $data $key }}
+{{- range (splitList "," (index $data $key | b64dec)) }}
+{{- $val := trim . }}
+{{- if $val }}
+{{- if include "voiceplane.isKnownDefault" $val }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q key %q holds a published development default" $g.existingSecret $key) }}
+{{- end }}
+{{- if lt (len $val) (int (index $opt 1)) }}
+{{- fail (printf "productionGuard: gateway.existingSecret %q key %q entries must be at least %d characters" $g.existingSecret $key (int (index $opt 1))) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

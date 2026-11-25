@@ -1,0 +1,95 @@
+{{- if .Values.dashboard.enabled }}
+{{- $connect := list -}}
+{{- if .Values.livekit.enabled -}}
+{{- $connect = append $connect .Values.livekit.clientUrl -}}
+{{- end -}}
+{{- if .Values.gateway.moqRelayUrl -}}
+{{- $connect = append $connect .Values.gateway.moqRelayUrl -}}
+{{- end -}}
+{{- range .Values.dashboard.cspConnectSrc -}}
+{{- $connect = append $connect . -}}
+{{- end }}
+{{- range $connect }}
+{{- if regexMatch "[;,'\"\\s]" (toString .) }}
+{{- fail (printf "dashboard CSP connect-src entry %q must be a single source expression (no spaces, quotes, commas or semicolons)" (toString .)) }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "dashboard") | nindent 4 }}
+spec:
+  replicas: {{ .Values.dashboard.replicas }}
+  selector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "dashboard") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "voiceplane.componentLabels" (list . "dashboard") | nindent 8 }}
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
+      {{- include "voiceplane.podSecurityContext" (dict "user" 101 "group" 101) | nindent 6 }}
+      containers:
+        - name: dashboard
+          image: {{ include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.dashboard.image) | quote }}
+          imagePullPolicy: {{ .Values.dashboard.image.pullPolicy }}
+          env:
+            - name: GATEWAY_UPSTREAM
+              value: "http://{{ include "voiceplane.fullname" . }}-gateway.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.gateway.service.port }}"
+            # Sent to the gateway as X-Voiceplane-Proxy-Secret so it trusts nginx's X-Forwarded-For.
+            - name: VOICEPLANE_PROXY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "voiceplane.chartSecretName" . }}
+                  key: proxySharedSecret
+            # Extra Content-Security-Policy connect-src sources (same-origin http/ws are always allowed).
+            - name: VOICEPLANE_CSP_CONNECT_SRC
+              value: {{ $connect | join " " | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /nginx-healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /nginx-healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- include "voiceplane.containerSecurityContext" dict | nindent 10 }}
+          resources:
+            {{- toYaml .Values.dashboard.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "dashboard") | nindent 4 }}
+spec:
+  type: {{ .Values.dashboard.service.type }}
+  {{- if and .Values.dashboard.service.externalTrafficPolicy (or (eq .Values.dashboard.service.type "NodePort") (eq .Values.dashboard.service.type "LoadBalancer")) }}
+  externalTrafficPolicy: {{ .Values.dashboard.service.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    {{- include "voiceplane.selectorLabels" (list . "dashboard") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.dashboard.service.port }}
+      targetPort: 8080
+      {{- if eq .Values.dashboard.service.type "NodePort" }}
+      nodePort: {{ .Values.dashboard.service.nodePort }}
+      {{- end }}
+{{- end }}

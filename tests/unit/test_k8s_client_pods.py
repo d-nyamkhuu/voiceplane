@@ -6,21 +6,21 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from kubernetes_asyncio.client import V1ObjectMeta, V1Pod, V1PodStatus
-from pipecat_k8s_common.constants import (
+from voiceplane_common.constants import (
     LABEL_AGENT,
     LABEL_MANAGED_BY,
     LABEL_REVISION,
     LABEL_STATE,
     MANAGED_BY_VALUE,
 )
-from pipecat_k8s_gateway.k8s_client import K8sControlPlane
+from voiceplane_gateway.k8s_client import K8sControlPlane
 
 
 def _pod(name: str, state: str, deleting: bool) -> V1Pod:
     return V1Pod(
         metadata=V1ObjectMeta(
             name=name,
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             labels={
                 LABEL_MANAGED_BY: MANAGED_BY_VALUE,
                 LABEL_AGENT: "bot",
@@ -54,7 +54,7 @@ async def test_list_pods_reports_terminating_pods() -> None:
     k8s._custom = object()
     k8s.connected = True
 
-    pods = {p.name: p for p in await k8s.list_pods(namespace="pipecat-agents")}
+    pods = {p.name: p for p in await k8s.list_pods(namespace="voiceplane-agents")}
 
     assert pods["warm-1"].terminating is False
     # The pool label is kept as is; the dashboard decides how to show a terminating pod.

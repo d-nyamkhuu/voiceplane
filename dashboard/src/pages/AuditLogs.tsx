@@ -85,7 +85,7 @@ export function AuditLogs() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `pipecat-audit-logs.${format}`;
+      a.download = `voiceplane-audit-logs.${format}`;
       document.body.appendChild(a);
       a.click();
       a.remove();

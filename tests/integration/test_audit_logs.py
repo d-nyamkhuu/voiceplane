@@ -7,8 +7,8 @@ import json
 from typing import Any
 
 import pytest
-from pipecat_k8s_common.auth import sign_internal_request
-from pipecat_k8s_gateway.routes.audit import _csv_safe
+from voiceplane_common.auth import sign_internal_request
+from voiceplane_gateway.routes.audit import _csv_safe
 
 
 @pytest.fixture

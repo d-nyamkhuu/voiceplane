@@ -2,7 +2,7 @@
 # defaults, including generated credentials and productionGuard.
 
 global:
-  # Images are built locally as pipecat-k8s/<name>:dev and loaded with `kind load docker-image`,
+  # Images are built locally as voiceplane/<name>:dev and loaded with `kind load docker-image`,
   # so they have no registry host and use the mutable dev tag. This is the only productionGuard
   # check kind opts out of; never set it on a real cluster.
   imageRegistry: ""

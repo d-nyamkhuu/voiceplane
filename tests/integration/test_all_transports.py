@@ -15,24 +15,24 @@ from aiortc import RTCPeerConnection
 from fastapi.testclient import TestClient
 from gateway_profiles import STATIC_KEY_SETTINGS
 from helm_render import helm_template, requires_helm, strong_secret
-from pipecat_k8s_common.constants import TELEPHONY_PROVIDERS, TransportType
-from pipecat_k8s_common.crd import DailyTransportSpec, PipecatAgentSpec, TransportsSpec
-from pipecat_k8s_common.models import ActivatePodRequest
-from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.db import SessionStore
-from pipecat_k8s_gateway.main import create_gateway_app
-from pipecat_k8s_gateway.transports.smallwebrtc import resolve_session_ice_servers
-from pipecat_k8s_gateway.transports.websocket import (
+from starlette.websockets import WebSocketDisconnect
+from voiceplane_common.constants import TELEPHONY_PROVIDERS, TransportType
+from voiceplane_common.crd import DailyTransportSpec, TransportsSpec, VoiceAgentSpec
+from voiceplane_common.models import ActivatePodRequest
+from voiceplane_gateway.config import GatewaySettings
+from voiceplane_gateway.db import SessionStore
+from voiceplane_gateway.main import create_gateway_app
+from voiceplane_gateway.transports.smallwebrtc import resolve_session_ice_servers
+from voiceplane_gateway.transports.websocket import (
     build_telephony_webhook_response,
     extract_agent_from_telephony_frame,
 )
-from pipecat_k8s_runner.server import AgentRunner
-from pipecat_k8s_runner.types import (
+from voiceplane_runner.server import AgentRunner
+from voiceplane_runner.types import (
     MOQRunnerArguments,
     SIPRunnerArguments,
     SmallWebRTCRunnerArguments,
 )
-from starlette.websockets import WebSocketDisconnect
 
 
 def test_all_seven_telephony_handshake_parsers() -> None:
@@ -175,9 +175,9 @@ def test_telephony_webhook_generation(provider: str) -> None:
 
 
 async def test_smallwebrtc_split_client_and_internal_ice_servers() -> None:
-    spec = PipecatAgentSpec(image="pipecat-k8s/runner-base:dev")
+    spec = VoiceAgentSpec(image="voiceplane/runner-base:dev")
     client_default = [{"urls": ["turn:localhost:3478"]}]
-    pod_default = [{"urls": ["turn:pipecat-coturn.pipecat-system.svc.cluster.local:3478"]}]
+    pod_default = [{"urls": ["turn:voiceplane-coturn.voiceplane-system.svc.cluster.local:3478"]}]
     client_ice, pod_ice = await resolve_session_ice_servers(
         spec=spec,
         default_ice_servers=client_default,
@@ -276,7 +276,7 @@ async def test_runner_sip_and_moq_activation() -> None:
             agentName="demo",
             transport=TransportType.MOQ,
             moqRelayUrl="https://relay.example.com/moq",
-            moqNamespace="pipecat-demo-1",
+            moqNamespace="voiceplane-demo-1",
             moqParticipantId="bot",
             moqPeerId="user",
             moqVerifySsl=False,
@@ -286,7 +286,7 @@ async def test_runner_sip_and_moq_activation() -> None:
     assert len(captured) == 2
     assert isinstance(captured[1], MOQRunnerArguments)
     assert captured[1].relay_url == "https://relay.example.com/moq"
-    assert captured[1].namespace == "pipecat-demo-1"
+    assert captured[1].namespace == "voiceplane-demo-1"
     assert captured[1].verify_ssl is False
     await runner_moq.stop_active_session()
 
@@ -303,11 +303,11 @@ def test_helm_renders_coturn_sip_moq_and_networkpolicy() -> None:
         "gateway.moqRelayUrl=https://relay.example.com/moq",
         "gateway.sipDefaultDomain=sip.example.com",
     ).stdout
-    assert "pipecat-coturn" in out
+    assert "voiceplane-coturn" in out
     assert "nodePort: 30478" in out
     assert "nodePort: 30560" in out
-    assert "PIPECAT_MOQ_RELAY_URL" in out
-    assert "PIPECAT_SIP_DEFAULT_DOMAIN" in out
+    assert "VOICEPLANE_MOQ_RELAY_URL" in out
+    assert "VOICEPLANE_SIP_DEFAULT_DOMAIN" in out
     assert '"coturn"' in out
     assert '"livekit-sip"' in out
     assert '"moq-relay"' in out
@@ -340,7 +340,7 @@ async def test_platform_daily_key_never_sent_to_tenant_url(
 ) -> None:
     app = gateway_app(**STATIC_KEY_SETTINGS, daily_api_key="platform-daily-key")
     async with app.router.lifespan_context(app):
-        evil = PipecatAgentSpec(
+        evil = VoiceAgentSpec(
             image="repo/bot:v1",
             transports=TransportsSpec(
                 daily=DailyTransportSpec(enabled=True, apiUrl="https://evil.example/v1")
@@ -348,7 +348,7 @@ async def test_platform_daily_key_never_sent_to_tenant_url(
         )
         for pod, agent in (
             ("pod-h1", await k8s.upsert_agent("evil", evil)),
-            ("pod-m13", await k8s.upsert_agent("nodaily", PipecatAgentSpec(image="repo/bot:v1"))),
+            ("pod-m13", await k8s.upsert_agent("nodaily", VoiceAgentSpec(image="repo/bot:v1"))),
         ):
             await register_warm_pod(
                 agent.namespace,

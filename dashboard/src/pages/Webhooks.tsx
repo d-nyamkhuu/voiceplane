@@ -387,7 +387,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
       <OneTimeSecretModal
         open={Boolean(createdWh)}
         title={`Webhook '${createdWh?.name || ""}' Created`}
-        subtitle="Verify requests using the X-Pipecat-Webhook-Signature HMAC-SHA256 header."
+        subtitle="Verify requests using the X-Voiceplane-Webhook-Signature HMAC-SHA256 header."
         secretLabel="Signing Secret"
         secretValue={createdWh?.secret || ""}
         onClose={() => setCreatedWh(null)}
@@ -440,7 +440,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
             <span className="font-semibold text-slate-800">Endpoint URL</span>
             <input
               type="url"
-              placeholder="https://example.com/webhooks/pipecat"
+              placeholder="https://example.com/webhooks/voiceplane"
               value={whUrl}
               onChange={(e) => setWhUrl(e.target.value)}
               required
@@ -503,7 +503,7 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
               <div className="font-semibold text-slate-900">HMAC-SHA256 verification</div>
               <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
                 Every outbound request is signed with your one-time secret in the{" "}
-                <code className="rounded bg-white px-1 py-0.5">X-Pipecat-Webhook-Signature</code>{" "}
+                <code className="rounded bg-white px-1 py-0.5">X-Voiceplane-Webhook-Signature</code>{" "}
                 header.
               </p>
             </div>

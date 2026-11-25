@@ -21,9 +21,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from lxml import etree as LET
-from pipecat_k8s_common.state import agent_revision_key
-from pipecat_k8s_gateway.saml import NS_SAML, NS_SAMLP
 from signxml import XMLSigner, methods
+from voiceplane_common.state import agent_revision_key
+from voiceplane_gateway.saml import NS_SAML, NS_SAMLP
 
 
 def _generate_idp_keypair() -> tuple[rsa.RSAPrivateKey, str]:
@@ -147,7 +147,7 @@ async def _start_saml_login(client: httpx.AsyncClient) -> str:
     assert init.status_code == 302
     req_b64 = parse_qs(urlparse(init.headers["location"]).query)["SAMLRequest"][0]
     req_id = ET.fromstring(zlib.decompress(base64.b64decode(req_b64), -15)).get("ID")
-    assert req_id and req_id.startswith("_pipecat_")
+    assert req_id and req_id.startswith("_voiceplane_")
     return req_id
 
 
@@ -172,7 +172,7 @@ async def test_revisions_rollback_canary_and_org_quotas(
     async def _fake_activate(ctx, claimed, activate_req):
         return None
 
-    monkeypatch.setattr("pipecat_k8s_gateway.routes.public._activate_claimed_pod", _fake_activate)
+    monkeypatch.setattr("voiceplane_gateway.routes.public._activate_claimed_pod", _fake_activate)
 
     async with app.router.lifespan_context(app), asgi_client(app) as client:
         await login(client, "admin@enterprise.local", "SuperSecureAdminPassword123!")
@@ -229,18 +229,18 @@ async def test_revisions_rollback_canary_and_org_quotas(
         assert can_res.json()["spec"]["canary"]["revision"] == rev_v1
         assert can_res.json()["spec"]["canary"]["weight"] == 50
         # Canary bot.py lives in dedicated canary ConfigMap without clobbering stable!
-        assert k8s.configmaps[("pipecat-agents", "pipecat-code-voice-bot")] == bot_v2
-        assert k8s.configmaps[("pipecat-agents", "pipecat-code-voice-bot-canary")] == bot_v1
+        assert k8s.configmaps[("voiceplane-agents", "voiceplane-code-voice-bot")] == bot_v2
+        assert k8s.configmaps[("voiceplane-agents", "voiceplane-code-voice-bot-canary")] == bot_v1
 
-        # Register one warm pod per track and test deterministic routing via X-Pipecat-Canary
-        await redis.set(agent_revision_key("pipecat-agents", "voice-bot"), rev_v2)
-        await register_warm_pod("pipecat-agents", "voice-bot", rev_v2, "pod-stable-1")
-        await register_warm_pod("pipecat-agents", "voice-bot", rev_v1, "pod-canary-1")
+        # Register one warm pod per track and test deterministic routing via X-Voiceplane-Canary
+        await redis.set(agent_revision_key("voiceplane-agents", "voice-bot"), rev_v2)
+        await register_warm_pod("voiceplane-agents", "voice-bot", rev_v2, "pod-stable-1")
+        await register_warm_pod("voiceplane-agents", "voice-bot", rev_v1, "pod-canary-1")
 
         s_canary = await client.post(
             "/v1/public/voice-bot/start",
             json={"transport": "websocket"},
-            headers={"X-Pipecat-Canary": "always"},
+            headers={"X-Voiceplane-Canary": "always"},
         )
         assert s_canary.status_code == 200
         assert s_canary.json()["releaseTrack"] == "canary"
@@ -250,7 +250,7 @@ async def test_revisions_rollback_canary_and_org_quotas(
         s_stable = await client.post(
             "/v1/public/voice-bot/start",
             json={"transport": "websocket"},
-            headers={"X-Pipecat-Canary": "never"},
+            headers={"X-Voiceplane-Canary": "never"},
         )
         assert s_stable.status_code == 200
         assert s_stable.json()["releaseTrack"] == "stable"
@@ -268,8 +268,8 @@ async def test_revisions_rollback_canary_and_org_quotas(
         assert promo.status_code == 200
         assert promo.json()["spec"].get("canary") is None
         assert promo.json()["spec"]["image"] == "repo/voice-bot:v1"
-        assert k8s.configmaps[("pipecat-agents", "pipecat-code-voice-bot")] == bot_v1
-        assert ("pipecat-agents", "pipecat-code-voice-bot-canary") not in k8s.configmaps
+        assert k8s.configmaps[("voiceplane-agents", "voiceplane-code-voice-bot")] == bot_v1
+        assert ("voiceplane-agents", "voiceplane-code-voice-bot-canary") not in k8s.configmaps
 
         # 5. 1-Click Rollback back to rev_v2
         rb = await client.post(
@@ -278,14 +278,14 @@ async def test_revisions_rollback_canary_and_org_quotas(
         )
         assert rb.status_code == 200
         assert rb.json()["spec"]["image"] == "repo/voice-bot:v2"
-        assert k8s.configmaps[("pipecat-agents", "pipecat-code-voice-bot")] == bot_v2
+        assert k8s.configmaps[("voiceplane-agents", "voiceplane-code-voice-bot")] == bot_v2
         revs_after = (await client.get("/v1/agents/voice-bot/revisions")).json()
         assert revs_after[0]["isRollback"] is True
         assert revs_after[0]["revision"] == rev_v2
 
         # 6. Organization Usage Quotas enforcement
         q_put = await client.put(
-            "/v1/quotas/pipecat-agents",
+            "/v1/quotas/voiceplane-agents",
             json={
                 "maxConcurrentSessions": 2,
                 "maxMonthlyMinutes": 100,
@@ -308,7 +308,7 @@ async def test_revisions_rollback_canary_and_org_quotas(
         assert "agent quota" in blocked_agent.json()["detail"].lower()
 
         # Starting a 3rd concurrent session while 2 are active -> 429 + X-Quota headers
-        await register_warm_pod("pipecat-agents", "voice-bot", rev_v2, "pod-extra-1")
+        await register_warm_pod("voiceplane-agents", "voice-bot", rev_v2, "pod-extra-1")
         blocked_sess = await client.post(
             "/v1/public/voice-bot/start",
             json={"transport": "websocket"},
@@ -318,7 +318,7 @@ async def test_revisions_rollback_canary_and_org_quotas(
 
         # List quotas endpoint returns our default namespace with live usage
         q_list = (await client.get("/v1/quotas")).json()
-        assert any(item["namespace"] == "pipecat-agents" for item in q_list)
+        assert any(item["namespace"] == "voiceplane-agents" for item in q_list)
 
 
 async def test_saml_sso_and_scim_provisioning_end_to_end(
@@ -345,7 +345,7 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(
         saml_idp_x509_cert=idp_cert_pem,
         saml_allowed_domains="corp.example",
         saml_group_role_map_json=json.dumps({"voice-admins": "admin", "voice-ops": "operator"}),
-        saml_group_namespace_map_json=json.dumps({"voice-admins": ["pipecat-sales"]}),
+        saml_group_namespace_map_json=json.dumps({"voice-admins": ["voiceplane-sales"]}),
         scim_enabled=True,
         dashboard_dist_dir=str(tmp_path / "no-dist"),
     )
@@ -395,7 +395,7 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(
                 "displayName": "Alice Engineer",
                 "active": True,
                 "roles": [{"value": "operator"}],
-                "entitlements": [{"value": "pipecat-agents", "type": "namespace"}],
+                "entitlements": [{"value": "voiceplane-agents", "type": "namespace"}],
             },
         )
         assert scim_create.status_code == 201
@@ -457,7 +457,7 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(
             assert me.status_code == 200
             assert me.json()["user"]["email"] == "alice@corp.example"
             assert me.json()["user"]["role"] == "admin"
-            assert me.json()["user"]["allowedNamespaces"] == ["pipecat-sales"]
+            assert me.json()["user"]["allowedNamespaces"] == ["voiceplane-sales"]
 
             # Replay of the exact same SAMLResponse MUST be rejected (401)
             replay = await alice_client.post(

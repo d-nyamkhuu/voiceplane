@@ -43,16 +43,16 @@ from pipecat.metrics.metrics import (
 )
 from pipecat.observers.base_observer import FramePushed
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat_k8s_common.auth import (
+from voiceplane_common.auth import (
     mint_callback_token,
     runner_callback_key,
     sign_internal_request,
 )
-from pipecat_k8s_common.models import SessionEventInput, SessionEventsBatchRequest
-from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.k8s_client import K8sControlPlane
-from pipecat_k8s_gateway.session_lifecycle import callback_token_secret
-from pipecat_k8s_runner.timeline import SessionTimelineCollector, SessionTimelineObserver
+from voiceplane_common.models import SessionEventInput, SessionEventsBatchRequest
+from voiceplane_gateway.config import GatewaySettings
+from voiceplane_gateway.k8s_client import K8sControlPlane
+from voiceplane_gateway.session_lifecycle import callback_token_secret
+from voiceplane_runner.timeline import SessionTimelineCollector, SessionTimelineObserver
 
 
 @dataclass
@@ -189,7 +189,7 @@ async def test_gateway_timeline_ingest_auth_and_rbac(
 ) -> None:
     master_secret = "timeline-internal-master-secret-32-chars"
     app = gateway_app(
-        k8s_client=K8sControlPlane(default_namespace="pipecat-agents"),
+        k8s_client=K8sControlPlane(default_namespace="voiceplane-agents"),
         auth_mode="enforced",
         jwt_secret="timeline-jwt-secret-32-chars-minimum",
         session_token_secret="timeline-sess-secret-32-chars-min",
@@ -203,11 +203,11 @@ async def test_gateway_timeline_ingest_auth_and_rbac(
     )
 
     async with app.router.lifespan_context(app):
-        # Create an active session in pipecat-agents
+        # Create an active session in voiceplane-agents
         await store.create_session(
             session_id="sess-tl-1",
             agent_name="support-bot",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             pod_name="support-bot-pod-1",
             revision="abc1234567",
             transport="livekit",
@@ -276,10 +276,10 @@ async def test_gateway_timeline_ingest_auth_and_rbac(
             pod_name="support-bot-pod-1",
             ttl_seconds=600,
         )
-        cb_key = runner_callback_key(master_secret, "pipecat-agents", "support-bot-pod-1")
+        cb_key = runner_callback_key(master_secret, "voiceplane-agents", "support-bot-pod-1")
         signed_hdrs = {
             "Content-Type": "application/json",
-            "X-Pipecat-Callback-Token": cb_token,
+            "X-Voiceplane-Callback-Token": cb_token,
             **sign_internal_request(
                 cb_key, raw_body, method="POST", path="/internal/sessions/sess-tl-1/events"
             ),
@@ -329,7 +329,7 @@ async def test_gateway_timeline_ingest_auth_and_rbac(
                 name="Other Tenant",
                 role="viewer",
                 password="OtherTenantPassword123!",
-                allowed_namespaces=["pipecat-other"],
+                allowed_namespaces=["voiceplane-other"],
             )
             async with asgi_client(app) as other_c:
                 await login(other_c, "other@timeline.local", "OtherTenantPassword123!")
@@ -349,9 +349,9 @@ def _signed_events(
     )
     hdrs = {
         "Content-Type": "application/json",
-        "X-Pipecat-Callback-Token": token,
+        "X-Voiceplane-Callback-Token": token,
         **sign_internal_request(
-            runner_callback_key(HARDENED_INTERNAL_SECRET, "pipecat-agents", pod),
+            runner_callback_key(HARDENED_INTERNAL_SECRET, "voiceplane-agents", pod),
             raw,
             method="POST",
             path=f"/internal/sessions/{session_id}/events",
@@ -408,7 +408,7 @@ async def test_timeline_content_redacted_unless_agent_opted_in(
             await store.create_session(
                 session_id=sid,
                 agent_name="bot",
-                namespace="pipecat-agents",
+                namespace="voiceplane-agents",
                 pod_name=f"pod-{sid}",
                 revision="abc1234567",
                 transport="livekit",
@@ -434,7 +434,7 @@ async def test_timeline_content_redacted_unless_agent_opted_in(
             name="V",
             role="viewer",
             password="ViewerPassword-123!",
-            allowed_namespaces=["pipecat-agents"],
+            allowed_namespaces=["voiceplane-agents"],
         )
         async with asgi_client(app) as viewer:
             await login(viewer, "v@corp.example", "ViewerPassword-123!")
@@ -461,7 +461,7 @@ async def test_finished_sessions_take_no_events_and_old_events_purge(
         await store.create_session(
             session_id="s-done",
             agent_name="bot",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             pod_name="pod-done",
             revision="abc1234567",
             transport="livekit",
@@ -474,7 +474,7 @@ async def test_finished_sessions_take_no_events_and_old_events_purge(
         ).status_code == 200
         # ... after it, nothing is.
         async with store.session_factory() as db:
-            from pipecat_k8s_gateway.db import SessionRow
+            from voiceplane_gateway.db import SessionRow
 
             row = await db.get(SessionRow, "s-done")
             row.ended_at = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)

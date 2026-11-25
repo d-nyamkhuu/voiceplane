@@ -1,0 +1,529 @@
+"""Pipecat BaseObserver & batched reporter for Call Session Timeline inspection.
+
+Captures timestamped conversational turns, speech/VAD spans, transcriptions, LLM responses,
+function/tool calls (arguments, results, durations, errors), user barge-in interruptions,
+per-stage latency & token metrics, and pipeline errors without blocking real-time audio.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from contextlib import suppress
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from pipecat.observers.base_observer import BaseObserver, FramePushed
+from voiceplane_common.auth import sign_internal_request
+from voiceplane_common.models import SessionEventInput, SessionEventsBatchRequest
+
+logger = logging.getLogger("voiceplane_runner.timeline")
+
+
+def _safe_json_value(value: Any, *, max_str: int = 2048) -> Any:
+    """Convert arbitrary tool arguments/results into bounded JSON-serializable values."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value if len(value) <= max_str else value[:max_str] + "…[truncated]"
+    if isinstance(value, dict):
+        return {
+            str(k): _safe_json_value(v, max_str=max_str)
+            for _, (k, v) in zip(range(32), value.items(), strict=False)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_safe_json_value(v, max_str=max_str) for v in value[:32]]
+    try:
+        rendered = json.dumps(value, default=str)
+        return rendered if len(rendered) <= max_str else rendered[:max_str] + "…[truncated]"
+    except Exception:
+        return repr(value)[:max_str]
+
+
+def _classify_stage(processor_name: str) -> str:
+    low = processor_name.lower()
+    if any(k in low for k in ("stt", "transcrib", "deepgramstt", "whisper", "assemblyai")):
+        return "stt"
+    if any(k in low for k in ("tts", "elevenlabs", "cartesia", "deepgramtts", "polly", "playht")):
+        return "tts"
+    if any(k in low for k in ("llm", "openai", "anthropic", "gemini", "groq", "ollama", "bedrock")):
+        return "llm"
+    return "pipeline"
+
+
+def derive_events_url(gateway_callback_url: str | None) -> str | None:
+    if not gateway_callback_url:
+        return None
+    if gateway_callback_url.endswith("/complete"):
+        return gateway_callback_url[: -len("/complete")] + "/events"
+    return gateway_callback_url.rstrip("/") + "/events"
+
+
+async def post_signed_callback(
+    url: str, raw_body: bytes, *, callback_token: str | None, callback_key: str
+) -> httpx.Response:
+    """POST a JSON body to a gateway callback URL with the session token and HMAC signature.
+
+    The signature covers ``raw_body`` and the URL path. Exceptions propagate to the caller.
+    """
+    headers = {"Content-Type": "application/json"}
+    if callback_token:
+        headers["X-Voiceplane-Callback-Token"] = callback_token
+    if callback_key:
+        path = urlparse(url).path
+        headers.update(sign_internal_request(callback_key, raw_body, method="POST", path=path))
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+        return await client.post(url, content=raw_body, headers=headers)
+
+
+class SessionTimelineCollector:
+    """Buffers timeline events for one session and ships signed batches to the gateway."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        pod_name: str,
+        events_url: str | None = None,
+        callback_token: str | None = None,
+        callback_key: str = "",
+        flush_interval_seconds: float = 2.0,
+        max_batch_size: int = 40,
+        capture_transcripts: bool = False,
+        capture_tool_payloads: bool = False,
+    ) -> None:
+        self.session_id = session_id
+        # What the agent opted into (spec.observability); the gateway redacts anything else.
+        self.capture_transcripts = capture_transcripts
+        self.capture_tool_payloads = capture_tool_payloads
+        self.pod_name = pod_name
+        self.events_url = events_url
+        self.callback_token = callback_token
+        self.callback_key = callback_key
+        self.flush_interval_seconds = flush_interval_seconds
+        self.max_batch_size = max_batch_size
+
+        self.started_monotonic = time.monotonic()
+        self._seq = 0
+        self._buffer: list[SessionEventInput] = []
+        self._all_events: list[SessionEventInput] = []
+        self._flush_task: asyncio.Task[Any] | None = None
+        self._closed = False
+
+        # Aggregate session metrics returned on completion callback
+        self._llm_ttfbs: list[float] = []
+        self._tts_ttfas: list[float] = []
+        self.total_llm_tokens = 0
+        self.total_tts_chars = 0
+
+    def offset_ms(self) -> int:
+        return max(0, int((time.monotonic() - self.started_monotonic) * 1000))
+
+    @property
+    def recorded_events(self) -> list[SessionEventInput]:
+        return list(self._all_events)
+
+    def summary_metrics(self) -> dict[str, Any]:
+        metrics: dict[str, Any] = {}
+        if self._llm_ttfbs:
+            metrics["ttfbMs"] = round(sum(self._llm_ttfbs) / len(self._llm_ttfbs), 1)
+        if self._tts_ttfas:
+            metrics["ttfaMs"] = round(sum(self._tts_ttfas) / len(self._tts_ttfas), 1)
+        if self.total_llm_tokens:
+            metrics["llmTokens"] = self.total_llm_tokens
+        if self.total_tts_chars:
+            metrics["ttsChars"] = self.total_tts_chars
+        return metrics
+
+    def start(self) -> None:
+        if self.events_url and self._flush_task is None:
+            self._flush_task = asyncio.create_task(
+                self._periodic_flush(), name=f"timeline-{self.session_id[:8]}"
+            )
+
+    def record(
+        self,
+        *,
+        category: str,
+        event_type: str,
+        title: str,
+        actor: str = "system",
+        text: str | None = None,
+        status: str = "ok",
+        offset_ms: int | None = None,
+        duration_ms: int | None = None,
+        turn_index: int | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> SessionEventInput:
+        self._seq += 1
+        ev = SessionEventInput(
+            seq=self._seq,
+            timestamp=datetime.now(UTC),
+            offsetMs=self.offset_ms() if offset_ms is None else max(0, offset_ms),
+            durationMs=duration_ms,
+            turnIndex=turn_index,
+            category=category,  # type: ignore[arg-type]
+            eventType=event_type,
+            actor=actor,  # type: ignore[arg-type]
+            title=title[:256],
+            text=(text[:8192] if isinstance(text, str) else None),
+            status=status,  # type: ignore[arg-type]
+            payload=_safe_json_value(payload or {}),
+        )
+        self._buffer.append(ev)
+        self._all_events.append(ev)
+        if len(self._buffer) >= self.max_batch_size and self.events_url:
+            with suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self.flush())
+        return ev
+
+    async def _periodic_flush(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(self.flush_interval_seconds)
+                await self.flush()
+        except asyncio.CancelledError:
+            pass
+
+    async def flush(self) -> int:
+        if not self._buffer or not self.events_url:
+            return 0
+        batch = self._buffer[: self.max_batch_size]
+        del self._buffer[: len(batch)]
+        payload = SessionEventsBatchRequest(podName=self.pod_name, events=batch)
+        raw_body = payload.model_dump_json().encode("utf-8")
+        try:
+            resp = await post_signed_callback(
+                self.events_url,
+                raw_body,
+                callback_token=self.callback_token,
+                callback_key=self.callback_key,
+            )
+            if resp.status_code >= 400:
+                logger.debug(
+                    "Gateway rejected timeline batch for %s (%s)",
+                    self.session_id,
+                    resp.status_code,
+                )
+                return 0
+            return len(batch)
+        except Exception:
+            logger.debug("Failed flushing timeline batch for %s", self.session_id, exc_info=True)
+            return 0
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._flush_task is not None:
+            self._flush_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._flush_task
+            self._flush_task = None
+        while self._buffer and self.events_url:
+            sent = await self.flush()
+            if sent == 0:
+                break
+
+
+class SessionTimelineObserver(BaseObserver):
+    """Pipecat BaseObserver capturing turns, transcripts, tool calls, barge-ins, and latencies."""
+
+    def __init__(
+        self,
+        collector: SessionTimelineCollector,
+        *,
+        capture_transcripts: bool | None = None,
+        capture_tool_payloads: bool | None = None,
+    ) -> None:
+        super().__init__()
+        self.collector = collector
+        # Defaults follow the agent's opt-in carried by the collector (off unless enabled).
+        self.capture_transcripts = (
+            collector.capture_transcripts if capture_transcripts is None else capture_transcripts
+        )
+        self.capture_tool_payloads = (
+            collector.capture_tool_payloads
+            if capture_tool_payloads is None
+            else capture_tool_payloads
+        )
+
+        self._seen_frame_ids: set[int] = set()
+        self._turn_index = 0
+        self._user_speaking_start_ms: int | None = None
+        self._bot_speaking_start_ms: int | None = None
+        self._llm_response_start_ms: int | None = None
+        self._llm_chunks: list[str] = []
+        self._active_tools: dict[str, tuple[int, str, Any]] = {}
+
+    async def on_push_frame(self, data: FramePushed) -> None:
+        frame = data.frame
+        if getattr(data, "first_push", True) is False:
+            return
+        frame_id = getattr(frame, "id", None)
+        if isinstance(frame_id, int):
+            if frame_id in self._seen_frame_ids:
+                return
+            if len(self._seen_frame_ids) > 10000:
+                self._seen_frame_ids.clear()
+            self._seen_frame_ids.add(frame_id)
+
+        cls_name = type(frame).__name__
+        now_ms = self.collector.offset_ms()
+        source_name = getattr(data.source, "name", None) or type(data.source).__name__
+
+        # 1. User speech boundaries (starts a new turn)
+        if cls_name == "UserStartedSpeakingFrame":
+            self._turn_index += 1
+            self._user_speaking_start_ms = now_ms
+            return
+
+        if cls_name == "UserStoppedSpeakingFrame":
+            start = self._user_speaking_start_ms
+            self._user_speaking_start_ms = None
+            dur = max(0, now_ms - start) if start is not None else None
+            self.collector.record(
+                category="speech",
+                event_type="user.speaking",
+                actor="user",
+                title="User spoke",
+                offset_ms=start if start is not None else now_ms,
+                duration_ms=dur,
+                turn_index=self._turn_index or 1,
+            )
+            return
+
+        # 2. Final STT transcript
+        if cls_name == "TranscriptionFrame":
+            text = (getattr(frame, "text", "") or "").strip()
+            if not text:
+                return
+            if self._turn_index == 0:
+                self._turn_index = 1
+            self.collector.record(
+                category="transcript",
+                event_type="user.transcript",
+                actor="user",
+                title="User transcript",
+                text=text if self.capture_transcripts else "[redacted]",
+                offset_ms=now_ms,
+                turn_index=self._turn_index,
+                payload={"userId": getattr(frame, "user_id", "") or ""},
+            )
+            return
+
+        # 3. LLM streaming response buffering -> single clean response span
+        if cls_name == "LLMFullResponseStartFrame":
+            self._llm_response_start_ms = now_ms
+            self._llm_chunks = []
+            return
+
+        if cls_name == "LLMTextFrame":
+            chunk = getattr(frame, "text", "") or ""
+            if chunk:
+                self._llm_chunks.append(chunk)
+            return
+
+        if cls_name == "LLMFullResponseEndFrame":
+            full_text = "".join(self._llm_chunks).strip()
+            start = self._llm_response_start_ms
+            self._llm_response_start_ms = None
+            self._llm_chunks = []
+            if full_text:
+                dur = max(0, now_ms - start) if start is not None else None
+                self.collector.record(
+                    category="llm",
+                    event_type="llm.response",
+                    actor="bot",
+                    title="Assistant response",
+                    text=full_text if self.capture_transcripts else "[redacted]",
+                    offset_ms=start if start is not None else now_ms,
+                    duration_ms=dur,
+                    turn_index=self._turn_index or 1,
+                    payload={"processor": source_name},
+                )
+            return
+
+        # 4. Bot audio output boundaries
+        if cls_name == "BotStartedSpeakingFrame":
+            self._bot_speaking_start_ms = now_ms
+            return
+
+        if cls_name == "BotStoppedSpeakingFrame":
+            start = self._bot_speaking_start_ms
+            self._bot_speaking_start_ms = None
+            dur = max(0, now_ms - start) if start is not None else None
+            self.collector.record(
+                category="speech",
+                event_type="bot.speaking",
+                actor="bot",
+                title="Assistant spoke",
+                offset_ms=start if start is not None else now_ms,
+                duration_ms=dur,
+                turn_index=self._turn_index or 1,
+            )
+            return
+
+        # 5. Barge-in / interruption
+        if cls_name in ("InterruptionFrame", "StartInterruptionFrame"):
+            self.collector.record(
+                category="interruption",
+                event_type="user.interruption",
+                actor="user",
+                title="User interrupted assistant (barge-in)",
+                offset_ms=now_ms,
+                turn_index=self._turn_index or 1,
+            )
+            return
+
+        # 6. Tool / Function Calls (Start -> Result / Error / Cancel)
+        if cls_name == "FunctionCallInProgressFrame":
+            fn_name = str(getattr(frame, "function_name", "unknown_tool"))
+            call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
+            raw_args = getattr(frame, "arguments", None)
+            safe_args = _safe_json_value(raw_args) if self.capture_tool_payloads else "[redacted]"
+            self._active_tools[call_id] = (now_ms, fn_name, safe_args)
+            self.collector.record(
+                category="tool",
+                event_type="tool.started",
+                actor="tool",
+                title=f"Tool called: {fn_name}",
+                status="in_progress",
+                offset_ms=now_ms,
+                turn_index=self._turn_index or 1,
+                payload={
+                    "toolName": fn_name,
+                    "toolCallId": call_id,
+                    "arguments": safe_args,
+                },
+            )
+            return
+
+        if cls_name == "FunctionCallResultFrame":
+            fn_name = str(getattr(frame, "function_name", "unknown_tool"))
+            call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
+            started_info = self._active_tools.pop(call_id, None)
+            start_ms = started_info[0] if started_info else now_ms
+            dur = max(0, now_ms - start_ms)
+            raw_args = getattr(frame, "arguments", None)
+            safe_args = (
+                started_info[2]
+                if started_info is not None
+                else (_safe_json_value(raw_args) if self.capture_tool_payloads else "[redacted]")
+            )
+            raw_res = getattr(frame, "result", None)
+            safe_res = _safe_json_value(raw_res) if self.capture_tool_payloads else "[redacted]"
+            err = getattr(frame, "error", None)
+            is_err = bool(err)
+            self.collector.record(
+                category="tool",
+                event_type="tool.error" if is_err else "tool.completed",
+                actor="tool",
+                title=f"Tool {'failed' if is_err else 'completed'}: {fn_name}",
+                text=str(err) if is_err else None,
+                status="error" if is_err else "ok",
+                offset_ms=start_ms,
+                duration_ms=dur,
+                turn_index=self._turn_index or 1,
+                payload={
+                    "toolName": fn_name,
+                    "toolCallId": call_id,
+                    "arguments": safe_args,
+                    "result": safe_res,
+                    "error": str(err) if is_err else None,
+                },
+            )
+            return
+
+        if cls_name == "FunctionCallCancelFrame":
+            fn_name = str(getattr(frame, "function_name", "unknown_tool"))
+            call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
+            started_info = self._active_tools.pop(call_id, None)
+            start_ms = started_info[0] if started_info else now_ms
+            self.collector.record(
+                category="tool",
+                event_type="tool.cancelled",
+                actor="tool",
+                title=f"Tool cancelled: {fn_name}",
+                status="cancelled",
+                offset_ms=start_ms,
+                duration_ms=max(0, now_ms - start_ms),
+                turn_index=self._turn_index or 1,
+                payload={"toolName": fn_name, "toolCallId": call_id},
+            )
+            return
+
+        # 7. Latency & Token/Character Metrics
+        if cls_name == "MetricsFrame":
+            for item in getattr(frame, "data", None) or []:
+                item_cls = type(item).__name__
+                proc = str(getattr(item, "processor", None) or source_name)
+                stage = _classify_stage(proc)
+                if item_cls == "TTFBMetricsData":
+                    val_ms = round(float(getattr(item, "value", 0.0)) * 1000.0, 1)
+                    if stage == "llm":
+                        self.collector._llm_ttfbs.append(val_ms)
+                    elif stage == "tts":
+                        self.collector._tts_ttfas.append(val_ms)
+                    self.collector.record(
+                        category="metric",
+                        event_type="metric.ttfb",
+                        actor="system",
+                        title=f"{proc} TTFB: {val_ms}ms",
+                        offset_ms=now_ms,
+                        duration_ms=int(val_ms),
+                        turn_index=self._turn_index or 1,
+                        payload={"processor": proc, "stage": stage, "ttfbMs": val_ms},
+                    )
+                elif item_cls == "LLMUsageMetricsData":
+                    val = getattr(item, "value", None)
+                    prompt_toks = int(getattr(val, "prompt_tokens", 0) or 0)
+                    comp_toks = int(getattr(val, "completion_tokens", 0) or 0)
+                    self.collector.total_llm_tokens += prompt_toks + comp_toks
+                    self.collector.record(
+                        category="metric",
+                        event_type="metric.usage",
+                        actor="system",
+                        title=f"{proc} tokens: {prompt_toks} in / {comp_toks} out",
+                        offset_ms=now_ms,
+                        turn_index=self._turn_index or 1,
+                        payload={
+                            "processor": proc,
+                            "stage": "llm",
+                            "promptTokens": prompt_toks,
+                            "completionTokens": comp_toks,
+                        },
+                    )
+                elif item_cls == "TTSUsageMetricsData":
+                    chars = int(getattr(item, "value", 0) or 0)
+                    self.collector.total_tts_chars += chars
+                    self.collector.record(
+                        category="metric",
+                        event_type="metric.usage",
+                        actor="system",
+                        title=f"{proc} TTS chars: {chars}",
+                        offset_ms=now_ms,
+                        turn_index=self._turn_index or 1,
+                        payload={"processor": proc, "stage": "tts", "ttsChars": chars},
+                    )
+            return
+
+        # 8. Pipeline Errors
+        if cls_name == "ErrorFrame":
+            err_msg = str(getattr(frame, "error", "Pipeline error"))
+            fatal = bool(getattr(frame, "fatal", False))
+            proc_obj = getattr(frame, "processor", None)
+            proc_name = getattr(proc_obj, "name", None) or source_name
+            self.collector.record(
+                category="error",
+                event_type="pipeline.error",
+                actor="system",
+                title=f"Pipeline error ({proc_name})",
+                text=err_msg,
+                status="error",
+                offset_ms=now_ms,
+                turn_index=self._turn_index or 1,
+                payload={"processor": proc_name, "fatal": fatal},
+            )

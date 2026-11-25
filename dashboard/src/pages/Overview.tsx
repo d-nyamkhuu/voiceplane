@@ -79,7 +79,7 @@ export function Overview({
   const [podFilter, setPodFilter] = useState<string>("all");
   const [podView, setPodView] = useState<"cards" | "table">("cards");
   const [checklistDismissed, setChecklistDismissed] = useState(
-    () => localStorage.getItem("pipecat_onboarding_dismissed") === "1"
+    () => localStorage.getItem("voiceplane_onboarding_dismissed") === "1"
   );
 
   useEffect(() => {
@@ -262,7 +262,7 @@ export function Overview({
             <button
               type="button"
               onClick={() => {
-                localStorage.setItem("pipecat_onboarding_dismissed", "1");
+                localStorage.setItem("voiceplane_onboarding_dismissed", "1");
                 setChecklistDismissed(true);
               }}
               aria-label="Dismiss checklist"
@@ -368,7 +368,7 @@ export function Overview({
 
             {agents.length === 0 ? (
               <div className="mt-4 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center text-xs text-slate-500">
-                No agents deployed yet. Deploy a PipecatAgent to view pool saturation here.
+                No agents deployed yet. Deploy a VoiceAgent to view pool saturation here.
               </div>
             ) : (
               <div className="mt-3 divide-y divide-slate-100">
@@ -539,7 +539,7 @@ export function Overview({
             description={
               pods.length === 0 ? (
                 <>
-                  Deploy a <code className="rounded bg-slate-100 px-1.5 py-0.5">PipecatAgent</code>{" "}
+                  Deploy a <code className="rounded bg-slate-100 px-1.5 py-0.5">VoiceAgent</code>{" "}
                   with <code className="rounded bg-slate-100 px-1.5 py-0.5">minAgents &gt;= 1</code>{" "}
                   to maintain instant warm pods.
                 </>

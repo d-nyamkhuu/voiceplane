@@ -154,7 +154,7 @@ export function Playground({
   const [transport, setTransport] = useState<PlaygroundMode>("livekit");
   const [telephonyCarrier, setTelephonyCarrier] = useState<TelephonyProviderName>("twilio");
   const [sipDomain, setSipDomain] = useState("");
-  const [sipUser, setSipUser] = useState("pipecat");
+  const [sipUser, setSipUser] = useState("voiceplane");
   const [sipDialoutUri, setSipDialoutUri] = useState("");
   const [moqRelayUrl, setMoqRelayUrl] = useState("");
   const [customIceUrl, setCustomIceUrl] = useState("");

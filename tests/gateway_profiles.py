@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pipecat_k8s_gateway.config import GatewaySettings
+from voiceplane_gateway.config import GatewaySettings
 
 # ---------- Static-key profile ----------
 

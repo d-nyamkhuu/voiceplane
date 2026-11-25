@@ -9,12 +9,12 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "pipecat-k8s-cli",
-    "pipecat-k8s-common",
-    "pipecat-k8s-gateway",
-    "pipecat-k8s-operator",
-    "pipecat-k8s-runner",
-    "pipecat-kubernetes-workspace",
+    "voiceplane-cli",
+    "voiceplane-common",
+    "voiceplane-gateway",
+    "voiceplane-operator",
+    "voiceplane-runner",
+    "voiceplane-workspace",
 ]
 
 [[package]]
@@ -2896,179 +2896,6 @@ websocket = [
 ]
 
 [[package]]
-name = "pipecat-k8s-cli"
-version = "0.1.0"
-source = { editable = "packages/cli" }
-dependencies = [
-    { name = "httpx" },
-    { name = "pipecat-k8s-common" },
-    { name = "pyyaml" },
-    { name = "rich" },
-    { name = "typer" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "httpx", specifier = ">=0.27.0" },
-    { name = "pipecat-k8s-common", editable = "packages/common" },
-    { name = "pyyaml", specifier = ">=6.0.1" },
-    { name = "rich", specifier = ">=13.7.0" },
-    { name = "typer", specifier = ">=0.12.0" },
-]
-
-[[package]]
-name = "pipecat-k8s-common"
-version = "0.1.0"
-source = { editable = "packages/common" }
-dependencies = [
-    { name = "pydantic" },
-    { name = "pydantic-settings" },
-]
-
-[package.optional-dependencies]
-k8s = [
-    { name = "kubernetes-asyncio" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "kubernetes-asyncio", marker = "extra == 'k8s'", specifier = ">=30.1.0" },
-    { name = "pydantic", specifier = ">=2.7.0" },
-    { name = "pydantic-settings", specifier = ">=2.2.0" },
-]
-provides-extras = ["k8s"]
-
-[[package]]
-name = "pipecat-k8s-gateway"
-version = "0.1.0"
-source = { editable = "packages/gateway" }
-dependencies = [
-    { name = "aiosqlite" },
-    { name = "alembic" },
-    { name = "asyncpg" },
-    { name = "cryptography" },
-    { name = "defusedxml" },
-    { name = "fastapi" },
-    { name = "httpx" },
-    { name = "kubernetes-asyncio" },
-    { name = "lxml" },
-    { name = "pipecat-k8s-common" },
-    { name = "prometheus-client" },
-    { name = "pyjwt" },
-    { name = "redis" },
-    { name = "signxml" },
-    { name = "sqlalchemy", extra = ["asyncio"] },
-    { name = "uvicorn", extra = ["standard"] },
-    { name = "websockets" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiosqlite", specifier = ">=0.20.0" },
-    { name = "alembic", specifier = ">=1.14.0" },
-    { name = "asyncpg", specifier = ">=0.30.0" },
-    { name = "cryptography", specifier = ">=43.0.0" },
-    { name = "defusedxml", specifier = ">=0.7.1" },
-    { name = "fastapi", specifier = ">=0.132.0" },
-    { name = "httpx", specifier = ">=0.27.0" },
-    { name = "kubernetes-asyncio", specifier = ">=30.1.0" },
-    { name = "lxml", specifier = ">=5.0.0" },
-    { name = "pipecat-k8s-common", editable = "packages/common" },
-    { name = "prometheus-client", specifier = ">=0.20.0" },
-    { name = "pyjwt", specifier = ">=2.9.0" },
-    { name = "redis", specifier = ">=5.0.0" },
-    { name = "signxml", specifier = ">=4.0.0" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.30" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
-    { name = "websockets", specifier = ">=13.0" },
-]
-
-[[package]]
-name = "pipecat-k8s-operator"
-version = "0.1.0"
-source = { editable = "packages/operator" }
-dependencies = [
-    { name = "kopf" },
-    { name = "kubernetes-asyncio" },
-    { name = "pipecat-k8s-common" },
-    { name = "prometheus-client" },
-    { name = "pydantic-settings" },
-    { name = "redis" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "kopf", specifier = ">=1.37.2" },
-    { name = "kubernetes-asyncio", specifier = ">=30.1.0" },
-    { name = "pipecat-k8s-common", editable = "packages/common" },
-    { name = "prometheus-client", specifier = ">=0.20.0" },
-    { name = "pydantic-settings", specifier = ">=2.7.0" },
-    { name = "redis", specifier = ">=5.0.0" },
-]
-
-[[package]]
-name = "pipecat-k8s-runner"
-version = "0.1.0"
-source = { editable = "packages/runner" }
-dependencies = [
-    { name = "fastapi" },
-    { name = "httpx" },
-    { name = "pipecat-ai", extra = ["anthropic", "daily", "deepgram", "google", "groq", "livekit", "moq", "openai", "sip", "tracing", "webrtc", "websocket"] },
-    { name = "pipecat-k8s-common" },
-    { name = "uvicorn", extra = ["standard"] },
-    { name = "websockets" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "httpx", specifier = ">=0.27.0" },
-    { name = "pipecat-ai", extras = ["livekit", "silero", "websocket", "webrtc", "daily", "sip", "moq", "tracing", "openai", "google", "anthropic", "groq", "deepgram", "cartesia", "elevenlabs", "assemblyai"], specifier = ">=1.17.0" },
-    { name = "pipecat-k8s-common", editable = "packages/common" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
-    { name = "websockets", specifier = ">=13.0" },
-]
-
-[[package]]
-name = "pipecat-kubernetes-workspace"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "pipecat-k8s-cli" },
-    { name = "pipecat-k8s-common" },
-    { name = "pipecat-k8s-gateway" },
-    { name = "pipecat-k8s-operator" },
-    { name = "pipecat-k8s-runner" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "fakeredis", extra = ["lua"] },
-    { name = "httpx" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "pipecat-k8s-cli", editable = "packages/cli" },
-    { name = "pipecat-k8s-common", editable = "packages/common" },
-    { name = "pipecat-k8s-gateway", editable = "packages/gateway" },
-    { name = "pipecat-k8s-operator", editable = "packages/operator" },
-    { name = "pipecat-k8s-runner", editable = "packages/runner" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "fakeredis", extras = ["lua"], specifier = ">=2.26" },
-    { name = "httpx", specifier = ">=0.27.0" },
-    { name = "pytest", specifier = ">=8.3" },
-    { name = "pytest-asyncio", specifier = ">=0.24" },
-    { name = "ruff", specifier = ">=0.8" },
-]
-
-[[package]]
 name = "pipecat-resampler"
 version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4107,6 +3934,179 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/9f/83/f421a077712c1e87603bfec62744c3cd3a2f4b47378025db3d740df9af0d/uvloop-0.23.0-cp315-cp315t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:12634f15e6625f78b3f2922f91404c4d7173487eba11746764153f556e9852dc", size = 4661763, upload-time = "2026-10-01T03:16:38.719Z" },
     { url = "https://files.pythonhosted.org/packages/f5/62/25dcaa6b7e7b48f82ce633854ce96597ab768f9650931f4f86c572de392c/uvloop-0.23.0-cp315-cp315t-musllinux_1_2_aarch64.whl", hash = "sha256:378188efbb1524f2219d05246a3e1e5907217848d2882144dff59585f1b81d55", size = 4421324, upload-time = "2026-10-01T03:16:40.488Z" },
     { url = "https://files.pythonhosted.org/packages/05/46/04628239b43dcef703af314202a3307d6060918e2d76aa86c5b1188f5551/uvloop-0.23.0-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:4b8e207c67d207a8608fec57e116511030af3495dc0109b8c333cf9cb412b16f", size = 4462501, upload-time = "2026-10-01T03:16:42.359Z" },
+]
+
+[[package]]
+name = "voiceplane-cli"
+version = "0.1.0"
+source = { editable = "packages/cli" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pyyaml" },
+    { name = "rich" },
+    { name = "typer" },
+    { name = "voiceplane-common" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "pyyaml", specifier = ">=6.0.1" },
+    { name = "rich", specifier = ">=13.7.0" },
+    { name = "typer", specifier = ">=0.12.0" },
+    { name = "voiceplane-common", editable = "packages/common" },
+]
+
+[[package]]
+name = "voiceplane-common"
+version = "0.1.0"
+source = { editable = "packages/common" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+]
+
+[package.optional-dependencies]
+k8s = [
+    { name = "kubernetes-asyncio" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "kubernetes-asyncio", marker = "extra == 'k8s'", specifier = ">=30.1.0" },
+    { name = "pydantic", specifier = ">=2.7.0" },
+    { name = "pydantic-settings", specifier = ">=2.2.0" },
+]
+provides-extras = ["k8s"]
+
+[[package]]
+name = "voiceplane-gateway"
+version = "0.1.0"
+source = { editable = "packages/gateway" }
+dependencies = [
+    { name = "aiosqlite" },
+    { name = "alembic" },
+    { name = "asyncpg" },
+    { name = "cryptography" },
+    { name = "defusedxml" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "kubernetes-asyncio" },
+    { name = "lxml" },
+    { name = "prometheus-client" },
+    { name = "pyjwt" },
+    { name = "redis" },
+    { name = "signxml" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "uvicorn", extra = ["standard"] },
+    { name = "voiceplane-common" },
+    { name = "websockets" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiosqlite", specifier = ">=0.20.0" },
+    { name = "alembic", specifier = ">=1.14.0" },
+    { name = "asyncpg", specifier = ">=0.30.0" },
+    { name = "cryptography", specifier = ">=43.0.0" },
+    { name = "defusedxml", specifier = ">=0.7.1" },
+    { name = "fastapi", specifier = ">=0.132.0" },
+    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "kubernetes-asyncio", specifier = ">=30.1.0" },
+    { name = "lxml", specifier = ">=5.0.0" },
+    { name = "prometheus-client", specifier = ">=0.20.0" },
+    { name = "pyjwt", specifier = ">=2.9.0" },
+    { name = "redis", specifier = ">=5.0.0" },
+    { name = "signxml", specifier = ">=4.0.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.30" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
+    { name = "voiceplane-common", editable = "packages/common" },
+    { name = "websockets", specifier = ">=13.0" },
+]
+
+[[package]]
+name = "voiceplane-operator"
+version = "0.1.0"
+source = { editable = "packages/operator" }
+dependencies = [
+    { name = "kopf" },
+    { name = "kubernetes-asyncio" },
+    { name = "prometheus-client" },
+    { name = "pydantic-settings" },
+    { name = "redis" },
+    { name = "voiceplane-common" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "kopf", specifier = ">=1.37.2" },
+    { name = "kubernetes-asyncio", specifier = ">=30.1.0" },
+    { name = "prometheus-client", specifier = ">=0.20.0" },
+    { name = "pydantic-settings", specifier = ">=2.7.0" },
+    { name = "redis", specifier = ">=5.0.0" },
+    { name = "voiceplane-common", editable = "packages/common" },
+]
+
+[[package]]
+name = "voiceplane-runner"
+version = "0.1.0"
+source = { editable = "packages/runner" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "pipecat-ai", extra = ["anthropic", "daily", "deepgram", "google", "groq", "livekit", "moq", "openai", "sip", "tracing", "webrtc", "websocket"] },
+    { name = "uvicorn", extra = ["standard"] },
+    { name = "voiceplane-common" },
+    { name = "websockets" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "pipecat-ai", extras = ["livekit", "silero", "websocket", "webrtc", "daily", "sip", "moq", "tracing", "openai", "google", "anthropic", "groq", "deepgram", "cartesia", "elevenlabs", "assemblyai"], specifier = ">=1.17.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
+    { name = "voiceplane-common", editable = "packages/common" },
+    { name = "websockets", specifier = ">=13.0" },
+]
+
+[[package]]
+name = "voiceplane-workspace"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "voiceplane-cli" },
+    { name = "voiceplane-common" },
+    { name = "voiceplane-gateway" },
+    { name = "voiceplane-operator" },
+    { name = "voiceplane-runner" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "fakeredis", extra = ["lua"] },
+    { name = "httpx" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "voiceplane-cli", editable = "packages/cli" },
+    { name = "voiceplane-common", editable = "packages/common" },
+    { name = "voiceplane-gateway", editable = "packages/gateway" },
+    { name = "voiceplane-operator", editable = "packages/operator" },
+    { name = "voiceplane-runner", editable = "packages/runner" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "fakeredis", extras = ["lua"], specifier = ">=2.26" },
+    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "pytest", specifier = ">=8.3" },
+    { name = "pytest-asyncio", specifier = ">=0.24" },
+    { name = "ruff", specifier = ">=0.8" },
 ]
 
 [[package]]

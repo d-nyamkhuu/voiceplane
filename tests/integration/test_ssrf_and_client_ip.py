@@ -10,9 +10,9 @@ import httpx
 import pytest
 from fastapi import Request
 from gateway_profiles import STATIC_KEY_SETTINGS
-from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.rate_limit import client_ip
-from pipecat_k8s_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
+from voiceplane_gateway.config import GatewaySettings
+from voiceplane_gateway.rate_limit import client_ip
+from voiceplane_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
 
 
 # Security remediation, finding H-3, H-10.
@@ -23,7 +23,7 @@ async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
         "http://10.0.0.5:6379/",
         "http://[::ffff:169.254.169.254]/",
         "http://metadata.google.internal/",
-        "http://pipecat-redis.pipecat-system.svc.cluster.local:6379",
+        "http://voiceplane-redis.voiceplane-system.svc.cluster.local:6379",
         "file:///etc/passwd",
         "https://user:pass@example.com/",
     ):
@@ -118,7 +118,7 @@ async def test_xff_requires_proxy_secret(
             await c.post(
                 "/auth/login",
                 json=bad,
-                headers={"X-Forwarded-For": "7.7.7.7", "X-Pipecat-Proxy-Secret": proxy_secret},
+                headers={"X-Forwarded-For": "7.7.7.7", "X-Voiceplane-Proxy-Secret": proxy_secret},
             )
         logs = await store.list_audit_logs(limit=10)
         ips = {entry.ipAddress for entry in logs if entry.action == "auth.login_failed"}
@@ -127,8 +127,8 @@ async def test_xff_requires_proxy_secret(
 
 # Post-remediation review 2026-11-24, finding E5.
 def test_trusted_proxies_honoured_without_nginx_header() -> None:
-    from pipecat_k8s_gateway.rate_limit import client_ip
     from starlette.requests import Request
+    from voiceplane_gateway.rate_limit import client_ip
 
     settings = GatewaySettings(
         proxy_shared_secret="p" * 40, trusted_proxies="10.0.0.0/8", jwt_secret="j" * 40
@@ -150,8 +150,8 @@ def test_trusted_proxies_honoured_without_nginx_header() -> None:
     # Untrusted peer cannot spoof.
     assert client_ip(req("198.51.100.9", {"X-Forwarded-For": "203.0.113.7"})) == "198.51.100.9"
     # nginx with the right secret.
-    good = {"X-Pipecat-Proxy-Secret": "p" * 40, "X-Forwarded-For": "203.0.113.8"}
+    good = {"X-Voiceplane-Proxy-Secret": "p" * 40, "X-Forwarded-For": "203.0.113.8"}
     assert client_ip(req("10.9.9.9", good)) == "203.0.113.8"
     # A wrong secret is never trusted, even from a trusted CIDR.
-    bad = {"X-Pipecat-Proxy-Secret": "nope", "X-Forwarded-For": "203.0.113.8"}
+    bad = {"X-Voiceplane-Proxy-Secret": "nope", "X-Forwarded-For": "203.0.113.8"}
     assert client_ip(req("10.9.9.9", bad)) == "10.9.9.9"

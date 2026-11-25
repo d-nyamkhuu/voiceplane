@@ -3,12 +3,12 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "pipecat-k8s-runner"
+name = "voiceplane-runner"
 version = "0.1.0"
 description = "Lightweight pre-warming container runner shim for Pipecat bots on Kubernetes"
 requires-python = ">=3.11"
 dependencies = [
-  "pipecat-k8s-common>=0.1.0",
+  "voiceplane-common>=0.1.0",
   "pipecat-ai[livekit,silero,websocket,webrtc,daily,sip,moq,tracing,openai,google,anthropic,groq,deepgram,cartesia,elevenlabs,assemblyai]>=1.17.0",
   "fastapi>=0.115.0",
   "uvicorn[standard]>=0.32.0",
@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-pipecat-k8s-runner = "pipecat_k8s_runner.cli:main"
+voiceplane-runner = "voiceplane_runner.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["pipecat_k8s_runner"]
+packages = ["voiceplane_runner"]

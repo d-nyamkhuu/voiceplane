@@ -10,32 +10,32 @@ import httpx
 import jwt
 import pytest
 from aiortc import RTCPeerConnection
-from pipecat_k8s_common.auth import (
+from voiceplane_common.auth import (
     runner_callback_key,
     runner_command_key,
     sign_internal_request,
 )
-from pipecat_k8s_common.constants import PodState, TransportType
-from pipecat_k8s_common.crd import (
+from voiceplane_common.constants import PodState, TransportType
+from voiceplane_common.crd import (
     LiveKitTransportSpec,
-    PipecatAgentSpec,
     SmallWebRTCTransportSpec,
     TransportsSpec,
+    VoiceAgentSpec,
 )
-from pipecat_k8s_common.models import (
+from voiceplane_common.models import (
     ActivatePodRequest,
     PodSummary,
     StartSessionRequest,
 )
-from pipecat_k8s_gateway.provider_registry import load_provider_catalog
-from pipecat_k8s_gateway.transports.smallwebrtc import (
+from voiceplane_gateway.provider_registry import load_provider_catalog
+from voiceplane_gateway.transports.smallwebrtc import (
     fetch_dynamic_ice_servers,
     normalize_ice_servers,
     parse_ice_servers_from_mapping,
     resolve_session_ice_servers,
 )
-from pipecat_k8s_runner.server import AgentRunner, create_runner_app
-from pipecat_k8s_runner.types import SmallWebRTCRunnerArguments
+from voiceplane_runner.server import AgentRunner, create_runner_app
+from voiceplane_runner.types import SmallWebRTCRunnerArguments
 
 _MASTER = "webrtc-test-internal-master-secret-0123456789"
 
@@ -211,8 +211,8 @@ async def test_dynamic_ice_fetchers_for_free_and_third_party_providers() -> None
 
 
 async def test_resolve_session_ice_servers_precedence() -> None:
-    spec = PipecatAgentSpec(
-        image="pipecat-k8s/runner-base:dev",
+    spec = VoiceAgentSpec(
+        image="voiceplane/runner-base:dev",
         transports=TransportsSpec(
             smallwebrtc=SmallWebRTCTransportSpec(
                 iceServers=[{"urls": ["stun:crd.example:3478"]}],
@@ -257,8 +257,8 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(
             await args.cancel_event.wait()
 
     runner = AgentRunner(bot_fn=bot_fn, pod_name="whip-pod-1", auto_exit_on_complete=False)
-    runner.command_key = runner_command_key(_MASTER, "pipecat-agents", "whip-pod-1")
-    runner.callback_key = runner_callback_key(_MASTER, "pipecat-agents", "whip-pod-1")
+    runner.command_key = runner_command_key(_MASTER, "voiceplane-agents", "whip-pod-1")
+    runner.callback_key = runner_callback_key(_MASTER, "voiceplane-agents", "whip-pod-1")
     runner_app = create_runner_app(runner)
     runner_port = live_server(runner_app)
 
@@ -271,14 +271,14 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(
 
     async with gw_app.router.lifespan_context(gw_app):
         # Store free STUN + custom TURN credentials in namespace Secret
-        k8s.secrets[("pipecat-agents", "my-free-turn")] = {
+        k8s.secrets[("voiceplane-agents", "my-free-turn")] = {
             "STUN_URLS": "stun:stun.cloudflare.com:3478",
             "TURN_URLS": "turn:global.relay.metered.ca:80",
             "TURN_USERNAME": "free-user",
             "TURN_CREDENTIAL": "free-pass",
         }
-        spec = PipecatAgentSpec(
-            image="pipecat-k8s/runner-base:dev",
+        spec = VoiceAgentSpec(
+            image="voiceplane/runner-base:dev",
             transports=TransportsSpec(
                 default=TransportType.SMALLWEBRTC,
                 smallwebrtc=SmallWebRTCTransportSpec(enabled=True, secretRef="my-free-turn"),
@@ -288,7 +288,7 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(
         rev = agent.revision
         k8s.pods["whip-pod-1"] = PodSummary(
             name="whip-pod-1",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             agentName="webrtc-agent",
             revision=rev,
             state=PodState.WARM.value,
@@ -297,7 +297,7 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(
             phase="Running",
         )
         await register_warm_pod(
-            "pipecat-agents",
+            "voiceplane-agents",
             "webrtc-agent",
             rev,
             "whip-pod-1",
@@ -388,7 +388,7 @@ async def test_per_agent_external_livekit_cloud_credentials(
         await args.cancel_event.wait()
 
     runner = AgentRunner(bot_fn=bot_fn, pod_name="lk-ext-pod-1", auto_exit_on_complete=False)
-    runner.command_key = runner_command_key(_MASTER, "pipecat-agents", "lk-ext-pod-1")
+    runner.command_key = runner_command_key(_MASTER, "voiceplane-agents", "lk-ext-pod-1")
     orig_activate = runner.activate
 
     async def spy_activate(req: ActivatePodRequest) -> dict[str, Any]:
@@ -402,13 +402,13 @@ async def test_per_agent_external_livekit_cloud_credentials(
     gw_app = gateway_app(auth_mode="optional", internal_auth_secret=_MASTER)
 
     async with gw_app.router.lifespan_context(gw_app):
-        k8s.secrets[("pipecat-agents", "livekit-cloud-creds")] = {
+        k8s.secrets[("voiceplane-agents", "livekit-cloud-creds")] = {
             "LIVEKIT_URL": "wss://my-free-project.livekit.cloud",
             "LIVEKIT_API_KEY": "APIextkey123",
             "LIVEKIT_API_SECRET": "ext-secret-value-at-least-32-chars-long",
         }
-        spec = PipecatAgentSpec(
-            image="pipecat-k8s/runner-base:dev",
+        spec = VoiceAgentSpec(
+            image="voiceplane/runner-base:dev",
             transports=TransportsSpec(
                 default=TransportType.LIVEKIT,
                 livekit=LiveKitTransportSpec(
@@ -422,7 +422,7 @@ async def test_per_agent_external_livekit_cloud_credentials(
         rev = agent.revision
         k8s.pods["lk-ext-pod-1"] = PodSummary(
             name="lk-ext-pod-1",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             agentName="lk-cloud-agent",
             revision=rev,
             state=PodState.WARM.value,
@@ -431,7 +431,7 @@ async def test_per_agent_external_livekit_cloud_credentials(
             phase="Running",
         )
         await register_warm_pod(
-            "pipecat-agents",
+            "voiceplane-agents",
             "lk-cloud-agent",
             rev,
             "lk-ext-pod-1",

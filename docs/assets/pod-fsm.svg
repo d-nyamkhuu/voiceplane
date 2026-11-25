@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 308" width="920" height="308" role="img" aria-label="Voiceplane Pod Lifecycle Finite State Machine">
+  <defs>
+    <style>
+      .font { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .title { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 11px; font-weight: 400; fill: #64748b; }
+      .state { font-size: 13px; font-weight: 700; }
+      .sub { font-size: 10px; font-weight: 400; fill: #64748b; }
+      .edge { font-size: 10px; font-weight: 500; fill: #475569; }
+    </style>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b" />
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4f46e5" />
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669" />
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706" />
+    </marker>
+    <marker id="arr-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e11d48" />
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="919" height="307" rx="16" fill="#ffffff" stroke="#e2e8f0" />
+
+  <!-- Header -->
+  <text x="28" y="32" class="font title">Pod Lifecycle Finite State Machine</text>
+  <text x="28" y="48" class="font subtitle">Managed via label voiceplane.io/state for sub-200ms warm claims and zero-downtime rolling updates</text>
+
+  <!-- Cooldown return arc: active -> warm (top) -->
+  <path d="M 460 120 L 460 80 L 284 80 L 284 118" fill="none" stroke="#059669" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arr-emerald)" />
+  <rect x="304" y="69" width="136" height="20" rx="10" fill="#ecfdf5" stroke="#a7f3d0" />
+  <text x="372" y="82.5" text-anchor="middle" class="font edge" fill="#047857">reusePolicy: Cooldown</text>
+
+  <!-- State 1: pending -->
+  <rect x="36" y="120" width="136" height="62" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" />
+  <text x="104" y="146" text-anchor="middle" class="font state" fill="#334155">pending</text>
+  <text x="104" y="164" text-anchor="middle" class="font sub">Pod booting</text>
+
+  <!-- State 2: warm -->
+  <rect x="216" y="120" width="136" height="62" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+  <text x="284" y="146" text-anchor="middle" class="font state" fill="#065f46">warm</text>
+  <text x="284" y="164" text-anchor="middle" class="font sub" fill="#047857">prewarm() ready</text>
+
+  <!-- State 3: active -->
+  <rect x="396" y="120" width="136" height="62" rx="12" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8" />
+  <text x="464" y="146" text-anchor="middle" class="font state" fill="#312e81">active</text>
+  <text x="464" y="164" text-anchor="middle" class="font sub" fill="#4338ca">Serving live call</text>
+
+  <!-- State 4: draining -->
+  <rect x="576" y="120" width="136" height="62" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5" />
+  <text x="644" y="146" text-anchor="middle" class="font state" fill="#92400e">draining</text>
+  <text x="644" y="164" text-anchor="middle" class="font sub" fill="#b45309">Old rev finishing</text>
+
+  <!-- State 5: terminated -->
+  <rect x="756" y="120" width="136" height="62" rx="12" fill="#fef2f2" stroke="#f43f5e" stroke-width="1.5" />
+  <text x="824" y="146" text-anchor="middle" class="font state" fill="#9f1239">terminated</text>
+  <text x="824" y="164" text-anchor="middle" class="font sub" fill="#be123c">Pod recycled</text>
+
+  <!-- Main horizontal transitions -->
+  <line x1="172" y1="151" x2="214" y2="151" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr-slate)" />
+  <text x="193" y="141" text-anchor="middle" class="font edge">ready</text>
+
+  <line x1="352" y1="151" x2="394" y2="151" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#arr-indigo)" />
+  <text x="373" y="141" text-anchor="middle" class="font edge" fill="#4f46e5">claim</text>
+
+  <line x1="532" y1="151" x2="574" y2="151" stroke="#d97706" stroke-width="1.6" marker-end="url(#arr-amber)" />
+  <text x="553" y="141" text-anchor="middle" class="font edge" fill="#b45309">new rev</text>
+
+  <line x1="712" y1="151" x2="754" y2="151" stroke="#e11d48" stroke-width="1.6" marker-end="url(#arr-rose)" />
+  <text x="733" y="141" text-anchor="middle" class="font edge" fill="#be123c">done</text>
+
+  <!-- Lower track 1: active -> terminated (default reusePolicy: Never) -->
+  <path d="M 464 182 L 464 226 L 808 226 L 808 184" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-slate)" />
+  <rect x="520" y="216" width="232" height="20" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="636" y="229.5" text-anchor="middle" class="font edge">Call ends (reusePolicy: Never — default)</text>
+
+  <!-- Lower track 2: warm -> terminated (rolling update / scale-down) -->
+  <path d="M 284 182 L 284 268 L 840 268 L 840 184" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arr-slate)" />
+  <rect x="404" y="258" width="286" height="20" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="547" y="271.5" text-anchor="middle" class="font edge">Scale-down or rolling deploy (recycled immediately)</text>
+</svg>

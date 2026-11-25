@@ -43,17 +43,17 @@ def test_baseline_passes_the_guard() -> None:
 def test_first_party_images_are_registry_qualified_at_app_version() -> None:
     docs = render()
     for name in ("gateway", "operator", "dashboard"):
-        assert container(docs, f"pipecat-{name}")["image"] == (
-            f"{REGISTRY}/pipecat-k8s/{name}:{APP_VERSION}"
+        assert container(docs, f"voiceplane-{name}")["image"] == (
+            f"{REGISTRY}/voiceplane/{name}:{APP_VERSION}"
         ), name
-    gw = env(container(docs, "pipecat-gateway"))
-    assert gw["PIPECAT_DEFAULT_RUNNER_IMAGE"]["value"] == (
-        f"{REGISTRY}/pipecat-k8s/runner-base:{APP_VERSION}"
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_DEFAULT_RUNNER_IMAGE"]["value"] == (
+        f"{REGISTRY}/voiceplane/runner-base:{APP_VERSION}"
     )
     # The first-party registry does not touch third-party or tenant images.
-    assert container(docs, "pipecat-livekit")["image"].startswith("livekit/livekit-server:")
-    assert container(docs, "pipecat-redis")["image"].startswith("valkey/valkey:")
-    assert "PIPECAT_DEFAULT_IMAGE_REGISTRY" not in env(container(docs, "pipecat-operator"))
+    assert container(docs, "voiceplane-livekit")["image"].startswith("livekit/livekit-server:")
+    assert container(docs, "voiceplane-redis")["image"].startswith("valkey/valkey:")
+    assert "VOICEPLANE_DEFAULT_IMAGE_REGISTRY" not in env(container(docs, "voiceplane-operator"))
 
 
 def test_qualified_repositories_are_used_verbatim() -> None:
@@ -62,36 +62,36 @@ def test_qualified_repositories_are_used_verbatim() -> None:
         "gateway.image.tag=1.2.3",
         "gateway.defaultRunnerImage=registry.corp/team/runner:4.5.6",
     )
-    assert container(docs, "pipecat-gateway")["image"] == "registry.corp/team/gateway:1.2.3"
-    gw = env(container(docs, "pipecat-gateway"))
-    assert gw["PIPECAT_DEFAULT_RUNNER_IMAGE"]["value"] == "registry.corp/team/runner:4.5.6"
-    docs = render("gateway.defaultRunnerImage=pipecat-k8s/runner-base:7.8.9")
-    gw = env(container(docs, "pipecat-gateway"))
-    assert gw["PIPECAT_DEFAULT_RUNNER_IMAGE"]["value"] == (
-        f"{REGISTRY}/pipecat-k8s/runner-base:7.8.9"
+    assert container(docs, "voiceplane-gateway")["image"] == "registry.corp/team/gateway:1.2.3"
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_DEFAULT_RUNNER_IMAGE"]["value"] == "registry.corp/team/runner:4.5.6"
+    docs = render("gateway.defaultRunnerImage=voiceplane/runner-base:7.8.9")
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_DEFAULT_RUNNER_IMAGE"]["value"] == (
+        f"{REGISTRY}/voiceplane/runner-base:7.8.9"
     )
 
 
 def test_mirror_registry_rewrites_every_image_once() -> None:
     mirror = "registry.corp/mirror"
     docs = render(f"global.mirrorRegistry={mirror}")
-    assert container(docs, "pipecat-gateway")["image"] == (
-        f"{mirror}/d-nyamkhuu/pipecat-k8s/gateway:{APP_VERSION}"
+    assert container(docs, "voiceplane-gateway")["image"] == (
+        f"{mirror}/d-nyamkhuu/voiceplane/gateway:{APP_VERSION}"
     )
-    assert container(docs, "pipecat-livekit")["image"].startswith(f"{mirror}/livekit/")
-    assert container(docs, "pipecat-redis")["image"].startswith(f"{mirror}/valkey/")
-    op = env(container(docs, "pipecat-operator"))
-    assert op["PIPECAT_DEFAULT_IMAGE_REGISTRY"]["value"] == mirror
+    assert container(docs, "voiceplane-livekit")["image"].startswith(f"{mirror}/livekit/")
+    assert container(docs, "voiceplane-redis")["image"].startswith(f"{mirror}/valkey/")
+    op = env(container(docs, "voiceplane-operator"))
+    assert op["VOICEPLANE_DEFAULT_IMAGE_REGISTRY"]["value"] == mirror
     # The operator mirrors tenant images (including the default runner) itself.
-    gw = env(container(docs, "pipecat-gateway"))
-    assert gw["PIPECAT_DEFAULT_RUNNER_IMAGE"]["value"] == (
-        f"{REGISTRY}/pipecat-k8s/runner-base:{APP_VERSION}"
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_DEFAULT_RUNNER_IMAGE"]["value"] == (
+        f"{REGISTRY}/voiceplane/runner-base:{APP_VERSION}"
     )
 
 
 def test_guard_rejects_unqualified_or_mutable_first_party_images() -> None:
     for value, message in (
-        ("global.imageRegistry=", 'operator.image "pipecat-k8s/operator:'),
+        ("global.imageRegistry=", 'operator.image "voiceplane/operator:'),
         ("gateway.image.tag=dev", "gateway.image"),
         ("gateway.image.tag=latest", 'mutable tag "latest"'),
         ("dashboard.image.tag=dev", 'dashboard.image "ghcr.io/d-nyamkhuu/'),
@@ -113,9 +113,9 @@ def test_kind_values_use_local_dev_images_with_a_narrow_opt_out() -> None:
     assert "auth" not in kind.get("gateway", {})
     docs = render(values_files=[KIND_VALUES])
     for name in ("gateway", "operator", "dashboard"):
-        assert container(docs, f"pipecat-{name}")["image"] == f"pipecat-k8s/{name}:dev"
-    gw = env(container(docs, "pipecat-gateway"))
-    assert gw["PIPECAT_DEFAULT_RUNNER_IMAGE"]["value"] == "pipecat-k8s/runner-base:dev"
+        assert container(docs, f"voiceplane-{name}")["image"] == f"voiceplane/{name}:dev"
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_DEFAULT_RUNNER_IMAGE"]["value"] == "voiceplane/runner-base:dev"
     render_error(
         "global.allowLocalDevImages=false", values_files=[KIND_VALUES],
         message="has no registry host",
@@ -157,7 +157,7 @@ def test_guard_rejects_dangerous_switches() -> None:
 
 
 @pytest.mark.parametrize(
-    "namespace", ["kube-system", "kube-public", "kube-node-lease", "default", "pipecat-system"]
+    "namespace", ["kube-system", "kube-public", "kube-node-lease", "default", "voiceplane-system"]
 )
 def test_guard_rejects_reserved_agents_namespace(namespace: str) -> None:
     render_error(f"global.agentsNamespace={namespace}", message="is reserved")
@@ -199,7 +199,7 @@ def test_client_side_render_must_be_declared_with_its_inputs() -> None:
         message="global.clientSideRender=true requires gateway.existingSecret",
     )
     render_error(
-        base=("global.clientSideRender=true", *API_CIDR, "gateway.existingSecret=pipecat-app"),
+        base=("global.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app"),
         message="set gateway.proxySharedSecret, livekit.apiKey, livekit.apiSecret, redis.password",
     )
     render_error("coturn.enabled=true", message="set coturn.sharedSecret explicitly")
@@ -217,13 +217,13 @@ def test_client_side_render_is_stable() -> None:
 
 
 def test_guard_requires_api_server_cidrs_without_cluster_access() -> None:
-    base = ("global.clientSideRender=true", "gateway.existingSecret=pipecat-app", *INFRA_SECRETS)
+    base = ("global.clientSideRender=true", "gateway.existingSecret=voiceplane-app", *INFRA_SECRETS)
     render_error(base=base, message="set networkPolicy.apiServerCidrs")
 
 
 def test_api_server_egress_rule_is_never_port_only() -> None:
     docs = render(base=GUARD_OFF)
-    for name in ("pipecat-gateway-egress", "pipecat-operator-egress"):
+    for name in ("voiceplane-gateway-egress", "voiceplane-operator-egress"):
         spec = find(docs, "NetworkPolicy", name)["spec"]
         for rule in spec["egress"]:
             assert rule.get("to"), (name, rule)
@@ -248,8 +248,9 @@ def test_chart_requires_kubernetes_1_30() -> None:
 def test_tenant_quota_extensions_reach_the_gateway() -> None:
     gpu = "tenantDefaults.resourceQuota.hard.requests\\.nvidia\\.com/gpu=2"
     docs = render(args=("--set-string", gpu))
-    quota = find(docs, "ResourceQuota", "pipecat-tenant-quota")["spec"]["hard"]
+    quota = find(docs, "ResourceQuota", "voiceplane-tenant-quota")["spec"]["hard"]
     assert quota["requests.nvidia.com/gpu"] == "2"
-    gw = env(container(docs, "pipecat-gateway"))
-    assert '"requests.nvidia.com/gpu":"2"' in gw["PIPECAT_TENANT_RESOURCE_QUOTA_JSON"]["value"]
-    assert '"count/pipecatagents.pipecat.ai"' in gw["PIPECAT_TENANT_RESOURCE_QUOTA_JSON"]["value"]
+    gw = env(container(docs, "voiceplane-gateway"))
+    quota_val = gw["VOICEPLANE_TENANT_RESOURCE_QUOTA_JSON"]["value"]
+    assert '"requests.nvidia.com/gpu":"2"' in quota_val
+    assert '"count/voiceagents.voiceplane.io"' in quota_val

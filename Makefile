@@ -3,7 +3,7 @@ UV ?= uv
 PYTHON ?= 3.12
 VENV := .venv
 PYTEST := $(VENV)/bin/pytest
-CLUSTER_NAME ?= pipecat-k8s
+CLUSTER_NAME ?= voiceplane
 IMAGE_TAG ?= dev
 
 .PHONY: install test test-unit test-integration lint dashboard-build helm-lint docker-build kind-up kind-e2e kind-down clean
@@ -28,14 +28,14 @@ dashboard-build:
 	cd dashboard && npm install && npm run build
 
 helm-lint:
-	helm lint charts/pipecat-kubernetes
+	helm lint charts/voiceplane
 
 docker-build:
 	for target in runner-base operator gateway; do \
-		docker build --target $$target -t pipecat-k8s/$$target:$(IMAGE_TAG) -f deploy/docker/python.Dockerfile . || exit 1; \
+		docker build --target $$target -t voiceplane/$$target:$(IMAGE_TAG) -f deploy/docker/python.Dockerfile . || exit 1; \
 	done
-	docker build -t pipecat-k8s/dashboard:$(IMAGE_TAG) -f dashboard/Dockerfile .
-	docker build --build-arg RUNNER_BASE=pipecat-k8s/runner-base:$(IMAGE_TAG) -t pipecat-k8s/example-livekit-agent:$(IMAGE_TAG) -f examples/livekit-agent/Dockerfile .
+	docker build -t voiceplane/dashboard:$(IMAGE_TAG) -f dashboard/Dockerfile .
+	docker build --build-arg RUNNER_BASE=voiceplane/runner-base:$(IMAGE_TAG) -t voiceplane/example-livekit-agent:$(IMAGE_TAG) -f examples/livekit-agent/Dockerfile .
 
 kind-up:
 	CLUSTER_NAME=$(CLUSTER_NAME) IMAGE_TAG=$(IMAGE_TAG) bash deploy/kind/scripts/kind-up.sh

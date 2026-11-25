@@ -7,29 +7,29 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pipecat_k8s_common.auth import (
+from voiceplane_common.auth import (
     callback_token_key,
     mint_callback_token,
     runner_callback_key,
     sign_internal_request,
     verify_internal_request,
 )
-from pipecat_k8s_common.constants import TransportType
-from pipecat_k8s_common.models import ActivatePodRequest
-from pipecat_k8s_gateway.webhooks import sign_webhook_payload
-from pipecat_k8s_runner.server import AgentRunner, create_runner_app
+from voiceplane_common.constants import TransportType
+from voiceplane_common.models import ActivatePodRequest
+from voiceplane_gateway.webhooks import sign_webhook_payload
+from voiceplane_runner.server import AgentRunner, create_runner_app
 
 
 def _verify(secret: str, body: bytes, hdrs: dict[str, str]) -> bool:
     return verify_internal_request(
         secret,
         body,
-        hdrs["X-Pipecat-Timestamp"],
-        hdrs["X-Pipecat-Signature"],
+        hdrs["X-Voiceplane-Timestamp"],
+        hdrs["X-Voiceplane-Signature"],
         method="POST",
         path="/cb",
-        nonce_header=hdrs["X-Pipecat-Nonce"],
-        version_header=hdrs["X-Pipecat-Sig-Version"],
+        nonce_header=hdrs["X-Voiceplane-Nonce"],
+        version_header=hdrs["X-Voiceplane-Sig-Version"],
     )
 
 
@@ -49,8 +49,8 @@ def test_webhook_hmac_signature_format() -> None:
     headers = sign_webhook_payload(
         "whsec_abc", b'{"event":"session.started"}', timestamp=1700000000
     )
-    assert headers["X-Pipecat-Webhook-Timestamp"] == "1700000000"
-    assert headers["X-Pipecat-Webhook-Signature"].startswith("sha256=")
+    assert headers["X-Voiceplane-Webhook-Timestamp"] == "1700000000"
+    assert headers["X-Voiceplane-Webhook-Signature"].startswith("sha256=")
 
 
 # Security remediation, finding H-4.
@@ -84,9 +84,11 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
         }
 
     async with app.router.lifespan_context(app):
-        await store.create_session("s-cb-1", "bot", "pipecat-agents", "pod-real", "r1", "livekit")
-        own_key = runner_callback_key(master, "pipecat-agents", "pod-real")
-        other_key = runner_callback_key(master, "pipecat-agents", "pod-other")
+        await store.create_session(
+            "s-cb-1", "bot", "voiceplane-agents", "pod-real", "r1", "livekit"
+        )
+        own_key = runner_callback_key(master, "voiceplane-agents", "pod-real")
+        other_key = runner_callback_key(master, "voiceplane-agents", "pod-other")
         good_tok = mint_callback_token(callback_token_key(master), "s-cb-1", "pod-real")
         body = b'{"podName": "pod-real", "status": "completed"}'
         async with asgi_client(app) as client:
@@ -101,7 +103,7 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
                 await client.post(
                     path,
                     content=body,
-                    headers={"X-Pipecat-Callback-Token": good_tok,
+                    headers={"X-Voiceplane-Callback-Token": good_tok,
                              "Content-Type": "application/json"},
                 )
             ).status_code == 401
@@ -111,7 +113,7 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
                 await client.post(
                     path,
                     content=body,
-                    headers={**signed(own_key, body), "X-Pipecat-Callback-Token": forged},
+                    headers={**signed(own_key, body), "X-Voiceplane-Callback-Token": forged},
                 )
             ).status_code == 401
             # Another pod's key (another tenant) cannot complete this session
@@ -119,18 +121,18 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
                 await client.post(
                     path,
                     content=body,
-                    headers={**signed(other_key, body), "X-Pipecat-Callback-Token": good_tok},
+                    headers={**signed(other_key, body), "X-Voiceplane-Callback-Token": good_tok},
                 )
             ).status_code == 401
 
             # Valid token + this pod's signature succeeds, exactly once
-            hdrs = {**signed(own_key, body), "X-Pipecat-Callback-Token": good_tok}
+            hdrs = {**signed(own_key, body), "X-Voiceplane-Callback-Token": good_tok}
             ok_resp = await client.post(path, content=body, headers=hdrs)
             assert ok_resp.status_code == 200 and ok_resp.json()["recorded"] is True
             # Replayed nonce rejected
             assert (await client.post(path, content=body, headers=hdrs)).status_code == 401
             # H6: a fresh but stale/duplicate completion is a no-op
-            again = {**signed(own_key, body), "X-Pipecat-Callback-Token": good_tok}
+            again = {**signed(own_key, body), "X-Voiceplane-Callback-Token": good_tok}
             dup = await client.post(path, content=body, headers=again)
             assert dup.status_code == 200 and dup.json()["recorded"] is False
 
@@ -139,29 +141,29 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
     assert verify_internal_request(
         "my-secret",
         b"{}",
-        hdrs["X-Pipecat-Timestamp"],
-        hdrs["X-Pipecat-Signature"],
+        hdrs["X-Voiceplane-Timestamp"],
+        hdrs["X-Voiceplane-Signature"],
         method="POST",
         path="/activate",
-        nonce_header=hdrs["X-Pipecat-Nonce"],
-        version_header=hdrs["X-Pipecat-Sig-Version"],
+        nonce_header=hdrs["X-Voiceplane-Nonce"],
+        version_header=hdrs["X-Voiceplane-Sig-Version"],
     )
     assert not verify_internal_request(
         "my-secret",
         b"{}",
-        hdrs["X-Pipecat-Timestamp"],
-        hdrs["X-Pipecat-Signature"],
+        hdrs["X-Voiceplane-Timestamp"],
+        hdrs["X-Voiceplane-Signature"],
         method="POST",
         path="/stop",  # wrong path rejected!
-        nonce_header=hdrs["X-Pipecat-Nonce"],
-        version_header=hdrs["X-Pipecat-Sig-Version"],
+        nonce_header=hdrs["X-Voiceplane-Nonce"],
+        version_header=hdrs["X-Voiceplane-Sig-Version"],
     )
     assert not verify_internal_request("", b"{}", "1", "sig")  # fail-closed on empty secret
     # L2: unbound v1 signatures (no method/path/nonce) are no longer accepted
     with pytest.raises(ValueError):
         sign_internal_request("my-secret", b"{}")
     assert not verify_internal_request(
-        "my-secret", b"{}", hdrs["X-Pipecat-Timestamp"], hdrs["X-Pipecat-Signature"]
+        "my-secret", b"{}", hdrs["X-Voiceplane-Timestamp"], hdrs["X-Voiceplane-Signature"]
     )
 
 
@@ -169,7 +171,7 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
 async def test_completion_is_single_shot_and_isolated(store, redis, k8s) -> None:
     await store.init_db()
     await store.create_session(
-        "s1", "bot", "pipecat-agents", "pod-1", "r1", "livekit", metadata={"roomName": "real"}
+        "s1", "bot", "voiceplane-agents", "pod-1", "r1", "livekit", metadata={"roomName": "real"}
     )
     first = await store.complete_session(
         "s1", status="completed", runner_metrics={"roomName": "victim-room", "ttfbMs": 5}
@@ -179,15 +181,15 @@ async def test_completion_is_single_shot_and_isolated(store, redis, k8s) -> None
     assert first.metadata["runnerMetrics"]["roomName"] == "victim-room"
     assert await store.complete_session("s1", status="error") is None
 
-    from pipecat_k8s_gateway.pool_manager import PoolManager
+    from voiceplane_gateway.pool_manager import PoolManager
 
     pool = PoolManager(redis=redis, k8s=k8s)
-    await redis.set("pipecat:podowner:ns:pod-1", "session-B")
+    await redis.set("voiceplane:podowner:ns:pod-1", "session-B")
     released = await pool.release_pod(
         session_id="session-A", namespace="ns", agent="bot", pod_name="pod-1", revision="r1"
     )
     assert released is False
-    assert await redis.get("pipecat:podowner:ns:pod-1") == "session-B"
+    assert await redis.get("voiceplane:podowner:ns:pod-1") == "session-B"
 
 
 # Combined security review 2026-11-24, finding M3.
@@ -209,7 +211,7 @@ async def test_runner_requires_session_token_and_command_key(asgi_client) -> Non
             sessionAccessToken="right-token",
         )
         assert (
-            await c.delete("/api/whip", headers={"X-Pipecat-Session-Token": "wrong"})
+            await c.delete("/api/whip", headers={"X-Voiceplane-Session-Token": "wrong"})
         ).status_code == 401
-        ok = await c.delete("/api/whip", headers={"X-Pipecat-Session-Token": "right-token"})
+        ok = await c.delete("/api/whip", headers={"X-Voiceplane-Session-Token": "right-token"})
         assert ok.status_code == 200

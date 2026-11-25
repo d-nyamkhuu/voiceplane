@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-CATALOG_FILE = ROOT / "packages" / "gateway" / "pipecat_k8s_gateway" / "providers_catalog.json"
+CATALOG_FILE = ROOT / "packages" / "gateway" / "voiceplane_gateway" / "providers_catalog.json"
 
 _FILE_TO_CATEGORY: dict[str, str] = {
     "llm.py": "llm",

@@ -26,7 +26,7 @@ async def test_scim_entra_string_false_deactivates(hardened_gateway, asgi_client
                 "name": "Bob",
                 "password": "BobPassword-123456!",
                 "role": "operator",
-                "allowedNamespaces": ["pipecat-agents"],
+                "allowedNamespaces": ["voiceplane-agents"],
             },
         )
         bob_id = r.json()["id"]
@@ -98,7 +98,7 @@ async def test_deactivate_and_delete_revoke_owned_keys(
                 "name": "Bob",
                 "password": "BobPassword-123456!",
                 "role": "admin",
-                "allowedNamespaces": ["pipecat-agents"],
+                "allowedNamespaces": ["voiceplane-agents"],
             },
         )
         bob_id = r.json()["id"]
@@ -155,7 +155,7 @@ async def test_role_reduction_revokes_keys_and_delete_rejects(
                 "name": "Eve",
                 "password": "EvePassword-123456!",
                 "role": "admin",
-                "allowedNamespaces": ["pipecat-agents"],
+                "allowedNamespaces": ["voiceplane-agents"],
             },
         )
         eve_id = r.json()["id"]
@@ -197,18 +197,18 @@ async def test_verify_rejects_key_whose_owner_lost_access_out_of_band(hardened_g
             name="Sam",
             role="admin",
             password="SamPassword-123456!",
-            allowed_namespaces=["pipecat-agents"],
+            allowed_namespaces=["voiceplane-agents"],
         )
         key = await store.create_api_key(
             name="k",
             key_type="private",
             role="admin",
-            allowed_namespaces=["pipecat-agents"],
+            allowed_namespaces=["voiceplane-agents"],
             owner_user_id=user.id,
         )
         assert await store.verify_api_key(key.key, ("private",)) is not None
         async with store.session_factory() as db:
-            from pipecat_k8s_gateway.db import UserRow
+            from voiceplane_gateway.db import UserRow
 
             row = await db.get(UserRow, user.id)
             row.role = "viewer"
@@ -219,7 +219,7 @@ async def test_verify_rejects_key_whose_owner_lost_access_out_of_band(hardened_g
                 name="too-big",
                 key_type="private",
                 role="admin",
-                allowed_namespaces=["pipecat-agents"],
+                allowed_namespaces=["voiceplane-agents"],
                 owner_user_id=user.id,
             )
 
@@ -237,7 +237,7 @@ async def test_admin_cannot_set_password_on_sso_account(
                 "name": "TA",
                 "password": "TenantAdmin-123456!",
                 "role": "admin",
-                "allowedNamespaces": ["pipecat-agents"],
+                "allowedNamespaces": ["voiceplane-agents"],
             },
         )
         sso = await store.upsert_federated_user(
@@ -247,7 +247,7 @@ async def test_admin_cannot_set_password_on_sso_account(
             name="SSO",
             subject="nameid-1",
             default_role="operator",
-            default_namespace="pipecat-agents",
+            default_namespace="voiceplane-agents",
         )
         async with asgi_client(app) as ta:
             await login(ta, "ta@corp.example", "TenantAdmin-123456!")

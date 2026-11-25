@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pipecat_k8s_common.crd import PipecatAgentSpec, compute_revision
-from pipecat_k8s_gateway.provider_registry import load_provider_catalog
-from pipecat_k8s_operator.pod_builder import build_agent_pod_manifest
+from voiceplane_common.crd import VoiceAgentSpec, compute_revision
+from voiceplane_gateway.provider_registry import load_provider_catalog
+from voiceplane_operator.pod_builder import build_agent_pod_manifest
 
 
 @pytest.fixture
@@ -34,8 +34,8 @@ async def test_bot_code_validation_rolling_revision_and_delete_cleanup(
         headers=hdr,
         json={
             "name": "inline-bot",
-            "namespace": "pipecat-agents",
-            "spec": {"image": "pipecat-k8s/runner-base:dev"},
+            "namespace": "voiceplane-agents",
+            "spec": {"image": "voiceplane/runner-base:dev"},
             "botCode": "async def bot(:\n    pass\n",
         },
     )
@@ -48,8 +48,8 @@ async def test_bot_code_validation_rolling_revision_and_delete_cleanup(
         headers=hdr,
         json={
             "name": "inline-bot",
-            "namespace": "pipecat-agents",
-            "spec": {"image": "pipecat-k8s/runner-base:dev"},
+            "namespace": "voiceplane-agents",
+            "spec": {"image": "voiceplane/runner-base:dev"},
             "botCode": "# " + ("x" * 270_000),
         },
     )
@@ -62,20 +62,22 @@ async def test_bot_code_validation_rolling_revision_and_delete_cleanup(
         headers=hdr,
         json={
             "name": "inline-bot",
-            "namespace": "pipecat-agents",
-            "spec": {"image": "pipecat-k8s/runner-base:dev"},
+            "namespace": "voiceplane-agents",
+            "spec": {"image": "voiceplane/runner-base:dev"},
             "botCode": code_v1,
         },
     )
     assert r1.status_code == 200
     body1 = r1.json()
-    assert body1["spec"]["codeConfigMap"] == "pipecat-code-inline-bot"
+    assert body1["spec"]["codeConfigMap"] == "voiceplane-code-inline-bot"
     assert body1["spec"]["codeSha256"]
-    cm_owner = k8s.configmap_owners[("pipecat-agents", "pipecat-code-inline-bot")]
-    assert cm_owner == "uid-pipecat-agents-inline-bot"
+    cm_owner = k8s.configmap_owners[("voiceplane-agents", "voiceplane-code-inline-bot")]
+    assert cm_owner == "uid-voiceplane-agents-inline-bot"
 
     # 4. GET /v1/agents/{name}/code returns the stored code
-    got_code = await client.get("/v1/agents/inline-bot/code?namespace=pipecat-agents", headers=hdr)
+    got_code = await client.get(
+        "/v1/agents/inline-bot/code?namespace=voiceplane-agents", headers=hdr
+    )
     assert got_code.status_code == 200
     assert got_code.json()["code"] == code_v1
 
@@ -86,8 +88,8 @@ async def test_bot_code_validation_rolling_revision_and_delete_cleanup(
         headers=hdr,
         json={
             "name": "inline-bot",
-            "namespace": "pipecat-agents",
-            "spec": {"image": "pipecat-k8s/runner-base:dev"},
+            "namespace": "voiceplane-agents",
+            "spec": {"image": "voiceplane/runner-base:dev"},
             "botCode": code_v2,
         },
     )
@@ -95,9 +97,9 @@ async def test_bot_code_validation_rolling_revision_and_delete_cleanup(
     assert r2.json()["revision"] != body1["revision"]
 
     # 6. Deleting the agent deletes its managed ConfigMap too!
-    deleted = await client.delete("/v1/agents/inline-bot?namespace=pipecat-agents", headers=hdr)
+    deleted = await client.delete("/v1/agents/inline-bot?namespace=voiceplane-agents", headers=hdr)
     assert deleted.status_code == 200
-    assert ("pipecat-agents", "pipecat-code-inline-bot") not in k8s.configmaps
+    assert ("voiceplane-agents", "voiceplane-code-inline-bot") not in k8s.configmaps
 
     # 7. Switching from code mode back to custom image via clearBotCode cleans ConfigMap
     await client.post(
@@ -105,36 +107,36 @@ async def test_bot_code_validation_rolling_revision_and_delete_cleanup(
         headers=hdr,
         json={
             "name": "switch-bot",
-            "namespace": "pipecat-agents",
-            "spec": {"image": "pipecat-k8s/runner-base:dev"},
+            "namespace": "voiceplane-agents",
+            "spec": {"image": "voiceplane/runner-base:dev"},
             "botCode": code_v1,
         },
     )
-    assert ("pipecat-agents", "pipecat-code-switch-bot") in k8s.configmaps
+    assert ("voiceplane-agents", "voiceplane-code-switch-bot") in k8s.configmaps
     switched = await client.post(
         "/v1/agents",
         headers=hdr,
         json={
             "name": "switch-bot",
-            "namespace": "pipecat-agents",
+            "namespace": "voiceplane-agents",
             "spec": {"image": "repo/custom-bot:v2"},
             "clearBotCode": True,
         },
     )
     assert switched.status_code == 200
     assert switched.json()["spec"]["codeConfigMap"] is None
-    assert ("pipecat-agents", "pipecat-code-switch-bot") not in k8s.configmaps
+    assert ("voiceplane-agents", "voiceplane-code-switch-bot") not in k8s.configmaps
 
 
 def test_pod_builder_mounts_code_configmap_read_only() -> None:
-    spec = PipecatAgentSpec(
-        image="pipecat-k8s/runner-base:dev",
-        codeConfigMap="pipecat-code-my-bot",
+    spec = VoiceAgentSpec(
+        image="voiceplane/runner-base:dev",
+        codeConfigMap="voiceplane-code-my-bot",
         codeSha256="abcdef1234",
     )
     pod = build_agent_pod_manifest(
         agent_name="my-bot",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision=compute_revision(spec),
         spec=spec,
     )
@@ -151,7 +153,7 @@ def test_pod_builder_mounts_code_configmap_read_only() -> None:
     assert vols == [
         {
             "name": "bot-code",
-            "configMap": {"name": "pipecat-code-my-bot", "defaultMode": 0o444},
+            "configMap": {"name": "voiceplane-code-my-bot", "defaultMode": 0o444},
         }
     ]
 
