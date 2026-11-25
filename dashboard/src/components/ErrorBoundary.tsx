@@ -13,6 +13,11 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
     return { hasError: true, message: error?.message || "Unexpected rendering error" };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    // Keep the stack and component trace visible in the console for bug reports.
+    console.error("Dashboard render error", error, info.componentStack);
+  }
+
   render() {
     if (this.state.hasError) {
       return (

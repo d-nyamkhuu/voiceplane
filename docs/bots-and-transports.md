@@ -118,7 +118,8 @@ Supports all 7 Pipecat telephony Media Streams providers out of the box (and can
   - `POST /v1/public/{agent}/telephony/{provider}/webhook?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`
   - `POST /v1/public/webhooks/{org}/{agent}/{provider}?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` (embeds `_pipecatCloudServiceHost` for carrier compatibility)
 - **Media Streams WebSocket ingress:** `/ws/{provider}` (e.g., `/ws/twilio`, `/ws/telnyx`).
-- Authenticate carrier ingress with `?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or native Twilio request validation (`VOICEPLANE_TWILIO_AUTH_TOKEN` / `X-Twilio-Signature`).
+- Authenticate the inbound webhook with `?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or native Twilio request validation (`VOICEPLANE_TWILIO_AUTH_TOKEN` / `X-Twilio-Signature`).
+- The WebSocket itself is authenticated by the single-use, agent-bound telephony token that the webhook response embeds (in the stream URL and, in case the carrier drops the `<Stream url>` query string, as a `<Parameter name="token">`). `?token=` on `/ws/{provider}` accepts only that token; the static telephony secret or a public API key must be sent as `Authorization: Bearer ...`, and private (`sk_`) keys are refused. A Twilio signature does not replace the token. Query-string tokens are redacted from uvicorn logs.
 
 ### 4. SmallWebRTC / Generic WebRTC (WHIP)
 - Start with `{"transport": "smallwebrtc"}` (aliases `"webrtc"` and `"whip"` are accepted).

@@ -303,17 +303,7 @@ async def resolve_session_ice_servers(
     """
     cfg = secret_config or {}
     sw = spec.transports.smallwebrtc
-    allow_overrides = bool(getattr(sw, "allowSessionOverrides", False))
     req_norm = normalize_ice_servers(request_ice_servers) if request_ice_servers else []
-
-    # 1. Per-session override when explicitly permitted for pod & client
-    if req_norm and allow_overrides:
-        pod_override = (
-            normalize_ice_servers(sw.internalIceServers)
-            if sw.internalIceServers
-            else req_norm
-        )
-        return req_norm, pod_override
 
     secret_client, secret_internal = parse_ice_servers_from_mapping(cfg)
 

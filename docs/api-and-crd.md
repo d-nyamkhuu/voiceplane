@@ -46,6 +46,10 @@ spec:
       enabled: true
     smallwebrtc:
       enabled: true
+    # Transfer targets a browser holding only the per-session sessionToken may reach via
+    # POST /v1/public/{agent}/sessions/{id}/transfer. Empty (default) = session-token callers
+    # cannot transfer; API keys and dashboard users are unaffected. Exact targets or "prefix*".
+    transferAllowlist: ["+1800555*", "sip:2000@pbx.example.com"]
   observability:
     enableOtel: true
     captureTranscripts: false
@@ -141,7 +145,7 @@ Interactive OpenAPI documentation (`/docs` Swagger UI and `/openapi.json`) is en
 | `DELETE /v1/secrets/{name}` | `operator` | Delete a Secret set. |
 | `GET /v1/providers`, `POST /v1/providers/configure` | `operator` | Guided AI provider catalog & secret configuration. |
 | `POST /v1/providers/{id}/models` | `operator` | Live SSRF-safe model discovery against configured provider keys. |
-| `GET/POST/DELETE /v1/projects[/{id}]` | `viewer`/`system_admin` | Multi-tenant namespace provisioning. |
+| `GET/POST/DELETE /v1/projects[/{id}]` | `viewer`/`system_admin` | Multi-tenant namespace provisioning. `DELETE` removes the organization's agents, secrets, recordings and data, and its namespace when Voiceplane created it (`namespaceDeleted` in the response). |
 | `GET/PUT /v1/quotas[/{namespace}]` | `viewer`/`system_admin` | Per-organization session, monthly minutes, and agent quotas. |
 | `GET/POST/DELETE /v1/webhooks[/{id}]` | `viewer`/`operator` | Signed outbound webhook CRUD. |
 | `POST /v1/webhooks/{id}/test`, `GET /.../deliveries` | `operator`/`viewer` | Test ping and delivery ledger (`attempts`, HTTP status, error). |
@@ -163,7 +167,7 @@ Interactive OpenAPI documentation (`/docs` Swagger UI and `/openapi.json`) is en
 | `GET/POST /v1/public/webhooks/{org}/{agent}/{provider}` | Telephony Secret / Carrier Sig | Org-scoped inbound telephony webhook (`?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or `X-Twilio-Signature`). |
 | `POST /v1/public/webhooks/livekit` | LiveKit Webhook JWT | LiveKit SIP webhook (also mounted cluster-internally at `/internal/livekit/webhook`) that claims a warm agent pod when an inbound SIP call joins a dispatched room. |
 | `WS /ws/session/{session_id}?token=...` | One-time Session Token | Generic WebSocket session bridge. |
-| `WS /ws/{provider}` | Telephony Secret / Token | Carrier Media Streams WebSocket ingress. |
+| `WS /ws/{provider}` | Single-use telephony token (`?token=` or Stream parameter); static secret / public key via `Authorization` header only | Carrier Media Streams WebSocket ingress. |
 
 ### Outbound Webhook Events
 Subscribed webhooks receive signed JSON envelopes (`{"event": "...", "timestamp": 173..., "data": {...}}`) for:

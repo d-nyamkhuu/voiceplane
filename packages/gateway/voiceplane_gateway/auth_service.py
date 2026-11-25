@@ -241,6 +241,10 @@ def _revoked_jwt_key(jti: str) -> str:
     return f"voiceplane:jwt-revoked:{jti}"
 
 
+def _sessions_revoked_key(user_id: str) -> str:
+    return f"voiceplane:user-sessions-revoked:{user_id}"
+
+
 def mint_user_jwt(
     secret: str,
     user_id: str,
@@ -279,6 +283,20 @@ async def revoke_user_jwt(ctx: GatewayContext, token: str | None) -> None:
     await ctx.redis.set(_revoked_jwt_key(str(claims["jti"])), "1", ex=ttl)
 
 
+async def revoke_user_sessions(ctx: GatewayContext, user_id: str) -> None:
+    """End every dashboard session the user holds right now (account disabled / deprovisioned).
+
+    The per-request ``is_active`` check only *suspends* a disabled user's sessions; without this
+    cut-off, re-enabling the account would bring every old cookie back to life (including a
+    stolen one). Tokens issued at or before this second stay dead until they would have expired.
+    """
+    await ctx.redis.set(
+        _sessions_revoked_key(user_id),
+        str(int(time.time())),
+        ex=max(1, int(ctx.settings.jwt_ttl_seconds)),
+    )
+
+
 async def _principal_from_user_jwt(
     ctx: GatewayContext, token: str, *, expired_detail: str
 ) -> Principal | None:
@@ -288,6 +306,9 @@ async def _principal_from_user_jwt(
         return None
     jti = claims.get("jti")
     if not jti or await ctx.redis.get(_revoked_jwt_key(str(jti))):
+        raise HTTPException(status_code=401, detail=expired_detail)
+    cutoff = await ctx.redis.get(_sessions_revoked_key(str(claims["sub"])))
+    if cutoff is not None and int(claims.get("iat", 0)) <= int(cutoff):
         raise HTTPException(status_code=401, detail=expired_detail)
     user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
     if user is None or not user.is_active:
@@ -419,7 +440,11 @@ async def authenticate_public(
 
     # 3. No credentials provided
     env_public = ctx.settings.parsed_public_keys()
-    if not _dev_mode(ctx) or env_public:
+    if (
+        not _dev_mode(ctx)
+        or env_public
+        or await ctx.sessions.has_active_keys("public")
+    ):
         raise HTTPException(status_code=401, detail="Missing public API key")
 
     return Principal(
@@ -515,6 +540,10 @@ def _oauth_state_key(state: str) -> str:
     return f"voiceplane:oauth_state:{state}"
 
 
+_OIDC_DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_OIDC_DISCOVERY_TTL_SECONDS = 300.0
+
+
 async def resolve_oauth2_endpoints(ctx: GatewayContext) -> tuple[str, str, str]:
     """Resolve (authorize_url, token_url, userinfo_url) via explicit config or OIDC discovery."""
     cfg = ctx.settings
@@ -526,10 +555,16 @@ async def resolve_oauth2_endpoints(ctx: GatewayContext) -> tuple[str, str, str]:
         discovery_url = (
             f"{cfg.oauth2_issuer_url.rstrip('/')}/.well-known/openid-configuration"
         )
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(discovery_url)
-            resp.raise_for_status()
-            doc = resp.json()
+        now = time.monotonic()
+        cached = _OIDC_DISCOVERY_CACHE.get(discovery_url)
+        if cached is not None and now < cached[0]:
+            doc = cached[1]
+        else:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(discovery_url)
+                resp.raise_for_status()
+                doc = resp.json()
+            _OIDC_DISCOVERY_CACHE[discovery_url] = (now + _OIDC_DISCOVERY_TTL_SECONDS, doc)
         auth_url = auth_url or doc["authorization_endpoint"]
         token_url = token_url or doc["token_endpoint"]
         userinfo_url = userinfo_url or doc.get("userinfo_endpoint", "")

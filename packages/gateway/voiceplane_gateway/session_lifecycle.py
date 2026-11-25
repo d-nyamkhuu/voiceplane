@@ -184,7 +184,9 @@ async def finish_session(
         )
         await daily_prov.delete_room_best_effort(daily_room_name)
 
-    SESSIONS_ACTIVE.labels(agent=session.agentName).dec()
+    active_gauge = SESSIONS_ACTIVE.labels(agent=session.agentName)
+    if active_gauge._value.get() > 0:
+        active_gauge.dec()
     SESSIONS_COMPLETED.labels(agent=session.agentName, status=status).inc()
     evt = "session.error" if status == "error" else "session.completed"
     await emit_event(

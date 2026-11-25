@@ -17,6 +17,7 @@ from voiceplane_common.models import (
 
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.deps import get_ctx
+from voiceplane_gateway.recording_storage import normalize_recording_content_type
 from voiceplane_gateway.routes.public import handle_livekit_webhook_request
 from voiceplane_gateway.session_lifecycle import (
     callback_token_secret,
@@ -40,8 +41,36 @@ def _aware(ts: datetime) -> datetime:
 router = APIRouter(prefix="/internal")
 
 
+MAX_RECORDING_BYTES = 26_214_400  # 25 MiB
+MAX_INTERNAL_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB cap for /events and /complete
+_INTERNAL_NONCE_TTL_SECONDS = 150  # >= 2 * max_skew_seconds (120s) + 30s buffer
+
+
+async def _read_body_limited(request: Request, *, max_bytes: int) -> bytes:
+    """Read request body incrementally and abort with 413 as soon as ``max_bytes`` is exceeded."""
+    cl = request.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > max_bytes:
+        raise HTTPException(
+            status_code=413, detail=f"Request payload exceeds {max_bytes} byte limit"
+        )
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=413, detail=f"Request payload exceeds {max_bytes} byte limit"
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 async def _authenticate_internal_session_callback(
-    ctx: GatewayContext, session_id: str, request: Request
+    ctx: GatewayContext,
+    session_id: str,
+    request: Request,
+    *,
+    max_body_bytes: int = MAX_INTERNAL_JSON_BYTES,
 ) -> tuple[SessionRecordResponse, bytes]:
     """Authenticate a Runner -> Gateway callback using callback token + per-pod v2 HMAC + nonce."""
     if not ctx.settings.internal_auth_secret:
@@ -63,7 +92,7 @@ async def _authenticate_internal_session_callback(
     ):
         raise HTTPException(status_code=401, detail="Internal authentication required")
 
-    raw_body = await request.body()
+    raw_body = await _read_body_limited(request, max_bytes=max_body_bytes)
     nonce_hdr = request.headers.get("X-Voiceplane-Nonce")
     if not verify_internal_request(
         secret=runner_callback_verification_key(ctx, session.namespace, session.podName),
@@ -76,7 +105,9 @@ async def _authenticate_internal_session_callback(
         version_header=request.headers.get("X-Voiceplane-Sig-Version"),
     ):
         raise HTTPException(status_code=401, detail="Internal authentication required")
-    if not await ctx.redis.set(f"voiceplane:intnonce:{nonce_hdr}", "1", nx=True, ex=90):
+    if not await ctx.redis.set(
+        f"voiceplane:intnonce:{nonce_hdr}", "1", nx=True, ex=_INTERNAL_NONCE_TTL_SECONDS
+    ):
         raise HTTPException(status_code=401, detail="Replayed internal request nonce")
     return session, raw_body
 
@@ -143,41 +174,59 @@ async def session_complete(session_id: str, request: Request) -> dict[str, bool]
     return {"recorded": True}
 
 
-MAX_RECORDING_BYTES = 26_214_400  # 25 MiB
-
-
 @router.post("/sessions/{session_id}/recording")
 async def upload_session_recording(
     session_id: str,
     request: Request,
     duration_ms: int | None = Query(default=None, ge=0),
 ) -> dict[str, Any]:
-    """Runner -> gateway signed call recording upload (<= 25 MiB)."""
+    """Runner -> gateway signed call recording upload (<= 25 MiB, stored outside the OLTP DB)."""
     ctx = get_ctx(request)
-    session, raw_body = await _authenticate_internal_session_callback(ctx, session_id, request)
-    if len(raw_body) > MAX_RECORDING_BYTES:
-        raise HTTPException(status_code=413, detail="Recording payload exceeds 25 MiB limit")
+    content_type = normalize_recording_content_type(request.headers.get("content-type"))
+    if content_type is None:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported recording media type; only audio/* formats are allowed",
+        )
+    if ctx.recordings is None:
+        raise HTTPException(status_code=503, detail="Recording storage backend is not configured")
+
+    session, raw_body = await _authenticate_internal_session_callback(
+        ctx, session_id, request, max_body_bytes=MAX_RECORDING_BYTES
+    )
     if len(raw_body) == 0:
         raise HTTPException(status_code=400, detail="Recording payload must not be empty")
 
-    content_type = (
-        (request.headers.get("content-type") or "audio/wav").split(";", 1)[0].strip()
-        or "audio/wav"
-    )
     resolved_duration = duration_ms
     if resolved_duration is None:
         hdr_dur = request.headers.get("X-Voiceplane-Duration-Ms")
         if hdr_dur and hdr_dur.isdigit():
             resolved_duration = int(hdr_dur)
 
-    await ctx.sessions.save_session_recording(
-        session_id=session_id,
+    storage_uri = await ctx.recordings.put(
         namespace=session.namespace,
-        agent_name=session.agentName,
+        session_id=session_id,
+        data=raw_body,
         content_type=content_type,
-        audio_bytes=raw_body,
-        duration_ms=resolved_duration,
     )
+    try:
+        await ctx.sessions.save_session_recording(
+            session_id=session_id,
+            namespace=session.namespace,
+            agent_name=session.agentName,
+            content_type=content_type,
+            audio_bytes=None,
+            size_bytes=len(raw_body),
+            duration_ms=resolved_duration,
+            storage_uri=storage_uri,
+        )
+    except Exception:
+        try:
+            await ctx.recordings.delete(storage_uri)
+        except Exception:
+            logger.warning("Failed to clean up orphaned recording %s", storage_uri)
+        raise
+
     await ctx.sessions.update_session_metadata(
         session_id,
         {
@@ -191,6 +240,7 @@ async def upload_session_recording(
         "sessionId": session_id,
         "sizeBytes": len(raw_body),
         "contentType": content_type,
+        "storageUri": storage_uri,
     }
 
 

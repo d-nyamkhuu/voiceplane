@@ -144,6 +144,8 @@ export function CommandPalette({
     return groups;
   }, [filtered]);
 
+  const safeIndex = filtered.length > 0 ? Math.min(index, filtered.length - 1) : 0;
+
   function choose(entry: PaletteEntry) {
     onClose();
     entry.onSelect();
@@ -153,13 +155,13 @@ export function CommandPalette({
     if (filtered.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setIndex((i) => (i + 1) % filtered.length);
+      setIndex((i) => (Math.min(i, filtered.length - 1) + 1) % filtered.length);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setIndex((i) => (i - 1 + filtered.length) % filtered.length);
+      setIndex((i) => (Math.min(i, filtered.length - 1) - 1 + filtered.length) % filtered.length);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      const chosen = filtered[index];
+      const chosen = filtered[safeIndex];
       if (chosen) choose(chosen);
     }
   }
@@ -177,6 +179,7 @@ export function CommandPalette({
               setIndex(0);
             }}
             onKeyDown={handleKeyDown}
+            aria-label="Search pages, agents, actions and organizations"
             placeholder="Jump to a page, agent, pod log, action, or org..."
             className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
           />
@@ -199,7 +202,7 @@ export function CommandPalette({
                 <div className="space-y-0.5">
                   {grp.items.map((entry) => {
                     const Icon = entry.icon;
-                    const isSelected = entry.flatIdx === index;
+                    const isSelected = entry.flatIdx === safeIndex;
                     return (
                       <button
                         key={entry.id}
@@ -241,7 +244,9 @@ export function CommandPalette({
               <CornerDownLeft className="h-3 w-3" /> Select
             </span>
           </span>
-          <span>{filtered.length} results</span>
+          <span>
+            {filtered.length} {filtered.length === 1 ? "result" : "results"}
+          </span>
         </div>
       </div>
     </Modal>

@@ -306,7 +306,7 @@ export function ConfirmDialog({
     <Modal
       open={open}
       title={title}
-      onClose={onCancel}
+      onClose={busy ? () => {} : onCancel}
       maxWidth="max-w-md"
       footer={
         <>
@@ -1069,8 +1069,15 @@ export function SecretMultiPicker({
 /* ---------- Structured Key / Value Pair Editor ---------- */
 
 export interface KeyValueRow {
+  id?: string;
   key: string;
   value: string;
+}
+
+let kvRowSeq = 0;
+function nextKvRowId(): string {
+  kvRowSeq += 1;
+  return `kv-${kvRowSeq}`;
 }
 
 export function KeyValueEditor({
@@ -1090,27 +1097,40 @@ export function KeyValueEditor({
   maskValues?: boolean;
   addLabel?: string;
 }) {
-  const [revealed, setRevealed] = useState<Record<number, boolean>>({});
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({});
+  const fallbackIdsRef = useRef<WeakMap<KeyValueRow, string>>(new WeakMap());
+
+  function getRowKey(row: KeyValueRow): string {
+    if (row.id) return row.id;
+    let assigned = fallbackIdsRef.current.get(row);
+    if (!assigned) {
+      assigned = nextKvRowId();
+      fallbackIdsRef.current.set(row, assigned);
+    }
+    return assigned;
+  }
 
   function updateRow(idx: number, field: "key" | "value", val: string) {
-    onChange(rows.map((r, i) => (i === idx ? { ...r, [field]: val } : r)));
+    onChange(
+      rows.map((r, i) => (i === idx ? { ...r, id: getRowKey(r), [field]: val } : r))
+    );
   }
 
   function removeRow(idx: number) {
-    setRevealed((prev) => {
-      const next: Record<number, boolean> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        const num = Number(k);
-        if (num < idx) next[num] = v;
-        else if (num > idx) next[num - 1] = v;
-      }
-      return next;
-    });
+    const target = rows[idx];
+    if (target) {
+      const targetKey = getRowKey(target);
+      setRevealed((prev) => {
+        const next = { ...prev };
+        delete next[targetKey];
+        return next;
+      });
+    }
     onChange(rows.filter((_, i) => i !== idx));
   }
 
   function addRow() {
-    onChange([...rows, { key: "", value: "" }]);
+    onChange([...rows, { id: nextKvRowId(), key: "", value: "" }]);
   }
 
   return (
@@ -1133,9 +1153,10 @@ export function KeyValueEditor({
       ) : (
         <div className="space-y-2">
           {rows.map((row, idx) => {
-            const isShown = !maskValues || Boolean(revealed[idx]);
+            const rowKey = getRowKey(row);
+            const isShown = !maskValues || Boolean(revealed[rowKey]);
             return (
-              <div key={idx} className="flex items-center gap-2">
+              <div key={rowKey} className="flex items-center gap-2">
                 <input
                   value={row.key}
                   onChange={(e) => updateRow(idx, "key", e.target.value)}
@@ -1157,7 +1178,7 @@ export function KeyValueEditor({
                   {maskValues && (
                     <button
                       type="button"
-                      onClick={() => setRevealed((p) => ({ ...p, [idx]: !p[idx] }))}
+                      onClick={() => setRevealed((p) => ({ ...p, [rowKey]: !p[rowKey] }))}
                       aria-label={isShown ? "Hide value" : "Show value"}
                       className="absolute top-1/2 right-1.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                     >

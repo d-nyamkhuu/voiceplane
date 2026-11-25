@@ -1,4 +1,3 @@
-import React from "react";
 
 const STATE_STYLES: Record<string, string> = {
   warm: "bg-emerald-50 text-emerald-700 border-emerald-200",

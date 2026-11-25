@@ -104,6 +104,13 @@ networkPolicy:
   # If using external Valkey/Redis (redis.externalUrl), also permit Operator egress:
   operatorAllowedEgressCidrs:
     - "10.20.30.0/24"
+  # ...and the bundled media components that use Redis too (release namespace is default-deny):
+  livekitAllowedEgressCidrs:
+    - "10.20.30.0/24"
+  livekitSipAllowedEgressCidrs: # only when livekitSip.enabled
+    - "10.20.30.0/24"
+  livekitEgressAllowedEgressCidrs: # only when livekitEgress.enabled
+    - "10.20.30.0/24"
 
 pdb:
   enabled: true
@@ -181,6 +188,21 @@ livekit:
 livekit:
   enabled: false
 ```
+
+---
+
+## Network Policies
+
+With `networkPolicy.enabled` (default) the release namespace is **default-deny** (`networkPolicy.defaultDeny: true`). Every bundled component has its own allow policy: gateway, operator, redis, dashboard, livekit, livekit-sip, livekit-egress and coturn. Media components accept traffic on their public ports from anywhere. Their egress reaches only the public internet, never private, metadata or reserved ranges, plus the in-cluster peers they need. LiveKit Egress may reach public HTTPS (S3/GCS) on TCP 443 only.
+
+Private destinations must be listed explicitly:
+
+- `networkPolicy.livekitSipAllowedEgressCidrs`: on-prem PBXs or SIP trunks in private ranges.
+- `networkPolicy.livekitEgressAllowedEgressCidrs`: in-cluster or private S3-compatible storage (MinIO, RustFS).
+- `networkPolicy.livekitAllowedEgressCidrs`: private WebRTC clients.
+- `coturn.allowedPeerCidrs`: TURN relay peers, used when `coturn.allowClusterPeers` is true.
+
+Any pod you add to the release namespace yourself needs its own NetworkPolicy, or set `networkPolicy.defaultDeny: false`.
 
 ---
 

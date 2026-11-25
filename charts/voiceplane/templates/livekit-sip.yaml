@@ -73,9 +73,16 @@ spec:
               port: {{ .Values.livekitSip.sipPort }}
             initialDelaySeconds: 5
             periodSeconds: 10
-          {{- include "voiceplane.containerSecurityContext" dict | nindent 10 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           resources:
             {{- toYaml .Values.livekitSip.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
 ---
 apiVersion: v1
 kind: Service

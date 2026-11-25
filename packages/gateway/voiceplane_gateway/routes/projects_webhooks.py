@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,7 @@ from voiceplane_gateway.auth_service import (
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.db import WebhookRow
 from voiceplane_gateway.deps import Ctx, enforce_tenant_namespace, get_ctx, require_role
+from voiceplane_gateway.k8s_client import NamespaceTerminatingError
 from voiceplane_gateway.routes.audit import record_audit
 from voiceplane_gateway.ssrf import SSRFBlockedError, validate_outbound_url
 from voiceplane_gateway.webhooks import attempt_webhook_post, deliver_single_webhook
@@ -95,10 +97,41 @@ async def create_project(
 ) -> ProjectResponse:
     enforce_concrete_namespace(req.namespace, "create an organization")
     enforce_workload_namespace(req.namespace)
+    if await ctx.sessions.is_registered_namespace(req.namespace):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Namespace '{req.namespace}' already belongs to an organization",
+        )
     try:
-        await ctx.k8s.ensure_namespace(req.namespace)
-    except PermissionError as exc:
+        created_ns = await ctx.k8s.ensure_namespace(req.namespace)
+    except (PermissionError, NamespaceTerminatingError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # S3: never adopt a tenant namespace that still holds a previous tenant's agents, provider
+    # Secrets or code ConfigMaps. A namespace created just now is empty. For an existing one the
+    # gateway first needs its tenant RoleBinding there (the leftover listing is a namespaced
+    # read), then refuses on any managed object. The gateway's own default agents namespace is
+    # platform-owned and may already host agents before it is registered as an organization.
+    if not created_ns and req.namespace != ctx.settings.agents_namespace:
+        try:
+            await ctx.k8s.ensure_tenant_role_bindings(req.namespace, ctx.settings)
+            leftovers = await ctx.k8s.list_tenant_leftovers(req.namespace)
+        except Exception as exc:
+            logger.exception("Could not inspect namespace %s for leftovers", req.namespace)
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Could not check namespace '{req.namespace}' for a previous tenant's data "
+                    f"({type(exc).__name__}); the organization was not created"
+                ),
+            ) from exc
+        if leftovers:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Namespace '{req.namespace}' still holds Voiceplane-managed objects "
+                    f"({', '.join(sorted(leftovers)[:5])}); clean it up or choose another"
+                ),
+            )
     # H7: the project is only recorded once RBAC, NetworkPolicy and quotas are in place.
     try:
         await ctx.k8s.ensure_tenant_isolation(req.namespace, ctx.settings)
@@ -133,21 +166,63 @@ async def delete_project(
     ctx: Ctx,
     principal: Principal = Depends(_system_admin),
 ) -> dict[str, bool]:
+    """Delete an organization and everything it owns (S3), failing closed.
+
+    Agents, managed Secrets/ConfigMaps and recording objects are removed first; only then are
+    the DB rows (sessions, timelines, recordings, revisions, webhooks, grants) purged. Any
+    cleanup failure aborts with 502 and leaves the organization in place so it can be retried,
+    instead of orphaning running agents or letting a future project inherit the data.
+    """
     proj = await ctx.sessions.get_project(project_id)
     if proj is None:
         raise HTTPException(status_code=404, detail="Organization not found")
-    if ctx.k8s.connected:
+    if not ctx.k8s.connected:
+        raise HTTPException(
+            status_code=503,
+            detail="Kubernetes is unavailable; cannot clean up the organization's workloads",
+        )
+    try:
+        await ctx.k8s.decommission_tenant_namespace(proj.namespace)
+    except Exception as exc:
+        logger.exception("Workload cleanup failed when deleting project %s", project_id)
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Could not remove the organization's agents and secrets "
+                f"({type(exc).__name__}); nothing was deleted from the database"
+            ),
+        ) from exc
+    uris = await ctx.sessions.list_namespace_recording_uris(proj.namespace)
+    if uris and ctx.recordings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Recording storage is not configured; cannot delete stored recordings",
+        )
+    for uri in uris:
         try:
-            for agent in await ctx.k8s.list_agents(namespace=proj.namespace):
-                await ctx.k8s.delete_agent(agent.name, namespace=proj.namespace)
-                await ctx.sessions.delete_agent_revisions(proj.namespace, agent.name)
-        except Exception:
-            logger.warning(
-                "Best-effort agent cleanup failed when deleting project %s (%s)",
-                project_id,
-                proj.namespace,
-                exc_info=True,
-            )
+            await ctx.recordings.delete(uri)  # type: ignore[union-attr]
+        except Exception as exc:
+            logger.exception("Failed to delete recording %s for project %s", uri, project_id)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not delete stored recordings ({type(exc).__name__}); retry",
+            ) from exc
+    # A namespace the gateway created goes with the organization; an adopted or platform-owned
+    # one is kept (already emptied above). Failing here keeps the organization, so it can retry.
+    try:
+        namespace_deleted = await ctx.k8s.delete_tenant_namespace(
+            proj.namespace,
+            protected={ctx.settings.agents_namespace, ctx.settings.control_plane_namespace},
+        )
+    except Exception as exc:
+        logger.exception("Namespace deletion failed when deleting project %s", project_id)
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Could not delete namespace '{proj.namespace}' ({type(exc).__name__}); "
+                "the organization was kept, retry"
+            ),
+        ) from exc
     deleted = await ctx.sessions.delete_project(project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Organization not found")
@@ -158,9 +233,9 @@ async def delete_project(
         action="organization.delete",
         resource_type="organization",
         resource_id=project_id,
-        details={"namespace": proj.namespace},
+        details={"namespace": proj.namespace, "namespaceDeleted": namespace_deleted},
     )
-    return {"deleted": True}
+    return {"deleted": True, "namespaceDeleted": namespace_deleted}
 
 
 # ---------- Signed Outbound Webhooks ----------
@@ -378,10 +453,11 @@ async def list_org_quotas(
         if (principal.is_system_admin or "*" in principal.allowed_namespaces)
         else [ns for ns in ns_to_name if ns in principal.allowed_namespaces]
     )
-    results: list[OrgQuotaResponse] = []
-    for ns in allowed:
-        results.append(await _build_org_quota_response(ctx, ns, ns_to_name.get(ns)))
-    return results
+    return list(
+        await asyncio.gather(
+            *(_build_org_quota_response(ctx, ns, ns_to_name.get(ns)) for ns in allowed)
+        )
+    )
 
 
 @router.get("/quotas/{namespace}", response_model=OrgQuotaResponse)

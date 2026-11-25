@@ -120,7 +120,9 @@ async def deliver_single_webhook(
             if will_retry
             else 0.0
         )
-        next_retry = datetime.now(UTC) + timedelta(seconds=delay) if will_retry else None
+        # Keep next_retry_at=None while retrying synchronously in-process so run_webhook_worker
+        # never claims and double-delivers the same row concurrently.
+        next_retry = None
 
         if delivery_id is None:
             recorded = await ctx.sessions.record_webhook_delivery(

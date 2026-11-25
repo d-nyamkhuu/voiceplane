@@ -20,6 +20,9 @@ import {
   type AgentResponse,
   type OutboundDialResponse,
   type SecretSetSummary,
+  type SipDispatchRuleRecord,
+  type SipInboundTrunkRecord,
+  type SipOutboundTrunkRecord,
   type TelephonyProviderName
 } from "../api/client";
 import { StatusBadge } from "../components/Badges";
@@ -95,9 +98,9 @@ export function Sip({
   const [previewErr, setPreviewErr] = useState<string | null>(null);
   const [previewBusy, setPreviewBusy] = useState<string | null>(null);
 
-  const [sipTrunks, setSipTrunks] = useState<Array<Record<string, unknown>>>([]);
-  const [outboundTrunks, setOutboundTrunks] = useState<Array<Record<string, unknown>>>([]);
-  const [sipRules, setSipRules] = useState<Array<Record<string, unknown>>>([]);
+  const [sipTrunks, setSipTrunks] = useState<SipInboundTrunkRecord[]>([]);
+  const [outboundTrunks, setOutboundTrunks] = useState<SipOutboundTrunkRecord[]>([]);
+  const [sipRules, setSipRules] = useState<SipDispatchRuleRecord[]>([]);
   const [sipStatus, setSipStatus] = useState<string | null>(null);
 
   // Inbound Trunk drawer
@@ -166,25 +169,37 @@ export function Sip({
 
   const queryNs = isAllOrgs ? undefined : activeNs;
 
-  const load = useCallback(async () => {
-    if (!canOperate || (isAllOrgs && !isSystemAdmin)) return;
-    try {
-      const [trunks, outTrunks, rules] = await Promise.all([
-        api.listSipTrunks(queryNs),
-        api.listSipOutboundTrunks(queryNs).catch(() => []),
-        api.listSipDispatchRules(queryNs)
-      ]);
-      setSipTrunks(trunks);
-      setOutboundTrunks(outTrunks);
-      setSipRules(rules);
-      setSipStatus(null);
-    } catch {
-      setSipStatus("LiveKit SIP bridge is not enabled (set livekitSip.enabled=true in Helm).");
-    }
-  }, [canOperate, isAllOrgs, isSystemAdmin, queryNs]);
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!canOperate || (isAllOrgs && !isSystemAdmin)) return;
+      try {
+        const [trunks, outTrunks, rules] = await Promise.all([
+          api.listSipTrunks(queryNs, signal),
+          api.listSipOutboundTrunks(queryNs, signal),
+          api.listSipDispatchRules(queryNs, signal)
+        ]);
+        if (signal?.aborted) return;
+        setSipTrunks(trunks);
+        setOutboundTrunks(outTrunks);
+        setSipRules(rules);
+        setSipStatus(null);
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+        const raw = err instanceof Error ? err.message : String(err);
+        if (raw.startsWith("404:") || raw.startsWith("501:") || /not enabled/i.test(raw)) {
+          setSipStatus("LiveKit SIP bridge is not enabled (set livekitSip.enabled=true in Helm).");
+        } else {
+          setSipStatus(`Failed to load LiveKit SIP resources: ${formatApiError(err)}`);
+        }
+      }
+    },
+    [canOperate, isAllOrgs, isSystemAdmin, queryNs]
+  );
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
   }, [load]);
 
   async function handlePreviewWebhook(provider: TelephonyProviderName) {
@@ -512,13 +527,16 @@ export function Sip({
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" />
           <div>
             <strong className="font-semibold text-slate-900">Carrier Webhook Authentication:</strong>{" "}
-            Append{" "}
+            Point your carrier at the <strong className="font-semibold">Inbound Webhook URL</strong>{" "}
+            with{" "}
             <code className="rounded bg-white px-1 py-0.5 font-mono text-indigo-700">
               ?token=&lt;VOICEPLANE_TELEPHONY_AUTH_SECRET&gt;
             </code>{" "}
-            (included in the copied URLs below) or pass{" "}
-            <code className="rounded bg-white px-1 py-0.5 font-mono">Authorization: Bearer pk_...</code>{" "}
-            so inbound carrier requests never fail with <code className="font-mono">401</code>.
+            (included in the copied URLs below); the gateway answers with a stream URL carrying a
+            single-use token. A <strong className="font-semibold">Direct WebSocket URL</strong> never
+            accepts the secret in its query string: send it, or a public key, as{" "}
+            <code className="rounded bg-white px-1 py-0.5 font-mono">Authorization: Bearer …</code>{" "}
+            (carriers that cannot set headers must use the webhook URL).
             Twilio webhooks also verify native{" "}
             <code className="rounded bg-white px-1 py-0.5 font-mono">X-Twilio-Signature</code>{" "}
             automatically when <code className="font-mono">VOICEPLANE_TWILIO_AUTH_TOKEN</code> is
@@ -552,7 +570,9 @@ export function Sip({
                     <th className="whitespace-nowrap px-4 py-2.5">
                       Inbound Webhook URL (?token=...)
                     </th>
-                    <th className="whitespace-nowrap px-4 py-2.5">Direct WebSocket URL</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">
+                      Direct WebSocket URL (Authorization header)
+                    </th>
                     <th className="whitespace-nowrap px-4 py-2.5 text-right">Response</th>
                   </tr>
                 </thead>
@@ -562,7 +582,7 @@ export function Sip({
                     const org = selectedAgent.namespace;
                     const webhookPath = `/v1/public/webhooks/${org}/${selectedAgent.name}/${carrier.id}?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`;
                     const webhookUrl = `${baseHttp}${webhookPath}`;
-                    const wsPath = `/ws/${carrier.id}?namespace=${encodeURIComponent(org)}&agent=${encodeURIComponent(selectedAgent.name)}&token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`;
+                    const wsPath = `/ws/${carrier.id}?namespace=${encodeURIComponent(org)}&agent=${encodeURIComponent(selectedAgent.name)}`;
                     const wsUrl = `${baseWs}${wsPath}`;
                     return (
                       <tr key={carrier.id} className="hover:bg-slate-50/60">
@@ -644,7 +664,7 @@ export function Sip({
                     </button>
                   </div>
                 </div>
-                <pre className="max-h-48 overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-xs text-emerald-300">
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-xs text-emerald-300">
                   {preview.body}
                 </pre>
               </div>
@@ -719,17 +739,18 @@ export function Sip({
               ) : (
                 <div className="divide-y divide-slate-200/80">
                   {sipTrunks.map((t, idx) => {
-                    const id = String(t.sip_trunk_id || t.sipTrunkId || idx);
-                    const label = String(t.name || id);
-                    const nums = Array.isArray(t.numbers) ? (t.numbers as string[]) : [];
+                    const id = String(t.sip_trunk_id || t.sipTrunkId || "");
+                    const rowKey = id || `inbound-${t.name || idx}`;
+                    const label = String(t.name || id || "Unnamed trunk");
+                    const nums = Array.isArray(t.numbers) ? t.numbers : [];
                     const cidrs = Array.isArray(t.allowed_addresses)
-                      ? (t.allowed_addresses as string[])
+                      ? t.allowed_addresses
                       : Array.isArray(t.allowedAddresses)
-                        ? (t.allowedAddresses as string[])
+                        ? t.allowedAddresses
                         : [];
                     return (
                       <div
-                        key={id}
+                        key={rowKey}
                         className="flex items-center justify-between gap-2 px-5 py-3.5 text-xs"
                       >
                         <div className="min-w-0">
@@ -755,10 +776,11 @@ export function Sip({
                         </div>
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget({ kind: "trunk", id, label })}
+                          disabled={!id}
+                          onClick={() => id && setDeleteTarget({ kind: "trunk", id, label })}
                           aria-label={`Delete SIP trunk ${label}`}
-                          title="Delete SIP trunk"
-                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title={id ? "Delete SIP trunk" : "Missing trunk ID"}
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -784,13 +806,14 @@ export function Sip({
               ) : (
                 <div className="divide-y divide-slate-200/80">
                   {outboundTrunks.map((t, idx) => {
-                    const id = String(t.sip_trunk_id || t.sipTrunkId || idx);
-                    const label = String(t.name || id);
+                    const id = String(t.sip_trunk_id || t.sipTrunkId || "");
+                    const rowKey = id || `outbound-${t.name || idx}`;
+                    const label = String(t.name || id || "Unnamed outbound trunk");
                     const addr = String(t.address || "");
-                    const nums = Array.isArray(t.numbers) ? (t.numbers as string[]) : [];
+                    const nums = Array.isArray(t.numbers) ? t.numbers : [];
                     return (
                       <div
-                        key={id}
+                        key={rowKey}
                         className="flex items-center justify-between gap-2 px-5 py-3.5 text-xs"
                       >
                         <div className="min-w-0">
@@ -815,10 +838,13 @@ export function Sip({
                         </div>
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget({ kind: "outbound_trunk", id, label })}
+                          disabled={!id}
+                          onClick={() =>
+                            id && setDeleteTarget({ kind: "outbound_trunk", id, label })
+                          }
                           aria-label={`Delete outbound SIP trunk ${label}`}
-                          title="Delete outbound SIP trunk"
-                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title={id ? "Delete outbound SIP trunk" : "Missing trunk ID"}
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -844,25 +870,29 @@ export function Sip({
               ) : (
                 <div className="divide-y divide-slate-200/80">
                   {sipRules.map((r, idx) => {
-                    const id = String(r.sip_dispatch_rule_id || r.sipDispatchRuleId || idx);
-                    const label = String(r.name || id);
+                    const id = String(r.sip_dispatch_rule_id || r.sipDispatchRuleId || "");
+                    const rowKey = id || `rule-${r.name || idx}`;
+                    const label = String(r.name || id || "Unnamed dispatch rule");
                     return (
                       <div
-                        key={id}
+                        key={rowKey}
                         className="flex items-center justify-between gap-2 px-5 py-3.5 text-xs"
                       >
                         <div className="min-w-0">
                           <div className="truncate font-semibold text-slate-900">{label}</div>
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
-                            {id}
-                          </div>
+                          {id && (
+                            <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+                              {id}
+                            </div>
+                          )}
                         </div>
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget({ kind: "rule", id, label })}
+                          disabled={!id}
+                          onClick={() => id && setDeleteTarget({ kind: "rule", id, label })}
                           aria-label={`Delete dispatch rule ${label}`}
-                          title="Delete dispatch rule"
-                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title={id ? "Delete dispatch rule" : "Missing rule ID"}
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>

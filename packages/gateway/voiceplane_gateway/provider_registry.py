@@ -29,15 +29,23 @@ def _load_base_catalog() -> list[dict[str, Any]]:
     return raw
 
 
+@lru_cache(maxsize=16)
+def _load_extra_file_cached(resolved_path: str, mtime_ns: int) -> tuple[dict[str, Any], ...]:
+    _ = mtime_ns
+    loaded = json.loads(Path(resolved_path).read_text(encoding="utf-8"))
+    if not isinstance(loaded, list):
+        return ()
+    return tuple(item for item in loaded if isinstance(item, dict))
+
+
 def _parse_extra_providers(extra_json: str = "", extra_file: str = "") -> list[dict[str, Any]]:
     extras: list[dict[str, Any]] = []
     if extra_file:
         path = Path(extra_file)
         if path.is_file():
             try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    extras.extend(item for item in loaded if isinstance(item, dict))
+                st = path.stat()
+                extras.extend(_load_extra_file_cached(str(path.resolve()), st.st_mtime_ns))
             except Exception as exc:
                 logger.warning(
                     "Failed to parse VOICEPLANE_EXTRA_PROVIDERS_FILE '%s': %s", extra_file, exc

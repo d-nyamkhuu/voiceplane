@@ -6,4 +6,4 @@ add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 add_header Permissions-Policy "microphone=(self), camera=(self), geolocation=(), payment=(), usb=(), interest-cohort=()" always;
 add_header Cross-Origin-Opener-Policy "same-origin" always;
-add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' ws://$http_host wss://$http_host ${VOICEPLANE_CSP_CONNECT_SRC}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'" always;
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' ${VOICEPLANE_CSP_CONNECT_SRC}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'" always;

@@ -318,6 +318,36 @@ spec:
             - name: VOICEPLANE_EXTRA_PROVIDERS_JSON
               value: {{ .Values.gateway.extraProviders | toJson | quote }}
             {{- end }}
+            - name: VOICEPLANE_RECORDING_STORAGE_BACKEND
+              value: {{ .Values.gateway.recordingStorage.backend | default "filesystem" | quote }}
+            {{- if .Values.gateway.recordingStorage.dir }}
+            - name: VOICEPLANE_RECORDING_STORAGE_DIR
+              value: {{ .Values.gateway.recordingStorage.dir | quote }}
+            {{- end }}
+            {{- if eq (.Values.gateway.recordingStorage.backend | default "filesystem") "s3" }}
+            - name: VOICEPLANE_RECORDING_S3_BUCKET
+              value: {{ .Values.gateway.recordingStorage.s3.bucket | quote }}
+            - name: VOICEPLANE_RECORDING_S3_REGION
+              value: {{ .Values.gateway.recordingStorage.s3.region | default "us-east-1" | quote }}
+            {{- if .Values.gateway.recordingStorage.s3.endpoint }}
+            - name: VOICEPLANE_RECORDING_S3_ENDPOINT
+              value: {{ .Values.gateway.recordingStorage.s3.endpoint | quote }}
+            {{- end }}
+            - name: VOICEPLANE_RECORDING_S3_PREFIX
+              value: {{ .Values.gateway.recordingStorage.s3.prefix | default "recordings" | quote }}
+            {{- if .Values.gateway.recordingStorage.s3.existingSecret }}
+            - name: VOICEPLANE_RECORDING_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.recordingStorage.s3.existingSecret }}
+                  key: AWS_ACCESS_KEY_ID
+            - name: VOICEPLANE_RECORDING_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.recordingStorage.s3.existingSecret }}
+                  key: AWS_SECRET_ACCESS_KEY
+            {{- end }}
+            {{- end }}
             - name: TMPDIR
               value: /tmp
           ports:

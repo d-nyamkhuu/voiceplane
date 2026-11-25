@@ -198,6 +198,11 @@ def build_telephony_webhook_response(
     xml_url = escape(full_ws_url, quote=True)
     xml_agent = escape(agent_name, quote=True)
     xml_service_host = escape(service_host, quote=True)
+    # A carrier may drop the <Stream url> query string, so the single-use token is also sent as a
+    # custom parameter; the gateway reads it from the start event (and strips it before the bot).
+    xml_token_param = (
+        f'<Parameter name="token" value="{escape(token, quote=True)}"/>' if token else ""
+    )
 
     if provider == "twilio":
         body = (
@@ -206,6 +211,7 @@ def build_telephony_webhook_response(
             f'<Stream url="{xml_url}">'
             f'<Parameter name="_pipecatCloudServiceHost" value="{xml_service_host}"/>'
             f'<Parameter name="agent" value="{xml_agent}"/>'
+            f"{xml_token_param}"
             "</Stream>"
             "</Connect></Response>"
         )
@@ -218,6 +224,7 @@ def build_telephony_webhook_response(
             f'<Stream url="{xml_url}" bidirectionalMode="rtp">'
             f'<Parameter name="_pipecatCloudServiceHost" value="{xml_service_host}"/>'
             f'<Parameter name="agent" value="{xml_agent}"/>'
+            f"{xml_token_param}"
             "</Stream>"
             "</Connect></Response>"
         )
@@ -242,6 +249,7 @@ def build_telephony_webhook_response(
             f'<Stream url="{xml_url}">'
             f'<Parameter name="_pipecatCloudServiceHost" value="{xml_service_host}"/>'
             f'<Parameter name="agent" value="{xml_agent}"/>'
+            f"{xml_token_param}"
             "</Stream>"
             "</Connect></Response>"
         )
@@ -436,10 +444,14 @@ async def proxy_websocket_to_pod(
             asyncio.create_task(client_to_pod()),
             asyncio.create_task(pod_to_client()),
         ]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        done: set[asyncio.Task[None]] = set()
+        pending: set[asyncio.Task[None]] = set(tasks)
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
             if not task.cancelled() and task.exception():
                 logger.debug("WS proxy task ended with: %s", task.exception())

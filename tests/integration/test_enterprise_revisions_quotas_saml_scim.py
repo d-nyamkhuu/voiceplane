@@ -282,6 +282,10 @@ async def test_revisions_rollback_canary_and_org_quotas(
         revs_after = (await client.get("/v1/agents/voice-bot/revisions")).json()
         assert revs_after[0]["isRollback"] is True
         assert revs_after[0]["revision"] == rev_v2
+        # The rolled-back-to hash appears twice; only the newest entry is "current".
+        assert sum(1 for r in revs_after if r["revision"] == rev_v2) >= 2
+        assert [r["isCurrent"] for r in revs_after].count(True) == 1
+        assert revs_after[0]["isCurrent"] is True
 
         # 6. Organization Usage Quotas enforcement
         q_put = await client.put(
@@ -368,7 +372,9 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(
         await login(client, "admin@corp.example", "SuperSecureAdminPassword123!")
 
         tok_resp = await client.post(
-            "/v1/admin/scim-tokens", json={"name": "Okta SCIM", "expiresInDays": 90}
+            "/v1/admin/scim-tokens",
+            # Cluster-wide: SAML group mapping below moves Alice into voiceplane-sales.
+            json={"name": "Okta SCIM", "expiresInDays": 90, "allowedNamespaces": ["*"]},
         )
         assert tok_resp.status_code == 200
         scim_token = tok_resp.json()["token"]

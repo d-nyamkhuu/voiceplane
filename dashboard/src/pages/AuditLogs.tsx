@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, Eye, FileText, RefreshCw, Search } from "lucide-react";
 import { api, formatApiError, type AuditLogEntry } from "../api/client";
 import { StatusBadge } from "../components/Badges";
@@ -81,7 +81,10 @@ export function AuditLogs() {
   async function handleExport(format: "csv" | "json") {
     setExporting(format);
     try {
-      const blob = await api.exportAuditLogs(format);
+      const blob = await api.exportAuditLogs(format, {
+        action: debouncedAction || undefined,
+        actor: debouncedActor || undefined
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -147,6 +150,7 @@ export function AuditLogs() {
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               list="audit-action-suggestions"
+              aria-label="Filter by action"
               placeholder="Filter action (e.g. agent.upsert)"
               value={actionFilter}
               onChange={(e) => setActionFilter(e.target.value)}
@@ -159,6 +163,7 @@ export function AuditLogs() {
             </datalist>
           </div>
           <input
+            aria-label="Filter by actor email"
             placeholder="Filter actor email..."
             value={actorFilter}
             onChange={(e) => setActorFilter(e.target.value)}
@@ -186,6 +191,7 @@ export function AuditLogs() {
               key={o.id}
               type="button"
               onClick={() => setOutcomeFilter(o.id)}
+              aria-pressed={outcomeFilter === o.id}
               className={`whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition ${
                 outcomeFilter === o.id
                   ? "bg-indigo-600 text-white"
@@ -218,14 +224,14 @@ export function AuditLogs() {
                   <th className="whitespace-nowrap px-4 py-3">Resource</th>
                   <th className="whitespace-nowrap px-4 py-3">Outcome</th>
                   <th className="whitespace-nowrap px-4 py-3">IP</th>
-                  <th className="whitespace-nowrap px-4 py-3 text-right">Details</th>
+                  <th className="sticky right-0 whitespace-nowrap bg-slate-50 px-4 py-3 text-right shadow-[-8px_0_8px_-8px_rgba(15,23,42,0.12)]">Details</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/80">
                 {filteredRows.map((r) => {
                   const detailKeys = Object.keys(r.details || {});
                   return (
-                    <tr key={r.id} className="transition hover:bg-slate-50/70">
+                    <tr key={r.id} className="group transition hover:bg-slate-50">
                       <td
                         title={new Date(r.timestamp).toLocaleString()}
                         className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-500 tabular-nums"
@@ -248,7 +254,7 @@ export function AuditLogs() {
                         {r.resourceId && (
                           <div
                             title={r.resourceId}
-                            className="max-w-[230px] truncate font-mono text-[11px] text-slate-500"
+                            className="max-w-[200px] truncate font-mono text-[11px] text-slate-500"
                           >
                             {r.resourceId}
                           </div>
@@ -260,9 +266,10 @@ export function AuditLogs() {
                       <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-500">
                         {r.ipAddress || "—"}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right">
+                      <td className="sticky right-0 whitespace-nowrap bg-white px-4 py-3 text-right shadow-[-8px_0_8px_-8px_rgba(15,23,42,0.12)] group-hover:bg-slate-50">
                         <button
                           type="button"
+                          aria-label={`Inspect ${r.action} on ${r.resourceType}${r.resourceId ? ` ${r.resourceId}` : ""}`}
                           onClick={() => {
                             resetCopiedJson();
                             setInspectRow(r);

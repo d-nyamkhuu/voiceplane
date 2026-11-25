@@ -95,10 +95,28 @@ class GatewaySettings(BaseSettings):
 
     # Redis sliding-window rate limits (0 disables)
     rate_limit_login_rpm: int = 20
-    # C1: call timeline events (which may hold transcripts and tool payloads) are deleted this
-    # many days after their session started. 0 keeps them forever (not recommended).
+    # C1: call timeline events & recordings are deleted this many days after their session started.
+    # 0 keeps them forever (not recommended).
     session_event_retention_days: int = Field(default=30, ge=0)
+    # Retention for operational tables so SQLite/Postgres storage stays bounded.
+    webhook_delivery_retention_days: int = Field(default=30, ge=0)
+    session_retention_days: int = Field(default=90, ge=0)
+    audit_log_retention_days: int = Field(default=365, ge=0)
+    agent_revision_retention_count: int = Field(default=50, ge=0)
+    # Stale/orphaned active-session reaper (0 disables)
+    session_reaper_interval_seconds: int = Field(default=60, ge=0)
+    session_reaper_grace_seconds: int = Field(default=90, ge=10)
     rate_limit_start_rpm: int = 120
+
+    # External call recording storage (never stores WAV BLOBs in the OLTP database)
+    recording_storage_backend: Literal["filesystem", "s3"] = "filesystem"
+    recording_storage_dir: str = ""  # Empty = <sqlite_dir>/recordings or /data/recordings
+    recording_s3_bucket: str = ""
+    recording_s3_region: str = "us-east-1"
+    recording_s3_endpoint: str = ""
+    recording_s3_access_key: str = ""
+    recording_s3_secret_key: str = ""
+    recording_s3_prefix: str = "recordings"
 
     # Durable DB-backed outbound webhook delivery worker
     webhook_worker_enabled: bool = True

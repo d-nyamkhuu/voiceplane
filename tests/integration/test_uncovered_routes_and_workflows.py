@@ -37,9 +37,7 @@ def _base_settings(**extra: Any) -> dict[str, Any]:
     }
 
 
-async def test_overview_and_scim_discovery_endpoints(
-    gateway_app, asgi_client, login, k8s
-) -> None:
+async def test_overview_and_scim_discovery_endpoints(gateway_app, asgi_client, login, k8s) -> None:
     app = gateway_app(**_base_settings())
     async with app.router.lifespan_context(app), asgi_client(app) as client:
         admin_hdrs = await login(client, "admin@voiceplane.local", "StrongAdminPassword123!")
@@ -132,6 +130,18 @@ async def test_session_transfer_cold_warm_direct_sip_and_public_token(
         monkeypatch.setattr(ctx.livekit, "list_participants", fake_list_parts)
         monkeypatch.setattr(ctx.livekit, "transfer_sip_participant", fake_transfer)
         monkeypatch.setattr(ctx.livekit, "create_sip_participant", fake_create_part)
+        monkeypatch.setattr(
+            ctx.livekit,
+            "list_sip_outbound_trunks",
+            AsyncMock(
+                return_value=[
+                    {
+                        "sip_trunk_id": "ST_OUT_1",
+                        "metadata": json.dumps({"namespace": "voiceplane-agents"}),
+                    }
+                ]
+            ),
+        )
 
         # 1. Cold LiveKit SIP transfer resolves SIP participant automatically
         await ctx.sessions.create_session(
@@ -168,10 +178,49 @@ async def test_session_transfer_cold_warm_direct_sip_and_public_token(
             metadata={"roomName": "voiceplane-agents_tr-bot-2", "sipTrunkId": "ST_OUT_1"},
         )
         await redis.set(client_session_token_key("sess-lk-warm"), "sess-tok-warm-abc")
+        tok_hdrs = {"Authorization": "Bearer sess-tok-warm-abc"}
+        # The browser-held sessionToken cannot dial arbitrary numbers (S1 toll fraud): without
+        # a per-agent allowlist entry the transfer is refused and nothing is dialled.
+        denied = await client.post(
+            "/v1/public/tr-bot/sessions/sess-lk-warm/transfer",
+            json={"transferTo": "+18005559999", "mode": "warm"},
+            headers=tok_hdrs,
+        )
+        assert denied.status_code == 403, denied.text
+        assert consult_calls == []
+
+        await ctx.k8s.upsert_agent(
+            "tr-bot",
+            VoiceAgentSpec(
+                image="bot:1",
+                transports=TransportsSpec(transferAllowlist=["+1800555*"]),
+            ),
+            namespace="voiceplane-agents",
+        )
+        off_list = await client.post(
+            "/v1/public/tr-bot/sessions/sess-lk-warm/transfer",
+            json={"transferTo": "+19005550000", "mode": "cold"},
+            headers=tok_hdrs,
+        )
+        assert off_list.status_code == 403, off_list.text
+        hdr_inject = await client.post(
+            "/v1/public/tr-bot/sessions/sess-lk-warm/transfer",
+            json={"transferTo": "+18005559999", "mode": "warm", "headers": {"X-A": "b"}},
+            headers=tok_hdrs,
+        )
+        assert hdr_inject.status_code == 403, hdr_inject.text
+        bad_format = await client.post(
+            "/v1/public/tr-bot/sessions/sess-lk-warm/transfer",
+            json={"transferTo": "http://evil.example/", "mode": "warm"},
+            headers=tok_hdrs,
+        )
+        assert bad_format.status_code == 422, bad_format.text
+        assert consult_calls == [] and len(transfer_calls) == 1
+
         warm = await client.post(
             "/v1/public/tr-bot/sessions/sess-lk-warm/transfer",
             json={"transferTo": "+18005559999", "mode": "warm"},
-            headers={"Authorization": "Bearer sess-tok-warm-abc"},
+            headers=tok_hdrs,
         )
         assert warm.status_code == 200, warm.text
         assert warm.json()["mode"] == "warm"
@@ -347,6 +396,18 @@ async def test_outbound_dialout_livekit_twilio_telnyx_and_public_route(
         ctx = app.state.ctx
         assert ctx.livekit is not None
 
+        monkeypatch.setattr(
+            ctx.livekit,
+            "list_sip_outbound_trunks",
+            AsyncMock(
+                return_value=[
+                    {
+                        "sip_trunk_id": "ST_OUT_99",
+                        "metadata": json.dumps({"namespace": "voiceplane-agents"}),
+                    }
+                ]
+            ),
+        )
         monkeypatch.setattr(
             ctx.livekit,
             "create_sip_participant",
@@ -640,7 +701,8 @@ async def test_public_livekit_webhook_delete_project_and_webhook_retries(
         )
         assert ("cleanup-org", "ephemeral-bot") in k8s.agents
         del_p = await client.delete(f"/v1/projects/{proj['id']}", headers=admin_hdrs)
-        assert del_p.status_code == 200 and del_p.json() == {"deleted": True}
+        assert del_p.status_code == 200
+        assert del_p.json() == {"deleted": True, "namespaceDeleted": True}
         assert ("cleanup-org", "ephemeral-bot") not in k8s.agents
         assert await ctx.sessions.list_agent_revisions("cleanup-org", "ephemeral-bot") == []
 

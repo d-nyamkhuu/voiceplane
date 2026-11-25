@@ -172,6 +172,36 @@ class _TelephonyAuthResult:
     allowed_namespaces: tuple[str, ...] = ()
     token_agent: str | None = None
     token_namespace: str | None = None
+    # Carrier signature verified but no token at handshake time (the carrier may drop the
+    # ``<Stream>`` query string): the single-use token must then arrive in the start event's
+    # custom parameters.
+    token_deferred: bool = False
+
+
+# Telephony WebSocket tokens are their own type, so a browser ``/ws/session`` token (or a
+# webhook token) can never be replayed against a carrier ingress endpoint, and vice versa.
+TELEPHONY_WS_TOKEN_TYPE = "telephony"
+
+
+async def _consume_telephony_token(ctx: GatewayContext, candidate: str) -> _TelephonyAuthResult:
+    """Validate a single-use, agent-bound telephony WS token and burn its ``jti``."""
+    payload = verify_session_token(
+        ctx.settings.session_token_secret, candidate, expected_type=TELEPHONY_WS_TOKEN_TYPE
+    )
+    if payload is None:
+        return _TelephonyAuthResult(ok=False)
+    tok_agent = str(payload.get("ag")) if payload.get("ag") else None
+    tok_ns = str(payload.get("ns")) if payload.get("ns") else None
+    jti = str(payload.get("jti") or "")
+    if not tok_agent or not tok_ns or not jti:
+        return _TelephonyAuthResult(ok=False)
+    # Single use: a webhook-minted token cannot be replayed for more calls (L3)
+    ttl = max(1, int(payload.get("exp", 0)) - int(time.time()))
+    if not await ctx.redis.set(ws_token_used_key(jti), "1", nx=True, ex=ttl):
+        return _TelephonyAuthResult(ok=False)
+    return _TelephonyAuthResult(
+        ok=True, allowed_namespaces=(tok_ns,), token_agent=tok_agent, token_namespace=tok_ns
+    )
 
 
 async def _resolve_org_to_namespace(ctx: GatewayContext, org_or_ns: str | None) -> str:
@@ -192,65 +222,61 @@ async def _authenticate_telephony_ws(
     provider: str,
     token: str | None,
 ) -> _TelephonyAuthResult:
-    """Authenticate an inbound telephony WebSocket connection and return tenant scope."""
-    # 1. Twilio HMAC-SHA1 signature validation when configured
+    """Authenticate an inbound telephony WebSocket connection and return tenant scope.
+
+    * ``?token=`` only accepts the single-use, agent-bound telephony token the gateway puts in
+      its own TwiML/XML (S7): URLs end up in carrier consoles and access logs, so long-lived
+      secrets and API keys are never accepted there.
+    * ``Authorization: Bearer`` accepts that token, the static ``telephony_auth_secret`` or a
+      *public* API key. Private (``sk_``) keys are refused on this public ingress.
+    * A valid Twilio signature alone is not enough (S6): it covers a constant URL and is
+      replayable, so the single-use token is still required, from the query string or, when
+      Twilio stripped it, from the start event's custom parameters (``token_deferred``).
+    """
+    carrier_verified = False
     if provider == "twilio" and ctx.settings.twilio_auth_token:
         sig = websocket.headers.get("x-twilio-signature")
         ws_base = http_to_ws(ctx.settings.gateway_public_url.rstrip("/"))
         qs = f"?{websocket.url.query}" if websocket.url.query else ""
         full_url = f"{ws_base}{websocket.url.path}{qs}"
-        if _verify_twilio_ws_signature(ctx.settings.twilio_auth_token, full_url, sig):
-            return _TelephonyAuthResult(
-                ok=True, allowed_namespaces=tuple(ctx.settings.parsed_static_key_namespaces())
-            )
+        carrier_verified = _verify_twilio_ws_signature(
+            ctx.settings.twilio_auth_token, full_url, sig
+        )
 
-    # 2. Explicit token query param or Authorization: Bearer header
-    candidate = token
-    if not candidate:
-        auth_hdr = websocket.headers.get("authorization")
-        if auth_hdr:
-            parts = auth_hdr.strip().split(" ", 1)
-            candidate = (
-                parts[1].strip()
-                if len(parts) == 2 and parts[0].lower() == "bearer"
-                else auth_hdr.strip()
-            )
+    if token:
+        return await _consume_telephony_token(ctx, token)
+
+    header_cred: str | None = None
+    auth_hdr = websocket.headers.get("authorization")
+    if auth_hdr:
+        parts = auth_hdr.strip().split(" ", 1)
+        header_cred = (
+            parts[1].strip()
+            if len(parts) == 2 and parts[0].lower() == "bearer"
+            else auth_hdr.strip()
+        )
 
     static_scope = tuple(ctx.settings.parsed_static_key_namespaces())
-    if candidate:
+    if header_cred:
         if ctx.settings.telephony_auth_secret and constant_time_compare(
-            candidate, ctx.settings.telephony_auth_secret
+            header_cred, ctx.settings.telephony_auth_secret
         ):
             return _TelephonyAuthResult(ok=True, allowed_namespaces=static_scope)
-        env_keys = ctx.settings.parsed_public_keys() + ctx.settings.parsed_private_keys()
-        if env_keys and verify_bearer_token(f"Bearer {candidate}", env_keys):
+        env_public = ctx.settings.parsed_public_keys()
+        if env_public and verify_bearer_token(f"Bearer {header_cred}", env_public):
             return _TelephonyAuthResult(ok=True, allowed_namespaces=static_scope)
-        db_key = await ctx.sessions.verify_api_key(candidate, allowed_types=("public", "private"))
+        db_key = await ctx.sessions.verify_api_key(header_cred, allowed_types=("public",))
         if db_key is not None:
             return _TelephonyAuthResult(
                 ok=True,
                 allowed_namespaces=tuple(db_key.allowedNamespaces or []),
             )
-        payload = verify_session_token(ctx.settings.session_token_secret, candidate)
-        if payload is not None:
-            tok_agent = str(payload.get("ag")) if payload.get("ag") else None
-            tok_ns = str(payload.get("ns")) if payload.get("ns") else None
-            if not tok_agent or not tok_ns:
-                return _TelephonyAuthResult(ok=False)
-            # Single use: a webhook-minted token cannot be replayed for more calls (L3)
-            jti = str(payload.get("jti") or "")
-            ttl = max(1, int(payload.get("exp", 0)) - int(time.time()))
-            if not jti or not await ctx.redis.set(ws_token_used_key(jti), "1", nx=True, ex=ttl):
-                return _TelephonyAuthResult(ok=False)
-            return _TelephonyAuthResult(
-                ok=True,
-                allowed_namespaces=(tok_ns,),
-                token_agent=tok_agent,
-                token_namespace=tok_ns,
-            )
-        return _TelephonyAuthResult(ok=False)
+        return await _consume_telephony_token(ctx, header_cred)
 
-    # 3. No credentials supplied -> deny unless in explicit development mode with no auth set
+    if carrier_verified:
+        return _TelephonyAuthResult(ok=True, token_deferred=True)
+
+    # No credentials supplied -> deny unless in explicit development mode with no auth set
     has_auth = (
         ctx.settings.auth_mode != "optional"
         or bool(ctx.settings.telephony_auth_secret)
@@ -555,6 +581,7 @@ async def _start_agent_session(
             "roomName": response.roomName,
             "telephonyProvider": telephony_provider,
             "autoRecord": record_audio,
+            "maxDurationSeconds": spec.session.maxDurationSeconds,
             META_CAPTURE_TRANSCRIPTS: spec.observability.captureTranscripts,
             META_CAPTURE_TOOL_PAYLOADS: spec.observability.captureToolPayloads,
         }
@@ -620,22 +647,43 @@ async def _start_agent_session(
             )
             await _activate_claimed_pod(ctx, claimed, activate_req)
     except Exception:
-        # Roll back session row, pod claim, and room lock if provisioning or activation fails
+        # Roll back session row, pod claim, and provisioned rooms independently so a single
+        # cleanup error cannot leak the remaining resources.
         if session_created:
-            await ctx.sessions.delete_session(session_id)
+            try:
+                await ctx.sessions.delete_session(session_id)
+            except Exception:
+                logger.warning("Rollback delete_session failed for %s", session_id, exc_info=True)
         if start.locked_livekit_room:
-            await ctx.redis.delete(livekit_room_lock_key(start.locked_livekit_room))
-        await ctx.redis.delete(
-            runner_access_token_key(session_id), client_session_token_key(session_id)
-        )
-        if claimed_held:
-            await ctx.pool.release_pod(
-                session_id=session_id,
-                namespace=ns,
-                agent=agent_name,
-                pod_name=claimed.pod_name,
-                revision=claimed.revision,
+            try:
+                await ctx.redis.delete(livekit_room_lock_key(start.locked_livekit_room))
+            except Exception:
+                logger.warning("Rollback LiveKit room lock delete failed for %s", session_id)
+        if start.daily_room_name:
+            try:
+                daily_prov = await daily.resolve_agent_daily_provisioner(ctx, agent_name, ns)
+                await daily_prov.delete_room_best_effort(start.daily_room_name)
+            except Exception:
+                logger.warning("Rollback Daily room cleanup failed for %s", start.daily_room_name)
+        try:
+            await ctx.redis.delete(
+                runner_access_token_key(session_id), client_session_token_key(session_id)
             )
+        except Exception:
+            logger.warning("Rollback token key cleanup failed for %s", session_id)
+        if claimed_held:
+            try:
+                await ctx.pool.release_pod(
+                    session_id=session_id,
+                    namespace=ns,
+                    agent=agent_name,
+                    pod_name=claimed.pod_name,
+                    revision=claimed.revision,
+                )
+            except Exception:
+                logger.warning(
+                    "Rollback pod release failed for %s", claimed.pod_name, exc_info=True
+                )
         raise
 
     if (
@@ -755,6 +803,23 @@ def _parse_json_metadata(raw: Any) -> dict[str, Any]:
         return {}
 
 
+_MAX_LIVEKIT_WEBHOOK_BYTES = 1024 * 1024  # 1 MiB
+
+
+async def _read_webhook_body_limited(request: Request, max_bytes: int) -> bytes:
+    cl = request.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > max_bytes:
+        raise HTTPException(status_code=413, detail="Webhook payload too large")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(status_code=413, detail="Webhook payload too large")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 async def handle_livekit_webhook_request(
     ctx: GatewayContext, request: Request
 ) -> dict[str, Any]:
@@ -764,10 +829,13 @@ async def handle_livekit_webhook_request(
         raise HTTPException(
             status_code=503, detail="LiveKit webhook credentials are not configured"
         )
-    raw_body = await request.body()
+    auth_header = request.headers.get("authorization")
+    if not auth_header or not auth_header.strip():
+        raise HTTPException(status_code=401, detail="Missing LiveKit webhook Authorization header")
+    raw_body = await _read_webhook_body_limited(request, _MAX_LIVEKIT_WEBHOOK_BYTES)
     verify_livekit_webhook_jwt(
         raw_body=raw_body,
-        authorization=request.headers.get("authorization"),
+        authorization=auth_header,
         api_key=cfg.livekit_api_key,
         api_secret=cfg.livekit_api_secret,
     )
@@ -1053,28 +1121,51 @@ async def _resolve_outbound_sip_trunk_id(
     agent_cfg: dict[str, str],
     namespace: str,
     explicit_trunk_id: str | None,
+    *,
+    allow_unscoped: bool = False,
 ) -> str:
-    if explicit_trunk_id:
-        return explicit_trunk_id
-    env_trunk = (
-        agent_cfg.get("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
-        or agent_cfg.get("SIP_OUTBOUND_TRUNK_ID")
-        or ""
-    ).strip()
-    if env_trunk:
-        return env_trunk
     try:
         trunks = await lk.list_sip_outbound_trunks()
-    except Exception:
-        trunks = []
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail="Could not verify SIP outbound trunk ownership"
+        ) from exc
+
+    trunks_by_id: dict[str, str | None] = {}
     for item in trunks:
         if not isinstance(item, dict):
             continue
-        item_ns = _extract_sip_item_ns(item)
-        if item_ns in (None, namespace):
-            tid = item.get("sip_trunk_id")
-            if isinstance(tid, str) and tid:
-                return tid
+        tid = item.get("sip_trunk_id")
+        if isinstance(tid, str) and tid:
+            trunks_by_id[tid] = _extract_sip_item_ns(item)
+
+    candidate = (
+        (explicit_trunk_id or "").strip()
+        or (
+            agent_cfg.get("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
+            or agent_cfg.get("SIP_OUTBOUND_TRUNK_ID")
+            or ""
+        ).strip()
+    )
+    if candidate:
+        if candidate not in trunks_by_id:
+            if allow_unscoped:
+                return candidate
+            raise HTTPException(
+                status_code=403,
+                detail=f"SIP outbound trunk '{candidate}' does not belong to '{namespace}'",
+            )
+        owner_ns = trunks_by_id[candidate]
+        if owner_ns == namespace or (allow_unscoped and owner_ns is None):
+            return candidate
+        raise HTTPException(
+            status_code=403,
+            detail=f"SIP outbound trunk '{candidate}' does not belong to '{namespace}'",
+        )
+
+    for tid, owner_ns in trunks_by_id.items():
+        if owner_ns == namespace or (allow_unscoped and owner_ns is None):
+            return tid
     raise HTTPException(
         status_code=400,
         detail=(
@@ -1100,6 +1191,12 @@ async def execute_outbound_dial(
         raise HTTPException(status_code=404, detail=f"Agent '{agent_name}' not found")
 
     spec = agent.spec
+    allow_unscoped = principal.is_system_admin or "*" in principal.allowed_namespaces
+    if req.secretRef and not allow_unscoped and req.secretRef not in spec.secretRefs:
+        raise HTTPException(
+            status_code=403,
+            detail=f"secretRef '{req.secretRef}' is not attached to agent '{agent_name}'",
+        )
     agent_cfg = await collect_agent_secret_config(
         ctx, spec, namespace, explicit_secret_ref=req.secretRef
     )
@@ -1109,7 +1206,12 @@ async def execute_outbound_dial(
         if lk is None:
             raise HTTPException(status_code=400, detail="LiveKit is not enabled")
         trunk_id = await _resolve_outbound_sip_trunk_id(
-            ctx, lk, agent_cfg, namespace, req.sipTrunkId
+            ctx,
+            lk,
+            agent_cfg,
+            namespace,
+            req.sipTrunkId,
+            allow_unscoped=allow_unscoped,
         )
         start_resp, _ = await _start_agent_session(
             ctx,
@@ -1185,10 +1287,15 @@ async def execute_outbound_dial(
                 status_code=403,
                 detail=f"Telephony provider 'twilio' is not enabled for '{agent_name}'",
             )
+        api_base = (
+            agent_cfg.get("TWILIO_API_BASE_URL") or "https://api.twilio.com"
+        ).strip().rstrip("/")
         account_sid = (agent_cfg.get("TWILIO_ACCOUNT_SID") or "").strip()
-        auth_token = (
-            agent_cfg.get("TWILIO_AUTH_TOKEN") or ctx.settings.twilio_auth_token or ""
-        ).strip()
+        # Never send the platform's global TWILIO_AUTH_TOKEN to a tenant-overridden API base URL.
+        platform_tw_token = (
+            ctx.settings.twilio_auth_token if api_base == "https://api.twilio.com" else ""
+        )
+        auth_token = (agent_cfg.get("TWILIO_AUTH_TOKEN") or platform_tw_token or "").strip()
         from_num = (
             req.fromNumber
             or agent_cfg.get("TWILIO_FROM_NUMBER")
@@ -1203,9 +1310,6 @@ async def execute_outbound_dial(
                     "fromNumber (or TWILIO_FROM_NUMBER)"
                 ),
             )
-        api_base = (
-            agent_cfg.get("TWILIO_API_BASE_URL") or "https://api.twilio.com"
-        ).strip().rstrip("/")
         allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
         if api_base != "https://api.twilio.com":
             try:
@@ -1302,6 +1406,7 @@ async def execute_outbound_dial(
             agent_name=agent_name,
             namespace=namespace,
             ttl_seconds=300,
+            token_type=TELEPHONY_WS_TOKEN_TYPE,
         )
         stream_url = (
             f"{http_to_ws(pub)}/ws/telnyx?agent={quote(agent_name, safe='')}"
@@ -1478,6 +1583,10 @@ async def execute_session_transfer(
                 agent_cfg,
                 session.namespace,
                 str(meta.get("sipTrunkId") or "") or None,
+                allow_unscoped=bool(
+                    principal
+                    and (principal.is_system_admin or "*" in principal.allowed_namespaces)
+                ),
             )
             try:
                 await lk.create_sip_participant(
@@ -1661,7 +1770,13 @@ async def public_transfer_session(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> SessionTransferResponse:
-    """Transfer an active SIP/PSTN session via sessionToken or public API key."""
+    """Transfer an active SIP/PSTN session via public API key, or sessionToken (allowlist only).
+
+    The ``sessionToken`` is handed to the browser, so it must not be able to dial arbitrary
+    numbers on the tenant's outbound trunk (S1 toll fraud). Session-token callers may only reach
+    targets in the agent's ``spec.transports.transferAllowlist`` and may not pick the
+    participant or inject SIP headers. Every caller is rate limited per session.
+    """
     ctx = get_ctx(request)
     principal = await _authenticate_session_proxy(ctx, request, session_id, authorization)
     session = await ctx.sessions.get_session(session_id)
@@ -1669,7 +1784,58 @@ async def public_transfer_session(
         raise HTTPException(status_code=404, detail="Active session not found")
     if principal is not None:
         enforce_namespace_access(principal, session.namespace)
+    else:
+        await _enforce_session_token_transfer_policy(ctx, session, req)
+    await enforce_rate_limit(
+        ctx.redis,
+        bucket=f"transfer:{session.namespace}",
+        identifier=session.sessionId,
+        limit_per_minute=_TRANSFER_RPM_PER_SESSION,
+    )
     return await execute_session_transfer(ctx, request, principal, session, req)
+
+
+# A live call is transferred a handful of times at most; this bounds a stolen token or key.
+_TRANSFER_RPM_PER_SESSION = 5
+
+
+def transfer_target_allowed(target: str, allowlist: list[str]) -> bool:
+    """Exact match, or prefix match for entries ending in ``*`` (``+1800*``)."""
+    for entry in allowlist:
+        entry = entry.strip()
+        if not entry:
+            continue
+        if entry.endswith("*"):
+            prefix = entry[:-1]
+            if prefix and target.startswith(prefix):
+                return True
+        elif target == entry:
+            return True
+    return False
+
+
+async def _enforce_session_token_transfer_policy(
+    ctx: GatewayContext, session: SessionRecordResponse, req: SessionTransferRequest
+) -> None:
+    if req.headers or req.participantIdentity:
+        raise HTTPException(
+            status_code=403,
+            detail="sessionToken callers cannot set transfer headers or participantIdentity",
+        )
+    agent = (
+        await ctx.k8s.get_agent(session.agentName, namespace=session.namespace)
+        if ctx.k8s.connected
+        else None
+    )
+    allowlist = list(agent.spec.transports.transferAllowlist) if agent is not None else []
+    if not transfer_target_allowed(req.transferTo, allowlist):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Transfer target is not in the agent's spec.transports.transferAllowlist; "
+                "use an API key to transfer to arbitrary destinations"
+            ),
+        )
 
 
 @router.api_route(
@@ -1709,7 +1875,7 @@ async def proxy_session_http(
     if request.url.query:
         target_url = f"{target_url}?{request.url.query}"
 
-    body = await request.body()
+    body = await _read_webhook_body_limited(request, 10 * 1024 * 1024)
     forward_headers = {
         k: v
         for k, v in request.headers.items()
@@ -1717,13 +1883,21 @@ async def proxy_session_http(
     }
     forward_headers.update(await _runner_headers(ctx, session_id))
 
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
-        upstream = await client.request(
-            method=request.method,
-            url=target_url,
-            content=body,
-            headers=forward_headers,
+    try:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
+            upstream = await client.request(
+                method=request.method,
+                url=target_url,
+                content=body,
+                headers=forward_headers,
+            )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Session HTTP proxy failed for %s/%s: %s", agent_name, session_id, exc
         )
+        raise HTTPException(
+            status_code=502, detail="Agent runner session proxy request failed"
+        ) from exc
 
     proxy_prefix = f"/v1/public/{agent_name}/sessions/{session_id}"
     raw_type = upstream.headers.get("content-type") or ""
@@ -1770,12 +1944,10 @@ async def websocket_session_proxy(
         return
 
     # Enforce one-time token replay protection
-    jti = payload.get("jti", "")
-    if jti:
-        was_set = await ctx.redis.set(ws_token_used_key(jti), "1", nx=True, ex=300)
-        if not was_set:
-            await websocket.close(code=1008, reason="Session token already used")
-            return
+    jti = str(payload.get("jti") or "")
+    if not jti or not await ctx.redis.set(ws_token_used_key(jti), "1", nx=True, ex=300):
+        await websocket.close(code=1008, reason="Session token already used or not single-use")
+        return
 
     claimed = await ctx.pool.get_session_pod(session_id)
     if claimed is None:
@@ -1848,6 +2020,21 @@ async def websocket_telephony_proxy(
         await websocket.close(code=1008, reason="Could not determine target agent from handshake")
         return
 
+    if auth_res.token_deferred:
+        deferred_token = _pop_handshake_token(call_data)
+        auth_res = (
+            await _consume_telephony_token(ctx, deferred_token)
+            if deferred_token
+            else _TelephonyAuthResult(ok=False)
+        )
+        if not auth_res.ok:
+            await websocket.close(
+                code=1008, reason="A valid single-use telephony token is required"
+            )
+            return
+    else:
+        _pop_handshake_token(call_data)
+
     # Enforce token-bound agent & organization isolation
     if auth_res.token_agent and resolved_agent != auth_res.token_agent:
         await websocket.close(code=1008, reason="Session token is not valid for target agent")
@@ -1892,6 +2079,19 @@ async def websocket_telephony_proxy(
     )
 
 
+def _pop_handshake_token(call_data: dict[str, Any]) -> str | None:
+    """Remove the gateway's ``token`` custom parameter from call data (it never reaches the
+    bot) and return it."""
+    found: str | None = None
+    for field in ("customParameters", "body"):
+        params = call_data.get(field)
+        if isinstance(params, dict):
+            value = params.pop("token", None)
+            if isinstance(value, str) and value and found is None:
+                found = value
+    return found
+
+
 async def _handle_telephony_webhook(
     *,
     ctx: GatewayContext,
@@ -1905,13 +2105,25 @@ async def _handle_telephony_webhook(
     if provider not in TELEPHONY_PROVIDERS:
         raise HTTPException(status_code=400, detail=f"Unsupported telephony provider: {provider}")
 
+    webhook_tok_payload = (
+        verify_session_token(
+            ctx.settings.session_token_secret, token, expected_type="webhook"
+        )
+        if token
+        else None
+    )
+    if webhook_tok_payload is not None:
+        jti = webhook_tok_payload.get("jti")
+        if jti and not await ctx.redis.set(f"voiceplane:whtoken:{jti}", "1", nx=True, ex=360):
+            raise HTTPException(status_code=401, detail="Webhook token already used")
+
     twilio_sig_verified = False
-    if provider == "twilio" and ctx.settings.twilio_auth_token:
+    if provider == "twilio" and ctx.settings.twilio_auth_token and webhook_tok_payload is None:
         sig = request.headers.get("x-twilio-signature")
         form_params: list[tuple[str, str]] = []
         ctype = (request.headers.get("content-type") or "").lower()
         if request.method.upper() == "POST" and "application/x-www-form-urlencoded" in ctype:
-            raw_body = await request.body()
+            raw_body = await _read_webhook_body_limited(request, 256 * 1024)
             form_params = parse_qsl(
                 raw_body.decode("utf-8", errors="replace"), keep_blank_values=True
             )
@@ -1925,14 +2137,6 @@ async def _handle_telephony_webhook(
         ):
             raise HTTPException(status_code=401, detail="Invalid or missing X-Twilio-Signature")
         twilio_sig_verified = True
-
-    webhook_tok_payload = (
-        verify_session_token(
-            ctx.settings.session_token_secret, token, expected_type="webhook"
-        )
-        if token
-        else None
-    )
 
     principal: Principal | None = None
     has_shared_secret = bool(
@@ -1979,6 +2183,7 @@ async def _handle_telephony_webhook(
         agent_name=agent_name,
         namespace=ns,
         ttl_seconds=180,
+        token_type=TELEPHONY_WS_TOKEN_TYPE,
     )
     body, media_type = build_telephony_webhook_response(
         provider=provider,

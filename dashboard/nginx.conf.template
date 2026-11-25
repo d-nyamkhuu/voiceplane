@@ -1,3 +1,8 @@
+map $http_x_forwarded_proto $voiceplane_forwarded_proto {
+    default $http_x_forwarded_proto;
+    ""      $scheme;
+}
+
 server {
     listen 8080;
     server_name _;
@@ -44,6 +49,11 @@ server {
         return 404;
     }
 
+    location = /readyz {
+        include /etc/nginx/snippets/security-headers.conf;
+        return 404;
+    }
+
     # Proxy Gateway APIs (streaming-friendly for pod logs)
     location /v1/ {
         include /etc/nginx/snippets/security-headers.conf;
@@ -85,7 +95,6 @@ server {
     # Immutable hashed Vite assets
     location /assets/ {
         include /etc/nginx/snippets/security-headers.conf;
-        expires 1y;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         try_files $uri =404;
     }

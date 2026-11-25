@@ -56,6 +56,21 @@ make kind-up
 
 # Run end-to-end verification (warm pool, LiveKit /start, proxy, zero-downtime drain)
 make kind-e2e
+
+# Enterprise suite (Postgres, OIDC, SAML, SIP, Egress), then the Playwright browser suite that
+# clicks through the dashboard (dashboard/e2e/*.spec.ts): local, Dex OIDC and Keycloak SAML
+# sign-in; every page; agent deploy/edit/delete, warm-pool scaling, restart, rollback and canary
+# abort/promote; a real LiveKit call from the Playground (fake mic, tone bot) and its timeline in
+# Sessions; organizations, secrets, pull secrets, API keys, signed webhooks (HMAC checked at a
+# sink), SIP trunks and dispatch rules; members, roles, org scoping, disable/enable, password
+# changes, viewer and org-admin limits, SCIM tokens; command palette, org switcher, mobile nav
+# and audit filters. Every spec names what it creates `ui-…`, and a teardown sweeps leftovers.
+# The UI suite needs only Docker (it runs in the Playwright image and port-forwards the test
+# IdPs and webhook sink itself); `SKIP_UI_E2E=1` skips it, `make kind-e2e-ui` reruns it alone.
+# `VOICEPLANE_UI_TOUR=1 make kind-e2e-ui` also saves desktop + mobile screenshots of every page
+# and the key dialogs to dashboard/e2e/.screenshots/ for a visual review. In GitHub Actions the
+# same suites run on release tags (and on a manual "Run workflow" of CI), not on every PR.
+make kind-e2e-enterprise
 ```
 
 ### 2. Sign In & Deploy Your First Agent

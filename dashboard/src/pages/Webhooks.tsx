@@ -118,7 +118,11 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
         toast.error("Test webhook failed", r.error || `HTTP ${r.statusCode}`);
       }
       if (activeDeliveriesWh === id) {
-        setDeliveries(await api.listWebhookDeliveries(id).catch(() => []));
+        try {
+          setDeliveries(await api.listWebhookDeliveries(id));
+        } catch (err) {
+          toast.error("Failed to refresh deliveries", formatApiError(err));
+        }
       }
     } catch (err) {
       toast.error("Test failed", formatApiError(err));
@@ -136,9 +140,15 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
     }
     setActiveDeliveriesWh(id);
     setDeliveries([]);
-    const list = await api.listWebhookDeliveries(id).catch(() => []);
-    if (reqId === deliveriesReqIdRef.current) {
-      setDeliveries(list);
+    try {
+      const list = await api.listWebhookDeliveries(id);
+      if (reqId === deliveriesReqIdRef.current) {
+        setDeliveries(list);
+      }
+    } catch (err) {
+      if (reqId === deliveriesReqIdRef.current) {
+        toast.error("Failed to load deliveries", formatApiError(err));
+      }
     }
   }
 
@@ -152,7 +162,11 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
       } else {
         toast.error("Delivery retry failed", updated.error || `HTTP ${updated.statusCode || "ERR"}`);
       }
-      setDeliveries(await api.listWebhookDeliveries(webhookId).catch(() => []));
+      try {
+        setDeliveries(await api.listWebhookDeliveries(webhookId));
+      } catch (err) {
+        toast.error("Failed to refresh deliveries", formatApiError(err));
+      }
     } catch (err) {
       toast.error("Retry failed", formatApiError(err));
     } finally {

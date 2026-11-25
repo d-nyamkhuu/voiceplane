@@ -270,15 +270,25 @@ def test_agent_status_revisions_rollback_and_logs(monkeypatch: pytest.MonkeyPatc
     assert json.loads(r_rb.output)["revision"] == "rev0000001"
     assert calls[-1][1].endswith("/v1/agents/bot-1/rollback")
 
-    # --agent picks active pod automatically and passes --tail / --follow
+    # --agent picks active pod automatically and passes --tail / --follow (streams NDJSON)
     r_logs = runner.invoke(
         cli.app, ["-o", "json", "agent", "logs", "--agent", "bot-1", "--tail", "50", "--follow"]
     )
     assert r_logs.exit_code == 0, r_logs.output
-    logs_payload = json.loads(r_logs.output)
-    assert logs_payload == {"pod": "bot-1-active", "lines": ["line-1", "line-2"]}
+    ndjson_rows = [json.loads(line) for line in r_logs.output.strip().splitlines()]
+    assert ndjson_rows == [
+        {"pod": "bot-1-active", "line": "line-1"},
+        {"pod": "bot-1-active", "line": "line-2"},
+    ]
     assert calls[-1][1].endswith("/v1/pods/bot-1-active/logs")
     assert calls[-1][2]["params"] == {"tail": 50, "follow": "true"}
+
+    # Non-follow -o json emits a single JSON summary object
+    r_logs_once = runner.invoke(
+        cli.app, ["-o", "json", "agent", "logs", "--agent", "bot-1", "--tail", "50"]
+    )
+    assert r_logs_once.exit_code == 0, r_logs_once.output
+    assert json.loads(r_logs_once.output) == {"pod": "bot-1-active", "lines": ["line-1", "line-2"]}
 
     # Missing target/pod/agent exits with code 2 (usage error)
     r_bad = runner.invoke(cli.app, ["agent", "logs"])
@@ -317,6 +327,7 @@ def test_deploy_voiceplane_toml_force_and_dry_run(
             }
         )
 
+    monkeypatch.setattr(httpx, "get", lambda *_a, **_k: _FakeResp({}, status_code=404))
     monkeypatch.setattr(httpx, "post", fake_post)
     r_dep = runner.invoke(
         cli.app,

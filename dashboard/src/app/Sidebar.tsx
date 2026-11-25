@@ -283,6 +283,7 @@ export function SidebarContent({
                   <button
                     type="button"
                     onClick={onLogout}
+                    aria-label="Sign out"
                     className="inline-flex min-h-[26px] items-center gap-1 rounded px-1.5 text-[11px] font-medium text-slate-500 hover:bg-rose-50 hover:text-rose-600"
                   >
                     <LogOut className="h-3 w-3" /> Out

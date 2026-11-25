@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -114,23 +114,37 @@ export function SessionTimelineDrawer({
 
   const sessionId = session?.sessionId ?? null;
   const sessionStatus = session?.status ?? null;
+  const loadReqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(
     async (silent = false) => {
       if (!sessionId) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const reqId = ++loadReqIdRef.current;
       if (!silent) setLoading(true);
       try {
         const [res, rec] = await Promise.all([
-          api.getSessionTimeline(sessionId),
-          api.getSessionRecording(sessionId).catch(() => null)
+          api.getSessionTimeline(sessionId, controller.signal),
+          api.getSessionRecording(sessionId, controller.signal).catch(() => null)
         ]);
+        if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
         setData(res);
         setRecording(rec);
         setError(null);
       } catch (err) {
+        if (
+          reqId !== loadReqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         setError(formatApiError(err));
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && reqId === loadReqIdRef.current) setLoading(false);
       }
     },
     [sessionId]
@@ -138,6 +152,8 @@ export function SessionTimelineDrawer({
 
   useEffect(() => {
     if (!sessionId) {
+      abortRef.current?.abort();
+      loadReqIdRef.current += 1;
       setData(null);
       setRecording(null);
       setSelectedEventId(null);
@@ -159,13 +175,32 @@ export function SessionTimelineDrawer({
     setCategoryFilter("all");
     setSearch("");
     void load();
+    return () => {
+      abortRef.current?.abort();
+      loadReqIdRef.current += 1;
+    };
   }, [sessionId, load]);
 
-  // Auto-poll live calls every 3s while drawer is open
+  // Auto-poll live calls every 3s while drawer is open and tab is visible (non-overlapping)
   useEffect(() => {
     if (!sessionId || (data?.session.status ?? sessionStatus) !== "active") return;
-    const id = window.setInterval(() => void load(true), 3000);
-    return () => window.clearInterval(id);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        if (document.visibilityState === "visible") {
+          await load(true);
+        }
+        schedule();
+      }, 3000);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
   }, [sessionId, data?.session.status, sessionStatus, load]);
 
   async function handleTransferSubmit(e: React.FormEvent) {
@@ -209,7 +244,7 @@ export function SessionTimelineDrawer({
     }
   }
 
-  const events = data?.events ?? [];
+  const events = useMemo(() => data?.events ?? [], [data?.events]);
   const summary = data?.summary;
   const turns = data?.turns ?? [];
 
@@ -590,6 +625,20 @@ export function SessionTimelineDrawer({
               >
                 <Download className="h-3.5 w-3.5" /> Download
               </a>
+            </div>
+          </div>
+        )}
+
+        {recording && !recording.available && (recording.egressIds?.length ?? 0) > 0 && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+            <Volume2 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+            <div>
+              <div className="font-semibold text-slate-900">Recorded by LiveKit Egress</div>
+              <div className="mt-0.5">
+                The file is written to the Egress storage bucket and is not streamed through the
+                dashboard. Egress ID{(recording.egressIds?.length ?? 0) > 1 ? "s" : ""}:{" "}
+                <span className="font-mono text-slate-800">{recording.egressIds?.join(", ")}</span>
+              </div>
             </div>
           </div>
         )}

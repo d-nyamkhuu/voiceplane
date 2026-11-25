@@ -71,6 +71,12 @@ from voiceplane_gateway.deps import (
     resolved_namespace_or_all,
 )
 from voiceplane_gateway.k8s_client import roll_agents_using_secret
+from voiceplane_gateway.recording_storage import (
+    RecordingNotFoundError,
+    RecordingRangeError,
+    normalize_recording_content_type,
+    parse_byte_range,
+)
 from voiceplane_gateway.routes.audit import record_audit
 from voiceplane_gateway.routes.public import execute_outbound_dial, execute_session_transfer
 from voiceplane_gateway.session_lifecycle import finish_session, post_runner_command
@@ -378,10 +384,15 @@ async def list_agent_revisions(
     )
     revs = list({r.revision for r in rows})
     metrics_map = await ctx.sessions.compute_revision_metrics(target_ns, name, revisions=revs)
+    # A rollback re-records an older spec, so the same revision hash can appear more than once.
+    # Only the newest entry (rows are newest first) is the live stable/canary one; badging every
+    # match showed two "Current Stable" entries in the dashboard.
+    current_id = next((r.id for r in rows if r.revision == current_rev), None)
+    canary_id = next((r.id for r in rows if canary_rev and r.revision == canary_rev), None)
     return [
         r.to_response(
-            is_current=(r.revision == current_rev),
-            is_canary=(canary_rev is not None and r.revision == canary_rev),
+            is_current=(r.id == current_id),
+            is_canary=(r.id == canary_id),
             metrics=metrics_map.get(r.revision, RevisionMetricsSummary()),
         )
         for r in rows
@@ -862,14 +873,22 @@ async def stream_pod_logs(
         first = await log_lines.__anext__()
     except StopAsyncIteration:
         first = None
+        await log_lines.aclose()
     except PermissionError as exc:
+        await log_lines.aclose()
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception:
+        await log_lines.aclose()
+        raise
 
     async def event_stream() -> AsyncIterator[str]:
-        if first is not None:
-            yield f"{first}\n"
-            async for line in log_lines:
-                yield f"{line}\n"
+        try:
+            if first is not None:
+                yield f"{first}\n"
+                async for line in log_lines:
+                    yield f"{line}\n"
+        finally:
+            await log_lines.aclose()
 
     return StreamingResponse(event_stream(), media_type="text/plain")
 
@@ -1071,42 +1090,54 @@ async def stream_session_recording_audio(
             status_code=403,
             detail="Insufficient permissions: reading call audio requires 'operator' role",
         )
-    rec = await ctx.sessions.get_session_recording(session_id, include_blob=True)
-    if rec is None or rec.audio_blob is None:
+    rec = await ctx.sessions.get_session_recording(session_id, include_blob=False)
+    if rec is None:
         raise HTTPException(status_code=404, detail="Session recording not found")
 
-    blob = rec.audio_blob
-    total = len(blob)
+    media_type = normalize_recording_content_type(rec.content_type) or "application/octet-stream"
     base_headers = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
     }
     range_hdr = request.headers.get("range")
-    if range_hdr and range_hdr.strip().lower().startswith("bytes="):
-        if total == 0:
+
+    if rec.storage_uri and ctx.recordings is not None:
+        try:
+            stream = await ctx.recordings.open_stream(rec.storage_uri, range_header=range_hdr)
+        except RecordingNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Session recording not found") from exc
+        except RecordingRangeError as exc:
             return Response(
                 status_code=416,
-                headers={**base_headers, "Content-Range": "bytes */0"},
+                headers={**base_headers, "Content-Range": f"bytes */{exc.total_size}"},
             )
-        spec_part = range_hdr.strip()[6:].split(",", 1)[0].strip()
-        start_s, sep, end_s = spec_part.partition("-")
+        is_partial = bool(range_hdr and range_hdr.strip().lower().startswith("bytes="))
+        headers = {
+            **base_headers,
+            "Content-Length": str(stream.content_length),
+        }
+        if is_partial:
+            headers["Content-Range"] = f"bytes {stream.start}-{stream.end}/{stream.total_size}"
+        return StreamingResponse(
+            stream.chunks,
+            status_code=206 if is_partial else 200,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    # Backward-compatible read fallback for legacy rows migrated from pre-external-storage DBs.
+    rec_with_blob = await ctx.sessions.get_session_recording(session_id, include_blob=True)
+    if rec_with_blob is None or rec_with_blob.audio_blob is None:
+        raise HTTPException(status_code=404, detail="Session recording not found")
+
+    blob = rec_with_blob.audio_blob
+    total = len(blob)
+    if range_hdr and range_hdr.strip().lower().startswith("bytes="):
         try:
-            if not sep:
-                raise ValueError("missing range separator")
-            if start_s == "":
-                suffix = int(end_s)
-                if suffix <= 0:
-                    raise ValueError("empty suffix")
-                start = max(0, total - suffix)
-                end = total - 1
-            else:
-                start = int(start_s)
-                end = int(end_s) if end_s else total - 1
-                end = min(end, total - 1)
-            if start < 0 or start > end or start >= total:
-                raise ValueError("out of bounds")
-        except ValueError:
+            start, end = parse_byte_range(range_hdr, total)
+        except RecordingRangeError:
             return Response(
                 status_code=416,
                 headers={**base_headers, "Content-Range": f"bytes */{total}"},
@@ -1115,7 +1146,7 @@ async def stream_session_recording_audio(
         return Response(
             content=chunk,
             status_code=206,
-            media_type=rec.content_type,
+            media_type=media_type,
             headers={
                 **base_headers,
                 "Content-Range": f"bytes {start}-{end}/{total}",
@@ -1126,7 +1157,7 @@ async def stream_session_recording_audio(
     return Response(
         content=blob,
         status_code=200,
-        media_type=rec.content_type,
+        media_type=media_type,
         headers={**base_headers, "Content-Length": str(total)},
     )
 
@@ -1262,7 +1293,10 @@ async def upsert_secret(
     scope: TenantScope = Depends(explicit_concrete_namespace("operator", "write secrets")),
 ) -> SecretSetSummary:
     target_ns = scope.namespace
-    res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
+    try:
+        res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     await roll_agents_using_secret(
         ctx, target_ns, req.name, created_by=scope.principal.email
     )
@@ -1288,14 +1322,17 @@ async def upsert_image_pull_secret(
     ),
 ) -> SecretSetSummary:
     target_ns = scope.namespace
-    res = await ctx.k8s.upsert_image_pull_secret(
-        name=req.name,
-        server=req.server,
-        username=req.username,
-        password=req.password,
-        email=req.email,
-        namespace=target_ns,
-    )
+    try:
+        res = await ctx.k8s.upsert_image_pull_secret(
+            name=req.name,
+            server=req.server,
+            username=req.username,
+            password=req.password,
+            email=req.email,
+            namespace=target_ns,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     await record_audit(
         ctx,
         request,
@@ -1428,7 +1465,8 @@ async def list_sip_trunks(
     try:
         items = await ctx.livekit.list_sip_inbound_trunks()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"LiveKit SIP unavailable: {exc}") from exc
+        logger.warning("LiveKit list_sip_inbound_trunks failed: %s", exc)
+        raise HTTPException(status_code=502, detail="LiveKit SIP service unavailable") from exc
     return _filter_sip_items(items, principal, namespace)
 
 
@@ -1459,7 +1497,8 @@ async def create_sip_trunk(
             metadata=meta_json,
         )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"LiveKit SIP create failed: {exc}") from exc
+        logger.warning("LiveKit create_sip_inbound_trunk failed: %s", exc)
+        raise HTTPException(status_code=502, detail="LiveKit SIP trunk creation failed") from exc
     await record_audit(
         ctx,
         request,
@@ -1489,7 +1528,8 @@ async def delete_sip_trunk(
     try:
         res = await livekit.delete_sip_trunk(trunk_id)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"LiveKit SIP delete failed: {exc}") from exc
+        logger.warning("LiveKit SIP delete failed: %s", exc)
+        raise HTTPException(status_code=502, detail="LiveKit SIP delete failed") from exc
     await record_audit(
         ctx,
         request,
@@ -1581,7 +1621,8 @@ async def delete_sip_outbound_trunk(
     try:
         res = await livekit.delete_sip_trunk(trunk_id)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"LiveKit SIP delete failed: {exc}") from exc
+        logger.warning("LiveKit SIP delete failed: %s", exc)
+        raise HTTPException(status_code=502, detail="LiveKit SIP delete failed") from exc
     await record_audit(
         ctx,
         request,
@@ -1624,6 +1665,34 @@ async def create_sip_dispatch_rule(
         action="create a SIP dispatch rule",
     )
     await enforce_tenant_namespace(ctx, principal, target_ns, "create a SIP dispatch rule")
+    if not principal.is_system_admin and "*" not in principal.allowed_namespaces:
+        if not req.trunkIds:
+            raise HTTPException(
+                status_code=400,
+                detail="Tenant SIP dispatch rules must specify at least one owned trunkId",
+            )
+        try:
+            inbound_trunks = await livekit.list_sip_inbound_trunks()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail="Could not verify SIP inbound trunk ownership"
+            ) from exc
+        owned_ids = {
+            str(item.get("sip_trunk_id"))
+            for item in inbound_trunks
+            if isinstance(item, dict)
+            and item.get("sip_trunk_id")
+            and _sip_item_namespace(item) == target_ns
+        }
+        unauthorized = [tid for tid in req.trunkIds if tid not in owned_ids]
+        if unauthorized:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"SIP inbound trunk(s) not owned by '{target_ns}': "
+                    f"{', '.join(unauthorized)}"
+                ),
+            )
     try:
         rule = await livekit.create_sip_dispatch_rule(
             name=req.name,

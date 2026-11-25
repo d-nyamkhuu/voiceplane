@@ -17,6 +17,7 @@ import math
 import os
 import struct
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI
 from voiceplane_runner.types import (
@@ -32,6 +33,20 @@ from voiceplane_runner.types import (
 logger = logging.getLogger("example.livekit_agent")
 
 _PREWARMED_MODELS: dict[str, Any] = {}
+
+
+def _safe_hold_seconds(body: dict[str, Any], default: float) -> float:
+    try:
+        val = float(body.get("holdSeconds", default))
+    except (TypeError, ValueError):
+        return float(default)
+    return max(1.0, min(val, 14400.0))
+
+
+def _is_daily_room_url(room_url: str) -> bool:
+    parsed = urlparse(room_url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (host == "daily.co" or host.endswith(".daily.co"))
 
 
 async def prewarm() -> None:
@@ -68,17 +83,78 @@ def register_routes(app: FastAPI) -> None:
         }
 
 
+_SYSTEM_PROMPT = (
+    "You are a friendly voice assistant on a phone or web call. Keep replies short, spoken "
+    "and conversational; never use markdown or lists."
+)
+
+
+def _prewarmed_vad() -> Any:
+    vad = _PREWARMED_MODELS.get("vad")
+    return None if isinstance(vad, str) else vad
+
+
+def build_ai_voice_pipeline(transport: Any, vad_analyzer: Any = None) -> Any:
+    """Build the STT -> LLM -> TTS conversation pipeline used by every AI-backed transport.
+
+    Pipecat 1.x LLM services only generate a reply for an ``LLMContextFrame``, which the user
+    context aggregator emits at the end of each user turn; the assistant aggregator records the
+    bot's reply back into the shared context. VAD belongs to the user aggregator (transport
+    params no longer take a ``vad_analyzer``).
+    """
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from pipecat.processors.aggregators.llm_response_universal import (
+        LLMContextAggregatorPair,
+        LLMUserAggregatorParams,
+    )
+    from pipecat.services.deepgram.stt import DeepgramSTTService
+    from pipecat.services.deepgram.tts import DeepgramTTSService
+    from pipecat.services.openai.llm import OpenAILLMService
+
+    stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
+    llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
+    tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
+    context = LLMContext(messages=[{"role": "system", "content": _SYSTEM_PROMPT}])
+    aggregators = LLMContextAggregatorPair(
+        context, user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer)
+    )
+    return Pipeline(
+        [
+            transport.input(),
+            stt,
+            aggregators.user(),
+            llm,
+            tts,
+            transport.output(),
+            aggregators.assistant(),
+        ]
+    )
+
+
+def _new_pipeline_worker(pipeline: Any, runner_args: RunnerArguments) -> Any:
+    from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+
+    return PipelineWorker(
+        pipeline,
+        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=[runner_args.create_timeline_observer()],
+    )
+
+
+async def _run_pipeline_worker(worker: Any) -> None:
+    from pipecat.workers.runner import WorkerRunner
+
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+    await runner.run()
+
+
 async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> bool:
     """Attempt to launch a real Pipecat LiveKit voice pipeline if provider keys are present."""
     if not (os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY")):
         return False
     try:
-        from pipecat.pipeline.pipeline import Pipeline  # type: ignore[import-not-found]
-        from pipecat.pipeline.runner import PipelineRunner  # type: ignore[import-not-found]
-        from pipecat.pipeline.task import PipelineParams, PipelineTask  # type: ignore[import-not-found]
-        from pipecat.services.deepgram.stt import DeepgramSTTService  # type: ignore[import-not-found]
-        from pipecat.services.deepgram.tts import DeepgramTTSService  # type: ignore[import-not-found]
-        from pipecat.services.openai.llm import OpenAILLMService  # type: ignore[import-not-found]
         from pipecat.transports.livekit.transport import (  # type: ignore[import-not-found]
             LiveKitParams,
             LiveKitTransport,
@@ -88,24 +164,10 @@ async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> 
             url=runner_args.url,
             token=runner_args.token,
             room_name=runner_args.room_name,
-            params=LiveKitParams(
-                audio_in_enabled=True,
-                audio_out_enabled=True,
-                vad_analyzer=_PREWARMED_MODELS.get("vad")
-                if not isinstance(_PREWARMED_MODELS.get("vad"), str)
-                else None,
-            ),
+            params=LiveKitParams(audio_in_enabled=True, audio_out_enabled=True),
         )
-        stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
-        tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
-
-        pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
-        task = PipelineTask(
-            pipeline,
-            params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-            observers=[runner_args.create_timeline_observer()],
-        )
+        pipeline = build_ai_voice_pipeline(transport, vad_analyzer=_prewarmed_vad())
+        task = _new_pipeline_worker(pipeline, runner_args)
 
         caller_joined = asyncio.Event()
         call_ended = asyncio.Event()
@@ -177,8 +239,7 @@ async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> 
 
         watcher = asyncio.create_task(watch_cancel())
         try:
-            runner = PipelineRunner(handle_sigint=False)
-            await runner.run(task)
+            await _run_pipeline_worker(task)
         finally:
             watcher.cancel()
         return True
@@ -634,6 +695,8 @@ async def _run_telephony_websocket(args: WebSocketRunnerArguments) -> None:
             data = json.loads(msg["text"])
         except json.JSONDecodeError:
             continue
+        if not isinstance(data, dict):
+            continue
         event = data.get("event")
         if event == "connected":
             continue
@@ -727,21 +790,12 @@ async def _run_pipecat_transport_pipeline(
         OutputTransportMessageUrgentFrame,
     )
     from pipecat.pipeline.pipeline import Pipeline
-    from pipecat.pipeline.runner import PipelineRunner
-    from pipecat.pipeline.task import PipelineParams, PipelineTask
     from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
     use_ai = bool(os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY"))
 
     if use_ai:
-        from pipecat.services.deepgram.stt import DeepgramSTTService
-        from pipecat.services.deepgram.tts import DeepgramTTSService
-        from pipecat.services.openai.llm import OpenAILLMService
-
-        stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
-        tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
+        pipeline = build_ai_voice_pipeline(transport, vad_analyzer=_prewarmed_vad())
     else:
 
         class _VoiceLoopbackProcessor(FrameProcessor):
@@ -792,11 +846,7 @@ async def _run_pipecat_transport_pipeline(
 
         pipeline = Pipeline([transport.input(), _VoiceLoopbackProcessor(), transport.output()])
 
-    task = PipelineTask(
-        pipeline,
-        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-        observers=[runner_args.create_timeline_observer()],
-    )
+    task = _new_pipeline_worker(pipeline, runner_args)
     session_ended = asyncio.Event()
 
     async def _send_chime() -> None:
@@ -827,6 +877,8 @@ async def _run_pipecat_transport_pipeline(
                     )
                 )
 
+    with contextlib.suppress(Exception):
+
         @transport.event_handler("on_client_disconnected")
         async def _on_disconnected(_transport: Any, _client: Any = None) -> None:
             logger.info(
@@ -834,6 +886,8 @@ async def _run_pipecat_transport_pipeline(
             )
             session_ended.set()
             await task.cancel()
+
+    with contextlib.suppress(Exception):
 
         @transport.event_handler("on_app_message")
         async def _on_app_message(_transport: Any, message: Any, *_extra: Any) -> None:
@@ -867,7 +921,7 @@ async def _run_pipecat_transport_pipeline(
         on_ready_cb(transport, task, session_ended)
 
     async def _watch_stop() -> None:
-        hold = float(runner_args.body.get("holdSeconds", runner_args.idle_timeout_seconds or 300))
+        hold = _safe_hold_seconds(runner_args.body, runner_args.idle_timeout_seconds or 300)
         cancel_t = asyncio.create_task(runner_args.cancel_event.wait())
         ended_t = asyncio.create_task(session_ended.wait())
         try:
@@ -883,8 +937,7 @@ async def _run_pipecat_transport_pipeline(
 
     watcher = asyncio.create_task(_watch_stop())
     try:
-        runner = PipelineRunner(handle_sigint=False)
-        await runner.run(task)
+        await _run_pipeline_worker(task)
     finally:
         watcher.cancel()
 
@@ -909,7 +962,7 @@ async def _run_smallwebrtc_agent(args: SmallWebRTCRunnerArguments) -> None:
 async def _run_daily_agent(args: DailyRunnerArguments) -> None:
     """Run Pipecat DailyTransport for Daily WebRTC rooms."""
     logger.info("Starting Daily session=%s room=%s", args.session_id, args.room_url)
-    if args.room_url.startswith("https://") and "daily.co" in args.room_url:
+    if _is_daily_room_url(args.room_url):
         try:
             from pipecat.transports.daily.transport import DailyParams, DailyTransport
 
@@ -927,7 +980,7 @@ async def _run_daily_agent(args: DailyRunnerArguments) -> None:
                 args.room_url,
             )
 
-    hold = float(args.body.get("holdSeconds", 60))
+    hold = _safe_hold_seconds(args.body, 60)
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(args.cancel_event.wait(), timeout=hold)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 from typing import Any
 
@@ -27,17 +28,29 @@ _RESERVED_ENV_VARS: frozenset[str] = frozenset(
         "POD_NAME",
         "POD_NAMESPACE",
         "POD_IP",
-        "VOICEPLANE_AGENT_NAME",
-        "VOICEPLANE_REVISION",
         "RUNNER_PORT",
-        "VOICEPLANE_REUSE_POLICY",
-        "VOICEPLANE_INTERNAL_AUTH_SECRET",
-        "VOICEPLANE_REQUIRE_INTERNAL_AUTH",
-        "VOICEPLANE_RUNNER_COMMAND_KEY",
-        "VOICEPLANE_RUNNER_CALLBACK_KEY",
-        "VOICEPLANE_RUNNER_INSECURE_DEV",
+        "RUNNER_HOST",
     }
 )
+# Block every platform/runner/telemetry control prefix so tenants cannot enable --dev,
+# alter drain/auto-exit behavior, or override OTLP settings via spec.env.
+_RESERVED_ENV_PREFIXES: tuple[str, ...] = ("VOICEPLANE_", "RUNNER_", "OTEL_")
+
+
+def _is_reserved_env(name: str) -> bool:
+    upper = name.upper()
+    return upper in _RESERVED_ENV_VARS or upper.startswith(_RESERVED_ENV_PREFIXES)
+
+
+def _build_pod_name(agent_name: str, revision: str, suffix: str) -> str:
+    """Build a valid Kubernetes pod name (<= 63 chars)."""
+    tail = f"-{revision[:6]}-{suffix}"
+    max_prefix = 63 - len(tail)
+    if len(agent_name) <= max_prefix:
+        return f"{agent_name}{tail}"
+    digest = hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:6]
+    trimmed = agent_name[: max(1, max_prefix - 7)].rstrip("-")
+    return f"{trimmed}-{digest}{tail}"
 
 _DEFAULT_CACHE_ENV: tuple[tuple[str, str], ...] = (
     ("HOME", "/tmp"),
@@ -120,7 +133,7 @@ def build_agent_pod_manifest(
         allowed_node_selector_keys=allowed_node_selector_keys,
     )
     suffix = secrets.token_hex(3)
-    pod_name = f"{agent_name}-{revision[:6]}-{suffix}"
+    pod_name = _build_pod_name(agent_name, revision, suffix)
     resources = resolve_resources(spec.agentProfile, spec.resources)
     resolved_image = rewrite_image_registry(spec.image, default_image_registry)
 
@@ -145,6 +158,11 @@ def build_agent_pod_manifest(
             "name": "VOICEPLANE_DRAIN_GRACE_SECONDS",
             "value": str(spec.session.drainGracePeriodSeconds),
         },
+        # Explicitly pin security-critical runner flags in container.env so tenant secretRefs
+        # (envFrom) can never inject VOICEPLANE_DEV=true or disable auth / auto-exit.
+        {"name": "VOICEPLANE_DEV", "value": "false"},
+        {"name": "VOICEPLANE_RUNNER_INSECURE_DEV", "value": "false"},
+        {"name": "VOICEPLANE_AUTO_EXIT", "value": "true"},
     ]
 
     if internal_auth_secret:
@@ -170,14 +188,14 @@ def build_agent_pod_manifest(
             env_list.append({"name": "OTEL_SERVICE_NAME", "value": f"voiceplane-{agent_name}"})
 
     user_env_names = {
-        env_var.name for env_var in spec.env if env_var.name not in _RESERVED_ENV_VARS
+        env_var.name for env_var in spec.env if not _is_reserved_env(env_var.name)
     }
     for cache_key, cache_val in _DEFAULT_CACHE_ENV:
         if cache_key not in user_env_names:
             env_list.append({"name": cache_key, "value": cache_val})
 
     for env_var in spec.env:
-        if env_var.name in _RESERVED_ENV_VARS:
+        if _is_reserved_env(env_var.name):
             continue
         env_list.append({"name": env_var.name, "value": env_var.value})
 
@@ -221,11 +239,12 @@ def build_agent_pod_manifest(
             "httpGet": {"path": "/healthz/ready", "port": spec.runnerPort},
             "initialDelaySeconds": 2,
             "periodSeconds": 2,
-            "failureThreshold": 30,
+            "failureThreshold": 3,
         },
         "securityContext": {
             "allowPrivilegeEscalation": False,
             "capabilities": {"drop": ["ALL"]},
+            "readOnlyRootFilesystem": True,
             "runAsNonRoot": True,
             "seccompProfile": {"type": "RuntimeDefault"},
         },

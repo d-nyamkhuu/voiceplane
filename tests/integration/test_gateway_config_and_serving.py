@@ -108,7 +108,7 @@ async def test_alembic_fresh_db_migrates_to_head(tmp_path: Path) -> None:
             "alembic_version",
         } <= tables
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0006_webhook_queue_index"
+        assert rev == "0009_scim_token_namespaces"
     await store.close()
 
 

@@ -18,6 +18,8 @@ export type TelephonyProviderName =
 
 export interface AgentTransportsSpec {
   default: TransportName;
+  /** Targets a session-token caller may transfer to (exact, or prefix ending in `*`). */
+  transferAllowlist?: string[];
   livekit?: {
     enabled?: boolean;
     url?: string | null;
@@ -191,6 +193,8 @@ export interface ScimTokenRecord {
   expiresAt?: string | null;
   revokedAt?: string | null;
   isRevoked: boolean;
+  /** Tenants this token may provision into; ["*"] = cluster-wide (also every pre-scoping token). */
+  allowedNamespaces?: string[];
 }
 
 export interface ScimTokenCreated extends ScimTokenRecord {
@@ -243,6 +247,8 @@ export function podDisplayState(pod: PodSummary): string {
     : pod.state;
 }
 
+export type SessionStatus = "active" | "completed" | "error" | "cancelled" | "timeout" | (string & {});
+
 export interface SessionRecord {
   sessionId: string;
   agentName: string;
@@ -250,12 +256,53 @@ export interface SessionRecord {
   podName: string;
   revision: string;
   transport: string;
-  status: string;
+  status: SessionStatus;
   exitReason?: string | null;
   startedAt: string;
   endedAt?: string | null;
   durationMs?: number | null;
   metadata: Record<string, unknown>;
+}
+
+export interface SipInboundTrunkRecord {
+  sip_trunk_id?: string;
+  sipTrunkId?: string;
+  name?: string;
+  numbers?: string[];
+  allowed_addresses?: string[];
+  allowedAddresses?: string[];
+  auth_username?: string;
+  metadata?: string | Record<string, unknown>;
+}
+
+export interface SipOutboundTrunkRecord {
+  sip_trunk_id?: string;
+  sipTrunkId?: string;
+  name?: string;
+  address?: string;
+  transport?: string | number;
+  numbers?: string[];
+  auth_username?: string;
+  metadata?: string | Record<string, unknown>;
+}
+
+export interface SipDispatchRuleRecord {
+  sip_dispatch_rule_id?: string;
+  sipDispatchRuleId?: string;
+  name?: string;
+  trunk_ids?: string[];
+  trunkIds?: string[];
+  rule?: {
+    dispatchRuleIndividual?: { roomPrefix?: string; pin?: string };
+    dispatch_rule_individual?: { room_prefix?: string; pin?: string };
+  };
+  room_config?: {
+    agents?: Array<{ agent_name?: string; agentName?: string }>;
+  };
+  roomConfig?: {
+    agents?: Array<{ agent_name?: string; agentName?: string }>;
+  };
+  metadata?: string | Record<string, unknown>;
 }
 
 export interface SessionEventRecord {
@@ -624,8 +671,15 @@ export interface SessionAnalytics {
 
 export type SessionAnalyticsResponse = SessionAnalytics;
 
-let activeNamespace: string =
-  localStorage.getItem("voiceplane_active_namespace") || "voiceplane-agents";
+function readStoredNamespace(): string {
+  try {
+    return window.localStorage.getItem("voiceplane_active_namespace") || "voiceplane-agents";
+  } catch {
+    return "voiceplane-agents";
+  }
+}
+
+let activeNamespace: string = readStoredNamespace();
 
 export function getActiveNamespace(): string {
   return activeNamespace;
@@ -633,7 +687,11 @@ export function getActiveNamespace(): string {
 
 export function setActiveNamespace(ns: string): void {
   activeNamespace = ns || "voiceplane-agents";
-  localStorage.setItem("voiceplane_active_namespace", activeNamespace);
+  try {
+    window.localStorage.setItem("voiceplane_active_namespace", activeNamespace);
+  } catch {
+    // Storage unavailable in strict privacy modes
+  }
 }
 
 function withNs(path: string, ns?: string): string {
@@ -696,7 +754,7 @@ async function req<T>(url: string, init?: RequestInit, isPublic = false): Promis
     ...init,
     headers: {
       ...authHeaders(isPublic),
-      ...(init?.headers || {})
+      ...init?.headers
     }
   });
   if (!res.ok) {
@@ -760,7 +818,11 @@ export const api = {
 
   // SCIM 2.0 Tokens (system_admin)
   listScimTokens: () => req<ScimTokenRecord[]>("/v1/admin/scim-tokens"),
-  createScimToken: (payload: { name: string; expiresInDays?: number | null }) =>
+  createScimToken: (payload: {
+    name: string;
+    expiresInDays?: number | null;
+    allowedNamespaces?: string[] | null;
+  }) =>
     req<ScimTokenCreated>("/v1/admin/scim-tokens", {
       method: "POST",
       body: JSON.stringify(payload)
@@ -809,7 +871,10 @@ export const api = {
   createProject: (payload: { name: string; namespace: string; description?: string }) =>
     req<ProjectRecord>("/v1/projects", { method: "POST", body: JSON.stringify(payload) }),
   deleteProject: (id: string) =>
-    req<{ deleted: boolean }>(`/v1/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    req<{ deleted: boolean; namespaceDeleted?: boolean }>(
+      `/v1/projects/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
 
   listWebhooks: () => req<WebhookRecord[]>(withNs("/v1/webhooks")),
   createWebhook: (payload: { name: string; url: string; events: string[]; namespace?: string }) =>
@@ -831,19 +896,29 @@ export const api = {
   deleteWebhook: (id: string) =>
     req<{ deleted: boolean }>(`/v1/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  getSessionAnalytics: () => req<SessionAnalytics>(withNs("/v1/sessions/analytics")),
+  getSessionAnalytics: (signal?: AbortSignal) =>
+    req<SessionAnalytics>(withNs("/v1/sessions/analytics"), signal ? { signal } : undefined),
 
   // Audit Logs
-  listAuditLogs: (params?: { action?: string; actor?: string; limit?: number }) => {
+  listAuditLogs: (
+    params?: { action?: string; actor?: string; limit?: number },
+    signal?: AbortSignal
+  ) => {
     const q = new URLSearchParams();
     if (params?.action) q.set("action", params.action);
     if (params?.actor) q.set("actor", params.actor);
     if (params?.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
-    return req<AuditLogEntry[]>(`/v1/audit-logs${qs ? `?${qs}` : ""}`);
+    return req<AuditLogEntry[]>(`/v1/audit-logs${qs ? `?${qs}` : ""}`, signal ? { signal } : undefined);
   },
-  exportAuditLogs: async (format: "csv" | "json"): Promise<Blob> => {
-    const res = await fetch(`/v1/audit-logs/export?format=${format}`, {
+  exportAuditLogs: async (
+    format: "csv" | "json",
+    params?: { action?: string; actor?: string }
+  ): Promise<Blob> => {
+    const q = new URLSearchParams({ format });
+    if (params?.action) q.set("action", params.action);
+    if (params?.actor) q.set("actor", params.actor);
+    const res = await fetch(`/v1/audit-logs/export?${q.toString()}`, {
       credentials: "include",
       headers: authHeaders(false)
     });
@@ -852,7 +927,8 @@ export const api = {
   },
 
   // AI Providers (LLM / STT / TTS / On-Prem / Transport)
-  listProviders: () => req<ProviderPreset[]>(withNs("/v1/providers")),
+  listProviders: (signal?: AbortSignal) =>
+    req<ProviderPreset[]>(withNs("/v1/providers"), signal ? { signal } : undefined),
   discoverProviderModels: (
     providerId: string,
     payload: { apiKey?: string; baseUrl?: string; secretSetName?: string },
@@ -884,8 +960,10 @@ export const api = {
     }),
 
   // Cluster & Agents
-  getOverview: () => req<ClusterOverview>(withNs("/v1/overview")),
-  listAgents: () => req<AgentResponse[]>(withNs("/v1/agents")),
+  getOverview: (signal?: AbortSignal) =>
+    req<ClusterOverview>(withNs("/v1/overview"), signal ? { signal } : undefined),
+  listAgents: (signal?: AbortSignal) =>
+    req<AgentResponse[]>(withNs("/v1/agents"), signal ? { signal } : undefined),
   upsertAgent: (
     name: string,
     spec: Partial<AgentSpec> & { image: string },
@@ -903,19 +981,26 @@ export const api = {
         ...(opts?.note ? { note: opts.note } : {})
       })
     }),
-  getAgentCode: (name: string, namespace?: string) =>
-    req<AgentCodeResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/code`, namespace)),
-  listAgentRevisions: (name: string, namespace?: string) =>
+  getAgentCode: (name: string, namespace?: string, signal?: AbortSignal) =>
+    req<AgentCodeResponse>(
+      withNs(`/v1/agents/${encodeURIComponent(name)}/code`, namespace),
+      signal ? { signal } : undefined
+    ),
+  listAgentRevisions: (name: string, namespace?: string, signal?: AbortSignal) =>
     req<AgentRevisionRecord[]>(
-      withNs(`/v1/agents/${encodeURIComponent(name)}/revisions`, namespace)
+      withNs(`/v1/agents/${encodeURIComponent(name)}/revisions`, namespace),
+      signal ? { signal } : undefined
     ),
   rollbackAgent: (name: string, revision: string, note = "", namespace?: string) =>
     req<AgentResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/rollback`, namespace), {
       method: "POST",
       body: JSON.stringify({ revision, note })
     }),
-  getAgentCanary: (name: string, namespace?: string) =>
-    req<CanaryStatusResponse>(withNs(`/v1/agents/${encodeURIComponent(name)}/canary`, namespace)),
+  getAgentCanary: (name: string, namespace?: string, signal?: AbortSignal) =>
+    req<CanaryStatusResponse>(
+      withNs(`/v1/agents/${encodeURIComponent(name)}/canary`, namespace),
+      signal ? { signal } : undefined
+    ),
   updateAgentCanary: (
     name: string,
     payload: {
@@ -957,30 +1042,50 @@ export const api = {
     req<{ deleted: boolean }>(withNs(`/v1/agents/${encodeURIComponent(name)}`, namespace), {
       method: "DELETE"
     }),
-  listPods: (agentName?: string, namespace?: string) =>
+  listPods: (agentName?: string, namespace?: string, signal?: AbortSignal) =>
     req<PodSummary[]>(
-      withNs(agentName ? `/v1/agents/${encodeURIComponent(agentName)}/pods` : "/v1/pods", namespace)
+      withNs(agentName ? `/v1/agents/${encodeURIComponent(agentName)}/pods` : "/v1/pods", namespace),
+      signal ? { signal } : undefined
     ),
-  getPodLogs: async (podName: string, tail = 200, namespace?: string): Promise<string> => {
+  getPodLogs: async (
+    podName: string,
+    tail = 200,
+    namespace?: string,
+    signal?: AbortSignal
+  ): Promise<string> => {
     const res = await fetch(
       withNs(`/v1/pods/${encodeURIComponent(podName)}/logs?tail=${tail}`, namespace),
       {
         credentials: "include",
-        headers: authHeaders(false)
+        headers: authHeaders(false),
+        ...(signal ? { signal } : {})
       }
     );
     const txt = await res.text();
     if (!res.ok) throw new Error(parseErrorText(res, txt));
     return txt;
   },
-  listSessions: (agent?: string) =>
-    req<SessionRecord[]>(
-      withNs(agent ? `/v1/sessions?agent=${encodeURIComponent(agent)}` : "/v1/sessions")
+  listSessions: (agent?: string, opts?: { status?: string; limit?: number; signal?: AbortSignal }) => {
+    const q = new URLSearchParams();
+    if (agent) q.set("agent", agent);
+    if (opts?.status) q.set("status", opts.status);
+    if (opts?.limit) q.set("limit", String(opts.limit));
+    const qs = q.toString();
+    return req<SessionRecord[]>(
+      withNs(`/v1/sessions${qs ? `?${qs}` : ""}`),
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  },
+  getSessionTimeline: (sessionId: string, signal?: AbortSignal) =>
+    req<SessionTimelineResponse>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/timeline`,
+      signal ? { signal } : undefined
     ),
-  getSessionTimeline: (sessionId: string) =>
-    req<SessionTimelineResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/timeline`),
-  getSessionRecording: (sessionId: string) =>
-    req<SessionRecordingInfoResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/recording`),
+  getSessionRecording: (sessionId: string, signal?: AbortSignal) =>
+    req<SessionRecordingInfoResponse>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/recording`,
+      signal ? { signal } : undefined
+    ),
   getSessionRecordingAudioUrl,
   transferSession: (sessionId: string, body: SessionTransferRequest) =>
     req<SessionTransferResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/transfer`, {
@@ -1016,10 +1121,13 @@ export const api = {
     ),
 
   // LiveKit SIP Inbound/Outbound Trunks & Dispatch Rules
-  listSipTrunks: (namespace?: string) =>
-    req<Array<Record<string, unknown>>>(withNs("/v1/sip/trunks", namespace)),
+  listSipTrunks: (namespace?: string, signal?: AbortSignal) =>
+    req<SipInboundTrunkRecord[]>(
+      withNs("/v1/sip/trunks", namespace),
+      signal ? { signal } : undefined
+    ),
   createSipTrunk: (payload: SipTrunkCreateRequest) =>
-    req<Record<string, unknown>>(withNs("/v1/sip/trunks", payload.namespace || undefined), {
+    req<SipInboundTrunkRecord>(withNs("/v1/sip/trunks", payload.namespace || undefined), {
       method: "POST",
       body: JSON.stringify(payload)
     }),
@@ -1028,10 +1136,13 @@ export const api = {
       withNs(`/v1/sip/trunks/${encodeURIComponent(trunkId)}`, namespace),
       { method: "DELETE" }
     ),
-  listSipOutboundTrunks: (namespace?: string) =>
-    req<Array<Record<string, unknown>>>(withNs("/v1/sip/outbound-trunks", namespace)),
+  listSipOutboundTrunks: (namespace?: string, signal?: AbortSignal) =>
+    req<SipOutboundTrunkRecord[]>(
+      withNs("/v1/sip/outbound-trunks", namespace),
+      signal ? { signal } : undefined
+    ),
   createSipOutboundTrunk: (payload: SipOutboundTrunkCreateRequest) =>
-    req<Record<string, unknown>>(
+    req<SipOutboundTrunkRecord>(
       withNs("/v1/sip/outbound-trunks", payload.namespace || undefined),
       {
         method: "POST",
@@ -1043,10 +1154,13 @@ export const api = {
       withNs(`/v1/sip/outbound-trunks/${encodeURIComponent(trunkId)}`, namespace),
       { method: "DELETE" }
     ),
-  listSipDispatchRules: (namespace?: string) =>
-    req<Array<Record<string, unknown>>>(withNs("/v1/sip/dispatch-rules", namespace)),
+  listSipDispatchRules: (namespace?: string, signal?: AbortSignal) =>
+    req<SipDispatchRuleRecord[]>(
+      withNs("/v1/sip/dispatch-rules", namespace),
+      signal ? { signal } : undefined
+    ),
   createSipDispatchRule: (payload: SipDispatchRuleCreateRequest) =>
-    req<Record<string, unknown>>(
+    req<SipDispatchRuleRecord>(
       withNs("/v1/sip/dispatch-rules", payload.namespace || undefined),
       {
         method: "POST",
@@ -1059,12 +1173,12 @@ export const api = {
       { method: "DELETE" }
     ),
 
-  listSecrets: (namespace?: string, includeExternal = false) => {
+  listSecrets: (namespace?: string, includeExternal = false, signal?: AbortSignal) => {
     const base = withNs("/v1/secrets", namespace);
     const url = includeExternal
       ? `${base}${base.includes("?") ? "&" : "?"}includeExternal=true`
       : base;
-    return req<SecretSetSummary[]>(url);
+    return req<SecretSetSummary[]>(url, signal ? { signal } : undefined);
   },
   upsertSecret: (name: string, data: Record<string, string>, namespace?: string) =>
     req<SecretSetSummary>(withNs("/v1/secrets", namespace), {

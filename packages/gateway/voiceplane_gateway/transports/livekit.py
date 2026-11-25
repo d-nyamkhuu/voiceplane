@@ -549,12 +549,13 @@ async def resolve_agent_livekit_provisioner(
     if ctx.k8s.connected:
         try:
             agent = await ctx.k8s.get_agent(agent_name, namespace=namespace)
-            if agent is not None:
-                return await _build_custom_livekit_provisioner(ctx, agent.spec, namespace)
-        except HTTPException:
-            return ctx.livekit
         except Exception:
-            logger.debug("Falling back to platform LiveKit for %s/%s", namespace, agent_name)
+            logger.debug("Could not load agent %s/%s for LiveKit resolution", namespace, agent_name)
+            return ctx.livekit
+        if agent is not None:
+            # Propagate HTTPException (SSRF / missing custom credentials) instead of silently
+            # falling back to the shared platform LiveKit server.
+            return await _build_custom_livekit_provisioner(ctx, agent.spec, namespace)
     return ctx.livekit
 
 

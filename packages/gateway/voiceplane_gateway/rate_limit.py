@@ -96,20 +96,24 @@ def client_ip(request: Request | WebSocket, trusted_proxies: list[str] | None = 
         presented = request.headers.get("x-voiceplane-proxy-secret", "")
         if presented:
             if hmac.compare_digest(presented.encode(), proxy_secret.encode()):
-                raw_hdr = (
-                    request.headers.get("x-original-forwarded-for")
-                    or request.headers.get("x-forwarded-for")
-                    or ""
-                )
-                hops = [h for h in raw_hdr.split(",") if h.strip()]
-                if hops:
-                    normalized = _normalize_ip(hops[-1])
-                    if normalized:
-                        if proxies and _ip_in_trusted(normalized, proxies):
-                            picked = _pick_rightmost_untrusted(hops, proxies)
-                            if picked:
-                                return picked
-                        return normalized[:64]
+                # Evaluate nginx's $remote_addr (X-Forwarded-For) FIRST. Only unwrap
+                # X-Original-Forwarded-For when nginx's TCP peer itself is in trusted_proxies,
+                # preventing direct clients from spoofing IPs via X-Original-Forwarded-For.
+                xff_raw = request.headers.get("x-forwarded-for") or ""
+                xff_hops = [h for h in xff_raw.split(",") if h.strip()]
+                nginx_peer = _normalize_ip(xff_hops[-1]) if xff_hops else None
+                if nginx_peer:
+                    if proxies and _ip_in_trusted(nginx_peer, proxies):
+                        orig_hdr = request.headers.get("x-original-forwarded-for") or ""
+                        orig_hops = [h for h in orig_hdr.split(",") if h.strip()]
+                        picked = (
+                            _pick_rightmost_untrusted(orig_hops, proxies)
+                            if orig_hops
+                            else _pick_rightmost_untrusted(xff_hops, proxies)
+                        )
+                        if picked:
+                            return picked
+                    return nginx_peer[:64]
             return peer[:64]
 
     if proxies and _ip_in_trusted(peer, proxies):
@@ -134,6 +138,15 @@ def client_ip(request: Request | WebSocket, trusted_proxies: list[str] | None = 
     return peer[:64]
 
 
+_RATE_LIMIT_LUA = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"""
+
+
 async def enforce_rate_limit(
     redis: Redis,
     bucket: str,
@@ -145,9 +158,7 @@ async def enforce_rate_limit(
         return
     minute_slot = int(time.time() // 60)
     key = f"voiceplane:rl:{bucket}:{identifier}:{minute_slot}"
-    count = await redis.incr(key)
-    if count == 1:
-        await redis.expire(key, 65)
+    count = int(await redis.eval(_RATE_LIMIT_LUA, 1, key, "65"))  # type: ignore[misc]
     if count > limit_per_minute:
         retry_after = max(1, 60 - int(time.time() % 60))
         raise HTTPException(

@@ -20,6 +20,7 @@ dev = [
   "httpx>=0.27.0",
   "fakeredis[lua]>=2.26",
   "ruff>=0.8",
+  "testcontainers[postgres]>=4.10",
 ]
 
 [tool.uv.workspace]
@@ -38,8 +39,13 @@ target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
-ignore = ["B008"]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S102", "S103", "S307", "S324", "S602", "S608"]
+ignore = ["B008", "ASYNC109"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ASYNC110", "S608"]
+"scripts/test_outside_cluster_transports.py" = ["ASYNC110", "ASYNC210", "ASYNC221", "ASYNC251"]
+"packages/gateway/voiceplane_gateway/migrations/versions/0004_api_key_owner.py" = ["S608"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -47,6 +53,7 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = [
   "e2e: Kubernetes kind enterprise end-to-end tests (opt-in via make kind-e2e-enterprise)",
+  "postgres: needs a PostgreSQL server (testcontainers, or VOICEPLANE_TEST_POSTGRES_URL)",
 ]
 pythonpath = [
   "packages/common",

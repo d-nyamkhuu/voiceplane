@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlparse
 
 import httpx
 import typer
@@ -170,34 +171,54 @@ async def bot(runner_args: RunnerArguments) -> None:
         os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY")
     ):
         from pipecat.pipeline.pipeline import Pipeline
-        from pipecat.pipeline.runner import PipelineRunner
-        from pipecat.pipeline.task import PipelineParams, PipelineTask
+        from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        from pipecat.processors.aggregators.llm_response_universal import (
+            LLMContextAggregatorPair,
+            LLMUserAggregatorParams,
+        )
         from pipecat.services.deepgram.stt import DeepgramSTTService
         from pipecat.services.deepgram.tts import DeepgramTTSService
         from pipecat.services.openai.llm import OpenAILLMService
         from pipecat.transports.livekit.transport import LiveKitParams, LiveKitTransport
+        from pipecat.workers.runner import WorkerRunner
 
         transport = LiveKitTransport(
             url=runner_args.url,
             token=runner_args.token,
             room_name=runner_args.room_name,
-            params=LiveKitParams(
-                audio_in_enabled=True,
-                audio_out_enabled=True,
-                vad_analyzer=_PREWARMED.get("vad"),
-            ),
+            params=LiveKitParams(audio_in_enabled=True, audio_out_enabled=True),
         )
         stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
         llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
         tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
-        task = PipelineTask(
+        # The LLM only replies to an LLMContextFrame, which the user aggregator emits at the
+        # end of each user turn; VAD belongs to the user aggregator in pipecat 1.x.
+        context = LLMContext(
+            messages=[{"role": "system", "content": "You are a concise, friendly voice agent."}]
+        )
+        aggregators = LLMContextAggregatorPair(
+            context, user_params=LLMUserAggregatorParams(vad_analyzer=_PREWARMED.get("vad"))
+        )
+        pipeline = Pipeline(
+            [
+                transport.input(),
+                stt,
+                aggregators.user(),
+                llm,
+                tts,
+                transport.output(),
+                aggregators.assistant(),
+            ]
+        )
+        worker = PipelineWorker(
             pipeline,
             params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
             observers=[observer],
         )
-        runner = PipelineRunner(handle_sigint=False)
-        await runner.run(task)
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        await runner.run()
         return
 
     if isinstance(runner_args, WebSocketRunnerArguments):
@@ -387,6 +408,24 @@ def _extract_error_detail(resp: httpx.Response) -> str:
     return resp.text.strip() or f"HTTP {resp.status_code}"
 
 
+_INSECURE_HTTP_WARNED: set[str] = set()
+
+
+def _warn_if_insecure_remote_http(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme != "http":
+        return
+    host = (parsed.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "::1", "test"):
+        return
+    if url not in _INSECURE_HTTP_WARNED:
+        _INSECURE_HTTP_WARNED.add(url)
+        err_console.print(
+            "[yellow]Warning:[/yellow] Sending credentials over unencrypted HTTP to "
+            f"{_safe(url)}. Use https:// in production."
+        )
+
+
 def _api(
     method: str,
     path: str,
@@ -397,7 +436,10 @@ def _api(
     timeout: float = 10.0,
 ) -> httpx.Response:
     """Call the gateway with the CLI's auth header and exit cleanly (code 1) on API errors."""
-    kwargs: dict[str, Any] = {"headers": _auth_headers(public=public), "timeout": timeout}
+    headers = _auth_headers(public=public)
+    if headers.get("Authorization"):
+        _warn_if_insecure_remote_http(_gateway_base)
+    kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout}
     if params:
         kwargs["params"] = params
     if json is not None:
@@ -415,22 +457,45 @@ def _api(
         raise typer.Exit(1) from exc
 
 
+def _seg(value: str) -> str:
+    """URL-encode a single path segment so identifiers containing /, .., ?, or # cannot traverse."""
+    return quote(str(value), safe="")
+
+
 def _try_fetch_existing_agent_spec(name: str, namespace: str | None) -> dict[str, Any] | None:
-    """Best-effort GET /v1/agents/{name} so updates preserve omitted spec fields and canaries."""
+    """GET /v1/agents/{name} so updates preserve omitted spec fields and canaries.
+
+    Returns ``None`` only on HTTP 404; fails loudly on auth/5xx/network errors so transient
+    failures never silently overwrite an existing agent's canary or configuration.
+    """
     kwargs: dict[str, Any] = {"headers": _auth_headers(), "timeout": 5.0}
     ns_p = _ns_params(namespace)
     if ns_p:
         kwargs["params"] = ns_p
     try:
-        resp = httpx.get(f"{_gateway_base}/v1/agents/{name}", **kwargs)
-        if resp.status_code == 200:
-            payload = resp.json()
-            if isinstance(payload, dict):
-                spec = payload.get("spec")
-                if isinstance(spec, dict) and spec:
-                    return spec
-    except Exception:
-        pass
+        resp = httpx.get(f"{_gateway_base}/v1/agents/{_seg(name)}", **kwargs)
+    except httpx.HTTPError as exc:
+        err_console.print(
+            f"[red]Failed to check existing agent '{_safe(name)}':[/red] "
+            f"{escape(sanitize_terminal_text(exc))}"
+        )
+        raise typer.Exit(1) from exc
+    if resp.status_code == 404:
+        return None
+    if resp.status_code != 200:
+        detail = sanitize_terminal_text(_extract_error_detail(resp))
+        err_console.print(
+            f"[red]API error ({resp.status_code}) checking existing agent:[/red] {escape(detail)}"
+        )
+        raise typer.Exit(1)
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    if isinstance(payload, dict):
+        spec = payload.get("spec")
+        if isinstance(spec, dict) and spec:
+            return spec
     return None
 
 
@@ -502,7 +567,10 @@ def _parse_env_lines(raw_text: str) -> dict[str, str]:
             stripped = stripped[7:].strip()
         if "=" in stripped:
             k, v = stripped.split("=", 1)
-            parsed[k.strip()] = v.strip().strip('"').strip("'")
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            parsed[k.strip()] = val
     return parsed
 
 
@@ -651,7 +719,13 @@ def auth_logout(
     """Revoke the active session on the gateway and clear saved local credentials."""
     global _cli_config
     if _auth_headers():
-        _api("post", "/auth/logout")
+        try:
+            httpx.post(f"{_gateway_base}/auth/logout", headers=_auth_headers(), timeout=10.0)
+        except httpx.HTTPError as exc:
+            err_console.print(
+                f"[yellow]Warning:[/yellow] remote logout failed "
+                f"({escape(sanitize_terminal_text(exc))}); clearing local credentials anyway."
+            )
     cfg = load_cli_config()
     cfg.token = None
     if all_keys:
@@ -1028,7 +1102,7 @@ def agent_status(
     namespace: str | None = typer.Option(None, "-n", "--namespace"),
 ) -> None:
     """Show phase, revision, pod pool counts, and canary state for an agent."""
-    item = _api("get", f"/v1/agents/{name}", params=_ns_params(namespace)).json()
+    item = _api("get", f"/v1/agents/{_seg(name)}", params=_ns_params(namespace)).json()
     counts = item.get("counts") or {}
     spec = item.get("spec") or {}
     scaling = spec.get("scaling") or {}
@@ -1069,7 +1143,7 @@ def agent_revisions(
 ) -> None:
     """List deployment revision history for an agent."""
     params: dict[str, Any] = {"limit": limit, **_ns_params(namespace)}
-    rows = _api("get", f"/v1/agents/{name}/revisions", params=params).json()
+    rows = _api("get", f"/v1/agents/{_seg(name)}/revisions", params=params).json()
     _print_table(
         f"Revisions: {sanitize_terminal_text(name)}",
         ("#", "Revision", "State", "Image", "Created By", "Created At", "Note"),
@@ -1101,7 +1175,7 @@ def agent_rollback(
     """Roll an agent back to a previous deployment revision."""
     data = _api(
         "post",
-        f"/v1/agents/{name}/rollback",
+        f"/v1/agents/{_seg(name)}/rollback",
         params=_ns_params(namespace),
         json={"revision": revision, "note": note},
         timeout=15.0,
@@ -1123,7 +1197,7 @@ def agent_restart(
     payload: dict[str, Any] = {"note": note} if note.strip() else {}
     data = _api(
         "post",
-        f"/v1/agents/{name}/restart",
+        f"/v1/agents/{_seg(name)}/restart",
         params=_ns_params(namespace),
         json=payload,
         timeout=15.0,
@@ -1166,7 +1240,7 @@ def agent_canary(
     if promote:
         data = _api(
             "post",
-            f"/v1/agents/{name}/canary/promote",
+            f"/v1/agents/{_seg(name)}/canary/promote",
             params=_ns_params(namespace),
             timeout=15.0,
         ).json()
@@ -1183,7 +1257,7 @@ def agent_canary(
         if revision or bot_file is not None or image:
             raise typer.BadParameter("Pass --weight <0-100> when configuring a canary rollout")
         status_data = _api(
-            "get", f"/v1/agents/{name}/canary", params=_ns_params(namespace)
+            "get", f"/v1/agents/{_seg(name)}/canary", params=_ns_params(namespace)
         ).json()
         stable_m = status_data.get("stableMetrics") or {}
         canary_m = status_data.get("canaryMetrics") or {}
@@ -1238,7 +1312,7 @@ def agent_canary(
 
     data = _api(
         "put",
-        f"/v1/agents/{name}/canary",
+        f"/v1/agents/{_seg(name)}/canary",
         params=_ns_params(namespace),
         json=req_body,
         timeout=15.0,
@@ -1272,7 +1346,7 @@ def agent_scale(
     """Update minAgents (warm buffer) and maxAgents ceiling live."""
     data = _api(
         "patch",
-        f"/v1/agents/{name}/scale",
+        f"/v1/agents/{_seg(name)}/scale",
         params=_ns_params(namespace),
         json={"minAgents": min_agents, "maxAgents": max_agents},
     ).json()
@@ -1303,7 +1377,7 @@ def agent_start(
     }
     data = _api(
         "post",
-        f"/v1/public/{name}/start",
+        f"/v1/public/{_seg(name)}/start",
         params=_ns_params(namespace),
         json=payload,
         public=True,
@@ -1331,7 +1405,7 @@ def agent_logs(
     """Stream logs from an agent pod (by pod name, --pod, or --agent)."""
     target_pod = pod or pod_name
     if not target_pod and agent:
-        pods = _api("get", f"/v1/agents/{agent}/pods", params=_ns_params(namespace)).json()
+        pods = _api("get", f"/v1/agents/{_seg(agent)}/pods", params=_ns_params(namespace)).json()
         if not pods:
             err_console.print(f"[red]No pods found for agent '{_safe(agent)}'.[/red]")
             raise typer.Exit(1)
@@ -1344,17 +1418,25 @@ def agent_logs(
 
     params = {"tail": tail, "follow": str(follow).lower(), **_ns_params(namespace)}
     collected: list[str] = []
+    stream_ndjson = _output_format == OutputFormat.JSON and follow
     try:
         with httpx.stream(
             "GET",
-            f"{_gateway_base}/v1/pods/{target_pod}/logs",
+            f"{_gateway_base}/v1/pods/{_seg(target_pod)}/logs",
             headers=_auth_headers(),
             params=params,
-            timeout=None,
+            timeout=httpx.Timeout(
+                connect=10.0, read=None if follow else 30.0, write=10.0, pool=10.0
+            ),
         ) as resp:
             resp.raise_for_status()
             for line in resp.iter_lines():
-                if _output_format == OutputFormat.JSON:
+                if stream_ndjson:
+                    sys.stdout.write(
+                        json.dumps({"pod": target_pod, "line": sanitize_terminal_text(line)}) + "\n"
+                    )
+                    sys.stdout.flush()
+                elif _output_format == OutputFormat.JSON:
                     collected.append(sanitize_terminal_text(line))
                 else:
                     _print_untrusted(line)
@@ -1365,7 +1447,7 @@ def agent_logs(
     except httpx.HTTPError as exc:
         err_console.print(f"[red]Request failed:[/red] {escape(sanitize_terminal_text(exc))}")
         raise typer.Exit(1) from exc
-    if _output_format == OutputFormat.JSON:
+    if _output_format == OutputFormat.JSON and not stream_ndjson:
         _emit_json({"pod": target_pod, "lines": collected})
 
 
@@ -1375,7 +1457,7 @@ def agent_delete(
     namespace: str | None = typer.Option(None, "-n", "--namespace"),
 ) -> None:
     """Delete a VoiceAgent deployment."""
-    data = _api("delete", f"/v1/agents/{name}", params=_ns_params(namespace)).json()
+    data = _api("delete", f"/v1/agents/{_seg(name)}", params=_ns_params(namespace)).json()
     _emit_message(
         f"Deleted agent '{name}'",
         f"[yellow]Deleted agent '{_safe(name)}'[/yellow]",
@@ -1464,7 +1546,9 @@ def secrets_unset(
     namespace: str | None = typer.Option(None, "-n", "--namespace"),
 ) -> None:
     """Remove a single key from a cluster-local Kubernetes Secret set."""
-    data = _api("delete", f"/v1/secrets/{name}/keys/{key}", params=_ns_params(namespace)).json()
+    data = _api(
+        "delete", f"/v1/secrets/{_seg(name)}/keys/{_seg(key)}", params=_ns_params(namespace)
+    ).json()
     _emit_message(
         f"Removed key '{key}' from secret set '{name}'",
         f"[yellow]Removed key '{_safe(key)}' from secret set '{_safe(name)}'[/yellow]",
@@ -1478,7 +1562,7 @@ def secrets_delete(
     namespace: str | None = typer.Option(None, "-n", "--namespace"),
 ) -> None:
     """Delete a cluster-local Kubernetes Secret set."""
-    data = _api("delete", f"/v1/secrets/{name}", params=_ns_params(namespace)).json()
+    data = _api("delete", f"/v1/secrets/{_seg(name)}", params=_ns_params(namespace)).json()
     _emit_message(
         f"Deleted secret set '{name}'",
         f"[yellow]Deleted secret set '{_safe(name)}'[/yellow]",
@@ -1558,7 +1642,7 @@ def sessions_get(
 ) -> None:
     """Inspect a single session record (and optionally its call timeline)."""
     if timeline:
-        data = _api("get", f"/v1/sessions/{session_id}/timeline").json()
+        data = _api("get", f"/v1/sessions/{_seg(session_id)}/timeline").json()
         session = data.get("session") or {}
         events = data.get("events") or []
         summary = data.get("summary") or {}
@@ -1602,7 +1686,7 @@ def sessions_get(
             )
         return
 
-    s = _api("get", f"/v1/sessions/{session_id}").json()
+    s = _api("get", f"/v1/sessions/{_seg(session_id)}").json()
     _print_kv(
         f"Session: {sanitize_terminal_text(s.get('sessionId', session_id))}",
         (
@@ -1625,7 +1709,7 @@ def sessions_get(
 @sessions_app.command("stop")
 def sessions_stop(session_id: str) -> None:
     """Gracefully terminate an active session."""
-    data = _api("post", f"/v1/sessions/{session_id}/stop").json()
+    data = _api("post", f"/v1/sessions/{_seg(session_id)}/stop").json()
     _emit_message(
         f"Stopped session {session_id}",
         f"[yellow]Stopped session {_safe(session_id)}[/yellow]",
@@ -1679,7 +1763,7 @@ def sessions_dialout(
 
     data = _api(
         "post",
-        f"/v1/agents/{agent_name}/dialout",
+        f"/v1/agents/{_seg(agent_name)}/dialout",
         params=_ns_params(namespace),
         json=payload,
         timeout=30.0,
@@ -1723,7 +1807,7 @@ def sessions_transfer(
 
     data = _api(
         "post",
-        f"/v1/sessions/{session_id}/transfer",
+        f"/v1/sessions/{_seg(session_id)}/transfer",
         json=payload,
         timeout=20.0,
     ).json()
@@ -1805,7 +1889,7 @@ def keys_create(
 @keys_app.command("revoke")
 def keys_revoke(key_id: str) -> None:
     """Revoke an API key by ID."""
-    data = _api("delete", f"/v1/api-keys/{key_id}").json()
+    data = _api("delete", f"/v1/api-keys/{_seg(key_id)}").json()
     _emit_message(
         f"Revoked API key {key_id}",
         f"[yellow]Revoked API key {_safe(key_id)}[/yellow]",
@@ -1860,7 +1944,7 @@ def projects_create(
 @projects_app.command("delete")
 def projects_delete(project_id: str) -> None:
     """Delete a project registration."""
-    data = _api("delete", f"/v1/projects/{project_id}").json()
+    data = _api("delete", f"/v1/projects/{_seg(project_id)}").json()
     _emit_message(
         f"Deleted project {project_id}",
         f"[yellow]Deleted project {_safe(project_id)}[/yellow]",
@@ -1950,7 +2034,7 @@ def webhooks_create(
 @webhooks_app.command("test")
 def webhooks_test(webhook_id: str) -> None:
     """Send a test event delivery to a webhook."""
-    data = _api("post", f"/v1/webhooks/{webhook_id}/test", timeout=15.0).json()
+    data = _api("post", f"/v1/webhooks/{_seg(webhook_id)}/test", timeout=15.0).json()
     if _output_format == OutputFormat.JSON:
         _emit_json(data)
     elif _output_format == OutputFormat.PLAIN:

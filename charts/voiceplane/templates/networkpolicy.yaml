@@ -163,4 +163,71 @@ spec:
         - protocol: TCP
           port: {{ .Values.redis.port }}
 {{- end }}
+---
+# 5. Gateway Ingress Isolation: restrict :8000 to authorized peers and :9090 to metrics scrapers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-gateway-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Control-plane components (Dashboard, Gateway replicas, LiveKit webhooks) in release namespace
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: ["dashboard", "gateway", "livekit"]
+        # Managed agent runner pods posting internal completion/timeline/recording callbacks
+        - namespaceSelector:
+            matchLabels:
+              voiceplane.io/tenant: "true"
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: voiceplane-operator
+        {{- with .Values.networkPolicy.gatewayIngressPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8000
+    # Prometheus metrics scraping on :9090
+    - {{- with .Values.networkPolicy.metricsIngressPeers }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: 9090
+---
+# 6. Operator Ingress Isolation: only metrics port :9090 is exposed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-operator-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "operator") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - {{- with .Values.networkPolicy.metricsIngressPeers }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: 9090
 {{- end }}

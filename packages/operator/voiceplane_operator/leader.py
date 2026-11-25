@@ -37,6 +37,8 @@ class LeaseLeaderElector:
         self.renew_interval = renew_interval_seconds
         self._is_leader: bool = False
         self._lease_expires_monotonic: float = 0.0
+        self._observed_lease_key: tuple[str | None, datetime | None] | None = None
+        self._observed_at_monotonic: float = 0.0
         self._coord_api: client.CoordinationV1Api | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -67,8 +69,30 @@ class LeaseLeaderElector:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
+        if self._is_leader and self._coord_api is not None:
+            # Voluntarily release the Lease on clean shutdown so a standby takes over immediately.
+            with contextlib.suppress(Exception):
+                lease = await asyncio.wait_for(
+                    self._coord_api.read_namespaced_lease(
+                        name=self.lease_name, namespace=self.namespace
+                    ),
+                    timeout=_LEASE_API_TIMEOUT_SECONDS,
+                )
+                if lease.spec and lease.spec.holder_identity == self.identity:
+                    lease.spec.holder_identity = ""
+                    lease.spec.lease_duration_seconds = 1
+                    lease.spec.renew_time = datetime.now(UTC)
+                    await asyncio.wait_for(
+                        self._coord_api.replace_namespaced_lease(
+                            name=self.lease_name, namespace=self.namespace, body=lease
+                        ),
+                        timeout=_LEASE_API_TIMEOUT_SECONDS,
+                    )
         self._is_leader = False
         self._lease_expires_monotonic = 0.0
+        if self._coord_api is not None and hasattr(self._coord_api, "api_client"):
+            with contextlib.suppress(Exception):
+                await self._coord_api.api_client.close()
 
     async def _loop(self) -> None:
         while True:
@@ -76,12 +100,16 @@ class LeaseLeaderElector:
             try:
                 await self.try_acquire_or_renew()
             except Exception:
+                # Keep leadership until _lease_expires_monotonic elapses so a single transient
+                # API hiccup does not cause unnecessary leadership flapping.
+                if time.monotonic() >= self._lease_expires_monotonic:
+                    self._is_leader = False
+                    self._lease_expires_monotonic = 0.0
                 logger.warning("Leader election renew cycle failed", exc_info=True)
-                self._is_leader = False
-                self._lease_expires_monotonic = 0.0
 
     async def try_acquire_or_renew(self) -> bool:
         assert self._coord_api is not None
+        t_before_rpc = time.monotonic()
         now = datetime.now(UTC)
         try:
             lease = await asyncio.wait_for(
@@ -110,7 +138,7 @@ class LeaseLeaderElector:
                     timeout=_LEASE_API_TIMEOUT_SECONDS,
                 )
                 self._is_leader = True
-                self._lease_expires_monotonic = time.monotonic() + self.lease_duration_seconds
+                self._lease_expires_monotonic = t_before_rpc + self.lease_duration_seconds
                 logger.info("Acquired operator Lease %s/%s", self.namespace, self.lease_name)
                 return True
             except ApiException as create_exc:
@@ -124,7 +152,17 @@ class LeaseLeaderElector:
         holder = spec.holder_identity
         renew_time = spec.renew_time
         duration = spec.lease_duration_seconds or self.lease_duration_seconds
-        expired = renew_time is None or (now - renew_time) > timedelta(seconds=duration)
+
+        # Track peer lease progress with local monotonic time in addition to renew_time so
+        # cross-node clock skew cannot cause split-brain or indefinite lockouts.
+        lease_key = (holder, renew_time)
+        if lease_key != self._observed_lease_key:
+            self._observed_lease_key = lease_key
+            self._observed_at_monotonic = t_before_rpc
+
+        monotonic_expired = (t_before_rpc - self._observed_at_monotonic) > duration
+        wall_expired = renew_time is None or (now - renew_time) > timedelta(seconds=duration)
+        expired = not holder or monotonic_expired or wall_expired
 
         if holder == self.identity or expired:
             was_leader = self.is_leader
@@ -142,7 +180,9 @@ class LeaseLeaderElector:
                     timeout=_LEASE_API_TIMEOUT_SECONDS,
                 )
                 self._is_leader = True
-                self._lease_expires_monotonic = time.monotonic() + self.lease_duration_seconds
+                self._lease_expires_monotonic = t_before_rpc + self.lease_duration_seconds
+                self._observed_lease_key = (self.identity, now)
+                self._observed_at_monotonic = t_before_rpc
                 if not was_leader:
                     logger.info("Became operator leader (%s)", self.identity)
                 return True

@@ -60,7 +60,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # tini runs as PID 1 so the app is not: the kernel drops a SIGTERM sent to PID 1 before the app
 # has installed its handler (e.g. a pod deleted while Python is still importing), which would
 # leave the pod running until terminationGracePeriodSeconds. tini forwards signals and reaps.
+# `apt-get upgrade` pulls Debian security fixes the upstream python:3.12-slim tag has not been
+# rebuilt with yet, so the release Trivy gate (fixable HIGH/CRITICAL) is not blocked by them.
 RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends tini ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 10001 appgroup && \

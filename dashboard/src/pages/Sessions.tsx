@@ -109,27 +109,38 @@ export function Sessions({
     });
   }, [sessions, stoppedRecordingIds]);
 
-  useEffect(() => {
-    const hasActive = sessions.some((s) => s.status === "active");
-    if (!hasActive) return;
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [sessions]);
+  const hasActiveSessions = sessions.some((s) => s.status === "active");
+  const sessionsFingerprint = sessions
+    .slice(0, 20)
+    .map((s) => `${s.sessionId}:${s.status}`)
+    .join("|");
 
   useEffect(() => {
-    let cancelled = false;
+    if (!hasActiveSessions) return;
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [hasActiveSessions]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     api
-      .getSessionAnalytics()
+      .getSessionAnalytics(controller.signal)
       .then((res) => {
-        if (!cancelled) setAnalytics(res);
+        if (!controller.signal.aborted) setAnalytics(res);
       })
-      .catch(() => {
-        if (!cancelled) setAnalytics(null);
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setAnalytics(null);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [activeNs, sessions.length]);
+  }, [activeNs, sessionsFingerprint]);
 
   async function confirmStop() {
     if (!stopTarget) return;
@@ -299,7 +310,7 @@ export function Sessions({
           />
         </div>
         <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-white p-1 text-xs shadow-2xs">
-          {["all", "active", "completed", "cancelled", "error"].map((st) => (
+          {["all", "active", "completed", "cancelled", "timeout", "error"].map((st) => (
             <button
               key={st}
               type="button"
@@ -358,13 +369,13 @@ export function Sessions({
                   const egressIds = Array.isArray(meta.egressIds)
                     ? (meta.egressIds as unknown[])
                     : [];
-                  const hasRecording = Boolean(
-                    meta.hasRecording ||
-                      meta.recordingPath ||
-                      meta.recordingAvailable ||
-                      egressIds.length > 0 ||
-                      isRec
+                  // Playable = audio the gateway stores and streams to the viewer. Sessions recorded
+                  // only by LiveKit Egress have their file in the Egress bucket, not here.
+                  const playable = Boolean(
+                    meta.hasRecording || meta.recordingPath || meta.recordingAvailable || isRec
                   );
+                  const egressOnly = !playable && egressIds.length > 0;
+                  const hasRecording = playable || egressOnly;
                   return (
                     <React.Fragment key={s.sessionId}>
                       <tr className="transition hover:bg-slate-50/70">
@@ -388,10 +399,18 @@ export function Sessions({
                               <button
                                 type="button"
                                 onClick={() => setTimelineSession(s)}
-                                title="Call audio recording available — open viewer to listen"
-                                className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-sans text-[10px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                                title={
+                                  egressOnly
+                                    ? "Recorded by LiveKit Egress to its storage bucket — open viewer for the egress ID"
+                                    : "Call audio recording available — open viewer to listen"
+                                }
+                                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-sans text-[10px] font-semibold ${
+                                  egressOnly
+                                    ? "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                                    : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                }`}
                               >
-                                <Disc className="h-2.5 w-2.5" /> Recorded
+                                <Disc className="h-2.5 w-2.5" /> {egressOnly ? "Egress" : "Recorded"}
                               </button>
                             )}
                           </div>

@@ -46,6 +46,7 @@ import {
   type OrgOption
 } from "../components/ui";
 import { BOT_TEMPLATES } from "./botTemplates";
+import { parseTransferAllowlist } from "./transferAllowlist";
 
 interface Props {
   agents: AgentResponse[];
@@ -196,6 +197,8 @@ export function Agents({
   const [telephonyProviders, setTelephonyProviders] = useState<string[]>(
     ALL_TELEPHONY_PROVIDERS.map((p) => p.id)
   );
+  const [transferAllowlistText, setTransferAllowlistText] = useState("");
+  const transferAllowlistPreview = parseTransferAllowlist(transferAllowlistText);
   const [swEnabled, setSwEnabled] = useState(true);
   const [swIceProvider, setSwIceProvider] = useState("");
   const [swSecretRef, setSwSecretRef] = useState("");
@@ -222,20 +225,35 @@ export function Agents({
 
   const [deleteTarget, setDeleteTarget] = useState<AgentResponse | null>(null);
   const [revisionsAgent, setRevisionsAgent] = useState<AgentResponse | null>(null);
+  const secretsReqIdRef = useRef(0);
+  const secretsAbortRef = useRef<AbortController | null>(null);
 
   async function fetchClusterSecrets(ns: string) {
+    secretsAbortRef.current?.abort();
+    const reqId = ++secretsReqIdRef.current;
     if (!canOperate || !ns || ns === "*") {
       setClusterSecrets([]);
+      setSecretsLoading(false);
       return;
     }
+    const controller = new AbortController();
+    secretsAbortRef.current = controller;
     setSecretsLoading(true);
     try {
-      const items = await api.listSecrets(ns, true);
+      const items = await api.listSecrets(ns, true, controller.signal);
+      if (reqId !== secretsReqIdRef.current || controller.signal.aborted) return;
       setClusterSecrets(items);
-    } catch {
+    } catch (err) {
+      if (
+        reqId !== secretsReqIdRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setClusterSecrets(secrets.filter((s) => s.namespace === ns));
     } finally {
-      setSecretsLoading(false);
+      if (reqId === secretsReqIdRef.current) setSecretsLoading(false);
     }
   }
 
@@ -282,6 +300,7 @@ export function Agents({
     setDailyApiUrl("");
     setDailySecretRef("");
     setTelephonyProviders(ALL_TELEPHONY_PROVIDERS.map((p) => p.id));
+    setTransferAllowlistText("");
     setSwEnabled(true);
     setSwIceProvider("");
     setSwSecretRef("");
@@ -349,6 +368,7 @@ export function Agents({
     setTelephonyProviders(
       tr.websocket?.telephonyProviders ?? ALL_TELEPHONY_PROVIDERS.map((p) => p.id)
     );
+    setTransferAllowlistText((tr.transferAllowlist ?? []).join("\n"));
     setSwEnabled(tr.smallwebrtc?.enabled ?? true);
     setSwIceProvider(tr.smallwebrtc?.iceProvider || "");
     setSwSecretRef(tr.smallwebrtc?.secretRef || "");
@@ -469,6 +489,11 @@ export function Agents({
         parsedInternalIceServers = parsed as Array<Record<string, unknown>>;
       }
 
+      const transferAllowlist = parseTransferAllowlist(transferAllowlistText);
+      if (transferAllowlist.errors.length > 0) {
+        throw new Error(`Transfer allowlist: ${transferAllowlist.errors.join("; ")}`);
+      }
+
       const parsedCommand =
         deployMode === "image"
           ? parseArgvInput(commandInput, "Container Command")
@@ -495,7 +520,7 @@ export function Agents({
       await api.upsertAgent(
         name.trim(),
         {
-          ...(baseSpec ?? {}),
+          ...baseSpec,
           image: resolvedImage,
           command: parsedCommand,
           args: parsedArgs,
@@ -515,25 +540,26 @@ export function Agents({
           },
           transports: {
             default: transport,
+            transferAllowlist: transferAllowlist.entries,
             livekit: {
-              ...(baseTr?.livekit ?? {}),
+              ...baseTr?.livekit,
               enabled: lkEnabled || transport === "livekit",
               url: lkUrl.trim() || null,
               secretRef: lkSecretRef || null
             },
             daily: {
-              ...(baseTr?.daily ?? {}),
+              ...baseTr?.daily,
               enabled: dailyEnabled || transport === "daily",
               apiUrl: dailyApiUrl.trim() || null,
               secretRef: dailySecretRef || null
             },
             websocket: {
-              ...(baseTr?.websocket ?? {}),
+              ...baseTr?.websocket,
               enabled: baseTr?.websocket?.enabled ?? true,
               telephonyProviders
             },
             smallwebrtc: {
-              ...(baseTr?.smallwebrtc ?? {}),
+              ...baseTr?.smallwebrtc,
               enabled: swEnabled || transport === "smallwebrtc",
               iceServers: parsedIceServers,
               internalIceServers: parsedInternalIceServers,
@@ -542,7 +568,7 @@ export function Agents({
               iceProvider: swIceProvider || null
             },
             sip: {
-              ...(baseTr?.sip ?? {}),
+              ...baseTr?.sip,
               enabled: sipEnabled || transport === "sip",
               domain: sipDomain.trim() || null,
               user: sipUser.trim() || null,
@@ -550,7 +576,7 @@ export function Agents({
               allowSessionOverrides: sipAllowSessionOverrides
             },
             moq: {
-              ...(baseTr?.moq ?? {}),
+              ...baseTr?.moq,
               enabled: moqEnabled || transport === "moq",
               relayUrl: moqRelayUrl.trim() || null,
               internalRelayUrl: moqInternalRelayUrl.trim() || null,
@@ -562,7 +588,7 @@ export function Agents({
           imagePullSecrets: selectedPullSecrets,
           env: parsedEnv,
           observability: {
-            ...(baseSpec?.observability ?? {}),
+            ...baseSpec?.observability,
             ...observability
           }
         },
@@ -2046,6 +2072,47 @@ export function Agents({
                     </div>
                   )}
                 </div>
+              </div>
+
+              {/* Call transfers requested by browsers holding only a session token. */}
+              <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
+                <label htmlFor="transfer-allowlist" className="font-semibold text-slate-800">
+                  Call transfer allowlist{" "}
+                  <span className="ml-1.5 font-normal text-slate-500">
+                    ({transferAllowlistPreview.entries.length} entries
+                    {transferAllowlistPreview.errors.length > 0
+                      ? ` · ${transferAllowlistPreview.errors.length} invalid`
+                      : ""}
+                    )
+                  </span>
+                </label>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Targets a caller&apos;s browser (session token only) may transfer the call to.
+                  One per line: an E.164 number, <code className="font-mono">tel:</code> URI,
+                  extension, <code className="font-mono">sip:</code> URI, or a prefix ending in{" "}
+                  <code className="font-mono">*</code> (e.g.{" "}
+                  <code className="font-mono">+1800*</code>). Empty blocks all session-token
+                  transfers; API keys and dashboard users are not limited by this list.
+                </p>
+                <textarea
+                  id="transfer-allowlist"
+                  value={transferAllowlistText}
+                  onChange={(e) => {
+                    setTransferAllowlistText(e.target.value);
+                    setDirty(true);
+                  }}
+                  rows={4}
+                  spellCheck={false}
+                  placeholder={"+18005550100\nsip:support@pbx.example.com\n+1800*"}
+                  className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                {transferAllowlistPreview.errors.length > 0 && (
+                  <ul className="mt-1.5 space-y-0.5 text-[11px] text-rose-600">
+                    {transferAllowlistPreview.errors.map((err) => (
+                      <li key={err}>{err}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
           )}

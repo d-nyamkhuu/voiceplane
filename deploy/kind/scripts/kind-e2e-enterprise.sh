@@ -10,6 +10,9 @@ CLUSTER_NAME="${CLUSTER_NAME:-voiceplane}"
 IMAGE_TAG="${IMAGE_TAG:-dev}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 CLEANUP_TEST_DEPS="${CLEANUP_TEST_DEPS:-0}"
+# Slower machines (e.g. shared CI runners) can raise these.
+HELM_TIMEOUT="${HELM_TIMEOUT:-240s}"
+ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-180s}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 PYTEST="${ROOT_DIR}/.venv/bin/pytest"
 
@@ -24,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [1/7] Ensuring kind cluster '${CLUSTER_NAME}' exists..."
+echo "==> [1/8] Ensuring kind cluster '${CLUSTER_NAME}' exists..."
 if ! kind get clusters | grep -qx "${CLUSTER_NAME}"; then
   kind create cluster --name "${CLUSTER_NAME}" --config "${ROOT_DIR}/deploy/kind/kind-config.yaml"
 else
@@ -32,7 +35,7 @@ else
 fi
 
 if [ "${SKIP_BUILD}" != "1" ]; then
-  echo "==> [2/7] Building and loading Voiceplane images (tag=${IMAGE_TAG})..."
+  echo "==> [2/8] Building and loading Voiceplane images (tag=${IMAGE_TAG})..."
   for target in operator gateway runner-base; do
     docker build --target "${target}" -t "voiceplane/${target}:${IMAGE_TAG}" -f "${ROOT_DIR}/deploy/docker/python.Dockerfile" "${ROOT_DIR}"
   done
@@ -42,10 +45,10 @@ if [ "${SKIP_BUILD}" != "1" ]; then
     kind load docker-image "voiceplane/${img}:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
   done
 else
-  echo "==> [2/7] SKIP_BUILD=1: reusing existing Voiceplane images in kind."
+  echo "==> [2/8] SKIP_BUILD=1: reusing existing Voiceplane images in kind."
 fi
 
-echo "==> [3/7] Loading enterprise dependency images into kind '${CLUSTER_NAME}'..."
+echo "==> [3/8] Loading enterprise dependency images into kind '${CLUSTER_NAME}'..."
 ENTERPRISE_IMAGES=(
   "postgres:16-alpine"
   "ghcr.io/dexidp/dex:v2.41.1"
@@ -62,16 +65,16 @@ for img in "${ENTERPRISE_IMAGES[@]}"; do
   kind load docker-image "${img}" --name "${CLUSTER_NAME}"
 done
 
-echo "==> [4/7] Deploying declarative test dependencies in namespace 'voiceplane-test-deps'..."
+echo "==> [4/8] Deploying declarative test dependencies in namespace 'voiceplane-test-deps'..."
 kubectl create namespace voiceplane-system --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f "${ROOT_DIR}/deploy/kind/enterprise/test-deps.yaml"
 
 for dep in postgres dex rustfs webhook-sink asterisk keycloak; do
   echo "    Waiting for deployment/${dep}..."
-  kubectl -n voiceplane-test-deps rollout status "deployment/${dep}" --timeout=180s
+  kubectl -n voiceplane-test-deps rollout status "deployment/${dep}" --timeout="${ROLLOUT_TIMEOUT}"
 done
 
-echo "==> [5/7] Starting loopback port-forwards to Dex, Keycloak, RustFS, and Webhook Sink..."
+echo "==> [5/8] Starting loopback port-forwards to Dex, Keycloak, RustFS, and Webhook Sink..."
 kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/dex 15556:5556 >/tmp/vp-pf-dex.log 2>&1 &
 PF_PIDS+=($!)
 kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/keycloak 18080:8080 >/tmp/vp-pf-kc.log 2>&1 &
@@ -90,7 +93,7 @@ for port in 15556 18080 19000 18081; do
   done
 done
 
-echo "==> [6/7] Extracting Keycloak SAML X.509 signing cert and installing Voiceplane Enterprise Helm release..."
+echo "==> [6/8] Extracting Keycloak SAML X.509 signing cert and installing Voiceplane Enterprise Helm release..."
 KC_CERT=$(python3 - <<'PY'
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -122,9 +125,14 @@ helm upgrade --install voiceplane "${ROOT_DIR}/charts/voiceplane" \
   --set "dashboard.image.tag=${IMAGE_TAG}" \
   --set "gateway.runnerImage.tag=${IMAGE_TAG}" \
   --set-string "gateway.auth.saml.idpX509Cert=${KC_CERT}" \
-  --wait --timeout 240s
+  --wait --timeout "${HELM_TIMEOUT}"
 
-echo "==> [7/7] Running enterprise E2E pytest suite against http://localhost:8000..."
+echo "==> [7/8] Running enterprise E2E pytest suite against http://localhost:8000..."
 VOICEPLANE_KIND_ENTERPRISE_E2E=1 "${PYTEST}" "${ROOT_DIR}/tests/e2e/test_kind_enterprise.py" -v -s
+
+if [ "${SKIP_UI_E2E:-0}" != "1" ]; then
+  echo "==> [8/8] Running the Playwright dashboard UI suite..."
+  bash "${ROOT_DIR}/deploy/kind/scripts/kind-e2e-ui.sh"
+fi
 echo ""
 echo "ALL KIND ENTERPRISE E2E CHECKS PASSED!"

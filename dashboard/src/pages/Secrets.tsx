@@ -126,16 +126,20 @@ export function Secrets({
     .map((s) => `${s.namespace}/${s.name}:${s.keys.join(",")}`)
     .join("|");
 
-  const loadProviders = useCallback(async () => {
+  const loadProviders = useCallback(async (signal?: AbortSignal) => {
     try {
-      setProviders(await api.listProviders());
-    } catch {
-      // handled in parent
+      const list = await api.listProviders(signal);
+      if (!signal?.aborted) setProviders(list);
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+      setError(`Failed to load AI provider catalog: ${formatApiError(err)}`);
     }
   }, []);
 
   useEffect(() => {
-    void loadProviders();
+    const controller = new AbortController();
+    void loadProviders(controller.signal);
+    return () => controller.abort();
   }, [loadProviders, secretsSignature]);
 
   function openProvider(p: ProviderPreset) {

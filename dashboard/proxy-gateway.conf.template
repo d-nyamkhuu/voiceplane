@@ -6,6 +6,6 @@ proxy_set_header X-Real-IP $remote_addr;
 # upstream ingress/ALB hops in X-Original-Forwarded-For for trusted_proxies evaluation.
 proxy_set_header X-Original-Forwarded-For $http_x_forwarded_for;
 proxy_set_header X-Forwarded-For $remote_addr;
-proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-Proto $voiceplane_forwarded_proto;
 # Proves to the gateway that X-Forwarded-For was set by this nginx.
 proxy_set_header X-Voiceplane-Proxy-Secret "${VOICEPLANE_PROXY_SHARED_SECRET}";

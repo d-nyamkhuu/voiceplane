@@ -9,6 +9,8 @@ from typing import Any
 from redis.asyncio import Redis
 from voiceplane_common.state import (
     REGISTER_WARM_POD_LUA,
+    REMOVE_WARM_POD_LUA,
+    active_session_key,
     agent_active_set_key,
     agent_canary_revision_key,
     agent_revision_key,
@@ -104,13 +106,15 @@ class OperatorRedisSync:
     async def remove_warm_pod(
         self, namespace: str, agent: str, revision: str, pod_name: str
     ) -> None:
-        claimed = await self.is_pod_claimed(namespace, agent, pod_name)
-        pipe = self.redis.pipeline()
-        if revision:
-            pipe.srem(warm_pool_key(namespace, agent, revision), pod_name)
-        if not claimed:
-            pipe.delete(pod_meta_key(namespace, pod_name))
-        await pipe.execute()
+        await self.redis.eval(  # type: ignore[misc]
+            REMOVE_WARM_POD_LUA,
+            4,
+            warm_pool_key(namespace, agent, revision) if revision else "",
+            pod_meta_key(namespace, pod_name),
+            pod_owner_key(namespace, pod_name),
+            agent_active_set_key(namespace, agent),
+            pod_name,
+        )
 
     async def reconcile_active_set(
         self,
@@ -119,12 +123,56 @@ class OperatorRedisSync:
         live_active_or_draining_pods: set[str],
         now: float,
         grace_seconds: float = 15.0,
+        live_pod_snapshots: list[Any] | None = None,
+        session_ttl_seconds: int = 3720,
     ) -> list[str]:
         active_key = agent_active_set_key(namespace, agent)
-        members = await self.redis.smembers(active_key)  # type: ignore[misc]
+        raw_members = await self.redis.smembers(active_key)  # type: ignore[misc]
+        members = {
+            m.decode() if isinstance(m, bytes) else str(m)
+            for m in raw_members
+        }
+
+        # Self-heal Redis after an ephemeral Redis restart: re-hydrate active/draining K8s pods
+        # back into agent_active_set_key, pod_owner_key, and active_session_key so maxAgents
+        # caps and live session routing recover automatically.
+        if live_pod_snapshots:
+            for snap in live_pod_snapshots:
+                if snap.name not in live_active_or_draining_pods:
+                    continue
+                if snap.name in members:
+                    continue
+                pipe = self.redis.pipeline()
+                pipe.sadd(active_key, snap.name)
+                if getattr(snap, "session_id", None):
+                    pipe.set(
+                        pod_owner_key(namespace, snap.name),
+                        snap.session_id,
+                        ex=session_ttl_seconds,
+                        nx=True,
+                    )
+                    if getattr(snap, "pod_ip", None):
+                        meta = json.dumps(
+                            {
+                                "podName": snap.name,
+                                "namespace": namespace,
+                                "agentName": agent,
+                                "revision": getattr(snap, "revision", ""),
+                                "podIp": snap.pod_ip,
+                                "runnerPort": int(getattr(snap, "runner_port", 8080)),
+                            }
+                        )
+                        pipe.set(pod_meta_key(namespace, snap.name), meta, nx=True)
+                        pipe.set(
+                            active_session_key(snap.session_id),
+                            meta,
+                            ex=session_ttl_seconds,
+                            nx=True,
+                        )
+                await pipe.execute()
+
         evicted: list[str] = []
-        for raw_pod in sorted(members):
-            pod_name = raw_pod.decode() if isinstance(raw_pod, bytes) else str(raw_pod)
+        for pod_name in sorted(members):
             if pod_name in live_active_or_draining_pods:
                 continue
             claimed_raw = await self.redis.get(pod_claimed_at_key(namespace, pod_name))
@@ -152,6 +200,18 @@ class OperatorRedisSync:
         revision: str,
         canary_revision: str | None = None,
     ) -> None:
+        set_keys: list[str] = [agent_active_set_key(namespace, agent)]
+        if revision:
+            set_keys.append(warm_pool_key(namespace, agent, revision))
+        if canary_revision:
+            set_keys.append(warm_pool_key(namespace, agent, canary_revision))
+
+        pod_names: set[str] = set()
+        for sk in set_keys:
+            raw_members = await self.redis.smembers(sk)  # type: ignore[misc]
+            for m in raw_members:
+                pod_names.add(m.decode() if isinstance(m, bytes) else str(m))
+
         keys: list[Any] = [
             agent_revision_key(namespace, agent),
             agent_canary_revision_key(namespace, agent),
@@ -164,4 +224,8 @@ class OperatorRedisSync:
         if canary_revision:
             keys.append(warm_pool_key(namespace, agent, canary_revision))
             keys.append(revision_demand_counter_key(namespace, agent, canary_revision))
+        for pod_name in pod_names:
+            keys.append(pod_meta_key(namespace, pod_name))
+            keys.append(pod_owner_key(namespace, pod_name))
+            keys.append(pod_claimed_at_key(namespace, pod_name))
         await self.redis.delete(*keys)

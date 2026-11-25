@@ -475,6 +475,27 @@ other namespaces). Usage: include "voiceplane.releasePeer" (list . "gateway")
       app.kubernetes.io/component: {{ index . 1 | quote }}
 {{- end -}}
 
+{{/* Egress rule to the bundled LiveKit server (signaling + RTC), for participants such as the
+SIP bridge, egress and coturn. Empty when LiveKit is not bundled. */}}
+{{- define "voiceplane.livekitPeerEgressRule" -}}
+{{- if .Values.livekit.enabled }}
+- to:
+    {{- include "voiceplane.releasePeer" (list . "livekit") | nindent 4 }}
+  ports:
+    - protocol: TCP
+      port: {{ .Values.livekit.service.wsPort }}
+    - protocol: TCP
+      port: {{ .Values.livekit.service.rtcTcpPort }}
+    {{- if gt (int (.Values.livekit.service.rtcUdpPort | default 0)) 0 }}
+    - protocol: UDP
+      port: {{ .Values.livekit.service.rtcUdpPort }}
+    {{- end }}
+    - protocol: UDP
+      port: {{ .Values.livekit.rtcPortRangeStart }}
+      endPort: {{ .Values.livekit.rtcPortRangeEnd }}
+{{- end }}
+{{- end -}}
+
 {{/*
 Single source of truth for the agent isolation NetworkPolicy spec. Rendered as the
 voiceplane-agents-isolation NetworkPolicy in the agents namespace and passed verbatim (JSON) to the

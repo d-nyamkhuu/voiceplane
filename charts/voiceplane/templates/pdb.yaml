@@ -15,6 +15,7 @@ spec:
       {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 6 }}
 ---
 {{- end }}
+{{- if .Values.pdb.activeAgents.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -34,4 +35,5 @@ spec:
         values:
           - active
           - draining
+{{- end }}
 {{- end }}
