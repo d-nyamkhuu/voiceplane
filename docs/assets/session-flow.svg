@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-label="Voiceplane Session Start and Multi-Transport Handoff Flow">
+  <defs>
+    <style>
+      .font { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .title { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 11px; font-weight: 400; fill: #64748b; }
+      .actor { font-size: 12px; font-weight: 600; fill: #0f172a; }
+      .step-num { font-size: 10px; font-weight: 700; fill: #ffffff; }
+      .msg { font-size: 11px; font-weight: 500; fill: #1e293b; }
+      .msg-sub { font-size: 10px; font-weight: 400; fill: #64748b; }
+    </style>
+    <marker id="seq-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4f46e5" />
+    </marker>
+    <marker id="seq-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b" />
+    </marker>
+    <marker id="seq-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669" />
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="919" height="399" rx="16" fill="#ffffff" stroke="#e2e8f0" />
+
+  <!-- Header -->
+  <text x="28" y="32" class="font title">Session Claim &amp; Multi-Transport Handoff</text>
+  <text x="28" y="48" class="font subtitle">Atomic sub-200ms warm-pod allocation from POST /v1/public/{agent}/start through completion callback</text>
+
+  <!-- Lifelines -->
+  <line x1="115" y1="106" x2="115" y2="374" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="4 4" />
+  <line x1="345" y1="106" x2="345" y2="374" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="4 4" />
+  <line x1="575" y1="106" x2="575" y2="374" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="4 4" />
+  <line x1="805" y1="106" x2="805" y2="374" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="4 4" />
+
+  <!-- Actors -->
+  <rect x="42" y="68" width="146" height="38" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+  <text x="115" y="91" text-anchor="middle" class="font actor">Voice Client</text>
+
+  <rect x="272" y="68" width="146" height="38" rx="9" fill="#eef2ff" stroke="#6366f1" stroke-width="1.4" />
+  <text x="345" y="91" text-anchor="middle" class="font actor" fill="#312e81">Gateway</text>
+
+  <rect x="502" y="68" width="146" height="38" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+  <text x="575" y="91" text-anchor="middle" class="font actor">Redis / Valkey</text>
+
+  <rect x="732" y="68" width="146" height="38" rx="9" fill="#ecfdf5" stroke="#10b981" stroke-width="1.4" />
+  <text x="805" y="91" text-anchor="middle" class="font actor" fill="#065f46">Agent Pod (Runner)</text>
+
+  <!-- Step 1: Client -> Gateway -->
+  <circle cx="132" cy="130" r="8.5" fill="#4f46e5" />
+  <text x="132" y="133.5" text-anchor="middle" class="font step-num">1</text>
+  <text x="148" y="133" class="font msg">POST /v1/public/{agent}/start</text>
+  <line x1="115" y1="142" x2="343" y2="142" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#seq-indigo)" />
+
+  <!-- Step 2: Gateway -> Redis -->
+  <circle cx="362" cy="172" r="8.5" fill="#64748b" />
+  <text x="362" y="175.5" text-anchor="middle" class="font step-num">2</text>
+  <text x="378" y="175" class="font msg">CLAIM_WARM_POD_LUA</text>
+  <line x1="345" y1="184" x2="573" y2="184" stroke="#64748b" stroke-width="1.5" marker-end="url(#seq-slate)" />
+  <text x="460" y="198" text-anchor="middle" class="font msg-sub">Atomic maxAgents check + SPOP warm pod</text>
+
+  <!-- Step 3: Gateway -> Runner -->
+  <circle cx="362" cy="224" r="8.5" fill="#4f46e5" />
+  <text x="362" y="227.5" text-anchor="middle" class="font step-num">3</text>
+  <text x="378" y="227" class="font msg">Signed POST /activate (HMAC-SHA256 v2 + transport creds + callback token)</text>
+  <line x1="345" y1="236" x2="803" y2="236" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#seq-indigo)" />
+
+  <!-- Step 4: Gateway -> Client -->
+  <circle cx="132" cy="264" r="8.5" fill="#64748b" />
+  <text x="132" y="267.5" text-anchor="middle" class="font step-num">4</text>
+  <text x="148" y="267" class="font msg">200 OK (sessionId + creds)</text>
+  <line x1="345" y1="276" x2="117" y2="276" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#seq-slate)" />
+
+  <!-- Step 5: Real-time Media band -->
+  <rect x="115" y="294" width="690" height="32" rx="8" fill="#ecfdf5" stroke="#a7f3d0" />
+  <line x1="125" y1="310" x2="178" y2="310" stroke="#059669" stroke-width="1.6" marker-start="url(#seq-emerald)" />
+  <line x1="742" y1="310" x2="795" y2="310" stroke="#059669" stroke-width="1.6" marker-end="url(#seq-emerald)" />
+  <text x="460" y="314" text-anchor="middle" class="font msg" fill="#065f46">5. Real-time Media — LiveKit · WebSocket · SmallWebRTC / WHIP · Telephony · SIP · MOQ</text>
+
+  <!-- Step 6: Runner -> Gateway callback -->
+  <circle cx="362" cy="350" r="8.5" fill="#4f46e5" />
+  <text x="362" y="353.5" text-anchor="middle" class="font step-num">6</text>
+  <text x="378" y="353" class="font msg">Signed POST /internal/sessions/{id}/complete + timeline events</text>
+  <line x1="805" y1="362" x2="347" y2="362" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#seq-indigo)" />
+</svg>

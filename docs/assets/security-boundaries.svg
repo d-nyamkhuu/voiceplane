@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 344" width="940" height="344" role="img" aria-label="Voiceplane Multi-Tenant Security Boundaries">
+  <defs>
+    <style>
+      .font { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .title { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 11px; font-weight: 400; fill: #64748b; }
+      .zone { font-size: 10.5px; font-weight: 700; fill: #475569; letter-spacing: 0.04em; text-transform: uppercase; }
+      .card-title { font-size: 12px; font-weight: 600; fill: #0f172a; }
+      .card-sub { font-size: 10px; font-weight: 400; fill: #64748b; }
+      .pill { font-size: 9.5px; font-weight: 600; }
+      .rule-ok { font-size: 10px; font-weight: 500; fill: #047857; }
+      .rule-no { font-size: 10px; font-weight: 500; fill: #be123c; }
+    </style>
+    <marker id="sec-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4f46e5" />
+    </marker>
+    <marker id="sec-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b" />
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="939" height="343" rx="16" fill="#ffffff" stroke="#e2e8f0" />
+
+  <!-- Header -->
+  <text x="28" y="32" class="font title">Defense-in-Depth &amp; Multi-Tenant Security Boundaries</text>
+  <text x="28" y="48" class="font subtitle">Isolation layers from edge ingress through Kubernetes admission guardrails to sandboxed tenant pods</text>
+
+  <!-- Zone 1: Edge -->
+  <rect x="28" y="72" width="184" height="244" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="5 4" />
+  <text x="42" y="94" class="font zone">1. Edge Ingress</text>
+
+  <rect x="42" y="108" width="156" height="62" rx="9" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="54" y="131" class="font card-title">Callers &amp; Browsers</text>
+  <text x="54" y="148" class="font card-sub">TLS · HttpOnly Cookie</text>
+  <text x="54" y="161" class="font card-sub">or Scoped API Key</text>
+
+  <rect x="42" y="196" width="156" height="104" rx="9" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="52" y="219" class="font card-title">Dashboard Nginx</text>
+  <text x="52" y="237" class="font card-sub">• Strict CSP &amp; HSTS</text>
+  <text x="52" y="252" class="font card-sub">• Overwrites XFF header</text>
+  <text x="52" y="267" class="font card-sub">• Injects Proxy Secret</text>
+  <text x="52" y="282" class="font card-sub">• Blocks internal/metrics</text>
+
+  <line x1="120" y1="170" x2="120" y2="194" stroke="#64748b" stroke-width="1.4" marker-end="url(#sec-slate)" />
+
+  <!-- Arrow Zone 1 -> Zone 2 -->
+  <line x1="212" y1="246" x2="240" y2="246" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#sec-indigo)" />
+
+  <!-- Zone 2: Control Plane -->
+  <rect x="242" y="72" width="248" height="244" rx="12" fill="#eef2ff" stroke="#818cf8" stroke-dasharray="5 4" />
+  <text x="256" y="94" class="font zone" fill="#3730a3">2. Control Plane</text>
+
+  <rect x="256" y="108" width="220" height="104" rx="9" fill="#ffffff" stroke="#6366f1" stroke-width="1.3" />
+  <text x="268" y="130" class="font card-title" fill="#312e81">Gateway Auth &amp; Policy</text>
+  <text x="268" y="148" class="font card-sub">• OIDC / SAML 2.0 / SCIM 2.0</text>
+  <text x="268" y="163" class="font card-sub">• 4-tier RBAC + NS scope</text>
+  <text x="268" y="178" class="font card-sub">• CSRF Origin + Rate Limits</text>
+  <text x="268" y="193" class="font card-sub">• SSRF filter + Audit Ledger</text>
+
+  <rect x="256" y="224" width="220" height="76" rx="9" fill="#ffffff" stroke="#6366f1" stroke-width="1.3" />
+  <text x="268" y="246" class="font card-title" fill="#312e81">Per-Pod Key Derivation</text>
+  <text x="268" y="264" class="font card-sub">Master secret never enters pods.</text>
+  <text x="268" y="279" class="font card-sub">Derives command &amp; callback keys</text>
+  <text x="268" y="292" class="font card-sub">per (namespace, pod) + nonce v2.</text>
+
+  <!-- Admission Boundary Barrier -->
+  <line x1="525" y1="72" x2="525" y2="316" stroke="#4f46e5" stroke-width="2" stroke-dasharray="6 4" />
+  <rect x="510" y="96" width="30" height="162" rx="8" fill="#4f46e5" />
+  <text x="528" y="177" text-anchor="middle" class="font pill" fill="#ffffff" transform="rotate(-90 528 177)">ValidatingAdmissionPolicy</text>
+
+  <!-- Arrow Zone 2 -> Zone 3 (bottom, cleanly below badge) -->
+  <line x1="490" y1="282" x2="558" y2="282" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#sec-indigo)" />
+
+  <!-- Zone 3: Tenant Namespace -->
+  <rect x="560" y="72" width="352" height="244" rx="12" fill="#f8fafc" stroke="#10b981" stroke-width="1.4" />
+  <text x="576" y="94" class="font zone" fill="#065f46">3. Tenant Namespace</text>
+
+  <!-- Badges -->
+  <rect x="576" y="104" width="138" height="20" rx="10" fill="#ecfdf5" stroke="#a7f3d0" />
+  <text x="645" y="117.5" text-anchor="middle" class="font pill" fill="#047857">voiceplane.io/tenant=true</text>
+
+  <rect x="722" y="104" width="114" height="20" rx="10" fill="#eef2ff" stroke="#c7d2fe" />
+  <text x="779" y="117.5" text-anchor="middle" class="font pill" fill="#4338ca">PSS: restricted</text>
+
+  <rect x="844" y="104" width="54" height="20" rx="10" fill="#fffbeb" stroke="#fde68a" />
+  <text x="871" y="117.5" text-anchor="middle" class="font pill" fill="#b45309">Quota</text>
+
+  <!-- Sandboxed Pod -->
+  <rect x="576" y="136" width="322" height="62" rx="9" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="588" y="157" class="font card-title">Sandboxed Agent Pod (voiceplane-runner)</text>
+  <text x="588" y="174" class="font card-sub">UID 10001 · Drop ALL caps · RuntimeDefault seccomp</text>
+  <text x="588" y="188" class="font card-sub">Pod-only HMAC keys · Opaque Secrets · safe-to-evict</text>
+
+  <!-- NetworkPolicy Box -->
+  <rect x="576" y="210" width="322" height="90" rx="9" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="588" y="231" class="font card-title">NetworkPolicy (voiceplane-agents-isolation)</text>
+  <text x="588" y="251" class="font rule-ok">✓ Ingress: Gateway pods on runnerPort (8080) only</text>
+  <text x="588" y="267" class="font rule-ok">✓ Egress: DNS:53, LiveKit/Coturn, Gateway, Internet</text>
+  <text x="588" y="285" class="font rule-no">✕ Blocked: RFC1918, IMDS, K8s API, and Kubelet</text>
+</svg>
