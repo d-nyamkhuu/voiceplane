@@ -202,6 +202,16 @@ export interface PodSummary {
   phase: string;
   createdAt?: string | null;
   nodeName?: string | null;
+  /** Kubernetes is deleting the pod; `state` keeps its last pool state. */
+  terminating?: boolean;
+}
+
+/** Pool state to show: a pod being deleted reads "terminating", unless it still serves (or
+ * drains) a call, where its pool state says more. */
+export function podDisplayState(pod: PodSummary): string {
+  return pod.terminating && pod.state !== "active" && pod.state !== "draining"
+    ? "terminating"
+    : pod.state;
 }
 
 export interface SessionRecord {

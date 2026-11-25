@@ -354,6 +354,7 @@ class K8sControlPlane:
                         else str(created_at or "")
                     ),
                     nodeName=spec.get("node_name"),
+                    terminating=meta.get("deletion_timestamp") is not None,
                 )
             )
         return summaries

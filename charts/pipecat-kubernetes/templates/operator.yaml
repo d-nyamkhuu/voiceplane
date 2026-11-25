@@ -7,6 +7,12 @@ metadata:
     {{- include "pipecat-k8s.componentLabels" (list . "operator") | nindent 4 }}
 spec:
   replicas: {{ .Values.operator.replicas }}
+  {{- if not .Values.operator.leaderElection }}
+  # Without leader election two operators must never run at once (e.g. old and new pods during a
+  # rolling upgrade): both would reconcile, disagree on revisions and churn warm pods.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "pipecat-k8s.selectorLabels" (list . "operator") | nindent 6 }}

@@ -356,6 +356,9 @@ class PodSummary(BaseModel):
     phase: str = "Pending"
     createdAt: str | None = None
     nodeName: str | None = None
+    # The pod has a deletionTimestamp: Kubernetes is shutting it down (its `state` label keeps
+    # the last pool state, e.g. a draining pod finishing its call).
+    terminating: bool = False
 
 
 class AgentResponse(BaseModel):

@@ -556,6 +556,28 @@ def test_kind_port_mappings_bind_loopback_only() -> None:
     assert "values-kind.yaml" in kind_up and "adminPassword" in kind_up
 
 
+def test_operator_never_overlaps_without_leader_election() -> None:
+    # Two operators reconciling at once (old and new pod during a rolling upgrade) churn warm pods.
+    dep = find(render(), "Deployment", "pipecat-operator")
+    assert dep["spec"]["strategy"] == {"type": "Recreate"}
+    ha = find(
+        render("operator.leaderElection=true", "operator.replicas=2"),
+        "Deployment",
+        "pipecat-operator",
+    )
+    assert "strategy" not in ha["spec"]
+
+
+def test_python_images_run_under_tini() -> None:
+    # The app must not be PID 1: the kernel drops a SIGTERM sent to PID 1 before the app installs
+    # its handler, so a pod deleted during startup would linger for its whole grace period.
+    text = (ROOT / "deploy" / "docker" / "python.Dockerfile").read_text(encoding="utf-8")
+    stages = dict(re.findall(r"^FROM \S+ AS (\S+)\n(.*?)(?=^FROM |\Z)", text, re.M | re.S))
+    assert "install -y --no-install-recommends tini" in stages["runtime"]
+    for target in ("gateway", "operator", "runner-base"):
+        assert re.search(r'^ENTRYPOINT \["tini", "--"', stages[target], re.M), target
+
+
 def test_python_images_runtime_user_cannot_write_code() -> None:
     # Code and virtualenvs are copied root-owned, made read-only (go-w) and only then is the
     # runtime user (UID 10001) set, in every image target.

@@ -22,6 +22,7 @@ import {
   getActiveNamespace,
   type AgentObservabilitySpec,
   type AgentResponse,
+  podDisplayState,
   type PodSummary,
   type SecretSetSummary,
   type TransportName
@@ -844,7 +845,7 @@ export function Agents({
                                     <span className="font-mono font-medium text-slate-800">
                                       {p.name}
                                     </span>
-                                    <StatusBadge status={p.state} />
+                                    <StatusBadge status={podDisplayState(p)} />
                                   </button>
                                 ))}
                               </div>

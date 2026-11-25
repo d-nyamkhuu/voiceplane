@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Building2, CornerDownLeft, Layers, Plus, RefreshCw, Search, Terminal } from "lucide-react";
-import type { AgentResponse, PodSummary } from "../api/client";
+import { podDisplayState, type AgentResponse, type PodSummary } from "../api/client";
 import { Modal, type OrgOption } from "../components/ui";
 import type { NavItem } from "./Sidebar";
 
@@ -85,7 +85,7 @@ export function buildPaletteEntries({
       id: `pod-${p.namespace}/${p.name}`,
       group: "Pod Logs",
       label: p.name,
-      meta: p.state,
+      meta: podDisplayState(p),
       icon: Terminal,
       onSelect: () => onInspectPodLogs(p.name, p.namespace)
     });

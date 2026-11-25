@@ -23,6 +23,7 @@ import {
   getActiveNamespace,
   type AgentResponse,
   type ClusterOverview,
+  podDisplayState,
   type PodSummary,
   type SecretSetSummary,
   type SessionAnalytics,
@@ -189,18 +190,16 @@ export function Overview({
   ];
 
   const podCounts = useMemo(() => {
-    const c = { all: pods.length, warm: 0, active: 0, draining: 0, pending: 0 };
+    const c = { all: pods.length, warm: 0, active: 0, draining: 0, pending: 0, terminating: 0 };
     for (const p of pods) {
-      if (p.state === "warm") c.warm++;
-      else if (p.state === "active") c.active++;
-      else if (p.state === "draining") c.draining++;
-      else if (p.state === "pending") c.pending++;
+      const state = podDisplayState(p);
+      if (state in c && state !== "all") c[state as keyof typeof c]++;
     }
     return c;
   }, [pods]);
 
   const filteredPods = useMemo(
-    () => (podFilter === "all" ? pods : pods.filter((p) => p.state === podFilter)),
+    () => (podFilter === "all" ? pods : pods.filter((p) => podDisplayState(p) === podFilter)),
     [pods, podFilter]
   );
 
@@ -485,7 +484,8 @@ export function Overview({
                   { id: "warm", label: "Warm", count: podCounts.warm },
                   { id: "active", label: "Active", count: podCounts.active },
                   { id: "draining", label: "Draining", count: podCounts.draining },
-                  { id: "pending", label: "Pending", count: podCounts.pending }
+                  { id: "pending", label: "Pending", count: podCounts.pending },
+                  { id: "terminating", label: "Terminating", count: podCounts.terminating }
                 ] as const
               ).map((f) => (
                 <button
@@ -591,7 +591,7 @@ export function Overview({
                         {pod.podIp || "assigning..."}
                       </td>
                       <td className="whitespace-nowrap px-4 py-2.5">
-                        <StatusBadge status={pod.state} />
+                        <StatusBadge status={podDisplayState(pod)} />
                       </td>
                       <td className="whitespace-nowrap px-4 py-2.5 text-right">
                         <button
@@ -628,7 +628,7 @@ export function Overview({
                         <Layers className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                         <span className="truncate font-medium text-slate-800">{pod.agentName}</span>
                       </span>
-                      <StatusBadge status={pod.state} />
+                      <StatusBadge status={podDisplayState(pod)} />
                     </div>
                   </div>
                   <div className="mt-2.5 space-y-1.5 text-xs text-slate-600">

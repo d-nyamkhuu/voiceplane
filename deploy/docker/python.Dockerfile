@@ -41,7 +41,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
 
-RUN groupadd -g 10001 appgroup && \
+# tini runs as PID 1 so the app is not: the kernel drops a SIGTERM sent to PID 1 before the app
+# has installed its handler (e.g. a pod deleted while Python is still importing), which would
+# leave the pod running until terminationGracePeriodSeconds. tini forwards signals and reaps.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends tini && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 10001 appgroup && \
     useradd -u 10001 -g appgroup -m -d /home/appuser -s /usr/sbin/nologin appuser
 
 WORKDIR /app
@@ -52,6 +58,7 @@ COPY --from=gateway-venv /app/.venv /app/.venv
 RUN chmod -R a+rX,go-w /app
 USER 10001:10001
 EXPOSE 8000
+ENTRYPOINT ["tini", "--"]
 CMD ["uvicorn", "pipecat_k8s_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 FROM runtime AS operator
@@ -59,7 +66,7 @@ COPY --from=operator-venv /app/.venv /app/.venv
 RUN chmod -R a+rX,go-w /app
 USER 10001:10001
 EXPOSE 9090
-ENTRYPOINT ["kopf", "run", "-A", "--liveness=http://0.0.0.0:8081/healthz", "-m", "pipecat_k8s_operator.main"]
+ENTRYPOINT ["tini", "--", "kopf", "run", "-A", "--liveness=http://0.0.0.0:8081/healthz", "-m", "pipecat_k8s_operator.main"]
 
 FROM runtime AS runner-base
 RUN apt-get update && \
@@ -69,5 +76,5 @@ COPY --from=runner-venv /app/.venv /app/.venv
 RUN chmod -R a+rX,go-w /app
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["pipecat-k8s-runner"]
+ENTRYPOINT ["tini", "--", "pipecat-k8s-runner"]
 CMD ["--bot", "bot:bot", "--host", "0.0.0.0", "--port", "8080"]
