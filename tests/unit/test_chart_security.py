@@ -68,7 +68,7 @@ def test_default_render_generates_all_chart_secrets_without_published_defaults()
     for bad in KNOWN_DEFAULTS:
         assert bad not in res.stdout, bad
     docs = [d for d in yaml.safe_load_all(res.stdout) if d]
-    secret = find(docs, "Secret", "pipecat-secrets")["stringData"]
+    secret = find(docs, "Secret", "voiceplane-secrets")["stringData"]
     for key in (
         "jwtSecret",
         "sessionTokenSecret",
@@ -129,42 +129,42 @@ def test_production_guard_rejects_explicit_dev_defaults() -> None:
 
 def test_existing_secret_render_keeps_infra_secret_and_app_keys_from_existing_secret() -> None:
     docs = render("gateway.existingSecret=x")
-    secret = find(docs, "Secret", "pipecat-secrets")["stringData"]
+    secret = find(docs, "Secret", "voiceplane-secrets")["stringData"]
     assert "jwtSecret" not in secret and "adminPassword" not in secret
     assert {"livekitApiSecret", "redisPassword", "proxySharedSecret"} <= set(secret)
-    env = env_of(container(docs, "pipecat-gateway"))
-    assert env["PIPECAT_JWT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "x"
-    assert env["PIPECAT_LIVEKIT_API_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == (
-        "pipecat-secrets"
+    env = env_of(container(docs, "voiceplane-gateway"))
+    assert env["VOICEPLANE_JWT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "x"
+    assert env["VOICEPLANE_LIVEKIT_API_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == (
+        "voiceplane-secrets"
     )
     # Admin password is required (not optional) whenever local auth is enabled.
-    admin = env["PIPECAT_ADMIN_PASSWORD"]["valueFrom"]["secretKeyRef"]
+    admin = env["VOICEPLANE_ADMIN_PASSWORD"]["valueFrom"]["secretKeyRef"]
     assert admin == {"name": "x", "key": "adminPassword"}
 
 
 def test_all_consumers_read_credentials_from_secret_refs() -> None:
     docs = render(*COTURN, "livekitSip.enabled=true", "livekitEgress.enabled=true")
-    secret = find(docs, "Secret", "pipecat-secrets")["stringData"]
+    secret = find(docs, "Secret", "voiceplane-secrets")["stringData"]
     rendered = yaml.safe_dump_all(d for d in docs if d["kind"] != "Secret")
     for key in ("livekitApiKey", "livekitApiSecret", "redisPassword", "turnSharedSecret"):
         assert secret[key] not in rendered, f"{key} rendered as a literal outside the Secret"
 
-    gw = env_of(container(docs, "pipecat-gateway"))
+    gw = env_of(container(docs, "voiceplane-gateway"))
     for name in (
-        "PIPECAT_LIVEKIT_API_KEY",
-        "PIPECAT_LIVEKIT_API_SECRET",
-        "PIPECAT_TURN_SHARED_SECRET",
-        "PIPECAT_PROXY_SHARED_SECRET",
+        "VOICEPLANE_LIVEKIT_API_KEY",
+        "VOICEPLANE_LIVEKIT_API_SECRET",
+        "VOICEPLANE_TURN_SHARED_SECRET",
+        "VOICEPLANE_PROXY_SHARED_SECRET",
     ):
         assert "secretKeyRef" in gw[name]["valueFrom"], name
-    lk = env_of(container(docs, "pipecat-livekit"))
+    lk = env_of(container(docs, "voiceplane-livekit"))
     assert lk["LIVEKIT_KEYS"]["value"] == "$(LIVEKIT_API_KEY): $(LIVEKIT_API_SECRET)"
-    sip = env_of(container(docs, "pipecat-livekit-sip"))
+    sip = env_of(container(docs, "voiceplane-livekit-sip"))
     assert "$(LIVEKIT_API_SECRET)" in sip["SIP_CONFIG_BODY"]["value"]
     assert "$(REDIS_PASSWORD)" in sip["SIP_CONFIG_BODY"]["value"]
-    egress = env_of(container(docs, "pipecat-livekit-egress"))
+    egress = env_of(container(docs, "voiceplane-livekit-egress"))
     assert "$(LIVEKIT_API_SECRET)" in egress["EGRESS_CONFIG_BODY"]["value"]
-    redis = container(docs, "pipecat-redis")
+    redis = container(docs, "voiceplane-redis")
     assert "--requirepass" in redis["args"]
 
 
@@ -179,13 +179,13 @@ def test_auth_mode_and_sso_default_roles_are_validated() -> None:
 
 def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
     docs = render()
-    assert find(docs, "Service", "pipecat-dashboard")["spec"]["type"] == "ClusterIP"
-    assert find(docs, "Service", "pipecat-livekit")["spec"]["type"] == "ClusterIP"
-    env = env_of(container(docs, "pipecat-gateway"))
-    assert env["PIPECAT_COOKIE_SECURE"]["value"] == "true"
-    assert env["PIPECAT_TRUSTED_PROXIES"]["value"] == ""
-    assert env["PIPECAT_ALLOW_INSECURE_DEFAULTS"]["value"] == "false"
-    lk_cfg = find(docs, "Secret", "pipecat-livekit-config")["stringData"]["livekit.yaml"]
+    assert find(docs, "Service", "voiceplane-dashboard")["spec"]["type"] == "ClusterIP"
+    assert find(docs, "Service", "voiceplane-livekit")["spec"]["type"] == "ClusterIP"
+    env = env_of(container(docs, "voiceplane-gateway"))
+    assert env["VOICEPLANE_COOKIE_SECURE"]["value"] == "true"
+    assert env["VOICEPLANE_TRUSTED_PROXIES"]["value"] == ""
+    assert env["VOICEPLANE_ALLOW_INSECURE_DEFAULTS"]["value"] == "false"
+    lk_cfg = find(docs, "Secret", "voiceplane-livekit-config")["stringData"]["livekit.yaml"]
     assert "enable_loopback_candidate: false" in lk_cfg
     assert "keys:" not in lk_cfg
 
@@ -196,60 +196,60 @@ def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
 def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     docs = render()
     crbs = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ClusterRoleBinding"}
-    assert set(crbs) == {"pipecat-gateway-cluster", "pipecat-operator-cluster"}
+    assert set(crbs) == {"voiceplane-gateway-cluster", "voiceplane-operator-cluster"}
     roles = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ClusterRole"}
 
     def verbs(role: str, resource: str) -> set[str]:
         return {v for r in roles[role]["rules"] if resource in r["resources"] for v in r["verbs"]}
 
-    gw = "pipecat-gateway-cluster"
+    gw = "voiceplane-gateway-cluster"
     assert verbs(gw, "namespaces") == {"get", "list", "watch", "create"}
-    assert verbs(gw, "pipecatagents") == {"get", "list", "watch"}
+    assert verbs(gw, "voiceagents") == {"get", "list", "watch"}
     assert verbs(gw, "rolebindings") == {"get", "list", "create"}
     assert verbs(gw, "networkpolicies") == {"get", "list"}
     assert verbs(gw, "secrets") == verbs(gw, "pods") == verbs(gw, "configmaps") == set()
     bind = next(r for r in roles[gw]["rules"] if "clusterroles" in r["resources"])
     assert bind["verbs"] == ["bind"]
-    assert bind["resourceNames"] == ["pipecat-gateway-tenant", "pipecat-operator-tenant"]
+    assert bind["resourceNames"] == ["voiceplane-gateway-tenant", "voiceplane-operator-tenant"]
 
-    op = "pipecat-operator-cluster"
+    op = "voiceplane-operator-cluster"
     assert verbs(op, "pods") == {"get", "list", "watch"}
-    assert verbs("pipecat-operator-tenant", "pods") == {"create", "patch", "delete"}
-    assert verbs("pipecat-gateway-tenant", "secrets") == {
+    assert verbs("voiceplane-operator-tenant", "pods") == {"create", "patch", "delete"}
+    assert verbs("voiceplane-gateway-tenant", "secrets") == {
         "get", "list", "create", "update", "delete",
     }  # fmt: skip
     # E4: the gateway reads, creates and replaces the isolation policy (k8s_client
     # ensure_project_network_policy); it has no patch/delete on it. Pods: state labels via patch.
-    assert verbs("pipecat-gateway-tenant", "networkpolicies") == {"get", "create", "update"}
-    assert verbs("pipecat-gateway-tenant", "resourcequotas") == {"get", "create", "update"}
-    assert verbs("pipecat-gateway-tenant", "pods") == {"get", "list", "watch", "patch"}
+    assert verbs("voiceplane-gateway-tenant", "networkpolicies") == {"get", "create", "update"}
+    assert verbs("voiceplane-gateway-tenant", "resourcequotas") == {"get", "create", "update"}
+    assert verbs("voiceplane-gateway-tenant", "pods") == {"get", "list", "watch", "patch"}
 
     rbs = {
         (d["metadata"]["namespace"], d["roleRef"]["name"]): d
         for d in docs
         if d["kind"] == "RoleBinding"
     }
-    assert ("pipecat-agents", "pipecat-gateway-tenant") in rbs
-    assert ("pipecat-agents", "pipecat-operator-tenant") in rbs
-    sub = rbs[("pipecat-agents", "pipecat-operator-tenant")]["subjects"][0]
+    assert ("voiceplane-agents", "voiceplane-gateway-tenant") in rbs
+    assert ("voiceplane-agents", "voiceplane-operator-tenant") in rbs
+    sub = rbs[("voiceplane-agents", "voiceplane-operator-tenant")]["subjects"][0]
     assert sub == {
         "kind": "ServiceAccount",
-        "name": "pipecat-operator",
-        "namespace": "pipecat-system",
+        "name": "voiceplane-operator",
+        "namespace": "voiceplane-system",
     }
 
 
 def test_validating_admission_policy_scopes_gateway() -> None:
     docs = render()
-    vap = find(docs, "ValidatingAdmissionPolicy", "pipecat-gateway-tenant-scope")
+    vap = find(docs, "ValidatingAdmissionPolicy", "voiceplane-gateway-tenant-scope")
     assert vap["apiVersion"] == "admissionregistration.k8s.io/v1"
     cond = vap["spec"]["matchConditions"][0]["expression"]
-    assert "system:serviceaccount:pipecat-system:pipecat-gateway" in cond
+    assert "system:serviceaccount:voiceplane-system:voiceplane-gateway" in cond
     exprs = " ".join(v["expression"] for v in vap["spec"]["validations"])
-    assert 'namespaceObject.metadata.labels["pipecat.ai/tenant"] == "true"' in exprs
-    assert 'object.metadata.labels["pipecat.ai/tenant"] == "true"' in exprs
-    assert "pipecat-gateway-tenant" in exprs and "pipecat-operator-tenant" in exprs
-    binding = find(docs, "ValidatingAdmissionPolicyBinding", "pipecat-gateway-tenant-scope")
+    assert 'namespaceObject.metadata.labels["voiceplane.io/tenant"] == "true"' in exprs
+    assert 'object.metadata.labels["voiceplane.io/tenant"] == "true"' in exprs
+    assert "voiceplane-gateway-tenant" in exprs and "voiceplane-operator-tenant" in exprs
+    binding = find(docs, "ValidatingAdmissionPolicyBinding", "voiceplane-gateway-tenant-scope")
     assert binding["spec"]["validationActions"] == ["Deny"]
     assert not [
         d for d in render("rbac.admissionPolicy.enabled=false", base=GENERATED)
@@ -259,16 +259,16 @@ def test_validating_admission_policy_scopes_gateway() -> None:
 
 def test_agents_namespace_labels_and_gateway_rbac_env() -> None:
     docs = render()
-    labels = find(docs, "Namespace", "pipecat-agents")["metadata"]["labels"]
-    assert labels["pipecat.ai/tenant"] == "true"
+    labels = find(docs, "Namespace", "voiceplane-agents")["metadata"]["labels"]
+    assert labels["voiceplane.io/tenant"] == "true"
     for mode in ("enforce", "audit", "warn"):
         assert labels[f"pod-security.kubernetes.io/{mode}"] == "restricted"
-    env = env_of(container(docs, "pipecat-gateway"))
-    assert env["PIPECAT_CONTROL_PLANE_NAMESPACE"]["value"] == "pipecat-system"
-    assert env["PIPECAT_GATEWAY_SERVICE_ACCOUNT"]["value"] == "pipecat-gateway"
-    assert env["PIPECAT_OPERATOR_SERVICE_ACCOUNT"]["value"] == "pipecat-operator"
-    assert env["PIPECAT_GATEWAY_TENANT_CLUSTERROLE"]["value"] == "pipecat-gateway-tenant"
-    assert env["PIPECAT_OPERATOR_TENANT_CLUSTERROLE"]["value"] == "pipecat-operator-tenant"
+    env = env_of(container(docs, "voiceplane-gateway"))
+    assert env["VOICEPLANE_CONTROL_PLANE_NAMESPACE"]["value"] == "voiceplane-system"
+    assert env["VOICEPLANE_GATEWAY_SERVICE_ACCOUNT"]["value"] == "voiceplane-gateway"
+    assert env["VOICEPLANE_OPERATOR_SERVICE_ACCOUNT"]["value"] == "voiceplane-operator"
+    assert env["VOICEPLANE_GATEWAY_TENANT_CLUSTERROLE"]["value"] == "voiceplane-gateway-tenant"
+    assert env["VOICEPLANE_OPERATOR_TENANT_CLUSTERROLE"]["value"] == "voiceplane-operator-tenant"
 
 
 # ---------------------------------------------------------------- M2: quotas
@@ -276,23 +276,30 @@ def test_agents_namespace_labels_and_gateway_rbac_env() -> None:
 
 def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
     docs = render()
-    quota = find(docs, "ResourceQuota", "pipecat-tenant-quota")
-    limits = find(docs, "LimitRange", "pipecat-tenant-limits")
-    assert quota["metadata"]["namespace"] == "pipecat-agents"
-    env = env_of(container(docs, "pipecat-gateway"))
-    assert json.loads(env["PIPECAT_TENANT_RESOURCE_QUOTA_JSON"]["value"]) == quota["spec"]["hard"]
-    assert json.loads(env["PIPECAT_TENANT_LIMIT_RANGE_JSON"]["value"]) == limits["spec"]["limits"]
+    quota = find(docs, "ResourceQuota", "voiceplane-tenant-quota")
+    limits = find(docs, "LimitRange", "voiceplane-tenant-limits")
+    assert quota["metadata"]["namespace"] == "voiceplane-agents"
+    env = env_of(container(docs, "voiceplane-gateway"))
+    quota_json = env["VOICEPLANE_TENANT_RESOURCE_QUOTA_JSON"]["value"]
+    limits_json = env["VOICEPLANE_TENANT_LIMIT_RANGE_JSON"]["value"]
+    assert json.loads(quota_json) == quota["spec"]["hard"]
+    assert json.loads(limits_json) == limits["spec"]["limits"]
     hard = quota["spec"]["hard"]
     assert "requests.cpu" in hard
-    # E6: disk, GPUs and PipecatAgent objects are bounded per tenant namespace.
+    # E6: disk, GPUs and VoiceAgent objects are bounded per tenant namespace.
     assert hard["requests.ephemeral-storage"] and hard["limits.ephemeral-storage"]
     assert hard["requests.nvidia.com/gpu"] == "0"
-    assert hard["count/pipecatagents.pipecat.ai"]
+    assert hard["count/voiceagents.voiceplane.io"]
     container_limit = next(i for i in limits["spec"]["limits"] if i["type"] == "Container")
     assert container_limit["default"] and container_limit["defaultRequest"]
     for section in ("default", "defaultRequest", "max"):
         assert container_limit[section]["ephemeral-storage"], section
-    for name in ("pipecat-livekit", "pipecat-gateway", "pipecat-operator", "pipecat-redis"):
+    for name in (
+        "voiceplane-livekit",
+        "voiceplane-gateway",
+        "voiceplane-operator",
+        "voiceplane-redis",
+    ):
         assert container(docs, name)["resources"]["limits"], name
 
 
@@ -301,18 +308,18 @@ def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
 
 def test_agent_network_policy_is_single_source_of_truth() -> None:
     docs = render(*COTURN, "livekitSip.enabled=true")
-    np = find(docs, "NetworkPolicy", "pipecat-agents-isolation")
-    env = env_of(container(docs, "pipecat-gateway"))
-    assert json.loads(env["PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"]["value"]) == np["spec"]
-    op_env = env_of(container(docs, "pipecat-operator"))
-    assert op_env["PIPECAT_REQUIRE_NETWORK_POLICY"]["value"] == "true"
+    np = find(docs, "NetworkPolicy", "voiceplane-agents-isolation")
+    env = env_of(container(docs, "voiceplane-gateway"))
+    assert json.loads(env["VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON"]["value"]) == np["spec"]
+    op_env = env_of(container(docs, "voiceplane-operator"))
+    assert op_env["VOICEPLANE_REQUIRE_NETWORK_POLICY"]["value"] == "true"
 
 
 def test_agent_network_policy_contents() -> None:
     docs = render(
         *COTURN, "networkPolicy.extraDeniedCidrs[0]=203.0.113.7/32",
     )  # fmt: skip
-    spec = find(docs, "NetworkPolicy", "pipecat-agents-isolation")["spec"]
+    spec = find(docs, "NetworkPolicy", "voiceplane-agents-isolation")["spec"]
 
     # Ingress only from gateway pods on the runner port.
     (ingress,) = spec["ingress"]
@@ -354,8 +361,8 @@ def test_agent_network_policy_contents() -> None:
 
 def test_gateway_and_operator_default_deny_egress() -> None:
     docs = render()  # the baseline sets networkPolicy.apiServerCidrs[0]=172.18.0.2/32
-    gw = find(docs, "NetworkPolicy", "pipecat-gateway-egress")["spec"]
-    op = find(docs, "NetworkPolicy", "pipecat-operator-egress")["spec"]
+    gw = find(docs, "NetworkPolicy", "voiceplane-gateway-egress")["spec"]
+    op = find(docs, "NetworkPolicy", "voiceplane-operator-egress")["spec"]
     for spec in (gw, op):
         assert spec["policyTypes"] == ["Egress"]
         api = next(
@@ -368,7 +375,7 @@ def test_gateway_and_operator_default_deny_egress() -> None:
     tenant = next(
         r for r in gw["egress"]
         if r.get("to") and "namespaceSelector" in r["to"][0]
-        and r["to"][0]["namespaceSelector"]["matchLabels"].get("pipecat.ai/tenant") == "true"
+        and r["to"][0]["namespaceSelector"]["matchLabels"].get("voiceplane.io/tenant") == "true"
     )  # fmt: skip
     assert tenant["ports"] == [{"protocol": "TCP", "port": 8080}]
     internet = next(
@@ -388,17 +395,17 @@ def test_gateway_and_operator_default_deny_egress() -> None:
 
 def test_gateway_sqlite_on_pvc_with_recreate_and_read_only_root() -> None:
     docs = render()
-    pvc = find(docs, "PersistentVolumeClaim", "pipecat-gateway-data")
+    pvc = find(docs, "PersistentVolumeClaim", "voiceplane-gateway-data")
     assert pvc["spec"]["resources"]["requests"]["storage"] == "1Gi"
-    dep = find(docs, "Deployment", "pipecat-gateway")
+    dep = find(docs, "Deployment", "voiceplane-gateway")
     assert dep["spec"]["replicas"] == 1
     assert dep["spec"]["strategy"] == {"type": "Recreate"}
     gw_c = dep["spec"]["template"]["spec"]["containers"][0]
     env = env_of(gw_c)
-    assert env["PIPECAT_DATABASE_URL"]["value"] == "sqlite+aiosqlite:////data/pipecat.db"
+    assert env["VOICEPLANE_DATABASE_URL"]["value"] == "sqlite+aiosqlite:////data/voiceplane.db"
     mounts = {m["mountPath"] for m in gw_c["volumeMounts"]}
     assert {"/data", "/tmp"} <= mounts
-    for name in ("pipecat-gateway", "pipecat-operator", "pipecat-redis"):
+    for name in ("voiceplane-gateway", "voiceplane-operator", "voiceplane-redis"):
         assert container(docs, name)["securityContext"]["readOnlyRootFilesystem"] is True, name
 
 
@@ -406,12 +413,12 @@ def test_sqlite_with_multiple_replicas_fails_and_external_db_uses_secret() -> No
     render_error("gateway.replicas=2", message="SQLite")
     docs = render(
         "gateway.replicas=2",
-        "gateway.databaseUrl=postgresql+asyncpg://u:p@db:5432/pipecat",
+        "gateway.databaseUrl=postgresql+asyncpg://u:p@db:5432/voiceplane",
     )  # fmt: skip
-    dep = find(docs, "Deployment", "pipecat-gateway")
+    dep = find(docs, "Deployment", "voiceplane-gateway")
     assert dep["spec"]["replicas"] == 2
     env = env_of(dep["spec"]["template"]["spec"]["containers"][0])
-    assert env["PIPECAT_DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "databaseUrl"
+    assert env["VOICEPLANE_DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "databaseUrl"
     assert not [d for d in docs if d["kind"] == "PersistentVolumeClaim"]
 
 
@@ -429,10 +436,10 @@ def test_oauth_requires_domain_or_group_map_unless_open_registration() -> None:
         "gateway.auth.oauth2.allowOpenRegistration=true",
         "gateway.auth.oauth2.adminEmails=root@example.com",
     )  # fmt: skip
-    env = env_of(container(docs, "pipecat-gateway"))
-    assert env["PIPECAT_OAUTH2_DEFAULT_ROLE"]["value"] == "viewer"
-    assert env["PIPECAT_OAUTH2_ALLOW_OPEN_REGISTRATION"]["value"] == "true"
-    assert env["PIPECAT_OAUTH2_ADMIN_EMAILS"]["value"] == "root@example.com"
+    env = env_of(container(docs, "voiceplane-gateway"))
+    assert env["VOICEPLANE_OAUTH2_DEFAULT_ROLE"]["value"] == "viewer"
+    assert env["VOICEPLANE_OAUTH2_ALLOW_OPEN_REGISTRATION"]["value"] == "true"
+    assert env["VOICEPLANE_OAUTH2_ADMIN_EMAILS"]["value"] == "root@example.com"
 
 
 # ---------------------------------------------------------------- M3 / L11: operator env
@@ -443,14 +450,14 @@ def test_operator_internal_secret_required_and_allowlists() -> None:
         "agents.allowedServiceAccounts={bot-a,bot-b}",
         "agents.allowedTolerationKeys={gpu}",
     )  # fmt: skip
-    env = env_of(container(docs, "pipecat-operator"))
-    ref = env["PIPECAT_INTERNAL_AUTH_SECRET"]["valueFrom"]["secretKeyRef"]
+    env = env_of(container(docs, "voiceplane-operator"))
+    ref = env["VOICEPLANE_INTERNAL_AUTH_SECRET"]["valueFrom"]["secretKeyRef"]
     assert "optional" not in ref
-    assert env["PIPECAT_ALLOWED_AGENT_SERVICE_ACCOUNTS"]["value"] == "bot-a,bot-b"
-    assert env["PIPECAT_ALLOWED_TOLERATION_KEYS"]["value"] == "gpu"
-    assert env["PIPECAT_ALLOWED_NODE_SELECTOR_KEYS"]["value"] == ""
-    assert env["PIPECAT_FORCE_IMAGE_PULL_ALWAYS"]["value"] == "true"
-    assert "PIPECAT_ALLOW_CUSTOM_SERVICE_ACCOUNTS" not in env
+    assert env["VOICEPLANE_ALLOWED_AGENT_SERVICE_ACCOUNTS"]["value"] == "bot-a,bot-b"
+    assert env["VOICEPLANE_ALLOWED_TOLERATION_KEYS"]["value"] == "gpu"
+    assert env["VOICEPLANE_ALLOWED_NODE_SELECTOR_KEYS"]["value"] == ""
+    assert env["VOICEPLANE_FORCE_IMAGE_PULL_ALWAYS"]["value"] == "true"
+    assert "VOICEPLANE_ALLOW_CUSTOM_SERVICE_ACCOUNTS" not in env
 
 
 # ---------------------------------------------------------------- M5: coturn
@@ -461,7 +468,7 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
         *COTURN, "coturn.allowClusterPeers=true",
         "coturn.allowedPeerCidrs={10.244.0.0/16}",
     )  # fmt: skip
-    conf = find(docs, "Secret", "pipecat-coturn-config")["stringData"]["turnserver.conf"]
+    conf = find(docs, "Secret", "voiceplane-coturn-config")["stringData"]["turnserver.conf"]
     assert "use-auth-secret" in conf
     assert "lt-cred-mech" not in conf and "user=" not in conf
     for deny in (
@@ -476,16 +483,16 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
         assert deny in conf
     assert "allowed-peer-ip=10.244.0.0-10.244.255.255" in conf
     assert "user-quota=" in conf and "total-quota=" in conf and "no-tcp-relay" in conf
-    coturn = container(docs, "pipecat-coturn")
+    coturn = container(docs, "voiceplane-coturn")
     assert "-n" not in coturn["args"]  # -n would make turnserver ignore the config file
     assert "--static-auth-secret=$(TURN_SHARED_SECRET)" in coturn["args"]
-    env = env_of(container(docs, "pipecat-gateway"))
-    assert env["PIPECAT_TURN_SHARED_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == (
+    env = env_of(container(docs, "voiceplane-gateway"))
+    assert env["VOICEPLANE_TURN_SHARED_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == (
         "turnSharedSecret"
     )
-    assert env["PIPECAT_INTERNAL_TURN_URLS"]["value"].startswith("turn:pipecat-coturn.")
-    assert env["PIPECAT_TURN_CREDENTIAL_TTL_SECONDS"]["value"] == "3600"
-    assert "turn:" not in env["PIPECAT_ICE_SERVERS_JSON"]["value"]
+    assert env["VOICEPLANE_INTERNAL_TURN_URLS"]["value"].startswith("turn:voiceplane-coturn.")
+    assert env["VOICEPLANE_TURN_CREDENTIAL_TTL_SECONDS"]["value"] == "3600"
+    assert "turn:" not in env["VOICEPLANE_ICE_SERVERS_JSON"]["value"]
 
 
 # ---------------------------------------------------------------- M6: metrics
@@ -493,15 +500,15 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
 
 def test_gateway_metrics_on_separate_unrouted_port() -> None:
     docs = render("observability.serviceMonitor.enabled=true")
-    gw_c = container(docs, "pipecat-gateway")
+    gw_c = container(docs, "voiceplane-gateway")
     assert {"name": "metrics", "containerPort": 9090} in gw_c["ports"]
-    assert env_of(gw_c)["PIPECAT_METRICS_PORT"]["value"] == "9090"
-    metrics_svc = find(docs, "Service", "pipecat-gateway-metrics")
+    assert env_of(gw_c)["VOICEPLANE_METRICS_PORT"]["value"] == "9090"
+    metrics_svc = find(docs, "Service", "voiceplane-gateway-metrics")
     assert metrics_svc["spec"]["type"] == "ClusterIP"
     assert metrics_svc["spec"]["ports"][0]["name"] == "metrics"
-    public_ports = find(docs, "Service", "pipecat-gateway")["spec"]["ports"]
+    public_ports = find(docs, "Service", "voiceplane-gateway")["spec"]["ports"]
     assert [p["name"] for p in public_ports] == ["http"]
-    sm = find(docs, "ServiceMonitor", "pipecat-metrics")
+    sm = find(docs, "ServiceMonitor", "voiceplane-metrics")
     assert [e["port"] for e in sm["spec"]["endpoints"]] == ["metrics"]
 
 
@@ -510,14 +517,14 @@ def test_gateway_metrics_on_separate_unrouted_port() -> None:
 
 def test_dashboard_and_gateway_share_proxy_secret() -> None:
     docs = render()
-    dash = env_of(container(docs, "pipecat-dashboard"))
-    gw = env_of(container(docs, "pipecat-gateway"))
+    dash = env_of(container(docs, "voiceplane-dashboard"))
+    gw = env_of(container(docs, "voiceplane-gateway"))
     for env in (dash, gw):
-        assert env["PIPECAT_PROXY_SHARED_SECRET"]["valueFrom"]["secretKeyRef"] == {
-            "name": "pipecat-secrets",
+        assert env["VOICEPLANE_PROXY_SHARED_SECRET"]["valueFrom"]["secretKeyRef"] == {
+            "name": "voiceplane-secrets",
             "key": "proxySharedSecret",
         }
-    assert dash["PIPECAT_CSP_CONNECT_SRC"]["value"] == "ws://localhost:7880"
+    assert dash["VOICEPLANE_CSP_CONNECT_SRC"]["value"] == "ws://localhost:7880"
 
 
 # ---------------------------------------------------------------- images / kind
@@ -526,26 +533,26 @@ def test_dashboard_and_gateway_share_proxy_secret() -> None:
 def test_image_digest_pinning() -> None:
     digest = "sha256:" + "a" * 64
     docs = render(f"gateway.image.digest={digest}", f"livekit.imageDigest={digest}")
-    assert container(docs, "pipecat-gateway")["image"] == (
-        f"ghcr.io/d-nyamkhuu/pipecat-k8s/gateway@{digest}"
+    assert container(docs, "voiceplane-gateway")["image"] == (
+        f"ghcr.io/d-nyamkhuu/voiceplane/gateway@{digest}"
     )
-    assert container(docs, "pipecat-livekit")["image"].endswith(f"@{digest}")
-    assert container(docs, "pipecat-operator")["image"] == (
-        f"ghcr.io/d-nyamkhuu/pipecat-k8s/operator:{APP_VERSION}"
+    assert container(docs, "voiceplane-livekit")["image"].endswith(f"@{digest}")
+    assert container(docs, "voiceplane-operator")["image"] == (
+        f"ghcr.io/d-nyamkhuu/voiceplane/operator:{APP_VERSION}"
     )
 
 
 def test_kind_values_render_with_node_ports_and_no_bridge_exception() -> None:
     docs = render(values_files=[KIND_VALUES])
-    dash = find(docs, "Service", "pipecat-dashboard")["spec"]
+    dash = find(docs, "Service", "voiceplane-dashboard")["spec"]
     assert dash["type"] == "NodePort" and dash["ports"][0]["nodePort"] == 30080
-    lk = find(docs, "Service", "pipecat-livekit")["spec"]
+    lk = find(docs, "Service", "voiceplane-livekit")["spec"]
     assert lk["type"] == "NodePort"
-    np = find(docs, "NetworkPolicy", "pipecat-agents-isolation")["spec"]
+    np = find(docs, "NetworkPolicy", "voiceplane-agents-isolation")["spec"]
     cidrs = [r["to"][0]["ipBlock"]["cidr"] for r in np["egress"] if "ipBlock" in r["to"][0]]
     assert cidrs == ["0.0.0.0/0"]
-    op_env = env_of(container(docs, "pipecat-operator"))
-    assert op_env["PIPECAT_FORCE_IMAGE_PULL_ALWAYS"]["value"] == "false"
+    op_env = env_of(container(docs, "voiceplane-operator"))
+    assert op_env["VOICEPLANE_FORCE_IMAGE_PULL_ALWAYS"]["value"] == "false"
 
 
 def test_kind_port_mappings_bind_loopback_only() -> None:
@@ -558,12 +565,12 @@ def test_kind_port_mappings_bind_loopback_only() -> None:
 
 def test_operator_never_overlaps_without_leader_election() -> None:
     # Two operators reconciling at once (old and new pod during a rolling upgrade) churn warm pods.
-    dep = find(render(), "Deployment", "pipecat-operator")
+    dep = find(render(), "Deployment", "voiceplane-operator")
     assert dep["spec"]["strategy"] == {"type": "Recreate"}
     ha = find(
         render("operator.leaderElection=true", "operator.replicas=2"),
         "Deployment",
-        "pipecat-operator",
+        "voiceplane-operator",
     )
     assert "strategy" not in ha["spec"]
 
@@ -648,7 +655,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
     pdbs_ha = render(
         "gateway.replicas=2",
         # H11: SQLite on a RWO volume forces one replica; HA needs an external DB
-        "gateway.databaseUrl=postgresql+asyncpg://pipecat:pw@db:5432/pipecat",
+        "gateway.databaseUrl=postgresql+asyncpg://voiceplane:pw@db:5432/voiceplane",
         show_only=["templates/pdb.yaml"],
         release="ha",
     )

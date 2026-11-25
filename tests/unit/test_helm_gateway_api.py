@@ -2,7 +2,7 @@
 
 Renders start from helm_render.CLIENT_SIDE (see global.clientSideRender in values.yaml and
 tests/unit/test_chart_guards.py). The gateway's public path list is shared by both templates
-(pipecat-k8s.gatewayPublicPaths); /internal and /metrics must never be routed.
+(voiceplane.gatewayPublicPaths); /internal and /metrics must never be routed.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from helm_render import render_error, requires_helm
 pytestmark = requires_helm
 
 Render = Callable[..., list[dict[str, Any]]]
-GATEWAY_BACKEND = [{"name": "pipecat-gateway", "port": 8000}]
+GATEWAY_BACKEND = [{"name": "voiceplane-gateway", "port": 8000}]
 HTTPROUTE = ("gateway.httpRoute.enabled=true", "gateway.httpRoute.parentRefs[0].name=main-gateway")
 
 
@@ -52,7 +52,7 @@ def test_httproute_gateway_and_dashboard_split_defaults(render: Render) -> None:
 
     # Rule 3: SPA Dashboard served via Nginx service
     assert rules[2]["matches"] == [{"path": {"type": "PathPrefix", "value": "/"}}]
-    assert rules[2]["backendRefs"] == [{"name": "pipecat-dashboard", "port": 80}]
+    assert rules[2]["backendRefs"] == [{"name": "voiceplane-dashboard", "port": 80}]
 
 
 def test_httproute_dashboard_disabled_routes_only_public_gateway_paths(render: Render) -> None:
@@ -75,7 +75,7 @@ def test_ingress_dashboard_disabled_routes_only_public_gateway_paths(render: Ren
         ("/v1", "Prefix"), ("/auth", "Prefix"), ("/scim", "Prefix"), ("/ws", "Prefix"),
         ("/healthz", "Exact"),
     ]  # fmt: skip
-    assert {p["backend"]["service"]["name"] for p in paths} == {"pipecat-gateway"}
+    assert {p["backend"]["service"]["name"] for p in paths} == {"voiceplane-gateway"}
 
 
 def test_ingress_annotations_and_dashboard_catch_all(render: Render) -> None:
@@ -89,7 +89,7 @@ def test_ingress_annotations_and_dashboard_catch_all(render: Render) -> None:
     paths = ing["spec"]["rules"][0]["http"]["paths"]
     # The gateway paths are the dashboard-disabled list above; only "/" is added, to the SPA.
     assert [p["path"] for p in paths] == ["/v1", "/auth", "/scim", "/ws", "/healthz", "/"]
-    assert paths[-1]["backend"]["service"]["name"] == "pipecat-dashboard"
+    assert paths[-1]["backend"]["service"]["name"] == "voiceplane-dashboard"
 
 
 def test_httproute_livekit_signaling(render: Render) -> None:
@@ -98,6 +98,6 @@ def test_httproute_livekit_signaling(render: Render) -> None:
         "livekit.httpRoute.parentRefs[0].name=main-gateway",
         show_only=["templates/httproute.yaml"],
     )
-    assert lk["metadata"]["name"] == "pipecat-livekit"
+    assert lk["metadata"]["name"] == "voiceplane-livekit"
     assert lk["spec"]["rules"][0]["timeouts"] == {"request": "0s"}
-    assert lk["spec"]["rules"][0]["backendRefs"] == [{"name": "pipecat-livekit", "port": 7880}]
+    assert lk["spec"]["rules"][0]["backendRefs"] == [{"name": "voiceplane-livekit", "port": 7880}]

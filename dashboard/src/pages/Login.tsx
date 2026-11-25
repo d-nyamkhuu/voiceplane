@@ -37,7 +37,7 @@ export function Login({ config, onSuccess, onCancel }: Props) {
             <Radio className="h-5 w-5 text-white" />
           </div>
           <div>
-            <h1 className="text-lg font-bold tracking-tight text-slate-900">pipecat-k8s</h1>
+            <h1 className="text-lg font-bold tracking-tight text-slate-900">Voiceplane</h1>
             <p className="text-xs text-slate-500">Self-Hosted Voice AI Control Plane</p>
           </div>
         </div>

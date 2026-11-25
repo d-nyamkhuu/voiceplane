@@ -1,0 +1,32 @@
+{{- if .Values.pdb.enabled }}
+{{- if gt (int .Values.gateway.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.gatewayMinAvailable }}
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 6 }}
+---
+{{- end }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-active-agents
+  namespace: {{ .Values.global.agentsNamespace }}
+  labels:
+    {{- include "voiceplane.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 0
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app.kubernetes.io/managed-by: voiceplane-operator
+      voiceplane.io/state: active
+{{- end }}

@@ -530,7 +530,7 @@ export function Agents({
     (s) => s.type === "kubernetes.io/dockerconfigjson"
   );
   const knownImages = Array.from(
-    new Set(["pipecat-k8s/example-livekit-agent:dev", ...agents.map((a) => a.spec.image)])
+    new Set(["voiceplane/example-livekit-agent:dev", ...agents.map((a) => a.spec.image)])
   );
   const filteredAgents = agents.filter((a) => {
     const q = query.trim().toLowerCase();
@@ -558,7 +558,7 @@ export function Agents({
         <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Agents &amp; Pools</h1>
           <p className="mt-0.5 text-xs text-slate-500">
-            Pre-warmed <code className="rounded bg-slate-100 px-1 py-0.5">PipecatAgent</code>{" "}
+            Pre-warmed <code className="rounded bg-slate-100 px-1 py-0.5">VoiceAgent</code>{" "}
             workloads with zero-downtime call draining.
           </p>
         </div>
@@ -954,7 +954,7 @@ export function Agents({
                     onClick={() => {
                       setDeployMode("code");
                       setDirty(true);
-                      if (!image.trim() || image === "pipecat-k8s/example-livekit-agent:dev") {
+                      if (!image.trim() || image === "voiceplane/example-livekit-agent:dev") {
                         setImage(defaultRunnerImage);
                       }
                     }}
@@ -1673,7 +1673,7 @@ export function Agents({
                               setSipUser(e.target.value);
                               setDirty(true);
                             }}
-                            placeholder="Default SIP user (e.g. pipecat)"
+                            placeholder="Default SIP user (e.g. voiceplane)"
                             className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900 sm:col-span-3"
                           />
                         </div>
@@ -1844,7 +1844,7 @@ export function Agents({
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title={`Delete agent '${deleteTarget?.name}'?`}
-        description={`This deletes the PipecatAgent CRD in namespace '${deleteTarget?.namespace}' and terminates its managed pod pool.`}
+        description={`This deletes the VoiceAgent CRD in namespace '${deleteTarget?.namespace}' and terminates its managed pod pool.`}
         confirmLabel="Delete Agent"
         busy={busy}
         onConfirm={() => void confirmDelete()}

@@ -11,7 +11,7 @@ from gateway_profiles import (
     STATIC_KEY_SETTINGS,
     STATIC_SESSION_SECRET,
 )
-from pipecat_k8s_common.auth import mint_callback_token, mint_session_token, verify_session_token
+from voiceplane_common.auth import mint_callback_token, mint_session_token, verify_session_token
 
 
 # Combined security review 2026-11-24, finding L1.

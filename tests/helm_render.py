@@ -20,7 +20,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-CHART_DIR = ROOT / "charts" / "pipecat-kubernetes"
+CHART_DIR = ROOT / "charts" / "voiceplane"
 KIND_VALUES = ROOT / "deploy" / "kind" / "values-kind.yaml"
 APP_VERSION = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text(encoding="utf-8"))["appVersion"]
 
@@ -44,7 +44,7 @@ INFRA_SECRETS: tuple[str, ...] = (
 CLIENT_SIDE: tuple[str, ...] = (
     "global.clientSideRender=true",
     *API_CIDR,
-    "gateway.existingSecret=pipecat-app",
+    "gateway.existingSecret=voiceplane-app",
     *INFRA_SECRETS,
 )
 # Chart-generated secrets can only be observed offline with the guard off.
@@ -57,8 +57,8 @@ def helm_template(
     values_files: Iterable[str | Path] = (),
     args: Iterable[str] = (),
     show_only: Iterable[str] = (),
-    release: str = "pipecat",
-    namespace: str = "pipecat-system",
+    release: str = "voiceplane",
+    namespace: str = "voiceplane-system",
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Run helm template and return the completed process (stdout = manifests, stderr = errors)."""

@@ -177,7 +177,7 @@ export function Organizations({
         `Created organization '${created.name}'`,
         `Isolated namespace '${created.namespace}' with NetworkPolicy.`
       );
-      window.dispatchEvent(new Event("pipecat:projects-changed"));
+      window.dispatchEvent(new Event("voiceplane:projects-changed"));
       await load();
     } catch (err) {
       setError(formatApiError(err));
@@ -193,7 +193,7 @@ export function Organizations({
       await api.deleteProject(deleteTarget.id);
       toast.success(`Removed organization '${deleteTarget.name}'`);
       setDeleteTarget(null);
-      window.dispatchEvent(new Event("pipecat:projects-changed"));
+      window.dispatchEvent(new Event("voiceplane:projects-changed"));
       await load();
     } catch (err) {
       toast.error("Failed to remove organization", formatApiError(err));
@@ -219,9 +219,8 @@ export function Organizations({
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Organizations</h1>
           <p className="mt-0.5 text-xs text-slate-500">
             Each Organization maps 1:1 to an isolated Kubernetes Namespace with ingress/egress
-            NetworkPolicy and{" "}
-            <code className="rounded bg-slate-100 px-1 py-0.5">/v1/organizations/&#123;org&#125;/*</code>{" "}
-            SDK compatibility.
+            NetworkPolicy, tenant RBAC, and resource quotas managed via{" "}
+            <code className="rounded bg-slate-100 px-1 py-0.5">/v1/projects</code>.
           </p>
         </div>
         {isSystemAdmin && (
@@ -502,7 +501,7 @@ export function Organizations({
                     .toLowerCase()
                     .replace(/[^a-z0-9-]+/g, "-")
                     .replace(/^-+|-+$/g, "");
-                  setProjNs(slug ? `pipecat-${slug}` : "");
+                  setProjNs(slug ? `voiceplane-${slug}` : "");
                 }
               }}
               required
@@ -512,7 +511,7 @@ export function Organizations({
           <label className="block text-xs">
             <span className="font-semibold text-slate-800">Kubernetes Namespace</span>
             <input
-              placeholder="e.g. pipecat-team-sales"
+              placeholder="e.g. voiceplane-team-sales"
               pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
               value={projNs}
               onChange={(e) => {

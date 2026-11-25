@@ -26,7 +26,7 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
       try {
         const list = await api.listProjects();
         setProjects(list);
-        const defaultNs = me?.defaultNamespace || "pipecat-agents";
+        const defaultNs = me?.defaultNamespace || "voiceplane-agents";
         const allowed = me?.user.allowedNamespaces || ["*"];
         const isSysAdmin = !me || me.user.role === "system_admin";
         const isAll = isSysAdmin || allowed.includes("*");
@@ -78,8 +78,8 @@ export function useAuthSession(setActiveNs: (ns: string) => void) {
     const handler = () => {
       void loadProjects(authMe);
     };
-    window.addEventListener("pipecat:projects-changed", handler);
-    return () => window.removeEventListener("pipecat:projects-changed", handler);
+    window.addEventListener("voiceplane:projects-changed", handler);
+    return () => window.removeEventListener("voiceplane:projects-changed", handler);
   }, [loadProjects, authMe]);
 
   /** Local half of logout (call after `api.logout()` resolves). */

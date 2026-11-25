@@ -14,17 +14,17 @@ import pytest
 import websockets
 from fastapi import FastAPI, Response
 from gateway_profiles import STATIC_KEY_SETTINGS
-from pipecat_k8s_common.auth import runner_callback_key, runner_command_key
-from pipecat_k8s_common.constants import TransportType
-from pipecat_k8s_common.crd import PipecatAgentSpec, ScalingSpec, TransportsSpec
-from pipecat_k8s_common.models import PodSummary
-from pipecat_k8s_runner.server import AgentRunner, create_runner_app
-from pipecat_k8s_runner.types import (
+from prometheus_client import generate_latest
+from voiceplane_common.auth import runner_callback_key, runner_command_key
+from voiceplane_common.constants import TransportType
+from voiceplane_common.crd import ScalingSpec, TransportsSpec, VoiceAgentSpec
+from voiceplane_common.models import PodSummary
+from voiceplane_runner.server import AgentRunner, create_runner_app
+from voiceplane_runner.types import (
     LiveKitRunnerArguments,
     RunnerArguments,
     WebSocketRunnerArguments,
 )
-from prometheus_client import generate_latest
 
 
 async def test_full_livekit_and_websocket_session_lifecycle(
@@ -57,8 +57,8 @@ async def test_full_livekit_and_websocket_session_lifecycle(
     )
     master_secret = "e2e-internal-master-secret-0123456789abcdef"
     # The operator injects keys derived for this one pod; never the master secret (C1).
-    runner.command_key = runner_command_key(master_secret, "pipecat-agents", "pod-warm-1")
-    runner.callback_key = runner_callback_key(master_secret, "pipecat-agents", "pod-warm-1")
+    runner.command_key = runner_command_key(master_secret, "voiceplane-agents", "pod-warm-1")
+    runner.callback_key = runner_callback_key(master_secret, "voiceplane-agents", "pod-warm-1")
     runner_app = create_runner_app(runner, register_routes_fn=register_routes)
     runner_port = live_server(runner_app)
 
@@ -81,7 +81,7 @@ async def test_full_livekit_and_websocket_session_lifecycle(
 
     assert prewarmed_flag["called"] is True
 
-    spec = PipecatAgentSpec(
+    spec = VoiceAgentSpec(
         image="repo/test-bot:v1",
         runnerPort=runner_port,
         scaling=ScalingSpec(minAgents=1, maxAgents=1, reusePolicy="Cooldown"),
@@ -91,7 +91,7 @@ async def test_full_livekit_and_websocket_session_lifecycle(
     rev = agent.revision
     k8s.pods["pod-warm-1"] = PodSummary(
         name="pod-warm-1",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         agentName="voice-bot",
         revision=rev,
         state="warm",
@@ -102,7 +102,7 @@ async def test_full_livekit_and_websocket_session_lifecycle(
 
     # Register the pre-warmed pod in Redis
     await register_warm_pod(
-        "pipecat-agents",
+        "voiceplane-agents",
         "voice-bot",
         rev,
         "pod-warm-1",
@@ -169,9 +169,9 @@ async def test_full_livekit_and_websocket_session_lifecycle(
         async with websockets.connect(ws_data["wsUrl"]) as ws:
             ready_msg = json.loads(await ws.recv())
             assert ready_msg["ready"] is True
-            await ws.send("hello pipecat")
+            await ws.send("hello voiceplane")
             echo_msg = json.loads(await ws.recv())
-            assert echo_msg["echo"] == "hello pipecat"
+            assert echo_msg["echo"] == "hello voiceplane"
 
         # Verify one-time token replay is rejected
         with pytest.raises(websockets.InvalidStatus):
@@ -187,12 +187,12 @@ async def test_full_livekit_and_websocket_session_lifecycle(
         assert len(sessions_resp.json()) == 2
 
         # Metrics are recorded, but never served on the public port (M6): production
-        # serves them on the separate PIPECAT_METRICS_PORT listener only.
+        # serves them on the separate VOICEPLANE_METRICS_PORT listener only.
         metrics_resp = await client.get(f"{gw}/metrics")
         assert metrics_resp.status_code == 404
         metrics_text = generate_latest().decode("utf-8")
-        assert "pipecat_gateway_sessions_started_total" in metrics_text
-        assert "pipecat_gateway_rejected_429_total" in metrics_text
+        assert "voiceplane_gateway_sessions_started_total" in metrics_text
+        assert "voiceplane_gateway_rejected_429_total" in metrics_text
 
 
 # Combined security review 2026-11-24, finding C3.
@@ -208,7 +208,7 @@ async def test_session_proxy_is_bearer_only_and_neutralises_html(
     @upstream.get("/x")
     async def evil() -> Response:
         resp = Response("<script>fetch('/v1/api-keys')</script>", media_type="text/html")
-        resp.set_cookie("pipecat_session", "attacker-jwt")
+        resp.set_cookie("voiceplane_session", "attacker-jwt")
         resp.headers["X-Custom-Leak"] = "1"
         return resp
 
@@ -218,7 +218,7 @@ async def test_session_proxy_is_bearer_only_and_neutralises_html(
 
     port = live_server(upstream)
     app = gateway_app(**STATIC_KEY_SETTINGS)
-    spec = PipecatAgentSpec(
+    spec = VoiceAgentSpec(
         image="repo/bot:v1",
         runnerPort=port,
         transports=TransportsSpec(default=TransportType.WEBSOCKET),
@@ -241,7 +241,7 @@ async def test_session_proxy_is_bearer_only_and_neutralises_html(
             )
             assert login.status_code == 200
             assert "accessToken" not in login.json()  # L1: JWT not handed to JavaScript
-            cookie = login.cookies["__Host-pipecat_session"]
+            cookie = login.cookies["__Host-voiceplane_session"]
 
             start = await c.post(
                 "/v1/public/bot/start",
@@ -254,7 +254,7 @@ async def test_session_proxy_is_bearer_only_and_neutralises_html(
             url = f"/v1/public/bot/sessions/{sid}/x"
 
             # The dashboard cookie alone is not accepted on the proxy
-            c.cookies.set("__Host-pipecat_session", cookie)
+            c.cookies.set("__Host-voiceplane_session", cookie)
             assert (await c.get(url)).status_code == 401
             c.cookies.clear()
 

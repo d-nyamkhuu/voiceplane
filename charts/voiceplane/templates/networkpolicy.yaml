@@ -1,0 +1,160 @@
+{{- if .Values.networkPolicy.enabled }}
+# 1. Agent pod isolation. The spec comes from the voiceplane.agentNetworkPolicySpec helper, which
+#    is also passed to the gateway (VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON) and applied verbatim in
+#    every tenant namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: voiceplane-agents-isolation
+  namespace: {{ .Values.global.agentsNamespace }}
+  labels:
+    {{- include "voiceplane.labels" . | nindent 4 }}
+spec:
+  {{- include "voiceplane.agentNetworkPolicySpec" . | nindent 2 }}
+---
+# 2. Gateway default-deny egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-gateway-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    {{- include "voiceplane.apiServerEgressRule" . | nindent 4 }}
+    {{- if include "voiceplane.bundledRedis" . }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "redis") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.redis.port }}
+    {{- end }}
+    # Agent runner pods in tenant namespaces.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              voiceplane.io/tenant: "true"
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: voiceplane-operator
+      ports:
+        {{- include "voiceplane.runnerPorts" . | nindent 8 }}
+    # Other gateway replicas (internal URL).
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8000
+    {{- if .Values.livekit.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "livekit") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.livekit.service.wsPort }}
+    {{- end }}
+    {{- if .Values.coturn.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "coturn") | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 3478
+        - protocol: TCP
+          port: 3478
+    {{- end }}
+    {{- if .Values.livekitSip.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: {{ .Values.livekitSip.sipPort }}
+        - protocol: TCP
+          port: {{ .Values.livekitSip.sipPort }}
+    {{- end }}
+    # Public internet (webhooks, LLM/STT/TTS providers, OAuth IdP), never private/metadata ranges.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- include "voiceplane.deniedCidrs" . | nindent 14 }}
+    {{- range .Values.networkPolicy.gatewayAllowedEgressCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+    {{- end }}
+---
+# 3. Operator default-deny egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-operator-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "operator") | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    {{- include "voiceplane.apiServerEgressRule" . | nindent 4 }}
+    {{- if include "voiceplane.bundledRedis" . }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "redis") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.redis.port }}
+    {{- end }}
+    {{- range .Values.networkPolicy.operatorAllowedEgressCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+    {{- end }}
+{{- if .Values.redis.enabled }}
+---
+# 4. Redis Ingress Isolation: only control-plane pods in the release namespace may reach Redis.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-redis-isolation
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "redis") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "redis") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: ["gateway", "operator", "livekit", "livekit-sip", "livekit-egress"]
+      ports:
+        - protocol: TCP
+          port: {{ .Values.redis.port }}
+{{- end }}
+{{- end }}

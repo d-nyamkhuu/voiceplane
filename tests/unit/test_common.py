@@ -1,4 +1,4 @@
-"""Unit tests for pipecat_k8s_common: CRD models and schema, revision hashing, profiles, auth."""
+"""Unit tests for voiceplane_common: CRD models and schema, revision hashing, profiles, auth."""
 
 from __future__ import annotations
 
@@ -6,21 +6,21 @@ import pytest
 import yaml
 from helm_render import CHART_DIR
 from kubernetes_asyncio.client.exceptions import ApiException
-from pipecat_k8s_common.auth import (
+from voiceplane_common.auth import (
     mint_session_token,
     verify_bearer_token,
     verify_session_token,
 )
-from pipecat_k8s_common.crd import (
+from voiceplane_common.crd import (
     CanarySpec,
     EnvVarSpec,
-    PipecatAgentSpec,
     ScalingSpec,
+    VoiceAgentSpec,
     build_canary_pod_spec,
     compute_revision,
 )
-from pipecat_k8s_common.k8s import ignore_404
-from pipecat_k8s_common.profiles import resolve_resources
+from voiceplane_common.k8s import ignore_404
+from voiceplane_common.profiles import resolve_resources
 
 
 def test_scaling_bounds_validation() -> None:
@@ -29,19 +29,19 @@ def test_scaling_bounds_validation() -> None:
 
 
 def test_revision_hash_ignores_scaling_but_tracks_template_changes() -> None:
-    spec_a = PipecatAgentSpec(
+    spec_a = VoiceAgentSpec(
         image="repo/bot:v1",
         scaling=ScalingSpec(minAgents=1, maxAgents=5),
     )
-    spec_b = PipecatAgentSpec(
+    spec_b = VoiceAgentSpec(
         image="repo/bot:v1",
         scaling=ScalingSpec(minAgents=4, maxAgents=20),
     )
-    spec_c = PipecatAgentSpec(
+    spec_c = VoiceAgentSpec(
         image="repo/bot:v2",
         scaling=ScalingSpec(minAgents=1, maxAgents=5),
     )
-    spec_d = PipecatAgentSpec(
+    spec_d = VoiceAgentSpec(
         image="repo/bot:v1",
         env=[EnvVarSpec(name="FOO", value="bar")],
     )
@@ -51,20 +51,20 @@ def test_revision_hash_ignores_scaling_but_tracks_template_changes() -> None:
     assert compute_revision(spec_a) != compute_revision(spec_d)
     # Pinned: a changed hash rolls every agent's pods on upgrade. Stored specs carry the
     # imagePullPolicy they were created with ("Always" was the default before it became optional).
-    assert compute_revision(PipecatAgentSpec(image="r/b:v1", imagePullPolicy="Always")) == (
+    assert compute_revision(VoiceAgentSpec(image="r/b:v1", imagePullPolicy="Always")) == (
         "e6db97f75d"
     )
 
 
 def test_canary_pod_spec_override_rules() -> None:
-    stable = PipecatAgentSpec(
+    stable = VoiceAgentSpec(
         image="repo/bot:v1",
         imagePullPolicy="Never",
         agentProfile="agent-2x",
         secretRefs=["keys"],
         env=[EnvVarSpec(name="A", value="1")],
         command=["python"],
-        codeConfigMap="pipecat-code-bot",
+        codeConfigMap="voiceplane-code-bot",
         codeSha256="abc",
     )
     unset = build_canary_pod_spec(
@@ -128,7 +128,7 @@ def test_bearer_and_hmac_session_tokens() -> None:
 
 
 def test_crd_includes_cel_scaling_validation() -> None:
-    crd = yaml.safe_load((CHART_DIR / "crds" / "pipecatagent-crd.yaml").read_text())
+    crd = yaml.safe_load((CHART_DIR / "crds" / "voiceagent-crd.yaml").read_text())
     spec_props = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"][
         "properties"
     ]
@@ -139,7 +139,7 @@ def test_crd_includes_cel_scaling_validation() -> None:
 
 # Post-remediation review 2026-11-24, finding E6.
 def test_unlisted_resource_names_are_dropped() -> None:
-    from pipecat_k8s_common.profiles import resolve_resources
+    from voiceplane_common.profiles import resolve_resources
 
     res = resolve_resources(
         "agent-1x",

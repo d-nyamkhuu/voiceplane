@@ -1,0 +1,126 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+spec:
+  replicas: {{ .Values.operator.replicas }}
+  {{- if not .Values.operator.leaderElection }}
+  # Without leader election two operators must never run at once (e.g. old and new pods during a
+  # rolling upgrade): both would reconcile, disagree on revisions and churn warm pods.
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "operator") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "voiceplane.componentLabels" (list . "operator") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "voiceplane.fullname" . }}-operator
+      {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
+      {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
+      containers:
+        - name: operator
+          image: {{ include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.operator.image) | quote }}
+          imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- include "voiceplane.redisPasswordEnv" . | nindent 12 }}
+            - name: REDIS_URL
+              value: {{ include "voiceplane.redisUrl" . | quote }}
+            - name: OPERATOR_METRICS_PORT
+              value: {{ .Values.operator.metricsPort | quote }}
+            - name: ENABLE_LEADER_ELECTION
+              value: {{ .Values.operator.leaderElection | quote }}
+            {{- if .Values.global.mirrorRegistry }}
+            - name: VOICEPLANE_DEFAULT_IMAGE_REGISTRY
+              value: {{ .Values.global.mirrorRegistry | quote }}
+            {{- end }}
+            {{- if .Values.global.imagePullSecrets }}
+            - name: VOICEPLANE_DEFAULT_IMAGE_PULL_SECRETS
+              value: {{ join "," .Values.global.imagePullSecrets | quote }}
+            {{- end }}
+            - name: VOICEPLANE_INTERNAL_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "voiceplane.secretName" . }}
+                  key: internalAuthSecret
+            - name: VOICEPLANE_REQUIRE_NETWORK_POLICY
+              value: {{ .Values.networkPolicy.enabled | quote }}
+            # E4: the operator verifies the live isolation policy still enforces this spec.
+            - name: VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON
+              value: {{ include "voiceplane.agentNetworkPolicySpec" . | fromYaml | toJson | quote }}
+            - name: VOICEPLANE_ALLOWED_AGENT_SERVICE_ACCOUNTS
+              value: {{ join "," (.Values.agents.allowedServiceAccounts | default list) | quote }}
+            - name: VOICEPLANE_ALLOWED_TOLERATION_KEYS
+              value: {{ join "," (.Values.agents.allowedTolerationKeys | default list) | quote }}
+            - name: VOICEPLANE_ALLOWED_NODE_SELECTOR_KEYS
+              value: {{ join "," (.Values.agents.allowedNodeSelectorKeys | default list) | quote }}
+            - name: VOICEPLANE_FORCE_IMAGE_PULL_ALWAYS
+              value: {{ .Values.agents.forceImagePullAlways | quote }}
+            - name: TMPDIR
+              value: /tmp
+            {{- if .Values.observability.defaultOtlpEndpoint }}
+            - name: DEFAULT_OTLP_ENDPOINT
+              value: {{ .Values.observability.defaultOtlpEndpoint | quote }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.operator.metricsPort }}
+            - name: health
+              containerPort: 8081
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.operator.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+spec:
+  selector:
+    {{- include "voiceplane.selectorLabels" (list . "operator") | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.operator.metricsPort }}
+      targetPort: {{ .Values.operator.metricsPort }}

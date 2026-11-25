@@ -7,10 +7,10 @@ import re
 from pathlib import Path
 
 from helm_render import helm_template, requires_helm, strong_secret
-from pipecat_k8s_common.constants import PodState, ReusePolicy, TransportType
-from pipecat_k8s_common.models import ActivatePodRequest
-from pipecat_k8s_gateway.k8s_client import K8sControlPlane
-from pipecat_k8s_runner.server import AgentRunner
+from voiceplane_common.constants import PodState, ReusePolicy, TransportType
+from voiceplane_common.models import ActivatePodRequest
+from voiceplane_gateway.k8s_client import K8sControlPlane
+from voiceplane_runner.server import AgentRunner
 
 
 async def test_runner_force_stop_does_not_deadlock_begin_drain() -> None:
@@ -57,7 +57,7 @@ async def test_all_organizations_wildcard_denied_for_org_scoped_endpoints(
     """Organization-scoped endpoints must reject namespace='*' with HTTP 400."""
     # A "connected" real client with no API objects: any Kubernetes call raises, so every
     # check below must be rejected before it reaches the cluster.
-    k8s = K8sControlPlane(default_namespace="pipecat-agents")
+    k8s = K8sControlPlane(default_namespace="voiceplane-agents")
     k8s.connected = True
     app = gateway_app(
         k8s_client=k8s,
@@ -121,7 +121,7 @@ def test_helm_chart_renders_nginx_dashboard_and_split_ingress() -> None:
     ).stdout
     assert "name: web-dashboard" in rendered
     assert "GATEWAY_UPSTREAM" in rendered
-    assert "PIPECAT_PROXY_SHARED_SECRET" in rendered
+    assert "VOICEPLANE_PROXY_SHARED_SECRET" in rendered
     assert "path: /nginx-healthz" in rendered
     assert "name: web-gateway" in rendered
 
@@ -155,7 +155,10 @@ def test_nginx_template_never_proxies_metrics_or_internal_and_sets_proxy_headers
         assert "include /etc/nginx/snippets/proxy-gateway.conf;" in body
     assert "$proxy_add_x_forwarded_for" not in conf + proxy
     assert "proxy_set_header X-Forwarded-For $remote_addr;" in proxy
-    assert 'proxy_set_header X-Pipecat-Proxy-Secret "${PIPECAT_PROXY_SHARED_SECRET}";' in proxy
+    expected_proxy_hdr = (
+        'proxy_set_header X-Voiceplane-Proxy-Secret "${VOICEPLANE_PROXY_SHARED_SECRET}";'
+    )
+    assert expected_proxy_hdr in proxy
 
 
 def test_nginx_security_headers_in_every_location() -> None:
@@ -171,7 +174,7 @@ def test_nginx_security_headers_in_every_location() -> None:
         "base-uri 'none'",
         "img-src 'self' data:",
         "connect-src 'self'",
-        "${PIPECAT_CSP_CONNECT_SRC}",
+        "${VOICEPLANE_CSP_CONNECT_SRC}",
     ):
         assert directive in csp
     for name in (
@@ -189,6 +192,6 @@ def test_dashboard_dockerfile_envsubst_filter_and_plain_npm_ci() -> None:
     dockerfile = (DASHBOARD_DIR / "Dockerfile").read_text(encoding="utf-8")
     assert "npm ci || npm install" not in dockerfile
     assert "RUN npm ci\n" in dockerfile
-    for var in ("GATEWAY_UPSTREAM", "PIPECAT_PROXY_SHARED_SECRET", "PIPECAT_CSP_CONNECT_SRC"):
+    for var in ("GATEWAY_UPSTREAM", "VOICEPLANE_PROXY_SHARED_SECRET", "VOICEPLANE_CSP_CONNECT_SRC"):
         assert var in dockerfile.split("NGINX_ENVSUBST_FILTER=")[1].splitlines()[0]
     assert "/etc/nginx/templates/snippets/security-headers.conf.template" in dockerfile

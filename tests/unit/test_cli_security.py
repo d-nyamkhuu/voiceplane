@@ -9,8 +9,8 @@ from typing import Any
 
 import httpx
 import pytest
-from pipecat_k8s_cli import main as cli
 from typer.testing import CliRunner
+from voiceplane_cli import main as cli
 
 runner = CliRunner()
 
@@ -31,7 +31,7 @@ class _Resp:
 
 
 @pytest.fixture
-def captured(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def captured(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
     calls: dict[str, Any] = {}
 
     def fake_post(url: str, **kwargs: Any) -> _Resp:
@@ -46,7 +46,9 @@ def captured(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return _Resp(payload)
 
     monkeypatch.setattr(httpx, "post", fake_post)
-    monkeypatch.delenv("PIPECAT_NAMESPACE", raising=False)
+    monkeypatch.delenv("VOICEPLANE_NAMESPACE", raising=False)
+    monkeypatch.delenv("VOICEPLANE_URL", raising=False)
+    monkeypatch.setenv("VOICEPLANE_CONFIG", str(tmp_path / "config.toml"))
     return calls
 
 
@@ -129,7 +131,7 @@ def test_gateway_url_is_a_global_option(
     assert result.exit_code == 0, result.output
     assert captured["url"] == "https://gw.example/v1/api-keys"
 
-    monkeypatch.setenv("PIPECAT_K8S_URL", "https://env.example")
+    monkeypatch.setenv("VOICEPLANE_URL", "https://env.example")
     runner.invoke(cli.app, ["keys", "create", "k"])
     assert captured["url"] == "https://env.example/v1/api-keys"
 
@@ -150,9 +152,9 @@ def test_keys_create_defaults_to_current_namespace(
 ) -> None:
     result = runner.invoke(cli.app, ["keys", "create", "k"])
     assert result.exit_code == 0, result.output
-    assert captured["json"]["allowedNamespaces"] == ["pipecat-agents"]
+    assert captured["json"]["allowedNamespaces"] == ["voiceplane-agents"]
 
-    monkeypatch.setenv("PIPECAT_NAMESPACE", "acme")
+    monkeypatch.setenv("VOICEPLANE_NAMESPACE", "acme")
     runner.invoke(cli.app, ["keys", "create", "k"])
     assert captured["json"]["allowedNamespaces"] == ["acme"]
 

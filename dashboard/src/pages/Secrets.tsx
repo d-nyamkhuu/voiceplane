@@ -444,7 +444,7 @@ export function Secrets({
               <input
                 value={providerQuery}
                 onChange={(e) => setProviderQuery(e.target.value)}
-                placeholder={`Search ${providers.length} Pipecat providers or env vars...`}
+                placeholder={`Search ${providers.length} AI providers or env vars...`}
                 className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-900 shadow-2xs placeholder:text-slate-400"
               />
             </div>
@@ -486,7 +486,7 @@ export function Secrets({
 
           {filteredProviders.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-xs text-slate-500">
-              No Pipecat providers match your search filter.
+              No AI providers match your search filter.
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">

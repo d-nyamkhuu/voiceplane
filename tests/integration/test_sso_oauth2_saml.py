@@ -18,10 +18,10 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import NameOID
 from fastapi import HTTPException
 from lxml import etree as LET
-from pipecat_k8s_gateway import saml
-from pipecat_k8s_gateway.auth_service import map_oidc_groups
-from pipecat_k8s_gateway.config import GatewaySettings
 from signxml import XMLSigner, methods
+from voiceplane_gateway import saml
+from voiceplane_gateway.auth_service import map_oidc_groups
+from voiceplane_gateway.config import GatewaySettings
 
 _DS = "http://www.w3.org/2000/09/xmldsig#"
 
@@ -241,7 +241,7 @@ async def test_oauth2_csrf_and_privilege_revocation(
             # Login sets HttpOnly OAuth state cookie
             redir = await client.get("/auth/oauth2/login", follow_redirects=False)
             assert redir.status_code == 302
-            assert "pipecat_oauth_state" in redir.cookies
+            assert "voiceplane_oauth_state" in redir.cookies
 
             # Callback without matching cookie rejected (Login CSRF protection)
             client.cookies.clear()
@@ -302,11 +302,11 @@ async def test_oauth2_csrf_and_privilege_revocation(
             default_role="viewer",
             synced_role=None,
             allowed_namespaces=None,
-            default_namespace="pipecat-agents",
+            default_namespace="voiceplane-agents",
             sync_role=True,
             sync_namespaces=True,
         )
-        assert u2.role == "viewer" and u2.allowedNamespaces == ["pipecat-agents"]
+        assert u2.role == "viewer" and u2.allowedNamespaces == ["voiceplane-agents"]
 
 
 # Post-remediation review 2026-11-24, finding A4.

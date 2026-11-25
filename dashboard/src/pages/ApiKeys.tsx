@@ -335,8 +335,8 @@ export function ApiKeys({ organizations, caps }: Props) {
                   label: "CLI / Env",
                   code:
                     createdKey.keyType === "public"
-                      ? `export PIPECAT_K8S_URL="${origin}"\nexport PIPECAT_PUBLIC_API_KEY="${createdKey.key}"\npipecat-k8s agent start <agent-name>`
-                      : `export PIPECAT_K8S_URL="${origin}"\nexport PIPECAT_PRIVATE_API_KEY="${createdKey.key}"\npipecat-k8s agent list`
+                      ? `export VOICEPLANE_URL="${origin}"\nexport VOICEPLANE_PUBLIC_API_KEY="${createdKey.key}"\nvoiceplane agent start <agent-name>`
+                      : `export VOICEPLANE_URL="${origin}"\nexport VOICEPLANE_PRIVATE_API_KEY="${createdKey.key}"\nvoiceplane agent list`
                 }
               ]
             : undefined
@@ -402,7 +402,7 @@ export function ApiKeys({ organizations, caps }: Props) {
                       {
                         id: "private" as const,
                         title: "Private Key · sk_",
-                        desc: "Use on your server (backend jobs, CI/CD, pipecat-k8s CLI, or SDK)."
+                        desc: "Use on your server (backend jobs, CI/CD, voiceplane CLI, or SDK)."
                       }
                     ]
                   : [])

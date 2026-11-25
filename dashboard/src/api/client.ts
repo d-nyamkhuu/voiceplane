@@ -503,15 +503,15 @@ export interface SessionAnalytics {
   totalTtsChars: number;
 }
 
-let activeNamespace: string = localStorage.getItem("pipecat_active_namespace") || "pipecat-agents";
+let activeNamespace: string = localStorage.getItem("voiceplane_active_namespace") || "voiceplane-agents";
 
 export function getActiveNamespace(): string {
   return activeNamespace;
 }
 
 export function setActiveNamespace(ns: string): void {
-  activeNamespace = ns || "pipecat-agents";
-  localStorage.setItem("pipecat_active_namespace", activeNamespace);
+  activeNamespace = ns || "voiceplane-agents";
+  localStorage.setItem("voiceplane_active_namespace", activeNamespace);
 }
 
 function withNs(path: string, ns?: string): string {
@@ -967,7 +967,7 @@ export const api = {
     provider: TelephonyProviderName,
     namespace?: string
   ): Promise<{ body: string; contentType: string }> => {
-    const org = namespace || activeNamespace || "pipecat-agents";
+    const org = namespace || activeNamespace || "voiceplane-agents";
     const res = await fetch(
       `/v1/public/webhooks/${encodeURIComponent(org)}/${encodeURIComponent(agentName)}/${encodeURIComponent(provider)}`,
       {

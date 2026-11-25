@@ -123,7 +123,7 @@ export function SidebarContent({
           </div>
           {!collapsed && (
             <span className="truncate text-base font-bold tracking-tight text-slate-900">
-              pipecat-k8s
+              Voiceplane
             </span>
           )}
         </div>

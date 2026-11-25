@@ -6,9 +6,9 @@ set -euo pipefail
 GATEWAY_URL="${GATEWAY_URL:-http://localhost:8000}"
 IMAGE_TAG="${IMAGE_TAG:-dev}"
 AGENT_NAME="e2e-voice-agent"
-NS="pipecat-agents"
+NS="voiceplane-agents"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-CLI="${PIPECAT_K8S_CLI:-${ROOT_DIR}/.venv/bin/pipecat-k8s}"
+CLI="${VOICEPLANE_CLI:-${ROOT_DIR}/.venv/bin/voiceplane}"
 
 json() { python3 -c "import sys, json; print(json.load(sys.stdin)$1)"; }
 
@@ -34,13 +34,13 @@ done
 grep -q '"ok"' <<<"${HEALTH}"
 
 echo "==> [2/8] Signing in as the bootstrap admin (password from the Helm-generated Secret)..."
-ADMIN_PASSWORD=$(kubectl -n pipecat-system get secret pipecat-secrets -o jsonpath='{.data.adminPassword}' | base64 -d)
-LOGIN_BODY=$(python3 -c 'import json, sys; print(json.dumps({"email": "admin@pipecat.local", "password": sys.argv[1]}))' "${ADMIN_PASSWORD}")
-# The session JWT is only returned in the HttpOnly cookie (__Host-pipecat_session, or
-# pipecat_session when cookie_secure is off); read it from the response headers.
+ADMIN_PASSWORD=$(kubectl -n voiceplane-system get secret voiceplane-secrets -o jsonpath='{.data.adminPassword}' | base64 -d)
+LOGIN_BODY=$(python3 -c 'import json, sys; print(json.dumps({"email": "admin@voiceplane.local", "password": sys.argv[1]}))' "${ADMIN_PASSWORD}")
+# The session JWT is only returned in the HttpOnly cookie (__Host-voiceplane_session, or
+# voiceplane_session when cookie_secure is off); read it from the response headers.
 SESSION_JWT=$(curl -fsS -o /dev/null -D - -X POST "${GATEWAY_URL}/auth/login" \
   -H "Content-Type: application/json" -d "${LOGIN_BODY}" \
-  | sed -nE 's/^[Ss]et-[Cc]ookie: (__Host-)?pipecat_session=([^;]+).*/\2/p' | head -n1 | tr -d '\r')
+  | sed -nE 's/^[Ss]et-[Cc]ookie: (__Host-)?voiceplane_session=([^;]+).*/\2/p' | head -n1 | tr -d '\r')
 [ -n "${SESSION_JWT}" ] || { echo "Login did not return a session cookie" >&2; exit 1; }
 ADMIN_AUTH="Authorization: Bearer ${SESSION_JWT}"
 
@@ -64,7 +64,7 @@ deploy_agent() {
       \"name\": \"${AGENT_NAME}\",
       \"namespace\": \"${NS}\",
       \"spec\": {
-        \"image\": \"pipecat-k8s/example-livekit-agent:${IMAGE_TAG}\",
+        \"image\": \"voiceplane/example-livekit-agent:${IMAGE_TAG}\",
         \"agentProfile\": \"agent-1x\",
         $1
         \"scaling\": {\"minAgents\": 1, \"maxAgents\": 3},
@@ -73,13 +73,13 @@ deploy_agent() {
     }"
 }
 
-echo "==> [4/8] Deploying PipecatAgent '${AGENT_NAME}' (image tag ${IMAGE_TAG}, minAgents=1, maxAgents=3)..."
+echo "==> [4/8] Deploying VoiceAgent '${AGENT_NAME}' (image tag ${IMAGE_TAG}, minAgents=1, maxAgents=3)..."
 deploy_agent ""
 
 echo "==> [5/8] Waiting for 1 pre-warmed pod to become WARM..."
 WARM=0
 for _ in $(seq 1 90); do
-  WARM=$(kubectl -n "${NS}" get pods -l "pipecat.ai/agent=${AGENT_NAME},pipecat.ai/state=warm" --no-headers 2>/dev/null | wc -l)
+  WARM=$(kubectl -n "${NS}" get pods -l "voiceplane.io/agent=${AGENT_NAME},voiceplane.io/state=warm" --no-headers 2>/dev/null | wc -l)
   if [ "${WARM}" -ge 1 ]; then
     echo "Pre-warmed pod ready!"
     break
@@ -87,7 +87,7 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 if [ "${WARM}" -lt 1 ]; then
-  kubectl -n "${NS}" get pods -l "pipecat.ai/agent=${AGENT_NAME}" -o wide >&2
+  kubectl -n "${NS}" get pods -l "voiceplane.io/agent=${AGENT_NAME}" -o wide >&2
   exit 1
 fi
 
@@ -103,9 +103,9 @@ grep -q '"pong":true' <<<"${PING}"
 curl -fsS -o /dev/null "${GATEWAY_URL}/v1/sessions/${SESSION_ID}?namespace=${NS}" -H "${PRIVATE_AUTH}"
 curl -fsS -o /dev/null "${GATEWAY_URL}/v1/sessions/${SESSION_ID}/timeline?namespace=${NS}" -H "${PRIVATE_AUTH}"
 
-echo "==> [7/8] Listing agents with the pipecat-k8s CLI..."
+echo "==> [7/8] Listing agents with the voiceplane CLI..."
 if [ -x "${CLI}" ]; then
-  AGENTS_TABLE=$(COLUMNS=250 PIPECAT_PRIVATE_API_KEY="${PRIVATE_KEY}" "${CLI}" \
+  AGENTS_TABLE=$(COLUMNS=250 VOICEPLANE_PRIVATE_API_KEY="${PRIVATE_KEY}" "${CLI}" \
     --gateway-url "${GATEWAY_URL}" agent list --namespace "${NS}")
   grep -q "${AGENT_NAME}" <<<"${AGENTS_TABLE}"
 else
@@ -116,7 +116,7 @@ echo "==> [8/8] Triggering a rolling update & verifying zero-downtime DRAINING o
 deploy_agent '"env": [{"name": "ROLLOUT_VERSION", "value": "v2"}],'
 POD_STATE=""
 for _ in $(seq 1 15); do
-  POD_STATE=$(kubectl -n "${NS}" get pod "${POD_NAME}" -o jsonpath='{.metadata.labels.pipecat\.ai/state}')
+  POD_STATE=$(kubectl -n "${NS}" get pod "${POD_NAME}" -o jsonpath='{.metadata.labels.voiceplane\.io/state}')
   [ "${POD_STATE}" = "draining" ] && break
   sleep 1
 done

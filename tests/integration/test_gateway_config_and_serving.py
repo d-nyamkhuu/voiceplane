@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from gateway_profiles import hardened_settings, static_key_settings
-from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.db import SessionStore
 from pydantic import ValidationError
 from sqlalchemy import inspect, text
+from voiceplane_gateway.config import GatewaySettings
+from voiceplane_gateway.db import SessionStore
 
 
 # Combined security review 2026-11-24, finding C2, H3, H4.
@@ -31,11 +31,11 @@ def test_startup_configuration_checks() -> None:
     )
     problems = " | ".join(insecure.security_problems())
     for needle in (
-        "PIPECAT_JWT_SECRET is a published default",
-        "PIPECAT_SESSION_TOKEN_SECRET is shorter",
-        "PIPECAT_INTERNAL_AUTH_SECRET is not set",
-        "PIPECAT_LIVEKIT_API_KEY",
-        "PIPECAT_ADMIN_PASSWORD",
+        "VOICEPLANE_JWT_SECRET is a published default",
+        "VOICEPLANE_SESSION_TOKEN_SECRET is shorter",
+        "VOICEPLANE_INTERNAL_AUTH_SECRET is not set",
+        "VOICEPLANE_LIVEKIT_API_KEY",
+        "VOICEPLANE_ADMIN_PASSWORD",
     ):
         assert needle in problems
     with pytest.raises(RuntimeError):
@@ -53,10 +53,10 @@ def test_startup_configuration_checks() -> None:
 def test_startup_check_rejects_weak_static_keys_and_optional_mode(tmp_path) -> None:
     strong = "k" * 40
     for overrides, needle in (
-        ({"private_api_keys": "dev-token"}, "PIPECAT_PRIVATE_API_KEYS entry 1"),
-        ({"public_api_keys": f"{strong},pk_dev_test"}, "PIPECAT_PUBLIC_API_KEYS entry 2"),
+        ({"private_api_keys": "dev-token"}, "VOICEPLANE_PRIVATE_API_KEYS entry 1"),
+        ({"public_api_keys": f"{strong},pk_dev_test"}, "VOICEPLANE_PUBLIC_API_KEYS entry 2"),
         ({"private_api_keys": "short-key"}, "shorter than"),
-        ({"auth_mode": "optional"}, "PIPECAT_AUTH_MODE=optional"),
+        ({"auth_mode": "optional"}, "VOICEPLANE_AUTH_MODE=optional"),
     ):
         problems = " | ".join(hardened_settings(tmp_path, **overrides).security_problems())
         assert needle in problems, (overrides, problems)

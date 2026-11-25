@@ -1,15 +1,15 @@
 [project]
-name = "pipecat-kubernetes-workspace"
+name = "voiceplane-workspace"
 version = "0.1.0"
 description = "Open-source self-hosted Kubernetes platform for Pipecat real-time voice and multimodal AI agents"
 requires-python = ">=3.11"
 # Virtual workspace root (no build-system): `uv sync` installs every package below, editable.
 dependencies = [
-  "pipecat-k8s-common",
-  "pipecat-k8s-runner",
-  "pipecat-k8s-operator",
-  "pipecat-k8s-gateway",
-  "pipecat-k8s-cli",
+  "voiceplane-common",
+  "voiceplane-runner",
+  "voiceplane-operator",
+  "voiceplane-gateway",
+  "voiceplane-cli",
 ]
 
 [dependency-groups]
@@ -26,11 +26,11 @@ members = ["packages/*"]
 
 # Applies to every member: inter-package dependencies resolve to the workspace, never PyPI.
 [tool.uv.sources]
-pipecat-k8s-common = { workspace = true }
-pipecat-k8s-runner = { workspace = true }
-pipecat-k8s-operator = { workspace = true }
-pipecat-k8s-gateway = { workspace = true }
-pipecat-k8s-cli = { workspace = true }
+voiceplane-common = { workspace = true }
+voiceplane-runner = { workspace = true }
+voiceplane-operator = { workspace = true }
+voiceplane-gateway = { workspace = true }
+voiceplane-cli = { workspace = true }
 
 [tool.ruff]
 target-version = "py312"

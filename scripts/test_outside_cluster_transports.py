@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live outside-cluster E2E verifier for ALL Pipecat-on-Kubernetes transports.
+"""Live outside-cluster E2E verifier for ALL Voiceplane transports.
 
 Runs from the host machine OUTSIDE the Kubernetes cluster and exercises:
   1. LiveKit WebRTC (live audio + data channel over localhost:7880 / 7881)
@@ -37,13 +37,13 @@ import websockets
 
 GATEWAY_URL = "http://localhost:8000"
 WS_GATEWAY_URL = "ws://localhost:8000"
-ADMIN_EMAIL = os.environ.get("PIPECAT_ADMIN_EMAIL", "admin@pipecat.local")
+ADMIN_EMAIL = os.environ.get("VOICEPLANE_ADMIN_EMAIL", "admin@voiceplane.local")
 # The chart generates the admin password; read it from the release Secret, e.g.
-#   kubectl -n pipecat-system get secret pipecat-secrets \
+#   kubectl -n voiceplane-system get secret voiceplane-secrets \
 #     -o jsonpath='{.data.adminPassword}' | base64 -d
-ADMIN_PASS = os.environ.get("PIPECAT_ADMIN_PASSWORD", "")
+ADMIN_PASS = os.environ.get("VOICEPLANE_ADMIN_PASSWORD", "")
 AGENT_NAME = "example-livekit-agent"
-NAMESPACE = "pipecat-agents"
+NAMESPACE = "voiceplane-agents"
 
 
 def _login(base_url: str) -> str:
@@ -54,7 +54,7 @@ def _login(base_url: str) -> str:
     )
     r.raise_for_status()
     # The session JWT is only delivered as an HttpOnly cookie (not in the JSON body).
-    return r.cookies.get("__Host-pipecat_session") or r.cookies["pipecat_session"]
+    return r.cookies.get("__Host-voiceplane_session") or r.cookies["voiceplane_session"]
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -82,7 +82,7 @@ def _wait_warm_pod(min_warm: int = 1, timeout_s: float = 45.0) -> None:
                 "-n",
                 NAMESPACE,
                 "-l",
-                f"pipecat.ai/agent={AGENT_NAME},pipecat.ai/state=warm",
+                f"voiceplane.io/agent={AGENT_NAME},voiceplane.io/state=warm",
                 "-o",
                 "jsonpath={.items[*].status.containerStatuses[0].ready}",
             ],
@@ -403,7 +403,7 @@ async def test_telephony_all_seven(base_url: str, token: str) -> str:
 async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
     from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 
-    cname = "pipecat-ext-coturn-test"
+    cname = "voiceplane-ext-coturn-test"
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
     # Start external coturn on `kind` network publishing port 3478 to host localhost
     subprocess.run(
@@ -423,8 +423,8 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
             "-n",
             "--log-file=stdout",
             "--lt-cred-mech",
-            "--realm=pipecat.local",
-            "--user=pipecat:changeme",
+            "--realm=voiceplane.local",
+            "--user=voiceplane:changeme",
             "--no-cli",
         ],
         check=True,
@@ -448,14 +448,14 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
         client_ice = [
             {
                 "urls": ["turn:127.0.0.1:3478?transport=udp", "turn:127.0.0.1:3478?transport=tcp"],
-                "username": "pipecat",
+                "username": "voiceplane",
                 "credential": "changeme",
             }
         ]
         pod_ice = [
             {
                 "urls": [f"turn:{coturn_ip}:3478?transport=udp"],
-                "username": "pipecat",
+                "username": "voiceplane",
                 "credential": "changeme",
             }
         ]
@@ -476,7 +476,7 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
             [
                 "kubectl",
                 "patch",
-                "pipecatagent",
+                "voiceagent",
                 AGENT_NAME,
                 "-n",
                 NAMESPACE,
@@ -598,7 +598,7 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
             [
                 "kubectl",
                 "patch",
-                "pipecatagent",
+                "voiceagent",
                 AGENT_NAME,
                 "-n",
                 NAMESPACE,
@@ -615,7 +615,7 @@ async def test_smallwebrtc_outside_cluster(base_url: str, token: str) -> str:
 
 
 async def test_sip_outside_cluster(base_url: str, token: str) -> str:
-    cname = "pipecat-ext-sip-uas"
+    cname = "voiceplane-ext-sip-uas"
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
     sip_uas_script = r"""
 import re, socket
@@ -644,7 +644,7 @@ while True:
             sdp = (
                 "v=0\r\n"
                 "o=uas 1 1 IN IP4 127.0.0.1\r\n"
-                "s=PipecatSIPTest\r\n"
+                "s=VoiceplaneSIPTest\r\n"
                 "c=IN IP4 127.0.0.1\r\n"
                 "t=0 0\r\n"
                 "m=audio 4000 RTP/AVP 0\r\n"
@@ -705,7 +705,7 @@ while True:
             headers=_headers(token),
             json={
                 "transport": "sip",
-                "sipUser": "pipecat-k8s",
+                "sipUser": "voiceplane",
                 "sipDomain": f"{sip_ip}:5060",
                 "sipTransport": "udp",
                 "sipDialoutUri": f"sip:caller@{sip_ip}:5060",
@@ -741,7 +741,7 @@ while True:
 
 
 async def test_moq_outside_cluster(base_url: str, token: str) -> str:
-    cname = "pipecat-ext-moq-peer"
+    cname = "voiceplane-ext-moq-peer"
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
     # Run a real Pipecat MOQ server (moq-rs serve=True) OUTSIDE the cluster on the kind network
     moq_peer_script = r"""
@@ -760,7 +760,7 @@ async def main():
         serve=True,
         bind="0.0.0.0:4443",
         serve_tls_host="moq-ext",
-        namespace="pipecat-ext-moq",
+        namespace="voiceplane-ext-moq",
         participant_id="user",
         peer_id="bot",
         verify_ssl=False,
@@ -790,7 +790,7 @@ asyncio.run(main())
             "14443:4443/udp",
             "--entrypoint",
             "python3",
-            "pipecat-k8s/runner-base:dev",
+            "voiceplane/runner-base:dev",
             "-c",
             moq_peer_script,
         ],
@@ -818,7 +818,7 @@ asyncio.run(main())
             json={
                 "transport": "moq",
                 "moqRelayUrl": f"https://{moq_ip}:4443/moq",
-                "moqNamespace": "pipecat-ext-moq",
+                "moqNamespace": "voiceplane-ext-moq",
                 "moqVerifySsl": False,
                 "body": {"holdSeconds": 15},
             },
@@ -855,7 +855,7 @@ asyncio.run(main())
 
 
 async def test_daily_outside_cluster(base_url: str, token: str) -> str:
-    cname = "pipecat-ext-daily-api"
+    cname = "voiceplane-ext-daily-api"
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
     daily_mock = r"""
 import json
@@ -919,11 +919,11 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                 "kubectl",
                 "set",
                 "env",
-                "deployment/pipecat-gateway",
+                "deployment/voiceplane-gateway",
                 "-n",
-                "pipecat-system",
-                f"PIPECAT_DAILY_API_URL=http://{daily_ip}:8099/v1",
-                "PIPECAT_DAILY_API_KEY=test-daily-key",
+                "voiceplane-system",
+                f"VOICEPLANE_DAILY_API_URL=http://{daily_ip}:8099/v1",
+                "VOICEPLANE_DAILY_API_KEY=test-daily-key",
             ],
             check=True,
             capture_output=True,
@@ -933,9 +933,9 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                 "kubectl",
                 "rollout",
                 "status",
-                "deployment/pipecat-gateway",
+                "deployment/voiceplane-gateway",
                 "-n",
-                "pipecat-system",
+                "voiceplane-system",
                 "--timeout=90s",
             ],
             check=True,
@@ -949,7 +949,7 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                     "get",
                     "pods",
                     "-n",
-                    "pipecat-system",
+                    "voiceplane-system",
                     "-l",
                     "app.kubernetes.io/component=gateway",
                     "-o",
@@ -992,11 +992,11 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                 "kubectl",
                 "set",
                 "env",
-                "deployment/pipecat-gateway",
+                "deployment/voiceplane-gateway",
                 "-n",
-                "pipecat-system",
-                "PIPECAT_DAILY_API_URL=https://api.daily.co/v1",
-                "PIPECAT_DAILY_API_KEY-",
+                "voiceplane-system",
+                "VOICEPLANE_DAILY_API_URL=https://api.daily.co/v1",
+                "VOICEPLANE_DAILY_API_KEY-",
             ],
             capture_output=True,
         )
@@ -1005,9 +1005,9 @@ HTTPServer(("0.0.0.0", 8099), H).serve_forever()
                 "kubectl",
                 "rollout",
                 "status",
-                "deployment/pipecat-gateway",
+                "deployment/voiceplane-gateway",
                 "-n",
-                "pipecat-system",
+                "voiceplane-system",
                 "--timeout=90s",
             ],
             capture_output=True,

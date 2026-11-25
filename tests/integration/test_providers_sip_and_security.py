@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock
 
 import httpx
 import jwt
-from pipecat_k8s_gateway.k8s_client import K8sControlPlane
-from pipecat_k8s_gateway.routes.providers import discover_upstream_models
-from pipecat_k8s_gateway.transports.livekit import LiveKitProvisioner, mint_livekit_sip_token
+from voiceplane_gateway.k8s_client import K8sControlPlane
+from voiceplane_gateway.routes.providers import discover_upstream_models
+from voiceplane_gateway.transports.livekit import LiveKitProvisioner, mint_livekit_sip_token
 
 
 async def test_dynamic_model_discovery_openai_ollama_gemini_anthropic() -> None:
@@ -103,7 +103,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(
         livekit_api_secret="secret-dev-livekit-key-at-least-32-chars",
         dashboard_dist_dir=str(tmp_path / "no-dist"),
     )
-    app = gateway_app(k8s_client=K8sControlPlane(default_namespace="pipecat-agents"), **settings)
+    app = gateway_app(k8s_client=K8sControlPlane(default_namespace="voiceplane-agents"), **settings)
 
     async with app.router.lifespan_context(app):
         lk = LiveKitProvisioner(
@@ -152,7 +152,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(
             stale = await client.get("/auth/me", headers=admin_hdr)
             assert stale.status_code == 401
             admin_hdr = {
-                "Authorization": f"Bearer {relogin.cookies['__Host-pipecat_session']}"
+                "Authorization": f"Bearer {relogin.cookies['__Host-voiceplane_session']}"
             }
 
             # 2. Cross-tenant webhook scoping

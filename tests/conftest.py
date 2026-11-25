@@ -29,15 +29,15 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from pipecat_k8s_common.constants import PodState
-from pipecat_k8s_common.crd import PipecatAgentSpec, PoolCounts, compute_revision
-from pipecat_k8s_common.models import AgentResponse, PodSummary, SecretSetSummary
-from pipecat_k8s_common.state import agent_revision_key, pod_meta_key, warm_pool_key
-from pipecat_k8s_gateway.auth_service import SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME
-from pipecat_k8s_gateway.config import GatewaySettings
-from pipecat_k8s_gateway.db import SessionStore
-from pipecat_k8s_gateway.k8s_client import K8sControlPlane
-from pipecat_k8s_gateway.main import create_gateway_app
+from voiceplane_common.constants import PodState
+from voiceplane_common.crd import PoolCounts, VoiceAgentSpec, compute_revision
+from voiceplane_common.models import AgentResponse, PodSummary, SecretSetSummary
+from voiceplane_common.state import agent_revision_key, pod_meta_key, warm_pool_key
+from voiceplane_gateway.auth_service import SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME
+from voiceplane_gateway.config import GatewaySettings
+from voiceplane_gateway.db import SessionStore
+from voiceplane_gateway.k8s_client import K8sControlPlane
+from voiceplane_gateway.main import create_gateway_app
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
@@ -56,7 +56,7 @@ class InMemoryK8s(K8sControlPlane):
     Secret's type (default ``Opaque``). Every ConfigMap and Secret counts as managed.
     """
 
-    def __init__(self, default_namespace: str = "pipecat-agents") -> None:
+    def __init__(self, default_namespace: str = "voiceplane-agents") -> None:
         super().__init__(default_namespace=default_namespace)
         self.connected = True
         self.agents: dict[Key, AgentResponse] = {}
@@ -89,7 +89,7 @@ class InMemoryK8s(K8sControlPlane):
         return self.agents.get(self._key(name, namespace))
 
     async def upsert_agent(
-        self, name: str, spec: PipecatAgentSpec, namespace: str | None = None
+        self, name: str, spec: VoiceAgentSpec, namespace: str | None = None
     ) -> AgentResponse:
         key = self._key(name, namespace)
         resp = AgentResponse(
@@ -308,7 +308,7 @@ class InMemoryK8s(K8sControlPlane):
     async def ensure_project_network_policy(
         self,
         namespace: str,
-        gateway_namespace: str = "pipecat-system",
+        gateway_namespace: str = "voiceplane-system",
         spec: dict[str, Any] | None = None,
     ) -> None:
         self.network_policies.add(namespace)
@@ -425,8 +425,8 @@ async def _login(client: httpx.AsyncClient, email: str, password: str) -> dict[s
 def login() -> Callable[[httpx.AsyncClient, str, str], Awaitable[dict[str, str]]]:
     """``await login(client, email, password)``: one successful ``/auth/login`` POST.
 
-    The session cookie lands in ``client``'s jar as usual (``__Host-pipecat_session``, or
-    ``pipecat_session`` with ``cookie_secure=False``); the return value is the same JWT as an
+    The session cookie lands in ``client``'s jar as usual (``__Host-voiceplane_session``, or
+    ``voiceplane_session`` with ``cookie_secure=False``); the return value is the same JWT as an
     ``Authorization: Bearer`` header for tests that authenticate by header.
     """
     return _login

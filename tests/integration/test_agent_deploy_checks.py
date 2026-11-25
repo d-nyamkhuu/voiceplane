@@ -1,5 +1,5 @@
-"""Every agent writer (create, canary, rollback and the Pipecat Cloud compatible route) runs the
-same deploy checks: Secret types and the maxAgents quota."""
+"""Every agent writer (create, canary, and rollback) runs the same deploy checks: Secret types
+and the maxAgents quota."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from gateway_profiles import HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD
 @pytest.fixture
 def k8s(k8s):
     """Fake cluster whose tenant namespace holds a registry pull Secret and a TLS Secret."""
-    k8s.secret_types[("pipecat-agents", "registry-creds")] = "kubernetes.io/dockerconfigjson"
-    k8s.secret_types[("pipecat-agents", "tls-cert")] = "kubernetes.io/tls"
+    k8s.secret_types[("voiceplane-agents", "registry-creds")] = "kubernetes.io/dockerconfigjson"
+    k8s.secret_types[("voiceplane-agents", "tls-cert")] = "kubernetes.io/tls"
     return k8s
 
 
@@ -58,19 +58,18 @@ async def test_secret_type_check_on_every_writer(hardened_gateway, asgi_client, 
         )
         assert r.status_code == 400, r.text
 
-        r = await admin.post(
-            "/v1/organizations/default/services",
-            json={"serviceName": "a3", "image": "img:1", "secretSet": "registry-creds"},
-        )
-        assert r.status_code == 400, r.text
         # A dockerconfigjson Secret is still fine as an image pull secret.
         r = await admin.post(
-            "/v1/organizations/default/services",
-            json={"serviceName": "a3", "image": "img:1", "imagePullSecretSet": "registry-creds"},
+            "/v1/agents",
+            json={
+                "name": "a3",
+                "spec": {**base, "imagePullSecrets": ["registry-creds"]},
+                "note": "Initial deploy",
+            },
         )
         assert r.status_code == 200, r.text
         revs = (await admin.get("/v1/agents/a3/revisions")).json()
-        assert [rv["note"] for rv in revs] == ["Deployed via Pipecat Cloud compatible API"]
+        assert [rv["note"] for rv in revs] == ["Initial deploy"]
 
 
 # Post-remediation review 2026-11-24, finding B1.
@@ -100,7 +99,7 @@ async def test_rollback_revalidates_stored_spec(hardened_gateway, asgi_client, l
 
 
 # Post-remediation review 2026-11-24, finding B1.
-async def test_max_agents_quota_applies_to_compat_route(
+async def test_max_agents_quota_blocks_new_agents_but_allows_updates(
     hardened_gateway, asgi_client, login
 ) -> None:
     async with hardened_gateway() as (app, _store), asgi_client(app) as admin:
@@ -109,16 +108,10 @@ async def test_max_agents_quota_applies_to_compat_route(
             r = await admin.post("/v1/agents", json={"name": n, "spec": {"image": "img:1"}})
             assert r.status_code == 200
         assert (
-            await admin.put("/v1/quotas/pipecat-agents", json={"maxAgents": 3})
+            await admin.put("/v1/quotas/voiceplane-agents", json={"maxAgents": 3})
         ).status_code == 200
         r = await admin.post("/v1/agents", json={"name": "q4", "spec": {"image": "img:1"}})
         assert r.status_code == 429
-        r = await admin.post(
-            "/v1/organizations/default/services", json={"serviceName": "q5", "image": "img:1"}
-        )
-        assert r.status_code == 429
         # Updating an existing agent is not blocked by the quota.
-        r = await admin.post(
-            "/v1/organizations/default/services", json={"serviceName": "q1", "image": "img:9"}
-        )
+        r = await admin.post("/v1/agents", json={"name": "q1", "spec": {"image": "img:9"}})
         assert r.status_code == 200

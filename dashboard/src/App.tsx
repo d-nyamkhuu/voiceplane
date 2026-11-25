@@ -179,7 +179,7 @@ export default function App() {
     }
   }, [authMe, flatNavItems, tab, activeNs]);
 
-  const defaultNs = authMe?.defaultNamespace || "pipecat-agents";
+  const defaultNs = authMe?.defaultNamespace || "voiceplane-agents";
   const allowedNs = authMe?.user.allowedNamespaces || ["*"];
   const canUseDefaultNs = isSystemAdmin || allowedNs.includes("*") || allowedNs.includes(defaultNs);
   const concreteOrgs: OrgOption[] = useMemo(
@@ -405,7 +405,7 @@ export default function App() {
                   canOperate={canOperate}
                   initialLoading={initialLoading}
                   defaultRunnerImage={
-                    overview?.defaultRunnerImage || "pipecat-k8s/runner-base:dev"
+                    overview?.defaultRunnerImage || "voiceplane/runner-base:dev"
                   }
                   initialOpenDeploy={openDeployFlag}
                   onConsumeOpenDeploy={() => setOpenDeployFlag(false)}

@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 # First-party Python images. Build from the repository root, selecting the image with --target:
-#   docker build --target gateway     -t pipecat-k8s/gateway:dev     -f deploy/docker/python.Dockerfile .
-#   docker build --target operator    -t pipecat-k8s/operator:dev    -f deploy/docker/python.Dockerfile .
-#   docker build --target runner-base -t pipecat-k8s/runner-base:dev -f deploy/docker/python.Dockerfile .
+#   docker build --target gateway     -t voiceplane/gateway:dev     -f deploy/docker/python.Dockerfile .
+#   docker build --target operator    -t voiceplane/operator:dev    -f deploy/docker/python.Dockerfile .
+#   docker build --target runner-base -t voiceplane/runner-base:dev -f deploy/docker/python.Dockerfile .
 # Bot images build on runner-base (see examples/livekit-agent/Dockerfile).
 
 # ---------------------------------------------------------------- virtualenvs (uv, compiled bytecode)
@@ -59,14 +59,14 @@ RUN chmod -R a+rX,go-w /app
 USER 10001:10001
 EXPOSE 8000
 ENTRYPOINT ["tini", "--"]
-CMD ["uvicorn", "pipecat_k8s_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "voiceplane_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 FROM runtime AS operator
 COPY --from=operator-venv /app/.venv /app/.venv
 RUN chmod -R a+rX,go-w /app
 USER 10001:10001
 EXPOSE 9090
-ENTRYPOINT ["tini", "--", "kopf", "run", "-A", "--liveness=http://0.0.0.0:8081/healthz", "-m", "pipecat_k8s_operator.main"]
+ENTRYPOINT ["tini", "--", "kopf", "run", "-A", "--liveness=http://0.0.0.0:8081/healthz", "-m", "voiceplane_operator.main"]
 
 FROM runtime AS runner-base
 RUN apt-get update && \
@@ -76,5 +76,5 @@ COPY --from=runner-venv /app/.venv /app/.venv
 RUN chmod -R a+rX,go-w /app
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["tini", "--", "pipecat-k8s-runner"]
+ENTRYPOINT ["tini", "--", "voiceplane-runner"]
 CMD ["--bot", "bot:bot", "--host", "0.0.0.0", "--port", "8080"]

@@ -6,28 +6,28 @@ from __future__ import annotations
 from typing import Any
 
 from helm_render import GUARD_OFF, render, requires_helm
-from pipecat_k8s_common.constants import PodState, canary_code_configmap_name
-from pipecat_k8s_common.crd import (
+from voiceplane_common.constants import PodState, canary_code_configmap_name
+from voiceplane_common.crd import (
     CanarySpec,
     ObservabilitySpec,
-    PipecatAgentSpec,
     ScalingSpec,
     SessionSpec,
+    VoiceAgentSpec,
     build_canary_pod_spec,
     compute_revision,
 )
-from pipecat_k8s_operator.pod_builder import PodSpecRejected, build_agent_pod_manifest
-from pipecat_k8s_operator.reconciler import PodSnapshot, plan_reconciliation
+from voiceplane_operator.pod_builder import PodSpecRejected, build_agent_pod_manifest
+from voiceplane_operator.reconciler import PodSnapshot, plan_reconciliation
 
 
-def _make_spec(**kwargs) -> PipecatAgentSpec:
+def _make_spec(**kwargs) -> VoiceAgentSpec:
     defaults = {
         "image": "repo/voice-bot:v1",
         "scaling": ScalingSpec(minAgents=2, maxAgents=5, cooldownSeconds=300),
         "session": SessionSpec(maxDurationSeconds=600, drainGracePeriodSeconds=600),
     }
     defaults.update(kwargs)
-    return PipecatAgentSpec(**defaults)
+    return VoiceAgentSpec(**defaults)
 
 
 def test_initial_prewarm_creates_min_agents() -> None:
@@ -43,7 +43,7 @@ def test_pending_ready_pod_promoted_to_warm() -> None:
     pods = [
         PodSnapshot(
             name="bot-1",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision=rev,
             state=PodState.PENDING,
             phase="Running",
@@ -64,7 +64,7 @@ def test_active_claim_triggers_warm_buffer_replenishment_bounded_by_max() -> Non
     pods = [
         PodSnapshot(
             name="bot-active",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision=rev,
             state=PodState.ACTIVE,
             phase="Running",
@@ -75,7 +75,7 @@ def test_active_claim_triggers_warm_buffer_replenishment_bounded_by_max() -> Non
         ),
         PodSnapshot(
             name="bot-warm",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision=rev,
             state=PodState.WARM,
             phase="Running",
@@ -106,7 +106,7 @@ def test_zero_downtime_rolling_update_drains_active_and_recycles_warm() -> None:
     pods = [
         PodSnapshot(
             name="old-warm",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision=old_rev,
             state=PodState.WARM,
             phase="Running",
@@ -115,7 +115,7 @@ def test_zero_downtime_rolling_update_drains_active_and_recycles_warm() -> None:
         ),
         PodSnapshot(
             name="old-active",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision=old_rev,
             state=PodState.ACTIVE,
             phase="Running",
@@ -139,7 +139,7 @@ def test_watchdog_terminates_runaway_session() -> None:
     pods = [
         PodSnapshot(
             name="runaway-pod",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision=rev,
             state=PodState.ACTIVE,
             phase="Running",
@@ -157,7 +157,7 @@ def test_cooldown_protects_excess_warm_pod_until_expiry() -> None:
     rev = compute_revision(spec)
     pod = PodSnapshot(
         name="cooldown-pod",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision=rev,
         state=PodState.WARM,
         phase="Running",
@@ -179,7 +179,7 @@ def test_pod_builder_injects_secrets_otel_and_owner_reference() -> None:
     )
     manifest = build_agent_pod_manifest(
         agent_name="voice-agent",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision=compute_revision(spec),
         spec=spec,
         owner_uid="uid-123",
@@ -214,7 +214,7 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
     pods = [
         PodSnapshot(
             name="canary-active",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision="canary0001",
             state=PodState.ACTIVE,
             phase="Running",
@@ -224,7 +224,7 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         ),
         PodSnapshot(
             name="canary-warm",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision="canary0001",
             state=PodState.WARM,
             phase="Running",
@@ -233,7 +233,7 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         ),
         PodSnapshot(
             name="stable-warm",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision=stable_rev,
             state=PodState.WARM,
             phase="Running",
@@ -251,19 +251,22 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
     canary_pod_spec = build_canary_pod_spec(spec)
     manifest = build_agent_pod_manifest(
         agent_name="voice-agent",
-        namespace="pipecat-agents",
+        namespace="voiceplane-agents",
         revision="canary0001",
         spec=canary_pod_spec,
         owner_uid="uid-456",
     )
     assert manifest["spec"]["containers"][0]["image"] == "repo/voice-bot:v2-canary"
-    assert manifest["spec"]["volumes"][0]["configMap"]["name"] == "pipecat-code-voice-agent-canary"
+    assert (
+        manifest["spec"]["volumes"][0]["configMap"]["name"]
+        == "voiceplane-code-voice-agent-canary"
+    )
 
     bad_spec = canary_pod_spec.model_copy(update={"codeConfigMap": "kube-root-ca.crt"})
     try:
         build_agent_pod_manifest(
             agent_name="voice-agent",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             revision="canary0001",
             spec=bad_spec,
         )
@@ -274,10 +277,10 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
 
 # Post-remediation review 2026-11-24, finding E4.
 def test_operator_detects_rewritten_isolation_policy() -> None:
-    from pipecat_k8s_operator.main import policy_spec_enforces
+    from voiceplane_operator.main import policy_spec_enforces
 
     expected = {
-        "podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "pipecat-operator"}},
+        "podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "voiceplane-operator"}},
         "policyTypes": ["Ingress", "Egress"],
         "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8"]}}]}],
     }
@@ -310,7 +313,7 @@ async def test_rendered_isolation_policy_survives_api_round_trip() -> None:
     import json as _json
 
     from kubernetes_asyncio.client import ApiClient
-    from pipecat_k8s_operator.main import policy_spec_enforces
+    from voiceplane_operator.main import policy_spec_enforces
 
     docs = render(base=GUARD_OFF, show_only=["templates/operator.yaml"], release="t")
     env = next(
@@ -319,7 +322,7 @@ async def test_rendered_isolation_policy_survives_api_round_trip() -> None:
         if d.get("kind") == "Deployment"
         for c in d["spec"]["template"]["spec"]["containers"]
         for e in c.get("env", [])
-        if e["name"] == "PIPECAT_AGENT_NETWORK_POLICY_SPEC_JSON"
+        if e["name"] == "VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON"
     )
     expected = _json.loads(env["value"])
 

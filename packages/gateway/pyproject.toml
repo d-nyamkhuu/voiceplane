@@ -3,12 +3,12 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "pipecat-k8s-gateway"
+name = "voiceplane-gateway"
 version = "0.1.0"
-description = "FastAPI Session Gateway, Control Plane API, and multi-transport proxy for pipecat-kubernetes"
+description = "FastAPI Session Gateway, Control Plane API, and multi-transport proxy for voiceplane"
 requires-python = ">=3.11"
 dependencies = [
-  "pipecat-k8s-common>=0.1.0",
+  "voiceplane-common>=0.1.0",
   "fastapi>=0.132.0",  # strict_content_type (D2)
   "uvicorn[standard]>=0.32.0",
   "redis>=5.0.0",
@@ -28,4 +28,4 @@ dependencies = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["pipecat_k8s_gateway"]
+packages = ["voiceplane_gateway"]

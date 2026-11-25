@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pipecat.runner.types as pipecat_types
-from pipecat_k8s_runner.types import (
+from voiceplane_runner.types import (
     CallData,
     DailyRunnerArguments,
     LiveKitRunnerArguments,

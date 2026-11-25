@@ -1,0 +1,84 @@
+{{- if .Values.livekitSip.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-livekit-sip
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
+spec:
+  replicas: {{ .Values.livekitSip.replicas }}
+  selector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 8 }}
+      annotations:
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
+      {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
+      containers:
+        - name: livekit-sip
+          image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekitSip.image "digest" .Values.livekitSip.imageDigest) | quote }}
+          env:
+            {{- include "voiceplane.livekitKeyEnv" . | nindent 12 }}
+            {{- include "voiceplane.redisPasswordEnv" . | nindent 12 }}
+            # Credentials are expanded by the kubelet from the Secret-backed env vars above;
+            # the rendered manifest only contains $(VAR) references.
+            - name: SIP_CONFIG_BODY
+              value: |
+                api_key: "$(LIVEKIT_API_KEY)"
+                api_secret: "$(LIVEKIT_API_SECRET)"
+                ws_url: "ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+                redis:
+                  address: {{ include "voiceplane.redisHostPort" . | quote }}
+                  {{- if include "voiceplane.redisPasswordEnabled" . }}
+                  password: "$(REDIS_PASSWORD)"
+                  {{- end }}
+                sip_port: {{ .Values.livekitSip.sipPort }}
+                rtp_port: {{ .Values.livekitSip.rtpPortRangeStart }}-{{ .Values.livekitSip.rtpPortRangeEnd }}
+                use_external_ip: {{ .Values.livekitSip.useExternalIp }}
+                logging:
+                  level: info
+          ports:
+            - name: sip-udp
+              containerPort: {{ .Values.livekitSip.sipPort }}
+              protocol: UDP
+            - name: sip-tcp
+              containerPort: {{ .Values.livekitSip.sipPort }}
+              protocol: TCP
+          {{- include "voiceplane.containerSecurityContext" dict | nindent 10 }}
+          resources:
+            {{- toYaml .Values.livekitSip.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-livekit-sip
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
+spec:
+  type: {{ .Values.livekitSip.service.type }}
+  selector:
+    {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 4 }}
+  ports:
+    - name: sip-udp
+      port: {{ .Values.livekitSip.sipPort }}
+      targetPort: {{ .Values.livekitSip.sipPort }}
+      protocol: UDP
+      {{- if eq .Values.livekitSip.service.type "NodePort" }}
+      nodePort: {{ .Values.livekitSip.service.sipNodePort | default 30560 }}
+      {{- end }}
+    - name: sip-tcp
+      port: {{ .Values.livekitSip.sipPort }}
+      targetPort: {{ .Values.livekitSip.sipPort }}
+      protocol: TCP
+      {{- if eq .Values.livekitSip.service.type "NodePort" }}
+      nodePort: {{ .Values.livekitSip.service.sipNodePort | default 30560 }}
+      {{- end }}
+{{- end }}

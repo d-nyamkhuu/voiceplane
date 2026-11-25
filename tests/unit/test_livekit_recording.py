@@ -6,8 +6,8 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import jwt
-from pipecat_k8s_gateway.k8s_client import K8sControlPlane
-from pipecat_k8s_gateway.transports.livekit import (
+from voiceplane_gateway.k8s_client import K8sControlPlane
+from voiceplane_gateway.transports.livekit import (
     LiveKitProvisioner,
     mint_livekit_egress_token,
 )
@@ -33,7 +33,7 @@ async def test_session_recording_start_and_stop_endpoints(
         auth_mode="enforced",
         jwt_secret="tier3-jwt-secret-32-bytes-minimum-ok",
         local_auth_enabled=True,
-        admin_email="admin@pipecat.local",
+        admin_email="admin@voiceplane.local",
         admin_password="Password123!",
         livekit_enabled=True,
         livekit_url="ws://localhost:7880",
@@ -54,21 +54,21 @@ async def test_session_recording_start_and_stop_endpoints(
         return_value={"egress_id": "EG_12345", "status": "EGRESS_ENDING"}
     )
 
-    app = gateway_app(k8s_client=K8sControlPlane(default_namespace="pipecat-agents"), **settings)
+    app = gateway_app(k8s_client=K8sControlPlane(default_namespace="voiceplane-agents"), **settings)
     async with app.router.lifespan_context(app):
         app.state.ctx.livekit = livekit
         await sessions.create_session(
             session_id="sess-rec-1",
             agent_name="voice-bot",
-            namespace="pipecat-agents",
+            namespace="voiceplane-agents",
             pod_name="voice-bot-abc",
             revision="rev1",
             transport="livekit",
-            metadata={"roomName": "pipecat-voice-bot-1"},
+            metadata={"roomName": "voiceplane-voice-bot-1"},
         )
 
         async with asgi_client(app) as client:
-            hdr = await login(client, "admin@pipecat.local", "Password123!")
+            hdr = await login(client, "admin@voiceplane.local", "Password123!")
 
             rec_start = await client.post(
                 "/v1/sessions/sess-rec-1/recording/start?audio_only=true",
