@@ -14,6 +14,30 @@ An open-source, 100% self-hosted Kubernetes control plane and data plane for dep
 
 ---
 
+## Dashboard Preview
+
+### Cluster Overview & Warm-Pool Telemetry
+![Voiceplane Dashboard Overview](docs/assets/screenshots/overview.png)
+
+<details>
+<summary><strong>More screenshots:</strong> Agents &amp; Canary Pools, Call Session Timeline, Voice Playground, and AI Providers</summary>
+
+#### Agents & Pre-Warmed Pod Pools (Canary + Zero-Downtime Draining)
+![Voiceplane Agents and Pools](docs/assets/screenshots/agents-pools.png)
+
+#### Sessions & Call Timeline Viewer (Transcripts, Latency & Tool Calls)
+![Voiceplane Call Session Viewer](docs/assets/screenshots/sessions-timeline.png)
+
+#### In-Browser Voice Playground (LiveKit, WebRTC, Daily, WebSocket, PSTN, SIP & MOQ)
+![Voiceplane Voice Playground](docs/assets/screenshots/voice-playground.png)
+
+#### Guided AI Providers & Cluster-Local Kubernetes Secrets (114 Presets)
+![Voiceplane AI Providers and Secrets](docs/assets/screenshots/ai-providers.png)
+
+</details>
+
+---
+
 ## Quickstart (Local `kind` Cluster)
 
 ### Prerequisites

@@ -81,6 +81,10 @@ Key headers & options:
 
 ## Supported Transports
 
+Test any transport live from the Dashboard's built-in **Voice Playground**:
+
+![Voiceplane Voice Playground](assets/screenshots/voice-playground.png)
+
 ### 1. LiveKit (Default / First-Class)
 - Set `transports.default: livekit` (and `createLiveKitRoom: true` in `/start`).
 - The Gateway provisions an isolated, tenant-prefixed LiveKit room (`<namespace>_<room>`) and returns `livekitUrl`, `livekitToken` (for the client), and `livekitRoomName`, while handing the bot pod a separate internal URL (`VOICEPLANE_LIVEKIT_INTERNAL_URL`) and bot JWT.
