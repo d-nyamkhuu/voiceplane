@@ -68,6 +68,10 @@ async def test_overview_and_scim_discovery_endpoints(
         assert data["warmPods"] == 1
         assert data["defaultRunnerImage"]
 
+        auth_cfg = await client.get("/auth/config")
+        assert auth_cfg.status_code == 200
+        assert auth_cfg.json()["gatewayPublicUrl"] == "https://voice.acme.example"
+
         # SCIM 2.0 discovery schemas & resource types require a SCIM bearer token
         tok_resp = await client.post(
             "/v1/admin/scim-tokens",

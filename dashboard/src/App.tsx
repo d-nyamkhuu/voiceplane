@@ -252,6 +252,14 @@ export default function App() {
     ]
   );
 
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-xs text-slate-500">
+        Loading Voiceplane…
+      </div>
+    );
+  }
+
   if (showLogin) {
     return (
       <Login
@@ -471,6 +479,7 @@ export default function App() {
                   isSystemAdmin={isSystemAdmin}
                   canOperate={canOperate}
                   organizations={concreteOrgs}
+                  gatewayPublicUrl={authConfig?.gatewayPublicUrl}
                   onSwitchOrg={handleNamespaceChange}
                   onRefresh={() => void refresh()}
                 />
@@ -484,7 +493,13 @@ export default function App() {
                   onSwitchOrg={handleNamespaceChange}
                 />
               )}
-              {tab === "apikeys" && <ApiKeys organizations={concreteOrgs} caps={caps} />}
+              {tab === "apikeys" && (
+                <ApiKeys
+                  organizations={concreteOrgs}
+                  caps={caps}
+                  gatewayPublicUrl={authConfig?.gatewayPublicUrl}
+                />
+              )}
               {tab === "users" && isAdmin && (
                 <Users
                   organizations={concreteOrgs}

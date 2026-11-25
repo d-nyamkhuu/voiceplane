@@ -485,6 +485,7 @@ class AuthConfigResponse(BaseModel):
     samlAcsUrl: str | None = None
     scimEnabled: bool = True
     scimBaseUrl: str | None = None
+    gatewayPublicUrl: str | None = None
 
 
 class ScimTokenCreateRequest(BaseModel):

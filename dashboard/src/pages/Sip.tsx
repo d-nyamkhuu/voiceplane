@@ -39,6 +39,7 @@ interface Props {
   isSystemAdmin: boolean;
   canOperate?: boolean;
   organizations?: OrgOption[];
+  gatewayPublicUrl?: string | null;
   onSwitchOrg?: (ns: string) => void;
   onRefresh?: () => void;
 }
@@ -71,6 +72,7 @@ export function Sip({
   isSystemAdmin,
   canOperate = true,
   organizations = [],
+  gatewayPublicUrl,
   onSwitchOrg,
   onRefresh
 }: Props) {
@@ -81,7 +83,9 @@ export function Sip({
   const [selectedAgentKey, setSelectedAgentKey] = useState(
     agents[0] ? `${agents[0].namespace}/${agents[0].name}` : ""
   );
-  const [publicOrigin, setPublicOrigin] = useState(() => window.location.origin);
+  const [publicOrigin, setPublicOrigin] = useState(
+    () => (gatewayPublicUrl || "").replace(/\/+$/, "") || window.location.origin
+  );
   const [preview, setPreview] = useState<{
     provider: string;
     contentType: string;

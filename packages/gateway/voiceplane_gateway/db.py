@@ -1001,6 +1001,116 @@ class SessionStore:
             await db.refresh(row)
             return row.to_response()
 
+    async def enqueue_webhook_deliveries(
+        self,
+        items: list[tuple[str, str, str]],
+        *,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Durably persist pending webhook deliveries in one transaction."""
+        if not items:
+            return []
+        ts = now or datetime.now(UTC)
+        rows = [
+            WebhookDeliveryRow(
+                id=str(uuid.uuid4()),
+                webhook_id=webhook_id,
+                event_type=event_type,
+                status_code=None,
+                success=False,
+                error=None,
+                attempts=0,
+                payload_json=payload_json,
+                next_retry_at=ts,
+                created_at=ts,
+            )
+            for webhook_id, event_type, payload_json in items
+        ]
+        async with self.session_factory() as db:
+            db.add_all(rows)
+            await db.commit()
+        return [r.id for r in rows]
+
+    async def claim_due_webhook_deliveries(
+        self,
+        *,
+        limit: int = 10,
+        lease_seconds: int = 60,
+        now: datetime | None = None,
+    ) -> list[tuple[WebhookDeliveryRow, WebhookRow | None]]:
+        """Atomically claim up to ``limit`` due webhook deliveries by extending their lease.
+
+        PostgreSQL uses ``SELECT ... FOR UPDATE SKIP LOCKED`` so multiple replicas never claim
+        the same delivery. SQLite uses an atomic conditional ``UPDATE`` per candidate row.
+        """
+        ts = now or datetime.now(UTC)
+        lease_until = ts + timedelta(seconds=max(1, lease_seconds))
+        is_sqlite = self.database_url.startswith("sqlite")
+        claimed_rows: list[WebhookDeliveryRow] = []
+
+        async with self.session_factory() as db:
+            if not is_sqlite:
+                stmt = (
+                    select(WebhookDeliveryRow)
+                    .where(
+                        WebhookDeliveryRow.success.is_(False),
+                        WebhookDeliveryRow.next_retry_at.is_not(None),
+                        WebhookDeliveryRow.next_retry_at <= ts,
+                    )
+                    .order_by(WebhookDeliveryRow.next_retry_at.asc())
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+                res = await db.execute(stmt)
+                claimed_rows = list(res.scalars().all())
+                for row in claimed_rows:
+                    row.next_retry_at = lease_until
+                if claimed_rows:
+                    await db.commit()
+            else:
+                cand_stmt = (
+                    select(WebhookDeliveryRow.id)
+                    .where(
+                        WebhookDeliveryRow.success.is_(False),
+                        WebhookDeliveryRow.next_retry_at.is_not(None),
+                        WebhookDeliveryRow.next_retry_at <= ts,
+                    )
+                    .order_by(WebhookDeliveryRow.next_retry_at.asc())
+                    .limit(limit)
+                )
+                cand_ids = list((await db.execute(cand_stmt)).scalars().all())
+                claimed_ids: list[str] = []
+                for cid in cand_ids:
+                    upd = await db.execute(
+                        update(WebhookDeliveryRow)
+                        .where(
+                            WebhookDeliveryRow.id == cid,
+                            WebhookDeliveryRow.success.is_(False),
+                            WebhookDeliveryRow.next_retry_at.is_not(None),
+                            WebhookDeliveryRow.next_retry_at <= ts,
+                        )
+                        .values(next_retry_at=lease_until)
+                        .execution_options(synchronize_session=False)
+                    )
+                    if (upd.rowcount or 0) == 1:
+                        claimed_ids.append(cid)
+                if claimed_ids:
+                    await db.commit()
+                    fetched = await db.execute(
+                        select(WebhookDeliveryRow)
+                        .where(WebhookDeliveryRow.id.in_(claimed_ids))
+                        .order_by(WebhookDeliveryRow.created_at.asc())
+                    )
+                    claimed_rows = list(fetched.scalars().all())
+
+            if not claimed_rows:
+                return []
+
+            hook_ids = list({r.webhook_id for r in claimed_rows})
+            hooks_res = await db.execute(select(WebhookRow).where(WebhookRow.id.in_(hook_ids)))
+            hooks_by_id = {h.id: h for h in hooks_res.scalars().all()}
+            return [(row, hooks_by_id.get(row.webhook_id)) for row in claimed_rows]
+
     async def list_webhook_deliveries(
         self, webhook_id: str, limit: int = 50
     ) -> list[WebhookDeliveryResponse]:
@@ -1934,6 +2044,9 @@ class WebhookRow(Base):
 
 class WebhookDeliveryRow(Base):
     __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        Index("ix_webhook_deliveries_pending", "success", "next_retry_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     webhook_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -1956,7 +2069,7 @@ class WebhookDeliveryRow(Base):
             statusCode=self.status_code,
             success=self.success,
             error=self.error,
-            attempts=self.attempts or 1,
+            attempts=self.attempts if self.attempts is not None else 0,
             createdAt=self.created_at,
         )
 

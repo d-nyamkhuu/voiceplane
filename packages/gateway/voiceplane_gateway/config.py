@@ -100,6 +100,13 @@ class GatewaySettings(BaseSettings):
     session_event_retention_days: int = Field(default=30, ge=0)
     rate_limit_start_rpm: int = 120
 
+    # Durable DB-backed outbound webhook delivery worker
+    webhook_worker_enabled: bool = True
+    webhook_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    webhook_batch_size: int = Field(default=10, ge=1, le=200)
+    webhook_max_attempts: int = Field(default=5, ge=1, le=20)
+    webhook_lease_seconds: int = Field(default=60, ge=5, le=600)
+
     # Local admin bootstrap (enabled by default for immediate kind/self-hosted setup)
     local_auth_enabled: bool = True
     admin_email: str = "admin@voiceplane.local"

@@ -45,6 +45,9 @@ ignore = ["B008"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+  "docker: opt-in integration tests against real Docker containers (Postgres, Dex OIDC, Keycloak SAML)",
+]
 pythonpath = [
   "packages/common",
   "packages/operator",

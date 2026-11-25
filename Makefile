@@ -6,7 +6,7 @@ PYTEST := $(VENV)/bin/pytest
 CLUSTER_NAME ?= voiceplane
 IMAGE_TAG ?= dev
 
-.PHONY: install test test-unit test-integration lint dashboard-build helm-lint docker-build kind-up kind-e2e kind-down clean
+.PHONY: install test test-unit test-integration test-docker lint dashboard-build helm-lint docker-build kind-up kind-e2e kind-down clean
 
 # uv workspace (root pyproject.toml + uv.lock): every package editable, plus the dev group.
 install:
@@ -20,6 +20,9 @@ test-unit:
 
 test-integration:
 	$(PYTEST) tests/integration -v
+
+test-docker:
+	VOICEPLANE_DOCKER_TESTS=1 $(PYTEST) tests/docker -v -s
 
 lint:
 	$(VENV)/bin/ruff check packages tests examples scripts
