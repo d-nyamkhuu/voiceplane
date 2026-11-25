@@ -25,7 +25,13 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> [1/8] Checking Gateway health..."
-grep -q '"ok"' <<<"$(curl -fsS "${GATEWAY_URL}/healthz")"
+# Retried: right after kind-up rolls the gateway, the dashboard's nginx can briefly answer 502.
+HEALTH=""
+for _ in $(seq 1 30); do
+  HEALTH=$(curl -fsS "${GATEWAY_URL}/healthz" 2>/dev/null) && break
+  sleep 2
+done
+grep -q '"ok"' <<<"${HEALTH}"
 
 echo "==> [2/8] Signing in as the bootstrap admin (password from the Helm-generated Secret)..."
 ADMIN_PASSWORD=$(kubectl -n pipecat-system get secret pipecat-secrets -o jsonpath='{.data.adminPassword}' | base64 -d)
@@ -53,15 +59,12 @@ PRIVATE_AUTH="Authorization: Bearer ${PRIVATE_KEY}"
 PUBLIC_AUTH="Authorization: Bearer ${PUBLIC_KEY}"
 
 deploy_agent() {
-  # IfNotPresent: the image is loaded with `kind load docker-image` and cannot be pulled
-  # (the model default is Always).
   curl -fsS -o /dev/null -X POST "${GATEWAY_URL}/v1/agents" -H "${PRIVATE_AUTH}" -H "Content-Type: application/json" \
     -d "{
       \"name\": \"${AGENT_NAME}\",
       \"namespace\": \"${NS}\",
       \"spec\": {
         \"image\": \"pipecat-k8s/example-livekit-agent:${IMAGE_TAG}\",
-        \"imagePullPolicy\": \"IfNotPresent\",
         \"agentProfile\": \"agent-1x\",
         $1
         \"scaling\": {\"minAgents\": 1, \"maxAgents\": 3},

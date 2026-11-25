@@ -49,8 +49,11 @@ def test_revision_hash_ignores_scaling_but_tracks_template_changes() -> None:
     assert compute_revision(spec_a) == compute_revision(spec_b)
     assert compute_revision(spec_a) != compute_revision(spec_c)
     assert compute_revision(spec_a) != compute_revision(spec_d)
-    # Pinned: a changed hash rolls every agent's pods on upgrade.
-    assert compute_revision(PipecatAgentSpec(image="r/b:v1")) == "e6db97f75d"
+    # Pinned: a changed hash rolls every agent's pods on upgrade. Stored specs carry the
+    # imagePullPolicy they were created with ("Always" was the default before it became optional).
+    assert compute_revision(PipecatAgentSpec(image="r/b:v1", imagePullPolicy="Always")) == (
+        "e6db97f75d"
+    )
 
 
 def test_canary_pod_spec_override_rules() -> None:

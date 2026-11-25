@@ -105,7 +105,8 @@ agents:
   allowedTolerationKeys: []
   allowedNodeSelectorKeys: []
   # Force imagePullPolicy: Always on agent pods (PIPECAT_FORCE_IMAGE_PULL_ALWAYS) so tenants
-  # cannot run another tenant's cached private image. deploy/kind sets false (locally loaded images).
+  # cannot run another tenant's cached private image. When false, a spec's imagePullPolicy is used,
+  # and IfNotPresent when the spec leaves it unset. deploy/kind sets false (locally loaded images).
   forceImagePullAlways: true
 
 operator:

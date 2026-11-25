@@ -61,7 +61,7 @@ export interface CanarySpec {
 
 export interface AgentSpec {
   image: string;
-  imagePullPolicy: string;
+  imagePullPolicy?: "Always" | "IfNotPresent" | "Never" | null;
   agentProfile: string;
   scaling: {
     minAgents: number;

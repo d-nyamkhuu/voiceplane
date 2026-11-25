@@ -177,7 +177,9 @@ class PipecatAgentSpec(BaseModel):
     """Desired state of a PipecatAgent CRD."""
 
     image: str = Field(..., min_length=1, description="Container image for the Pipecat bot")
-    imagePullPolicy: Literal["Always", "IfNotPresent", "Never"] = Field(default="Always")
+    # Unset lets the operator choose: Always while forceImagePullAlways is on (the default),
+    # IfNotPresent when it is off (kind, where images are loaded rather than pulled).
+    imagePullPolicy: Literal["Always", "IfNotPresent", "Never"] | None = None
     imagePullSecrets: list[str] = Field(default_factory=list)
     command: list[str] | None = None
     args: list[str] | None = None

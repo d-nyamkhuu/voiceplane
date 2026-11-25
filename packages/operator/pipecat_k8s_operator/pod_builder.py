@@ -177,7 +177,9 @@ def build_agent_pod_manifest(
         "image": resolved_image,
         # M2: "Always" re-checks registry credentials, so a tenant cannot start another
         # tenant's private image just because it is cached on the node.
-        "imagePullPolicy": "Always" if force_image_pull_always else spec.imagePullPolicy,
+        "imagePullPolicy": (
+            "Always" if force_image_pull_always else spec.imagePullPolicy or "IfNotPresent"
+        ),
         "ports": [{"name": "runner", "containerPort": spec.runnerPort, "protocol": "TCP"}],
         "env": env_list,
         "resources": resources,

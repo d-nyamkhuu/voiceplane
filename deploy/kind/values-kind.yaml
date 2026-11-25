@@ -34,7 +34,8 @@ livekit:
   enableLoopbackCandidate: true
 
 agents:
-  # Images are loaded with `kind load docker-image` and cannot be pulled from a registry.
+  # Images are loaded with `kind load docker-image` and cannot be pulled from a registry, so agent
+  # specs that leave imagePullPolicy unset get IfNotPresent.
   forceImagePullAlways: false
 
 networkPolicy:

@@ -24,6 +24,29 @@ def test_agent_pod_builder_sets_run_as_non_root() -> None:
     assert container_sc["capabilities"]["drop"] == ["ALL"]
 
 
+@pytest.mark.parametrize(
+    ("spec_policy", "force", "expected"),
+    [
+        (None, True, "Always"),
+        ("Never", True, "Always"),
+        ("IfNotPresent", True, "Always"),
+        (None, False, "IfNotPresent"),
+        ("Always", False, "Always"),
+        ("Never", False, "Never"),
+    ],
+)
+def test_pod_builder_resolves_image_pull_policy(spec_policy, force, expected) -> None:
+    """forceImagePullAlways wins; otherwise the spec's policy, and IfNotPresent when unset."""
+    pod = build_agent_pod_manifest(
+        agent_name="voice-bot",
+        namespace="pipecat-agents",
+        revision="abc12345",
+        spec=PipecatAgentSpec(image="repo/bot:v1", imagePullPolicy=spec_policy),
+        force_image_pull_always=force,
+    )
+    assert pod["spec"]["containers"][0]["imagePullPolicy"] == expected
+
+
 def test_pod_builder_injects_only_derived_pod_keys() -> None:
     manifest = build_agent_pod_manifest(
         agent_name="voice",
