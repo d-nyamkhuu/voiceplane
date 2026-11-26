@@ -1,20 +1,18 @@
 {{- if .Values.coturn.enabled }}
-{{- include "voiceplane.resolveSecrets" . -}}
-{{- $s := .Values.global.__voiceplaneSecrets -}}
 apiVersion: v1
-kind: Secret
+kind: ConfigMap
 metadata:
   name: {{ include "voiceplane.fullname" . }}-coturn-config
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}
-type: Opaque
-stringData:
+data:
   turnserver.conf: |
-    # TURN REST API (time-limited credentials minted by the gateway). The shared secret is
-    # mounted via this 0440 Secret file (never passed on process CLI argv); there is no static user.
+    # TURN REST API (time-limited credentials minted by the gateway); there is no static user.
+    # static-auth-secret is appended at start-up from the Secret-backed TURN_SHARED_SECRET into
+    # /run/coturn/turnserver.conf on a dedicated in-memory volume (never on argv, never in this
+    # ConfigMap, never on the node's disk).
     use-auth-secret
-    static-auth-secret={{ $s.turnSharedSecret }}
     realm={{ .Values.coturn.realm }}
     {{- if .Values.coturn.externalIp }}
     external-ip={{ .Values.coturn.externalIp }}
@@ -95,11 +93,20 @@ spec:
         - name: coturn
           image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.coturn.image "digest" .Values.coturn.imageDigest) | quote }}
           # Note: no "-n" (that flag makes turnserver ignore the config file and its peer denies).
+          # command bypasses the image entrypoint, which eval's every argument.
+          command: ["/bin/sh", "-c"]
           args:
-            - "-c"
-            - "/etc/coturn/turnserver.conf"
-            - "--turndb=/var/lib/coturn/turndb"
-            - "--log-file=stdout"
+            - |
+              case "$TURN_SHARED_SECRET" in *"
+              "*) echo "turnSharedSecret must not contain a newline" >&2; exit 1;; esac
+              umask 077
+              { cat /etc/coturn/turnserver.conf; printf 'static-auth-secret=%s\n' "$TURN_SHARED_SECRET"; } > /run/coturn/turnserver.conf
+              exec turnserver -c /run/coturn/turnserver.conf --db=/var/lib/coturn/turndb --log-file=stdout
+          env:
+            - name: TURN_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  {{- include "voiceplane.infraKeyRef" (list . "turnSharedSecret") | nindent 18 }}
           ports:
             - name: turn-udp
               containerPort: 3478
@@ -129,6 +136,8 @@ spec:
             - name: config
               mountPath: /etc/coturn
               readOnly: true
+            - name: run
+              mountPath: /run/coturn
             - name: tmp
               mountPath: /tmp
             - name: turndb
@@ -145,9 +154,13 @@ spec:
             {{- toYaml .Values.coturn.resources | nindent 12 }}
       volumes:
         - name: config
-          secret:
-            secretName: {{ include "voiceplane.fullname" . }}-coturn-config
-            defaultMode: 0440
+          configMap:
+            name: {{ include "voiceplane.fullname" . }}-coturn-config
+        - name: run
+          # In memory, and only for the composed config that holds the shared secret.
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

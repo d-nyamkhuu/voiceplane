@@ -139,7 +139,8 @@ def test_helm_webrtc_modes_and_control_plane_guards() -> None:
     docs = render()
     lk_svc = find(docs, "Service", "voiceplane-livekit")["spec"]
     assert any(p["port"] == 7882 and p["protocol"] == "UDP" for p in lk_svc["ports"])
-    lk_cfg = find(docs, "Secret", "voiceplane-livekit-config")["stringData"]["livekit.yaml"]
+    lk_env = {e["name"]: e for e in container(docs, "voiceplane-livekit")["env"]}
+    lk_cfg = lk_env["LIVEKIT_CONFIG"]["value"]
     assert "udp_port: 7882" in lk_cfg
     assert "/internal/livekit/webhook" in lk_cfg
 
@@ -175,7 +176,6 @@ def test_helm_webrtc_modes_and_control_plane_guards() -> None:
         "global.clientSideRender=true",
         *API_CIDR,
         "gateway.existingSecret=voiceplane-app",
-        f"gateway.proxySharedSecret={strong_secret()}",
         f"redis.password={strong_secret()}",
     )
     docs_no_lk = render("livekit.enabled=false", base=no_lk_base)

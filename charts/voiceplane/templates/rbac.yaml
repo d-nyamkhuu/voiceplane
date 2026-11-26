@@ -16,6 +16,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
+  {{- with (.Values.gateway.serviceAccount | default dict).annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount

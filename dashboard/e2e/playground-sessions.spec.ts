@@ -6,6 +6,7 @@ import { apiFromPage, failOnPageErrors, uniqueName } from "./support";
 const NS = "voiceplane-agents";
 const AGENT = uniqueName("ui-tone");
 const QUICK = uniqueName("ui-quick");
+const REC = uniqueName("ui-rec");
 
 // A real browser call: Chromium's fake microphone feeds a tone into WebRTC.
 test.use({
@@ -81,10 +82,11 @@ test.beforeAll(async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ADMIN_STATE });
   const page = await ctx.newPage();
   await page.goto("/agents");
-  for (const [name, code] of [
-    [AGENT, TONE_BOT],
-    [QUICK, QUICK_EXIT_BOT]
-  ]) {
+  for (const [name, code, record] of [
+    [AGENT, TONE_BOT, false],
+    [QUICK, QUICK_EXIT_BOT, false],
+    [REC, TONE_BOT, true]
+  ] as const) {
     const r = await apiFromPage(page, "POST", "/v1/agents", {
       name,
       namespace: NS,
@@ -93,7 +95,8 @@ test.beforeAll(async ({ browser }) => {
         image: "voiceplane/runner-base:dev",
         agentProfile: "agent-1x",
         scaling: { minAgents: 1, maxAgents: 3, reusePolicy: "Never" },
-        transports: { default: "livekit" }
+        transports: { default: "livekit" },
+        ...(record ? { observability: { autoRecord: true } } : {})
       }
     });
     expect(r.status, JSON.stringify(r.json)).toBe(200);
@@ -107,6 +110,7 @@ test.afterAll(async ({ browser }) => {
   await page.goto("/agents");
   await apiFromPage(page, "DELETE", `/v1/agents/${AGENT}?namespace=${NS}`);
   await apiFromPage(page, "DELETE", `/v1/agents/${QUICK}?namespace=${NS}`);
+  await apiFromPage(page, "DELETE", `/v1/agents/${REC}?namespace=${NS}`);
   await ctx.close();
 });
 
@@ -193,5 +197,60 @@ test("when the agent finishes on its own, the playground leaves the empty room",
   await expect(page.getByText(/^Live · /)).toHaveCount(0);
   const status = (await sessionsFor(page, QUICK)).find((s) => s.sessionId === sessionId)?.status;
   expect(status).not.toBe("active");
+  expect(errors).toEqual([]);
+});
+
+test("a recorded call is stored once and plays back from every gateway replica", async ({
+  page
+}) => {
+  test.setTimeout(240_000);
+  const errors = failOnPageErrors(page);
+  const sessionId = await startCall(page, REC);
+  await expect.poll(() => agentAudioPercent(page), { timeout: 30_000 }).toBeGreaterThan(0);
+  await page.waitForTimeout(3_000); // a few seconds of tone in the recording
+  await page.getByRole("button", { name: "Hang Up" }).click();
+  await expect(page.getByText("Standby")).toBeVisible({ timeout: 30_000 });
+
+  // The runner uploads the WAV when the session ends.
+  await expect
+    .poll(
+      async () =>
+        (await apiFromPage<{ available: boolean }>(page, "GET", `/v1/sessions/${sessionId}/recording`))
+          .json?.available,
+      { timeout: 60_000, intervals: [2_000] }
+    )
+    .toBe(true);
+
+  // Requests are spread over the gateway replicas: every one must serve the same audio, which
+  // only holds when recordings live in shared storage rather than on one pod's disk.
+  const fetches = await page.evaluate(async (sid) => {
+    const out: Array<{ status: number; riff: boolean; size: number }> = [];
+    for (let i = 0; i < 8; i++) {
+      const res = await fetch(`/v1/sessions/${encodeURIComponent(sid)}/recording/audio`, {
+        credentials: "include",
+        cache: "no-store"
+      });
+      const buf = new Uint8Array(await res.arrayBuffer());
+      out.push({
+        status: res.status,
+        riff: String.fromCharCode(...buf.slice(0, 4)) === "RIFF",
+        size: buf.length
+      });
+    }
+    return out;
+  }, sessionId);
+  for (const f of fetches) expect(f).toMatchObject({ status: 200, riff: true });
+  expect(new Set(fetches.map((f) => f.size)).size).toBe(1);
+  expect(fetches[0].size).toBeGreaterThan(16_000 * 2); // over a second of 16 kHz 16-bit audio
+
+  // The Sessions page offers it for playback.
+  await page.goto("/sessions");
+  await page.getByPlaceholder(/Search session ID/).fill(sessionId.slice(0, 12));
+  const row = page.getByRole("row").filter({ hasText: sessionId.slice(0, 12) });
+  await expect(row.getByText("Recorded", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: `Open call timeline for ${sessionId.slice(0, 12)}` }).click();
+  const viewer = page.getByRole("dialog", { name: `Call Session Viewer · ${REC}` });
+  await expect(viewer.getByText("Call Audio Recording")).toBeVisible();
+  await expect(viewer.locator("audio")).toHaveCount(1);
   expect(errors).toEqual([]);
 });

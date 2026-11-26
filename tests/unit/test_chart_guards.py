@@ -200,9 +200,12 @@ def test_client_side_render_must_be_declared_with_its_inputs() -> None:
     )
     render_error(
         base=("global.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app"),
-        message="set gateway.proxySharedSecret, livekit.apiKey, livekit.apiSecret, redis.password",
+        message="set redis.password (or redis.existingSecret), livekit.apiKey (or "
+        "livekit.existingSecret), livekit.apiSecret (or livekit.existingSecret)",
     )
-    render_error("coturn.enabled=true", message="set coturn.sharedSecret explicitly")
+    render_error(
+        "coturn.enabled=true", message="set coturn.sharedSecret (or coturn.existingSecret)"
+    )
     render("coturn.enabled=true", f"coturn.sharedSecret={strong_secret()}")
 
 
@@ -227,9 +230,9 @@ def test_api_server_egress_rule_is_never_port_only() -> None:
         spec = find(docs, "NetworkPolicy", name)["spec"]
         for rule in spec["egress"]:
             assert rule.get("to"), (name, rule)
-        assert not any(
-            p.get("port") == 6443 for r in spec["egress"] for p in r.get("ports", [])
-        ), name
+        assert not any(p.get("port") == 6443 for r in spec["egress"] for p in r.get("ports", [])), (
+            name
+        )
 
 
 # ---------------------------------------------------------------- E4: Kubernetes version
@@ -254,3 +257,89 @@ def test_tenant_quota_extensions_reach_the_gateway() -> None:
     quota_val = gw["VOICEPLANE_TENANT_RESOURCE_QUOTA_JSON"]["value"]
     assert '"requests.nvidia.com/gpu":"2"' in quota_val
     assert '"count/voiceagents.voiceplane.io"' in quota_val
+
+
+# ---------------------------------------------------------------- recordings on a durable store
+
+PG = "gateway.databaseUrl=postgresql+asyncpg://vp:" + "x" * 32 + "@db.example:5432/vp"
+
+
+def test_guard_rejects_recordings_on_a_per_pod_or_wiped_filesystem() -> None:
+    # The default (SQLite on the gateway PVC, one replica) is durable: it passes (baseline).
+    # External database: /data is an emptyDir, wiped on every restart.
+    render_error(PG, message="stores recordings on an emptyDir")
+    render_error(
+        "gateway.persistence.enabled=false", message="stores recordings on an emptyDir"
+    )  # fmt: skip
+    # Several replicas: each one keeps only the recordings it received.
+    render_error(PG, "gateway.replicas=2", message="keeps each recording on one replica only")
+    # S3, or an explicit opt-out when recording is not used, render.
+    s3 = ("gateway.recordingStorage.backend=s3", "gateway.recordingStorage.s3.bucket=rec")
+    docs = render(PG, "gateway.replicas=2", *s3)
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_RECORDING_STORAGE_BACKEND"]["value"] == "s3"
+    render(PG, "gateway.replicas=2", "gateway.recordingStorage.allowEphemeral=true")
+
+
+def test_kind_enterprise_values_store_recordings_in_rustfs() -> None:
+    enterprise = KIND_VALUES.parent / "values-kind-enterprise.yaml"
+    docs = render(
+        "gateway.auth.saml.idpX509Cert=MIIBfake",
+        f"gateway.auth.oauth2.clientSecret={strong_secret()}",
+        values_files=[KIND_VALUES, enterprise],
+    )
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_RECORDING_STORAGE_BACKEND"]["value"] == "s3"
+    assert gw["VOICEPLANE_RECORDING_S3_BUCKET"]["value"] == "voiceplane-recordings"
+    endpoint = gw["VOICEPLANE_RECORDING_S3_ENDPOINT"]["value"]
+    assert endpoint == "http://rustfs.voiceplane-test-deps.svc.cluster.local:9000"
+    secret = gw["VOICEPLANE_RECORDING_S3_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]
+    assert secret["name"] == "voiceplane-egress-s3-creds"
+    # The gateway's SSRF guard must let it reach the private RustFS endpoint.
+    assert (
+        "rustfs.voiceplane-test-deps.svc.cluster.local"
+        in gw["VOICEPLANE_ALLOWED_INTERNAL_HOSTS"]["value"]
+    )
+
+
+# ---------------------------------------------------------------- Redis persistence
+
+
+def _redis_data_volume(docs: list[dict]) -> dict:
+    spec = find(docs, "Deployment", "voiceplane-redis")["spec"]["template"]["spec"]
+    return next(v for v in spec["volumes"] if v["name"] == "data")
+
+
+def test_bundled_redis_always_runs_on_a_pvc_with_aof() -> None:
+    # Redis holds logout/disable revocations, SAML replay caches and live-call routing: an
+    # emptyDir would drop them whenever the pod is replaced.
+    docs = render(
+        "redis.persistence.size=5Gi",
+        "redis.persistence.storageClass=fast-ssd",
+    )
+    pvc = find(docs, "PersistentVolumeClaim", "voiceplane-redis-data")
+    assert pvc["spec"]["resources"]["requests"]["storage"] == "5Gi"
+    assert pvc["spec"]["storageClassName"] == "fast-ssd"
+    assert pvc["spec"]["accessModes"] == ["ReadWriteOnce"]
+    assert pvc["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    assert _redis_data_volume(docs) == {
+        "name": "data",
+        "persistentVolumeClaim": {"claimName": "voiceplane-redis-data"},
+    }
+    script = container(docs, "voiceplane-redis")["args"][0]
+    assert "--dir /data --appendonly yes" in script
+
+
+def test_bundled_redis_can_use_an_existing_claim() -> None:
+    docs = render("redis.persistence.existingClaim=my-redis-pvc")
+    assert not [
+        d for d in docs if d["kind"] == "PersistentVolumeClaim" and "redis" in d["metadata"]["name"]
+    ]
+    assert _redis_data_volume(docs)["persistentVolumeClaim"] == {"claimName": "my-redis-pvc"}
+
+
+def test_redis_persistence_cannot_be_turned_off() -> None:
+    for value in ("false", "true"):
+        render_error(
+            f"redis.persistence.enabled={value}", message="redis.persistence.enabled was removed"
+        )

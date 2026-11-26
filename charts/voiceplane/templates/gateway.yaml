@@ -61,9 +61,7 @@ spec:
           image: {{ include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.gateway.image) | quote }}
           imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
           env:
-            {{- include "voiceplane.redisPasswordEnv" . | nindent 12 }}
-            - name: VOICEPLANE_REDIS_URL
-              value: {{ include "voiceplane.redisUrl" . | quote }}
+            {{- include "voiceplane.redisClientEnv" (list . "VOICEPLANE_") | nindent 12 }}
             - name: VOICEPLANE_AGENTS_NAMESPACE
               value: {{ .Values.global.agentsNamespace | quote }}
             - name: POD_NAMESPACE
@@ -107,8 +105,7 @@ spec:
             - name: VOICEPLANE_PROXY_SHARED_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ $chartSecret }}
-                  key: proxySharedSecret
+                  {{- include "voiceplane.infraKeyRef" (list . "proxySharedSecret") | nindent 18 }}
             - name: VOICEPLANE_ALLOWED_INTERNAL_HOSTS
               value: {{ .Values.gateway.allowedInternalHosts | quote }}
             - name: VOICEPLANE_GATEWAY_INTERNAL_URL
@@ -230,7 +227,7 @@ spec:
               value: {{ .Values.gateway.auth.scim.defaultRole | quote }}
             - name: VOICEPLANE_SCIM_DEFAULT_NAMESPACE
               value: {{ .Values.gateway.auth.scim.defaultNamespace | quote }}
-            {{- $livekitGatewayEnabled := or .Values.livekit.enabled (and .Values.livekit.apiKey .Values.livekit.apiSecret) }}
+            {{- $livekitGatewayEnabled := eq (include "voiceplane.livekitGatewayEnabled" .) "true" }}
             - name: VOICEPLANE_LIVEKIT_ENABLED
               value: {{ $livekitGatewayEnabled | quote }}
             {{- if .Values.livekitEgress.enabled }}
@@ -240,26 +237,18 @@ spec:
             - name: VOICEPLANE_LIVEKIT_URL
               value: {{ .Values.livekit.clientUrl | quote }}
             - name: VOICEPLANE_LIVEKIT_INTERNAL_URL
-              {{- if .Values.livekit.internalUrl }}
-              value: {{ .Values.livekit.internalUrl | quote }}
-              {{- else if .Values.livekit.enabled }}
-              value: "ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
-              {{- else }}
-              value: {{ .Values.livekit.clientUrl | quote }}
-              {{- end }}
+              value: {{ include "voiceplane.livekitInternalUrl" . | quote }}
             - name: VOICEPLANE_LIVEKIT_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ $chartSecret }}
-                  key: livekitApiKey
+                  {{- include "voiceplane.infraKeyRef" (list . "livekitApiKey") | nindent 18 }}
                   {{- if not $livekitGatewayEnabled }}
                   optional: true
                   {{- end }}
             - name: VOICEPLANE_LIVEKIT_API_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ $chartSecret }}
-                  key: livekitApiSecret
+                  {{- include "voiceplane.infraKeyRef" (list . "livekitApiSecret") | nindent 18 }}
                   {{- if not $livekitGatewayEnabled }}
                   optional: true
                   {{- end }}
@@ -285,8 +274,7 @@ spec:
             - name: VOICEPLANE_TURN_SHARED_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ $chartSecret }}
-                  key: turnSharedSecret
+                  {{- include "voiceplane.infraKeyRef" (list . "turnSharedSecret") | nindent 18 }}
             {{- end }}
             - name: VOICEPLANE_TURN_URLS
               value: {{ join "," $turnUrls | quote }}
@@ -346,10 +334,34 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.gateway.recordingStorage.s3.existingSecret }}
                   key: AWS_SECRET_ACCESS_KEY
+            - name: VOICEPLANE_RECORDING_S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.recordingStorage.s3.existingSecret }}
+                  key: AWS_SESSION_TOKEN
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- $gcs := .Values.gateway.recordingStorage.gcs | default dict }}
+            {{- if eq (.Values.gateway.recordingStorage.backend | default "filesystem") "gcs" }}
+            - name: VOICEPLANE_RECORDING_GCS_BUCKET
+              value: {{ $gcs.bucket | quote }}
+            - name: VOICEPLANE_RECORDING_GCS_PREFIX
+              value: {{ $gcs.prefix | default "recordings" | quote }}
+            {{- if $gcs.endpoint }}
+            - name: VOICEPLANE_RECORDING_GCS_ENDPOINT
+              value: {{ $gcs.endpoint | quote }}
+            {{- end }}
+            {{- if $gcs.existingSecret }}
+            - name: VOICEPLANE_RECORDING_GCS_CREDENTIALS_FILE
+              value: {{ printf "/var/run/secrets/voiceplane-gcs/%s" ($gcs.credentialsKey | default "credentials.json") | quote }}
             {{- end }}
             {{- end }}
             - name: TMPDIR
               value: /tmp
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8000
@@ -385,6 +397,14 @@ spec:
               mountPath: /tmp
             - name: data
               mountPath: /data
+            {{- if and (eq (.Values.gateway.recordingStorage.backend | default "filesystem") "gcs") (dig "gcs" "existingSecret" "" .Values.gateway.recordingStorage) }}
+            - name: gcs-credentials
+              mountPath: /var/run/secrets/voiceplane-gcs
+              readOnly: true
+            {{- end }}
+            {{- with .Values.gateway.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
       volumes:
@@ -398,6 +418,18 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- if and (eq (.Values.gateway.recordingStorage.backend | default "filesystem") "gcs") (dig "gcs" "existingSecret" "" .Values.gateway.recordingStorage) }}
+        - name: gcs-credentials
+          secret:
+            secretName: {{ .Values.gateway.recordingStorage.gcs.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.gateway.recordingStorage.gcs.credentialsKey | default "credentials.json" }}
+                path: {{ .Values.gateway.recordingStorage.gcs.credentialsKey | default "credentials.json" }}
+        {{- end }}
+        {{- with .Values.gateway.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

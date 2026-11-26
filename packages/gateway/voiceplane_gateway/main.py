@@ -229,7 +229,12 @@ def create_gateway_app(
             if cfg.metrics_port > 0:
                 # Separate, unrouted port: /metrics is never reachable through nginx/ingress.
                 start_http_server(cfg.metrics_port)
-        redis = redis_client or Redis.from_url(cfg.redis_url, decode_responses=True)
+        redis = redis_client or Redis.from_url(
+            cfg.redis_url,
+            decode_responses=True,
+            username=cfg.redis_username or None,
+            password=cfg.redis_password or None,
+        )
         k8s = k8s_client or K8sControlPlane(default_namespace=cfg.agents_namespace)
         if owns_k8s:
             await k8s.connect()

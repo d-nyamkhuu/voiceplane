@@ -1,9 +1,9 @@
 """External object/filesystem storage backends for call audio recordings.
 
 Recordings are never stored as large BLOBs in the OLTP relational database: the database holds
-only metadata and a ``storage_uri`` (``local://...`` or ``s3://...``), while audio bytes live
-on a dedicated filesystem path / volume or S3-compatible object store and are served via
-chunked byte-range streaming.
+only metadata and a ``storage_uri`` (``local://...``, ``s3://...`` or ``gs://...``), while audio
+bytes live on a dedicated filesystem path / volume, an S3-compatible store or Cloud Storage and
+are served via chunked byte-range streaming.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -243,8 +243,49 @@ def _hmac_sha256(key: bytes, msg: str) -> bytes:
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
 
+@dataclass(frozen=True)
+class S3Credentials:
+    """AWS credentials used to sign one request (``token`` is set for temporary credentials)."""
+
+    access_key: str
+    secret_key: str
+    token: str = ""
+
+
+S3CredentialProvider = Callable[[], S3Credentials]
+
+
+def aws_default_credential_provider() -> S3CredentialProvider:
+    """The standard AWS credential chain (botocore): AWS_* env vars, IRSA web identity
+    (AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE), EKS Pod Identity / ECS container credentials,
+    shared config, then the instance role. Temporary credentials are refreshed before expiry.
+
+    Raises RuntimeError when the chain finds nothing: requests are never sent unsigned.
+    """
+    from botocore.session import get_session
+
+    creds = get_session().get_credentials()
+    if creds is None:
+        raise RuntimeError(
+            "S3 recording storage has no credentials: set VOICEPLANE_RECORDING_S3_ACCESS_KEY "
+            "and VOICEPLANE_RECORDING_S3_SECRET_KEY (chart: "
+            "gateway.recordingStorage.s3.existingSecret), or provide AWS credentials to the "
+            "gateway (IRSA, EKS Pod Identity, AWS_* env vars or an instance role)"
+        )
+
+    def current() -> S3Credentials:
+        frozen = creds.get_frozen_credentials()  # refreshes temporary credentials when due
+        return S3Credentials(frozen.access_key, frozen.secret_key, frozen.token or "")
+
+    return current
+
+
 class S3RecordingStorage:
-    """Minimal dependency-free S3-compatible recording store using AWS SigV4 + httpx."""
+    """Minimal S3-compatible recording store using AWS SigV4 + httpx.
+
+    Static keys sign directly; without them, credentials come from ``credential_provider``
+    (default: the AWS credential chain, see :func:`aws_default_credential_provider`).
+    """
 
     def __init__(
         self,
@@ -254,8 +295,10 @@ class S3RecordingStorage:
         endpoint: str = "",
         access_key: str = "",
         secret_key: str = "",
+        session_token: str = "",
         prefix: str = "recordings",
         allow_internal_hosts: list[str] | None = None,
+        credential_provider: S3CredentialProvider | None = None,
     ) -> None:
         self.bucket = bucket.strip()
         self.region = (region or "us-east-1").strip()
@@ -264,6 +307,24 @@ class S3RecordingStorage:
         self.secret_key = secret_key.strip()
         self.prefix = prefix.strip().strip("/")
         self._allow_hosts = allow_internal_hosts or []
+        if bool(self.access_key) != bool(self.secret_key):
+            raise RuntimeError(
+                "S3 recording storage needs both an access key and a secret key (or neither, to "
+                "use the AWS credential chain)"
+            )
+        self._static: S3Credentials | None = None
+        self._provider: S3CredentialProvider | None = None
+        if self.access_key:
+            self._static = S3Credentials(self.access_key, self.secret_key, session_token.strip())
+        else:
+            self._provider = credential_provider or aws_default_credential_provider()
+
+    async def _credentials(self) -> S3Credentials:
+        if self._static is not None:
+            return self._static
+        assert self._provider is not None
+        # A refresh may call STS or a credentials endpoint: keep it off the event loop.
+        return await asyncio.to_thread(self._provider)
 
     def _object_url(self, key: str) -> tuple[str, str, str]:
         encoded_key = quote(key.lstrip("/"), safe="/-_.~")
@@ -287,7 +348,11 @@ class S3RecordingStorage:
         canonical_uri: str,
         payload_hash: str,
         extra_headers: dict[str, str] | None = None,
+        credentials: S3Credentials | None = None,
     ) -> dict[str, str]:
+        creds = credentials or self._static
+        if creds is None:
+            raise RuntimeError("S3 request has no credentials to sign with")
         now = datetime.now(UTC)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
@@ -298,10 +363,8 @@ class S3RecordingStorage:
         }
         for k, v in (extra_headers or {}).items():
             headers[k.lower()] = v.strip()
-
-        if not self.access_key or not self.secret_key:
-            out = {k: v for k, v in headers.items() if k != "host"}
-            return out
+        if creds.token:
+            headers["x-amz-security-token"] = creds.token
 
         signed_keys = sorted(headers.keys())
         canonical_headers = "".join(f"{k}:{headers[k]}\n" for k in signed_keys)
@@ -318,7 +381,7 @@ class S3RecordingStorage:
                 hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
             ]
         )
-        k_date = _hmac_sha256(f"AWS4{self.secret_key}".encode(), date_stamp)
+        k_date = _hmac_sha256(f"AWS4{creds.secret_key}".encode(), date_stamp)
         k_region = _hmac_sha256(k_date, self.region)
         k_service = _hmac_sha256(k_region, "s3")
         k_signing = _hmac_sha256(k_service, "aws4_request")
@@ -326,7 +389,7 @@ class S3RecordingStorage:
 
         out = {k: v for k, v in headers.items() if k != "host"}
         out["Authorization"] = (
-            f"AWS4-HMAC-SHA256 Credential={self.access_key}/{scope}, "
+            f"AWS4-HMAC-SHA256 Credential={creds.access_key}/{scope}, "
             f"SignedHeaders={signed_headers}, Signature={sig}"
         )
         return out
@@ -358,6 +421,7 @@ class S3RecordingStorage:
             canonical_uri=canonical_uri,
             payload_hash=payload_hash,
             extra_headers={"content-type": content_type},
+            credentials=await self._credentials(),
         )
         async with safe_async_client(self._allow_hosts, timeout=30.0) as client:
             resp = await client.put(url, content=data, headers=headers)
@@ -373,9 +437,14 @@ class S3RecordingStorage:
         key = self._parse_s3_uri(storage_uri)
         url, host, canonical_uri = self._object_url(key)
         empty_hash = hashlib.sha256(b"").hexdigest()
+        creds = await self._credentials()
 
         head_headers = self._sign_headers(
-            method="HEAD", host=host, canonical_uri=canonical_uri, payload_hash=empty_hash
+            method="HEAD",
+            host=host,
+            canonical_uri=canonical_uri,
+            payload_hash=empty_hash,
+            credentials=creds,
         )
         async with safe_async_client(self._allow_hosts, timeout=15.0) as client:
             head_resp = await client.head(url, headers=head_headers)
@@ -397,6 +466,7 @@ class S3RecordingStorage:
             canonical_uri=canonical_uri,
             payload_hash=empty_hash,
             extra_headers=extra,
+            credentials=creds,
         )
 
         async def _iter_s3() -> AsyncIterator[bytes]:
@@ -422,10 +492,171 @@ class S3RecordingStorage:
         url, host, canonical_uri = self._object_url(key)
         empty_hash = hashlib.sha256(b"").hexdigest()
         headers = self._sign_headers(
-            method="DELETE", host=host, canonical_uri=canonical_uri, payload_hash=empty_hash
+            method="DELETE",
+            host=host,
+            canonical_uri=canonical_uri,
+            payload_hash=empty_hash,
+            credentials=await self._credentials(),
         )
         async with safe_async_client(self._allow_hosts, timeout=15.0) as client:
             resp = await client.delete(url, headers=headers)
+            if resp.status_code == 404:
+                return False
+            resp.raise_for_status()
+            return True
+
+    async def close(self) -> None:
+        return None
+
+
+GCSTokenProvider = Callable[[], str]
+_GCS_SCOPE = "https://www.googleapis.com/auth/devstorage.read_write"
+
+
+def google_default_token_provider(credentials_file: str = "") -> GCSTokenProvider:
+    """OAuth2 access tokens for Cloud Storage from a service-account key file, or else from
+    Application Default Credentials: GKE Workload Identity (the metadata server),
+    GOOGLE_APPLICATION_CREDENTIALS, or the node's service account. Tokens refresh before expiry.
+
+    Raises RuntimeError when no credentials are found: requests are never sent unauthenticated.
+    """
+    import threading
+
+    import google.auth
+    import google.auth.exceptions
+    from google.auth.transport.requests import Request
+    from google.oauth2 import service_account
+
+    try:
+        if credentials_file:
+            creds = service_account.Credentials.from_service_account_file(
+                credentials_file, scopes=[_GCS_SCOPE]
+            )
+        else:
+            creds, _project = google.auth.default(scopes=[_GCS_SCOPE])
+    except (google.auth.exceptions.DefaultCredentialsError, OSError, ValueError) as exc:
+        raise RuntimeError(
+            "GCS recording storage has no credentials: set "
+            "VOICEPLANE_RECORDING_GCS_CREDENTIALS_FILE (chart: "
+            "gateway.recordingStorage.gcs.existingSecret), or run the gateway with GKE "
+            f"Workload Identity / Application Default Credentials ({exc})"
+        ) from exc
+    lock = threading.Lock()
+    request = Request()
+
+    def current() -> str:
+        with lock:
+            if not creds.valid:  # expired, about to expire, or never fetched
+                creds.refresh(request)
+            return str(creds.token)
+
+    return current
+
+
+class GCSRecordingStorage:
+    """Google Cloud Storage recording store using the JSON API + httpx with OAuth2 bearer tokens.
+
+    Credentials: a service-account key file, or Application Default Credentials (GKE Workload
+    Identity); see :func:`google_default_token_provider`.
+    """
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        prefix: str = "recordings",
+        endpoint: str = "",
+        credentials_file: str = "",
+        allow_internal_hosts: list[str] | None = None,
+        token_provider: GCSTokenProvider | None = None,
+    ) -> None:
+        self.bucket = bucket.strip()
+        self.prefix = prefix.strip().strip("/")
+        self.endpoint = (endpoint.strip() or "https://storage.googleapis.com").rstrip("/")
+        self._allow_hosts = allow_internal_hosts or []
+        self._token = token_provider or google_default_token_provider(credentials_file.strip())
+
+    async def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        # A refresh may call the metadata server or the token endpoint: keep it off the loop.
+        token = await asyncio.to_thread(self._token)
+        return {"authorization": f"Bearer {token}", **(extra or {})}
+
+    def _object_url(self, key: str) -> str:
+        bucket = quote(self.bucket, safe="")
+        return f"{self.endpoint}/storage/v1/b/{bucket}/o/{quote(key, safe='')}"
+
+    def _parse_gs_uri(self, storage_uri: str) -> str:
+        prefix = f"gs://{self.bucket}/"
+        if not storage_uri.startswith(prefix):
+            raise RecordingNotFoundError(f"Recording URI does not match bucket: {storage_uri}")
+        return storage_uri[len(prefix) :]
+
+    async def put(
+        self,
+        *,
+        namespace: str,
+        session_id: str,
+        data: bytes,
+        content_type: str,
+    ) -> str:
+        ext = ALLOWED_RECORDING_CONTENT_TYPES.get(content_type, ".wav")
+        rel = f"{_safe_segment(namespace, 'default')}/{_safe_segment(session_id, 'session')}{ext}"
+        key = f"{self.prefix}/{rel}" if self.prefix else rel
+        url = f"{self.endpoint}/upload/storage/v1/b/{quote(self.bucket, safe='')}/o"
+        headers = await self._headers({"content-type": content_type})
+        async with safe_async_client(self._allow_hosts, timeout=30.0) as client:
+            resp = await client.post(
+                url, params={"uploadType": "media", "name": key}, content=data, headers=headers
+            )
+            resp.raise_for_status()
+        return f"gs://{self.bucket}/{key}"
+
+    async def open_stream(
+        self,
+        storage_uri: str,
+        *,
+        range_header: str | None = None,
+    ) -> RecordingStream:
+        key = self._parse_gs_uri(storage_uri)
+        url = self._object_url(key)
+        headers = await self._headers()
+        async with safe_async_client(self._allow_hosts, timeout=15.0) as client:
+            meta = await client.get(url, headers=headers)
+            if meta.status_code == 404:
+                raise RecordingNotFoundError(storage_uri)
+            meta.raise_for_status()
+            total = int(meta.json().get("size") or 0)
+
+        if range_header and range_header.strip().lower().startswith("bytes="):
+            start, end = parse_byte_range(range_header, total)
+            get_headers = {**headers, "range": f"bytes={start}-{end}"}
+        else:
+            start, end = 0, max(0, total - 1)
+            get_headers = headers
+
+        async def _iter_gcs() -> AsyncIterator[bytes]:
+            if total <= 0:
+                return
+            async with (
+                safe_async_client(self._allow_hosts, timeout=30.0) as client,
+                client.stream("GET", url, params={"alt": "media"}, headers=get_headers) as resp,
+            ):
+                if resp.status_code == 404:
+                    raise RecordingNotFoundError(storage_uri)
+                resp.raise_for_status()
+                async for chunk in resp.aiter_bytes(CHUNK_SIZE):
+                    yield chunk
+
+        return RecordingStream(total_size=total, start=start, end=end, chunks=_iter_gcs())
+
+    async def delete(self, storage_uri: str) -> bool:
+        try:
+            key = self._parse_gs_uri(storage_uri)
+        except RecordingNotFoundError:
+            return False
+        headers = await self._headers()
+        async with safe_async_client(self._allow_hosts, timeout=15.0) as client:
+            resp = await client.delete(self._object_url(key), headers=headers)
             if resp.status_code == 404:
                 return False
             resp.raise_for_status()
@@ -449,7 +680,7 @@ def _default_recordings_dir(database_url: str) -> tuple[Path, bool]:
 
 
 def build_recording_storage(settings: object) -> RecordingStorage:
-    """Instantiate the configured recording backend (filesystem or S3)."""
+    """Instantiate the configured recording backend (filesystem, S3 or GCS)."""
     backend = str(getattr(settings, "recording_storage_backend", "filesystem") or "filesystem")
     if backend == "s3":
         bucket = str(getattr(settings, "recording_s3_bucket", "") or "").strip()
@@ -469,7 +700,28 @@ def build_recording_storage(settings: object) -> RecordingStorage:
             endpoint=str(getattr(settings, "recording_s3_endpoint", "") or ""),
             access_key=str(getattr(settings, "recording_s3_access_key", "") or ""),
             secret_key=str(getattr(settings, "recording_s3_secret_key", "") or ""),
+            session_token=str(getattr(settings, "recording_s3_session_token", "") or ""),
             prefix=str(getattr(settings, "recording_s3_prefix", "recordings") or "recordings"),
+            allow_internal_hosts=allow_hosts,
+        )
+
+    if backend == "gcs":
+        bucket = str(getattr(settings, "recording_gcs_bucket", "") or "").strip()
+        if not bucket:
+            raise RuntimeError(
+                "VOICEPLANE_RECORDING_GCS_BUCKET is required when "
+                "VOICEPLANE_RECORDING_STORAGE_BACKEND=gcs"
+            )
+        allow_hosts = (
+            settings.parsed_allowed_internal_hosts()
+            if hasattr(settings, "parsed_allowed_internal_hosts")
+            else []
+        )
+        return GCSRecordingStorage(
+            bucket=bucket,
+            prefix=str(getattr(settings, "recording_gcs_prefix", "recordings") or "recordings"),
+            endpoint=str(getattr(settings, "recording_gcs_endpoint", "") or ""),
+            credentials_file=str(getattr(settings, "recording_gcs_credentials_file", "") or ""),
             allow_internal_hosts=allow_hosts,
         )
 

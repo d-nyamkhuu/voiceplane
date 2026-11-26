@@ -62,7 +62,7 @@ securityContext:
 {{- end -}}
 {{- end -}}
 
-{{/* Chart-managed Secret, always rendered: infrastructure credentials (LiveKit, Redis, TURN, proxy). */}}
+{{/* Chart-managed Secret, always rendered: the credentials no component Secret supplies. */}}
 {{- define "voiceplane.chartSecretName" -}}
 {{ include "voiceplane.fullname" . }}-secrets
 {{- end -}}
@@ -157,59 +157,208 @@ stable across upgrades unless it is a known default or too short) > randAlphaNum
 {{- end -}}
 {{- end -}}
 
-{{/* True when the bundled Redis is used (always password-protected). */}}
+{{/*
+Where each infrastructure credential comes from: the component's own pre-created Secret when set
+(External Secrets, Vault, SOPS, or one another tool created), otherwise the chart-managed
+<release>-secrets. Returns JSON: {id: {secret, key, external, from, value, valuePath, min}}.
+  proxySharedSecret  gateway.existingSecret, key proxySharedSecret
+  redisPassword      redis.existingSecret, key redis.existingSecretPasswordKey
+  livekitApiKey      livekit.existingSecret, key livekit.existingSecretApiKeyKey
+  livekitApiSecret   livekit.existingSecret, key livekit.existingSecretApiSecretKey
+  turnSharedSecret   coturn.existingSecret, key coturn.existingSecretSharedSecretKey
+*/}}
+{{- define "voiceplane.infraCredentials" -}}
+{{- $chart := include "voiceplane.chartSecretName" . -}}
+{{- $g := .Values.gateway -}}
+{{- $r := .Values.redis -}}
+{{- $lk := .Values.livekit -}}
+{{- $ct := .Values.coturn -}}
+{{- $out := dict -}}
+{{- range list
+  (list "proxySharedSecret" $g.existingSecret "proxySharedSecret" "gateway.existingSecret" $g.proxySharedSecret "gateway.proxySharedSecret" 32)
+  (list "redisPassword" $r.existingSecret ($r.existingSecretPasswordKey | default "password") "redis.existingSecret" $r.password "redis.password" (ternary 32 16 (eq (include "voiceplane.bundledRedis" .) "true")))
+  (list "livekitApiKey" $lk.existingSecret ($lk.existingSecretApiKeyKey | default "apiKey") "livekit.existingSecret" $lk.apiKey "livekit.apiKey" 3)
+  (list "livekitApiSecret" $lk.existingSecret ($lk.existingSecretApiSecretKey | default "apiSecret") "livekit.existingSecret" $lk.apiSecret "livekit.apiSecret" 32)
+  (list "turnSharedSecret" $ct.existingSecret ($ct.existingSecretSharedSecretKey | default "sharedSecret") "coturn.existingSecret" $ct.sharedSecret "coturn.sharedSecret" 32)
+-}}
+{{- $id := index . 0 -}}
+{{- $ext := toString (index . 1 | default "") -}}
+{{- $_ := set $out $id (dict
+  "secret" ($ext | default $chart)
+  "key" (ternary (index . 2) $id (ne $ext ""))
+  "external" (ne $ext "")
+  "from" (index . 3)
+  "value" (toString (index . 4 | default ""))
+  "valuePath" (index . 5)
+  "min" (index . 6)) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/* JSON list of the infrastructure credentials the enabled components consume. */}}
+{{- define "voiceplane.infraUsed" -}}
+{{- $used := list "proxySharedSecret" -}}
+{{- if include "voiceplane.redisPasswordEnabled" . }}{{ $used = append $used "redisPassword" }}{{ end -}}
+{{- if include "voiceplane.livekitKeysUsed" . }}{{ $used = concat $used (list "livekitApiKey" "livekitApiSecret") }}{{ end -}}
+{{- if .Values.coturn.enabled }}{{ $used = append $used "turnSharedSecret" }}{{ end -}}
+{{- toJson $used -}}
+{{- end -}}
+
+{{/* secretKeyRef body (name + key) for one infrastructure credential.
+Usage: include "voiceplane.infraKeyRef" (list . "redisPassword") | nindent N */}}
+{{- define "voiceplane.infraKeyRef" -}}
+{{- $c := index (include "voiceplane.infraCredentials" (index . 0) | fromJson) (index . 1) -}}
+name: {{ $c.secret }}
+key: {{ $c.key }}
+{{- end -}}
+
+{{/* "true" when an infrastructure credential comes from the component's own Secret. */}}
+{{- define "voiceplane.infraExternal" -}}
+{{- if (index (include "voiceplane.infraCredentials" (index . 0) | fromJson) (index . 1)).external -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* True when the bundled Redis is deployed: redis.externalUrl always wins over redis.enabled. */}}
 {{- define "voiceplane.bundledRedis" -}}
 {{- if and .Values.redis.enabled (not .Values.redis.externalUrl) -}}
 true
 {{- end -}}
 {{- end -}}
 
-{{/* True when consumers must send a Redis password (bundled Redis, or external Redis with an explicit password). */}}
+{{/* True when consumers must send a Redis password: always for the bundled Redis; for an external
+Redis when redis.password or redis.existingSecret is set. */}}
 {{- define "voiceplane.redisPasswordEnabled" -}}
-{{- if or (include "voiceplane.bundledRedis" .) (and .Values.redis.externalUrl .Values.redis.password) -}}
+{{- if or (include "voiceplane.bundledRedis" .) (and .Values.redis.externalUrl (or .Values.redis.password .Values.redis.existingSecret)) -}}
 true
 {{- end -}}
 {{- end -}}
 
-{{/* REDIS_PASSWORD env entry (from the chart Secret). */}}
+{{/* REDIS_PASSWORD env entry (redis.existingSecret or the chart Secret). */}}
 {{- define "voiceplane.redisPasswordEnv" -}}
 {{- if include "voiceplane.redisPasswordEnabled" . }}
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ include "voiceplane.chartSecretName" . }}
-      key: redisPassword
+      {{- include "voiceplane.infraKeyRef" (list . "redisPassword") | nindent 6 }}
 {{- end }}
 {{- end -}}
 
+{{/*
+Redis client env for the gateway (prefix "VOICEPLANE_") and the operator (prefix ""): a URL that
+never carries credentials, plus the username and password as separate variables, the password
+from a Secret. Usage: include "voiceplane.redisClientEnv" (list . "VOICEPLANE_")
+*/}}
+{{- define "voiceplane.redisClientEnv" -}}
+{{- $ := index . 0 -}}
+{{- $p := index . 1 -}}
+- name: {{ $p }}REDIS_URL
+  value: {{ include "voiceplane.redisUrl" $ | quote }}
+{{- if $.Values.redis.username }}
+- name: {{ $p }}REDIS_USERNAME
+  value: {{ $.Values.redis.username | quote }}
+{{- end }}
+{{- if include "voiceplane.redisPasswordEnabled" $ }}
+- name: {{ $p }}REDIS_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      {{- include "voiceplane.infraKeyRef" (list $ "redisPassword") | nindent 6 }}
+{{- end }}
+{{- end -}}
+
+{{/* Credential-free Redis URL (validate.yaml refuses an externalUrl with userinfo). */}}
 {{- define "voiceplane.redisUrl" -}}
 {{- if .Values.redis.externalUrl -}}
 {{ .Values.redis.externalUrl }}
 {{- else -}}
-redis://:$(REDIS_PASSWORD)@{{ include "voiceplane.fullname" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}/0
+redis://{{ include "voiceplane.fullname" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}/0
 {{- end -}}
 {{- end -}}
 
+{{/* host:port of the Redis server (port 6379 when the external URL names none). */}}
 {{- define "voiceplane.redisHostPort" -}}
 {{- if .Values.redis.externalUrl -}}
-{{- .Values.redis.externalUrl | trimPrefix "redis://" | trimPrefix "rediss://" | splitList "/" | first | splitList "@" | last -}}
+{{- $authority := .Values.redis.externalUrl | trimPrefix "redis://" | trimPrefix "rediss://" | splitList "/" | first | splitList "?" | first -}}
+{{- $hasPort := ternary (contains "]:" $authority) (contains ":" $authority) (hasPrefix "[" $authority) -}}
+{{- if $hasPort -}}{{ $authority }}{{- else -}}{{ $authority }}:6379{{- end -}}
 {{- else -}}
 {{ include "voiceplane.fullname" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}
 {{- end -}}
 {{- end -}}
 
-{{/* LIVEKIT_API_KEY / LIVEKIT_API_SECRET env entries (from the chart Secret). */}}
+{{/*
+redis: block for the LiveKit server, SIP and Egress config bodies (the kubelet expands
+$(REDIS_PASSWORD) from the Secret-backed env var; a block scalar keeps any character but a newline
+literal). TLS follows a rediss:// external URL. Usage: include "voiceplane.livekitRedisConfig" . | nindent N
+*/}}
+{{- define "voiceplane.livekitRedisConfig" -}}
+redis:
+  address: {{ include "voiceplane.redisHostPort" . | quote }}
+  {{- if .Values.redis.username }}
+  username: {{ .Values.redis.username | quote }}
+  {{- end }}
+  {{- if include "voiceplane.redisPasswordEnabled" . }}
+  password: |-
+    $(REDIS_PASSWORD)
+  {{- end }}
+  {{- if hasPrefix "rediss://" (toString .Values.redis.externalUrl) }}
+  tls:
+    enabled: true
+    insecure: false
+  {{- end }}
+{{- end -}}
+
+{{/* True when the components can reach a Redis (bundled or external). */}}
+{{- define "voiceplane.redisConfigured" -}}
+{{- if or (include "voiceplane.bundledRedis" .) .Values.redis.externalUrl -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* In-cluster LiveKit URL for the gateway, SIP and Egress: livekit.internalUrl (external LiveKit),
+else the bundled server, else livekit.clientUrl. */}}
+{{- define "voiceplane.livekitInternalUrl" -}}
+{{- if .Values.livekit.internalUrl -}}
+{{ .Values.livekit.internalUrl }}
+{{- else if .Values.livekit.enabled -}}
+ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}
+{{- else -}}
+{{ .Values.livekit.clientUrl }}
+{{- end -}}
+{{- end -}}
+
+{{/* True when the gateway uses LiveKit: the bundled server, or an external one whose keys are given
+as values (livekit.apiKey/apiSecret) or through livekit.existingSecret. */}}
+{{- define "voiceplane.livekitGatewayEnabled" -}}
+{{- if or .Values.livekit.enabled (and .Values.livekit.apiKey .Values.livekit.apiSecret) .Values.livekit.existingSecret -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* True when something consumes the LiveKit API key/secret (gateway, SIP or Egress). */}}
+{{- define "voiceplane.livekitKeysUsed" -}}
+{{- if or (include "voiceplane.livekitGatewayEnabled" .) .Values.livekitSip.enabled .Values.livekitEgress.enabled .Values.livekit.apiKey .Values.livekit.apiSecret -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* True when the gateway stores recordings in GCS through Workload Identity / ADC (no key file). */}}
+{{- define "voiceplane.gatewayUsesGkeMetadata" -}}
+{{- if and (eq (.Values.gateway.recordingStorage.backend | default "filesystem") "gcs") (not (dig "gcs" "existingSecret" "" .Values.gateway.recordingStorage)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* LIVEKIT_API_KEY / LIVEKIT_API_SECRET env entries (livekit.existingSecret or the chart Secret). */}}
 {{- define "voiceplane.livekitKeyEnv" -}}
 - name: LIVEKIT_API_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ include "voiceplane.chartSecretName" . }}
-      key: livekitApiKey
+      {{- include "voiceplane.infraKeyRef" (list . "livekitApiKey") | nindent 6 }}
 - name: LIVEKIT_API_SECRET
   valueFrom:
     secretKeyRef:
-      name: {{ include "voiceplane.chartSecretName" . }}
-      key: livekitApiSecret
+      {{- include "voiceplane.infraKeyRef" (list . "livekitApiSecret") | nindent 6 }}
 {{- end -}}
 
 {{/* "true" when the first path segment of an image reference is a registry host. */}}

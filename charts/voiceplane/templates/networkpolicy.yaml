@@ -104,6 +104,24 @@ spec:
         - ipBlock:
             cidr: {{ . | quote }}
     {{- end }}
+    {{- if include "voiceplane.gatewayUsesGkeMetadata" . }}
+    # GKE Workload Identity for GCS recordings: the GKE metadata server only (ports per GKE docs;
+    # the gateway's SSRF guard still refuses link-local addresses for tenant-supplied URLs).
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.252/32
+      ports:
+        - protocol: TCP
+          port: 987
+        - protocol: TCP
+          port: 988
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+    {{- end }}
 ---
 # 3. Operator default-deny egress.
 apiVersion: networking.k8s.io/v1
@@ -136,7 +154,7 @@ spec:
         - ipBlock:
             cidr: {{ . | quote }}
     {{- end }}
-{{- if .Values.redis.enabled }}
+{{- if include "voiceplane.bundledRedis" . }}
 ---
 # 4. Redis Ingress Isolation: only control-plane pods in the release namespace may reach Redis.
 apiVersion: networking.k8s.io/v1

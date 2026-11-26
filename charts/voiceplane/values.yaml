@@ -16,11 +16,12 @@ global:
   # nor keep generated secrets stable: every render would rotate them. With productionGuard on,
   # such renders fail unless this is true, and then the chart requires:
   #   - networkPolicy.apiServerCidrs (otherwise no API-server egress rule can be rendered),
-  #   - gateway.existingSecret (application keys; validated by the gateway at startup instead of
-  #     at render time, since the Secret cannot be looked up),
-  #   - explicit infrastructure secrets that would otherwise be generated: gateway.proxySharedSecret,
-  #     livekit.apiKey, livekit.apiSecret, redis.password (bundled Redis), coturn.sharedSecret
-  #     (coturn.enabled). Keep them in an encrypted values file (SOPS, sealed values, ...).
+  #   - gateway.existingSecret (application keys and proxySharedSecret; validated by the gateway
+  #     at startup instead of at render time, since the Secret cannot be looked up),
+  #   - each infrastructure credential that would otherwise be generated, from its component's
+  #     existingSecret (redis/livekit/coturn.existingSecret) or as an explicit value kept in an
+  #     encrypted values file (SOPS, sealed values, ...): redis.password (bundled Redis),
+  #     livekit.apiKey + livekit.apiSecret, coturn.sharedSecret (coturn.enabled).
   # helm install/upgrade and --dry-run=server have cluster access and need none of this.
   clientSideRender: false
   # Passed to the gateway as VOICEPLANE_ALLOW_INSECURE_DEFAULTS. Only for throwaway local
@@ -130,6 +131,10 @@ operator:
     limits:
       cpu: 500m
       memory: 512Mi
+  # Extra env vars, volumes and mounts for the operator container. Same shape as the gateway's.
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
 
 gateway:
   replicas: 1
@@ -157,10 +162,11 @@ gateway:
   allowedInternalHosts: "" # Optional comma-separated allowlist for on-prem internal URLs
   # Optional pre-created Secret (External Secrets / Vault) holding the gateway application keys:
   #   jwtSecret, sessionTokenSecret, internalAuthSecret, adminPassword (when auth.localEnabled),
-  #   and optionally telephonyAuthSecret, oauth2ClientSecret, dailyApiKey, publicApiKeys,
-  #   privateApiKeys, databaseUrl (see databaseFromSecret).
-  # Infrastructure credentials (LiveKit, Redis, TURN, proxy secret) always live in the
-  # chart-managed <release>-secrets Secret.
+  #   proxySharedSecret (>= 32 of A-Z a-z 0-9 ._~+/=-: the dashboard nginx sends it to the
+  #   gateway), and optionally telephonyAuthSecret, oauth2ClientSecret, dailyApiKey,
+  #   publicApiKeys, privateApiKeys, databaseUrl (see databaseFromSecret).
+  # gateway.proxySharedSecret must then stay empty. The Redis, LiveKit and TURN credentials have
+  # their own existingSecret settings under redis, livekit and coturn.
   existingSecret: ""
   publicApiKeys: ""
   privateApiKeys: ""
@@ -244,16 +250,35 @@ gateway:
     accessModes:
       - ReadWriteOnce
   # External call recording storage (audio files are never stored as BLOBs in the OLTP DB).
-  # Use "s3" when running gateway.replicas > 1 so all replicas read/write the same object store.
+  # "filesystem" writes to the gateway's /data volume, which is durable only as the SQLite PVC of
+  # a single replica; with an external database or gateway.replicas > 1 use "s3" so every
+  # replica reads and writes the same object store (productionGuard enforces this).
   recordingStorage:
-    backend: "filesystem" # "filesystem" or "s3"
+    backend: "filesystem" # "filesystem", "s3" or "gcs"
     dir: "/data/recordings"
+    # Accept recordings on a non-durable or per-replica filesystem anyway (only when call
+    # recording is not used, or on a throwaway cluster).
+    allowEphemeral: false
     s3:
       bucket: ""
       region: "us-east-1"
-      endpoint: ""
+      endpoint: "" # S3-compatible endpoint (MinIO, RustFS, Ceph, R2...); empty = AWS S3
       prefix: "recordings"
-      existingSecret: "" # Secret with RECORDING_S3_ACCESS_KEY / RECORDING_S3_SECRET_KEY (or AWS_*)
+      # Secret with keys AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (and optionally
+      # AWS_SESSION_TOKEN). Empty = the standard AWS credential chain: IRSA (annotate
+      # gateway.serviceAccount with eks.amazonaws.com/role-arn), EKS Pod Identity, AWS_* env from
+      # gateway.extraEnv, or the instance role. The gateway refuses to start without credentials.
+      existingSecret: ""
+    gcs:
+      bucket: ""
+      prefix: "recordings"
+      endpoint: "" # empty = https://storage.googleapis.com (set for an emulator / Private Service Connect)
+      # Secret holding a service-account JSON key (key credentialsKey). Empty = GKE Workload
+      # Identity: bind the gateway ServiceAccount (gateway.serviceAccount, e.g. annotation
+      # iam.gke.io/gcp-service-account) to roles/storage.objectUser on the bucket. The chart then
+      # lets the gateway reach the GKE metadata server (169.254.169.252:987-988, 169.254.169.254:80).
+      existingSecret: ""
+      credentialsKey: "credentials.json"
   dailyApiKey: ""
   dailyApiUrl: "https://api.daily.co/v1"
   # Image the gateway uses for agents deployed with uploaded bot code and no image
@@ -328,6 +353,22 @@ gateway:
     limits:
       cpu: 500m
       memory: 512Mi
+  serviceAccount:
+    # Annotations on the gateway ServiceAccount, e.g. for workload identity on S3 recording storage:
+    #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/voiceplane-recordings  (IRSA)
+    annotations: {}
+  # Extra env vars, volumes and mounts for the gateway container, e.g. a private CA bundle for
+  # PostgreSQL with sslmode verify-full (databaseUrl ...?ssl=verify-full):
+  #   extraVolumes:
+  #     - name: db-ca
+  #       secret: {secretName: voiceplane-db-ca}   # key ca.crt
+  #   extraVolumeMounts:
+  #     - {name: db-ca, mountPath: /etc/voiceplane/db-ca, readOnly: true}
+  #   extraEnv:
+  #     - {name: PGSSLROOTCERT, value: /etc/voiceplane/db-ca/ca.crt}
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
 
 dashboard:
   enabled: true
@@ -356,21 +397,36 @@ dashboard:
       memory: 128Mi
 
 redis:
+  # Deploy the bundled Valkey. Ignored when externalUrl is set (the external server is used and
+  # nothing is deployed); with enabled=false, externalUrl is required.
   enabled: true
+  # External Redis/Valkey (ElastiCache, Memorystore, ...): redis://host:port/db, or rediss:// for
+  # TLS. Never put credentials in it (the render fails): it is plain env in the Deployments. Set
+  # the password in redis.password (stored in the chart Secret) or redis.existingSecret, and an
+  # ACL user in redis.username.
   externalUrl: ""
+  # ACL username for an external Redis (Redis 6+ ACL / ElastiCache RBAC). Empty = "default".
+  username: ""
   # Valkey (BSD-3 Linux Foundation fork) is a 100% wire-compatible drop-in replacement for Redis OSS.
   image: valkey/valkey:9.2-alpine
   # Optional image digest (sha256:...); used as image@digest when set.
   imageDigest: ""
   port: 6379
-  password: "" # Empty = generated
+  password: "" # Empty = generated (bundled Redis); for an external Redis, empty = no password
+  # Pre-created Secret holding the password instead (External Secrets, Vault, or one your managed
+  # Redis tooling created): bundled Redis (>= 32 chars) or external (>= 16). With it set, an
+  # external Redis is always sent a password, and redis.password must stay empty.
+  existingSecret: ""
+  existingSecretPasswordKey: "password"
+  # The bundled Redis always runs on a PersistentVolumeClaim with AOF, so logout and account-disable
+  # revocations, SAML replay caches, live session routing and maxAgents tracking survive Redis pod
+  # restarts and reschedules. Either name a PVC you created (existingClaim; size, storageClass and
+  # accessModes are then ignored) or let the chart create "<release>-redis-data" from the settings
+  # below (kept on uninstall). For multi-node HA, configure redis.externalUrl instead.
   persistence:
-    # Enable a PVC + AOF persistence so live session routing, maxAgents tracking, and replay caches
-    # survive Redis pod restarts. For multi-node HA, configure redis.externalUrl instead.
-    enabled: false
+    existingClaim: ""
     size: 1Gi
     storageClass: ""
-    existingClaim: ""
     accessModes:
       - ReadWriteOnce
   resources:
@@ -388,6 +444,12 @@ livekit:
   imageDigest: ""
   apiKey: "" # Empty = generated (when livekit.enabled is true)
   apiSecret: "" # Empty = generated (when livekit.enabled is true)
+  # Pre-created Secret holding the API key and secret instead (bundled LiveKit, or your own
+  # LiveKit with livekit.enabled=false; also used by SIP and Egress). Key: letters, digits, _ and
+  # - only; secret >= 32 chars. apiKey/apiSecret must then stay empty.
+  existingSecret: ""
+  existingSecretApiKeyKey: "apiKey"
+  existingSecretApiSecretKey: "apiSecret"
   clientUrl: "ws://localhost:7880"
   # Optional cluster-internal URL override when livekit.enabled is false (Mode C external LiveKit)
   internalUrl: ""
@@ -443,6 +505,10 @@ coturn:
   # TURN REST API shared secret (use-auth-secret). Empty = generated. The gateway mints
   # time-limited credentials from it; there is no static TURN user.
   sharedSecret: ""
+  # Pre-created Secret holding the shared secret instead (>= 32 chars); sharedSecret must then
+  # stay empty.
+  existingSecret: ""
+  existingSecretSharedSecretKey: "sharedSecret"
   realm: "voiceplane.local"
   externalIp: ""
   # Relay port range (min-port/max-port); also used by the agent NetworkPolicy.

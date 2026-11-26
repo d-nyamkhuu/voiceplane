@@ -5,7 +5,17 @@
 gateway:
   replicas: 2
   databaseUrl: "postgresql+asyncpg://voiceplane:voiceplane@postgres.voiceplane-test-deps.svc.cluster.local:5432/voiceplane"
-  allowedInternalHosts: "dex.voiceplane-test-deps.svc.cluster.local,webhook-sink.voiceplane-test-deps.svc.cluster.local"
+  allowedInternalHosts: "dex.voiceplane-test-deps.svc.cluster.local,webhook-sink.voiceplane-test-deps.svc.cluster.local,rustfs.voiceplane-test-deps.svc.cluster.local"
+  # Two replicas on PostgreSQL: recordings go to the shared in-cluster RustFS S3 store (the same
+  # bucket LiveKit Egress uses, under its own prefix), never to a per-pod emptyDir.
+  recordingStorage:
+    backend: s3
+    s3:
+      bucket: "voiceplane-recordings"
+      region: "us-east-1"
+      endpoint: "http://rustfs.voiceplane-test-deps.svc.cluster.local:9000"
+      prefix: "gateway-recordings"
+      existingSecret: "voiceplane-egress-s3-creds"
   auth:
     cookieSecure: false
     oauth2:

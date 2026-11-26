@@ -39,9 +39,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- include "voiceplane.redisPasswordEnv" . | nindent 12 }}
-            - name: REDIS_URL
-              value: {{ include "voiceplane.redisUrl" . | quote }}
+            {{- include "voiceplane.redisClientEnv" (list . "") | nindent 12 }}
             - name: OPERATOR_METRICS_PORT
               value: {{ .Values.operator.metricsPort | quote }}
             - name: ENABLE_LEADER_ELECTION
@@ -78,6 +76,9 @@ spec:
             - name: DEFAULT_OTLP_ENDPOINT
               value: {{ .Values.observability.defaultOtlpEndpoint | quote }}
             {{- end }}
+            {{- with .Values.operator.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: metrics
               containerPort: {{ .Values.operator.metricsPort }}
@@ -105,12 +106,18 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- with .Values.operator.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.operator.resources | nindent 12 }}
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 128Mi
+        {{- with .Values.operator.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
