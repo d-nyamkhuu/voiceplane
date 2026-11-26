@@ -446,11 +446,16 @@ def test_gateway_sqlite_on_pvc_with_recreate_and_read_only_root() -> None:
         assert container(docs, name)["securityContext"]["readOnlyRootFilesystem"] is True, name
 
 
+# Several replicas on an external database need a shared recording store (productionGuard).
+S3_RECORDINGS = ("gateway.recordingStorage.backend=s3", "gateway.recordingStorage.s3.bucket=rec")
+
+
 def test_sqlite_with_multiple_replicas_fails_and_external_db_uses_secret() -> None:
     render_error("gateway.replicas=2", message="SQLite")
     docs = render(
         "gateway.replicas=2",
         "gateway.databaseUrl=postgresql+asyncpg://u:p@db:5432/voiceplane",
+        *S3_RECORDINGS,
     )  # fmt: skip
     dep = find(docs, "Deployment", "voiceplane-gateway")
     assert dep["spec"]["replicas"] == 2
@@ -696,6 +701,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
         "gateway.replicas=2",
         # H11: SQLite on a RWO volume forces one replica; HA needs an external DB
         "gateway.databaseUrl=postgresql+asyncpg://voiceplane:pw@db:5432/voiceplane",
+        *S3_RECORDINGS,
         show_only=["templates/pdb.yaml"],
         release="ha",
     )

@@ -247,7 +247,21 @@ Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `100
 
 ### Opt-In Call Recording (`spec.observability.autoRecord` & `livekitEgress.enabled: true`)
 Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in recording modes:
-1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures stereo/mixed caller + assistant WAV audio across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`.
+1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures stereo/mixed caller + assistant WAV audio across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`. The runner uploads the WAV to the Gateway, which stores it in `gateway.recordingStorage` (the database keeps only metadata):
+   - `backend: filesystem` (default) writes to `/data/recordings` on the Gateway pod. That is durable only as the SQLite PVC of a single replica.
+   - `backend: s3` writes to any S3-compatible store and is required with an external database or `gateway.replicas > 1`; otherwise `/data` is an `emptyDir` wiped on restart, or each replica serves only its own recordings. `productionGuard` refuses those combinations unless you set `gateway.recordingStorage.allowEphemeral: true` (only if you never record calls). For a private endpoint (MinIO, RustFS, Ceph), add its host to `gateway.allowedInternalHosts`.
+
+   ```yaml
+   gateway:
+     recordingStorage:
+       backend: s3
+       s3:
+         bucket: my-voiceplane-recordings
+         region: us-east-1
+         endpoint: ""            # empty = AWS S3; set for an S3-compatible store
+         prefix: recordings
+         existingSecret: recordings-s3-creds   # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+   ```
 2. **Cloud Bucket Archival via LiveKit Egress (`livekitEgress.enabled: true`):** Streams LiveKit room recordings directly to S3 or GCS using a credentials Secret (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`):
 
 ```yaml

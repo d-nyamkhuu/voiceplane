@@ -9,7 +9,7 @@ import { apiFromPage } from "./support";
 const NS = process.env.VOICEPLANE_E2E_NAMESPACE ?? "voiceplane-agents";
 // Only the exact names the specs mint: a known prefix plus uniqueName()'s base-36 suffix. The
 // sweep must never touch anything else on the target, which need not be a throwaway cluster.
-const PREFIXES = "e2e|hook|acl|tone|quick|key|org|ops|secret|pull|sip-in|sip-out|sip-rule";
+const PREFIXES = "e2e|hook|acl|tone|quick|rec|key|org|ops|secret|pull|sip-in|sip-out|sip-rule";
 const OURS = new RegExp(`^ui-(${PREFIXES})-[a-z0-9]{8,12}$`);
 const OUR_USERS = /^ui-(e2e|viewer|operator|admin)-[a-z0-9]{8,12}@acme\.example$/;
 

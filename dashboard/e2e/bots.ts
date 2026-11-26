@@ -1,6 +1,7 @@
 // Inline bot.py the UI suite deploys onto voiceplane/runner-base: it joins the LiveKit room,
 // publishes a 440 Hz tone (so the Playground's "Agent Audio" meter moves) and stays until the
-// session is cancelled, the room closes, or 120 s pass. No AI provider keys needed.
+// session is cancelled, the room closes, or 120 s pass. When the agent records calls, the tone
+// also goes into the session's recording. No AI provider keys needed.
 export const TONE_BOT = `
 from __future__ import annotations
 
@@ -35,6 +36,9 @@ async def bot(runner_args: Any) -> None:
         track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
     )
 
+    # With spec.observability.autoRecord the runner hands us a recorder; feed it the tone.
+    recorder = getattr(runner_args.timeline, "audio_recorder", None) if runner_args.timeline else None
+
     async def pump() -> None:
         sr, n, phase = 48000, 960, 0.0
         step = 2.0 * math.pi * 440.0 / sr
@@ -43,6 +47,8 @@ async def bot(runner_args: Any) -> None:
             for i in range(n):
                 struct.pack_into("<h", buf, i * 2, int(8000 * math.sin(phase)))
                 phase += step
+            if recorder is not None:
+                recorder.append_frame(bytes(buf), sample_rate=sr, track="bot")
             await source.capture_frame(
                 rtc.AudioFrame(data=bytes(buf), sample_rate=sr, num_channels=1, samples_per_channel=n)
             )

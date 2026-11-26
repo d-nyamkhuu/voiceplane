@@ -227,9 +227,9 @@ def test_api_server_egress_rule_is_never_port_only() -> None:
         spec = find(docs, "NetworkPolicy", name)["spec"]
         for rule in spec["egress"]:
             assert rule.get("to"), (name, rule)
-        assert not any(
-            p.get("port") == 6443 for r in spec["egress"] for p in r.get("ports", [])
-        ), name
+        assert not any(p.get("port") == 6443 for r in spec["egress"] for p in r.get("ports", [])), (
+            name
+        )
 
 
 # ---------------------------------------------------------------- E4: Kubernetes version
@@ -254,3 +254,46 @@ def test_tenant_quota_extensions_reach_the_gateway() -> None:
     quota_val = gw["VOICEPLANE_TENANT_RESOURCE_QUOTA_JSON"]["value"]
     assert '"requests.nvidia.com/gpu":"2"' in quota_val
     assert '"count/voiceagents.voiceplane.io"' in quota_val
+
+
+# ---------------------------------------------------------------- recordings on a durable store
+
+PG = "gateway.databaseUrl=postgresql+asyncpg://vp:" + "x" * 32 + "@db.example:5432/vp"
+
+
+def test_guard_rejects_recordings_on_a_per_pod_or_wiped_filesystem() -> None:
+    # The default (SQLite on the gateway PVC, one replica) is durable: it passes (baseline).
+    # External database: /data is an emptyDir, wiped on every restart.
+    render_error(PG, message="stores recordings on an emptyDir")
+    render_error(
+        "gateway.persistence.enabled=false", message="stores recordings on an emptyDir"
+    )  # fmt: skip
+    # Several replicas: each one keeps only the recordings it received.
+    render_error(PG, "gateway.replicas=2", message="keeps each recording on one replica only")
+    # S3, or an explicit opt-out when recording is not used, render.
+    s3 = ("gateway.recordingStorage.backend=s3", "gateway.recordingStorage.s3.bucket=rec")
+    docs = render(PG, "gateway.replicas=2", *s3)
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_RECORDING_STORAGE_BACKEND"]["value"] == "s3"
+    render(PG, "gateway.replicas=2", "gateway.recordingStorage.allowEphemeral=true")
+
+
+def test_kind_enterprise_values_store_recordings_in_rustfs() -> None:
+    enterprise = KIND_VALUES.parent / "values-kind-enterprise.yaml"
+    docs = render(
+        "gateway.auth.saml.idpX509Cert=MIIBfake",
+        f"gateway.auth.oauth2.clientSecret={strong_secret()}",
+        values_files=[KIND_VALUES, enterprise],
+    )
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_RECORDING_STORAGE_BACKEND"]["value"] == "s3"
+    assert gw["VOICEPLANE_RECORDING_S3_BUCKET"]["value"] == "voiceplane-recordings"
+    endpoint = gw["VOICEPLANE_RECORDING_S3_ENDPOINT"]["value"]
+    assert endpoint == "http://rustfs.voiceplane-test-deps.svc.cluster.local:9000"
+    secret = gw["VOICEPLANE_RECORDING_S3_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]
+    assert secret["name"] == "voiceplane-egress-s3-creds"
+    # The gateway's SSRF guard must let it reach the private RustFS endpoint.
+    assert (
+        "rustfs.voiceplane-test-deps.svc.cluster.local"
+        in gw["VOICEPLANE_ALLOWED_INTERNAL_HOSTS"]["value"]
+    )

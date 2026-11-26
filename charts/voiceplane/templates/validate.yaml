@@ -72,6 +72,20 @@
 {{- end }}
 {{- end }}
 
+{{- /* Call recordings on the "filesystem" backend live on the gateway pod's /data volume. That is
+       only durable and shared when it is the SQLite PVC of a single replica: with an external
+       database /data is an emptyDir (recordings vanish on every restart), and with several
+       replicas each keeps its own files (playback misses on the others). */ -}}
+{{- $rec := $g.recordingStorage }}
+{{- if and (eq (toString ($rec.backend | default "filesystem")) "filesystem") (not $rec.allowEphemeral) }}
+{{- if gt (int $g.replicas) 1 }}
+{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem with gateway.replicas > 1 keeps each recording on one replica only (playback from the others fails); use backend=s3 (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
+{{- end }}
+{{- if not (and (include "voiceplane.gatewayUsesSqlite" .) $g.persistence.enabled) }}
+{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem without the gateway's SQLite PVC stores recordings on an emptyDir that is wiped on every restart; use backend=s3 (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
+{{- end }}
+{{- end }}
+
 {{- /* E1: first-party images must name a registry and must not use a mutable dev/latest tag without a digest. */ -}}
 {{- if not .Values.global.allowLocalDevImages }}
 {{- $images := list

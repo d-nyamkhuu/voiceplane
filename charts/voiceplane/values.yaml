@@ -244,16 +244,21 @@ gateway:
     accessModes:
       - ReadWriteOnce
   # External call recording storage (audio files are never stored as BLOBs in the OLTP DB).
-  # Use "s3" when running gateway.replicas > 1 so all replicas read/write the same object store.
+  # "filesystem" writes to the gateway's /data volume, which is durable only as the SQLite PVC of
+  # a single replica; with an external database or gateway.replicas > 1 use "s3" so every
+  # replica reads and writes the same object store (productionGuard enforces this).
   recordingStorage:
     backend: "filesystem" # "filesystem" or "s3"
     dir: "/data/recordings"
+    # Accept recordings on a non-durable or per-replica filesystem anyway (only when call
+    # recording is not used, or on a throwaway cluster).
+    allowEphemeral: false
     s3:
       bucket: ""
       region: "us-east-1"
       endpoint: ""
       prefix: "recordings"
-      existingSecret: "" # Secret with RECORDING_S3_ACCESS_KEY / RECORDING_S3_SECRET_KEY (or AWS_*)
+      existingSecret: "" # Secret with keys AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
   dailyApiKey: ""
   dailyApiUrl: "https://api.daily.co/v1"
   # Image the gateway uses for agents deployed with uploaded bot code and no image

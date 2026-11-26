@@ -462,11 +462,86 @@ spec:
               value: rustfsadmin
           ports:
             - containerPort: 9000
+          volumeMounts:
+            - name: data
+              mountPath: /data
           readinessProbe:
             tcpSocket:
               port: 9000
             initialDelaySeconds: 2
             periodSeconds: 3
+        # Creates the recordings bucket (gateway recordings + LiveKit Egress) whenever RustFS
+        # starts, using the gateway image's own SigV4 signer; idempotent, then idles.
+        - name: bucket-init
+          image: voiceplane/gateway:dev
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/etc/bucket-init/bucket_init.py"]
+          env:
+            - name: S3_BUCKET
+              value: voiceplane-recordings
+          volumeMounts:
+            - name: bucket-init
+              mountPath: /etc/bucket-init
+              readOnly: true
+      volumes:
+        # Recordings must survive RustFS pod and kind node restarts.
+        - name: data
+          persistentVolumeClaim:
+            claimName: rustfs-data
+        - name: bucket-init
+          configMap:
+            name: rustfs-bucket-init
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rustfs-data
+  namespace: voiceplane-test-deps
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rustfs-bucket-init
+  namespace: voiceplane-test-deps
+data:
+  bucket_init.py: |
+    import hashlib
+    import os
+    import signal
+    import time
+
+    import httpx
+    from voiceplane_gateway.recording_storage import S3RecordingStorage
+
+    bucket = os.environ["S3_BUCKET"]
+    store = S3RecordingStorage(
+        bucket=bucket, access_key="rustfsadmin", secret_key="rustfsadmin", region="us-east-1"
+    )
+    host = "127.0.0.1:9000"
+    for _ in range(120):
+        try:
+            headers = store._sign_headers(
+                method="PUT",
+                host=host,
+                canonical_uri=f"/{bucket}",
+                payload_hash=hashlib.sha256(b"").hexdigest(),
+            )
+            r = httpx.put(f"http://{host}/{bucket}", headers=headers, timeout=5)
+            if r.status_code == 200 or "BucketAlreadyOwnedByYou" in r.text:
+                print(f"bucket {bucket} ready ({r.status_code})", flush=True)
+                break
+            print(f"bucket {bucket}: {r.status_code} {r.text[:200]}", flush=True)
+        except httpx.HTTPError as exc:
+            print(f"waiting for RustFS: {exc}", flush=True)
+        time.sleep(2)
+    else:
+        raise SystemExit(f"could not create bucket {bucket}")
+    signal.pause()
 ---
 apiVersion: v1
 kind: Service
