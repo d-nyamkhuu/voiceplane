@@ -55,8 +55,7 @@ spec:
             - name: VOICEPLANE_PROXY_SHARED_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "voiceplane.chartSecretName" . }}
-                  key: proxySharedSecret
+                  {{- include "voiceplane.infraKeyRef" (list . "proxySharedSecret") | nindent 18 }}
             # Extra Content-Security-Policy connect-src sources (same-origin http/ws are always allowed).
             - name: VOICEPLANE_CSP_CONNECT_SRC
               value: {{ $connect | join " " | quote }}

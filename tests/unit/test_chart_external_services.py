@@ -1,0 +1,339 @@
+"""External Redis / PostgreSQL / S3 / LiveKit and pre-created infrastructure credentials.
+
+Most renders start from helm_render.CLIENT_SIDE (or the same baseline with every credential in a
+component's existingSecret instead of explicit values), so the productionGuard paths a GitOps
+install takes are the ones exercised.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import yaml
+from helm_render import (
+    API_CIDR,
+    GUARD_OFF,
+    INFRA_SECRETS,
+    container,
+    env,
+    find,
+    render,
+    render_error,
+    requires_helm,
+    secret_data,
+    strong_secret,
+)
+
+pytestmark = requires_helm
+
+EXTERNAL = "redis.externalUrl=rediss://valkey.example.internal:6380/2"
+# CLIENT_SIDE without explicit infrastructure values: every credential comes from a Secret.
+COMPONENT_SECRETS: tuple[str, ...] = (
+    "redis.existingSecret=vp-redis",
+    "redis.existingSecretPasswordKey=auth-token",
+    "livekit.existingSecret=vp-livekit",
+    "livekit.existingSecretApiKeyKey=key",
+    "livekit.existingSecretApiSecretKey=secret",
+)
+SECRETS_BASE: tuple[str, ...] = (
+    "global.clientSideRender=true",
+    *API_CIDR,
+    "gateway.existingSecret=voiceplane-app",
+    *COMPONENT_SECRETS,
+)
+COTURN_ON = "coturn.enabled=true"
+MEDIA = ("livekitSip.enabled=true", "livekitEgress.enabled=true")
+
+
+def _names(docs: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    return {(d["kind"], d["metadata"]["name"]) for d in docs}
+
+
+def _secret_refs(docs: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[str, str]]:
+    """(deployment, env var) -> (secret name, key) for every secretKeyRef env var."""
+    out: dict[tuple[str, str], tuple[str, str]] = {}
+    for d in docs:
+        if d["kind"] != "Deployment":
+            continue
+        for c in d["spec"]["template"]["spec"]["containers"]:
+            for e in c.get("env", []):
+                ref = e.get("valueFrom", {}).get("secretKeyRef")
+                if ref:
+                    out[(d["metadata"]["name"], e["name"])] = (ref["name"], ref["key"])
+    return out
+
+
+def _body(docs: list[dict[str, Any]], deployment: str, var: str) -> dict[str, Any]:
+    return yaml.safe_load(env(container(docs, deployment))[var]["value"])
+
+
+# ---------------------------------------------------------------- external Redis
+
+
+def test_external_redis_deploys_no_bundled_valkey() -> None:
+    docs = render(EXTERNAL)  # redis.enabled stays at its default (true)
+    assert not [n for n in _names(docs) if "redis" in n[1]], "bundled Redis objects rendered"
+    # No control-plane egress rule still points at the (absent) bundled Redis pods.
+    for policy in ("voiceplane-gateway-egress", "voiceplane-operator-egress"):
+        rendered = yaml.safe_dump(find(docs, "NetworkPolicy", policy))
+        assert "app.kubernetes.io/component: redis" not in rendered, policy
+
+
+def test_external_redis_url_stays_credential_free_and_the_password_is_a_secret_ref() -> None:
+    docs = render(EXTERNAL, "redis.username=voiceplane")
+    for dep, prefix in (("voiceplane-gateway", "VOICEPLANE_"), ("voiceplane-operator", "")):
+        e = env(container(docs, dep))
+        assert e[f"{prefix}REDIS_URL"]["value"] == "rediss://valkey.example.internal:6380/2"
+        assert e[f"{prefix}REDIS_USERNAME"]["value"] == "voiceplane"
+        assert e[f"{prefix}REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"] == {
+            "name": "voiceplane-secrets",
+            "key": "redisPassword",
+        }
+    # The bundled URL no longer interpolates the password either.
+    bundled = env(container(render(), "voiceplane-gateway"))["VOICEPLANE_REDIS_URL"]["value"]
+    assert bundled == "redis://voiceplane-redis.voiceplane-system.svc.cluster.local:6379/0"
+
+
+def test_external_redis_without_a_password_sends_none() -> None:
+    sets = [s for s in INFRA_SECRETS if not s.startswith("redis.password=")]
+    docs = render(EXTERNAL, base=("global.clientSideRender=true", *API_CIDR,
+                                  "gateway.existingSecret=voiceplane-app", *sets))  # fmt: skip
+    assert "VOICEPLANE_REDIS_PASSWORD" not in env(container(docs, "voiceplane-gateway"))
+    assert "redisPassword" not in secret_data(docs, "voiceplane-secrets")
+
+
+def test_livekit_sip_and_egress_follow_the_external_redis_tls_user_and_port() -> None:
+    docs = render(EXTERNAL, "redis.username=voiceplane", *MEDIA)
+    expected = {
+        "address": "valkey.example.internal:6380",
+        "username": "voiceplane",
+        "password": "$(REDIS_PASSWORD)",
+        "tls": {"enabled": True, "insecure": False},
+    }
+    assert _body(docs, "voiceplane-livekit", "LIVEKIT_CONFIG")["redis"] == expected
+    assert _body(docs, "voiceplane-livekit-sip", "SIP_CONFIG_BODY")["redis"] == expected
+    assert _body(docs, "voiceplane-livekit-egress", "EGRESS_CONFIG_BODY")["redis"] == expected
+    # A plain redis:// URL without a port: no TLS block, default port.
+    docs = render("redis.externalUrl=redis://valkey.example.internal/0")
+    redis = _body(docs, "voiceplane-livekit", "LIVEKIT_CONFIG")["redis"]
+    assert redis["address"] == "valkey.example.internal:6379"
+    assert "tls" not in redis
+
+
+def test_redis_configuration_errors() -> None:
+    render_error("redis.enabled=false", message="redis.enabled=false requires redis.externalUrl")
+    for url in ("rediss://:pw@valkey.example:6380/0", "redis://user:pw@valkey.example/0"):
+        render_error(f"redis.externalUrl={url}", message="must not contain credentials")
+    render_error("redis.externalUrl=valkey.example:6379", message="must start with redis://")
+    # externalUrl alone is enough: redis.enabled=false is accepted with it.
+    render("redis.enabled=false", EXTERNAL)
+
+
+# ---------------------------------------------------------------- component Secrets
+
+
+def test_each_component_reads_its_credential_from_its_own_secret_and_key() -> None:
+    docs = render(COTURN_ON, "coturn.existingSecret=vp-turn", *MEDIA, base=SECRETS_BASE)
+    refs = _secret_refs(docs)
+    expected = {
+        "VOICEPLANE_PROXY_SHARED_SECRET": ("voiceplane-app", "proxySharedSecret"),
+        "VOICEPLANE_REDIS_PASSWORD": ("vp-redis", "auth-token"),
+        "VOICEPLANE_LIVEKIT_API_KEY": ("vp-livekit", "key"),
+        "VOICEPLANE_LIVEKIT_API_SECRET": ("vp-livekit", "secret"),
+        "VOICEPLANE_TURN_SHARED_SECRET": ("vp-turn", "sharedSecret"),
+    }
+    for var, ref in expected.items():
+        assert refs[("voiceplane-gateway", var)] == ref, var
+    assert (
+        refs[("voiceplane-dashboard", "VOICEPLANE_PROXY_SHARED_SECRET")]
+        == expected["VOICEPLANE_PROXY_SHARED_SECRET"]
+    )
+    assert refs[("voiceplane-operator", "REDIS_PASSWORD")] == ("vp-redis", "auth-token")
+    for dep in ("redis", "livekit", "livekit-sip", "livekit-egress"):
+        assert refs[(f"voiceplane-{dep}", "REDIS_PASSWORD")] == ("vp-redis", "auth-token"), dep
+    for dep in ("livekit", "livekit-sip", "livekit-egress"):
+        assert refs[(f"voiceplane-{dep}", "LIVEKIT_API_SECRET")] == ("vp-livekit", "secret"), dep
+    assert refs[("voiceplane-coturn", "TURN_SHARED_SECRET")] == ("vp-turn", "sharedSecret")
+    # The chart Secret holds no copy of any of them.
+    infra = {"proxySharedSecret", "redisPassword", "livekitApiKey", "livekitApiSecret",
+             "turnSharedSecret"}  # fmt: skip
+    assert not infra & set(secret_data(docs, "voiceplane-secrets"))
+
+
+def test_components_without_their_own_secret_keep_the_chart_managed_credential() -> None:
+    # Only Redis brings its own Secret; LiveKit's keys stay generated in the chart Secret.
+    docs = render("redis.existingSecret=vp-redis", base=GUARD_OFF)
+    refs = _secret_refs(docs)
+    assert refs[("voiceplane-gateway", "VOICEPLANE_REDIS_PASSWORD")] == ("vp-redis", "password")
+    assert refs[("voiceplane-gateway", "VOICEPLANE_LIVEKIT_API_SECRET")] == (
+        "voiceplane-secrets", "livekitApiSecret")  # fmt: skip
+    chart = secret_data(docs, "voiceplane-secrets")
+    assert "redisPassword" not in chart and "livekitApiSecret" in chart
+
+
+def test_an_external_redis_secret_always_sends_a_password() -> None:
+    docs = render(EXTERNAL, "redis.existingSecret=vp-redis", base=GUARD_OFF)
+    assert env(container(docs, "voiceplane-operator"))["REDIS_PASSWORD"]["valueFrom"][
+        "secretKeyRef"
+    ] == {"name": "vp-redis", "key": "password"}
+
+
+def test_a_component_secret_refuses_the_matching_explicit_value() -> None:
+    for extra, message in (
+        (("redis.existingSecret=s", f"redis.password={strong_secret()}"),
+         'redis.password cannot be combined with redis.existingSecret; put the value in that '
+         'Secret (key "password")'),
+        (("livekit.existingSecret=s", "livekit.apiKey=APIabcdef"),
+         "livekit.apiKey cannot be combined with livekit.existingSecret"),
+        (("livekit.existingSecret=s", f"livekit.apiSecret={strong_secret()}"),
+         "livekit.apiSecret cannot be combined with livekit.existingSecret"),
+        ((COTURN_ON, "coturn.existingSecret=s", f"coturn.sharedSecret={strong_secret()}"),
+         "coturn.sharedSecret cannot be combined with coturn.existingSecret"),
+        ((f"gateway.proxySharedSecret={strong_secret()}",),
+         "gateway.proxySharedSecret cannot be combined with gateway.existingSecret"),
+    ):  # fmt: skip
+        render_error(*extra, message=message, base=GUARD_OFF + ("gateway.existingSecret=app",))
+
+
+def test_proxy_shared_secret_must_be_safe_inside_an_nginx_quoted_header() -> None:
+    render_error('gateway.proxySharedSecret=' + "a" * 32 + '"$host', base=GUARD_OFF,
+                 message="gateway.proxySharedSecret may only contain")  # fmt: skip
+
+
+def test_client_side_render_names_each_credential_and_its_secret_option() -> None:
+    base = ("global.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app")
+    stderr = render_error(message="cannot keep generated infrastructure secrets", base=base)
+    assert "redis.password (or redis.existingSecret)" in stderr
+    assert "livekit.apiSecret (or livekit.existingSecret)" in stderr
+    assert "proxySharedSecret" not in stderr  # already from gateway.existingSecret
+    render(base=SECRETS_BASE)  # nothing generated: renders
+
+
+def test_external_livekit_keys_from_its_own_secret() -> None:
+    docs = render(
+        "livekit.enabled=false",
+        "livekit.internalUrl=wss://livekit.example.com",
+        "livekitSip.enabled=true",
+        base=SECRETS_BASE,
+    )
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_LIVEKIT_ENABLED"]["value"] == "true"
+    assert gw["VOICEPLANE_LIVEKIT_INTERNAL_URL"]["value"] == "wss://livekit.example.com"
+    ref = gw["VOICEPLANE_LIVEKIT_API_SECRET"]["valueFrom"]["secretKeyRef"]
+    assert ref == {"name": "vp-livekit", "key": "secret"}  # required, not optional
+    # SIP talks to the external LiveKit too, not to a bundled server that does not exist.
+    assert _body(docs, "voiceplane-livekit-sip", "SIP_CONFIG_BODY")["ws_url"] == (
+        "wss://livekit.example.com"
+    )
+    assert ("Deployment", "voiceplane-livekit") not in _names(docs)
+
+
+# ---------------------------------------------------------------- gateway S3, CA bundles
+
+
+def test_s3_recordings_can_use_workload_identity_or_static_keys() -> None:
+    s3 = ("gateway.recordingStorage.backend=s3", "gateway.recordingStorage.s3.bucket=rec")
+    arn = "arn:aws:iam::123456789012:role/voiceplane-recordings"
+    docs = render(*s3, f"gateway.serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn={arn}")
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert "VOICEPLANE_RECORDING_S3_ACCESS_KEY" not in gw  # the AWS credential chain is used
+    sa = find(docs, "ServiceAccount", "voiceplane-gateway")
+    assert sa["metadata"]["annotations"] == {"eks.amazonaws.com/role-arn": arn}
+
+    docs = render(*s3, "gateway.recordingStorage.s3.existingSecret=rec-keys")
+    gw = env(container(docs, "voiceplane-gateway"))
+    token = gw["VOICEPLANE_RECORDING_S3_SESSION_TOKEN"]["valueFrom"]["secretKeyRef"]
+    assert token == {"name": "rec-keys", "key": "AWS_SESSION_TOKEN", "optional": True}
+
+
+def _gateway_egress_metadata_rules(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    egress = find(docs, "NetworkPolicy", "voiceplane-gateway-egress")["spec"]["egress"]
+    return [
+        r for r in egress
+        if any(t.get("ipBlock", {}).get("cidr", "").startswith("169.254.") for t in r["to"])
+    ]  # fmt: skip
+
+
+def test_gcs_recordings_with_gke_workload_identity() -> None:
+    gcs = ("gateway.recordingStorage.backend=gcs", "gateway.recordingStorage.gcs.bucket=rec")
+    gsa = "rec@proj.iam.gserviceaccount.com"
+    docs = render(
+        *gcs, f"gateway.serviceAccount.annotations.iam\\.gke\\.io/gcp-service-account={gsa}"
+    )
+    gw = env(container(docs, "voiceplane-gateway"))
+    assert gw["VOICEPLANE_RECORDING_STORAGE_BACKEND"]["value"] == "gcs"
+    assert gw["VOICEPLANE_RECORDING_GCS_BUCKET"]["value"] == "rec"
+    assert "VOICEPLANE_RECORDING_GCS_CREDENTIALS_FILE" not in gw
+    sa = find(docs, "ServiceAccount", "voiceplane-gateway")
+    assert sa["metadata"]["annotations"] == {"iam.gke.io/gcp-service-account": gsa}
+    # Exactly the GKE metadata server ports, nothing else in link-local space.
+    assert _gateway_egress_metadata_rules(docs) == [
+        {"to": [{"ipBlock": {"cidr": "169.254.169.252/32"}}],
+         "ports": [{"protocol": "TCP", "port": 987}, {"protocol": "TCP", "port": 988}]},
+        {"to": [{"ipBlock": {"cidr": "169.254.169.254/32"}}],
+         "ports": [{"protocol": "TCP", "port": 80}]},
+    ]  # fmt: skip
+    # Several replicas share the bucket: the per-pod filesystem guard does not apply.
+    render(*gcs, "gateway.replicas=2",
+           "gateway.databaseUrl=postgresql+asyncpg://vp:" + "x" * 32 + "@db:5432/vp")  # fmt: skip
+
+
+def test_gcs_recordings_with_a_service_account_key_never_open_the_metadata_server() -> None:
+    docs = render(
+        "gateway.recordingStorage.backend=gcs",
+        "gateway.recordingStorage.gcs.bucket=rec",
+        "gateway.recordingStorage.gcs.existingSecret=gcs-key",
+        "gateway.recordingStorage.gcs.endpoint=https://storage.example.internal",
+    )
+    gw = env(container(docs, "voiceplane-gateway"))
+    path = gw["VOICEPLANE_RECORDING_GCS_CREDENTIALS_FILE"]["value"]
+    assert path == "/var/run/secrets/voiceplane-gcs/credentials.json"
+    assert gw["VOICEPLANE_RECORDING_GCS_ENDPOINT"]["value"] == "https://storage.example.internal"
+    spec = find(docs, "Deployment", "voiceplane-gateway")["spec"]["template"]["spec"]
+    vol = next(v for v in spec["volumes"] if v["name"] == "gcs-credentials")
+    assert vol["secret"]["secretName"] == "gcs-key"
+    mount = next(m for m in spec["containers"][0]["volumeMounts"] if m["name"] == "gcs-credentials")
+    assert mount == {"name": "gcs-credentials", "mountPath": "/var/run/secrets/voiceplane-gcs",
+                     "readOnly": True}  # fmt: skip
+    assert _gateway_egress_metadata_rules(docs) == []
+    assert _gateway_egress_metadata_rules(render()) == []  # never by default
+
+
+def test_recording_storage_backend_and_bucket_are_validated() -> None:
+    render_error("gateway.recordingStorage.backend=azure", message="must be filesystem, s3 or gcs")
+    render_error(
+        "gateway.recordingStorage.backend=gcs",
+        message="requires gateway.recordingStorage.gcs.bucket",
+    )
+    render_error(
+        "gateway.recordingStorage.backend=s3", message="requires gateway.recordingStorage.s3.bucket"
+    )
+
+
+def test_extra_env_volumes_and_mounts_for_a_postgres_ca_bundle() -> None:
+    values = {
+        "gateway": {
+            "extraEnv": [{"name": "PGSSLROOTCERT", "value": "/etc/voiceplane/db-ca/ca.crt"}],
+            "extraVolumes": [{"name": "db-ca", "secret": {"secretName": "voiceplane-db-ca"}}],
+            "extraVolumeMounts": [
+                {"name": "db-ca", "mountPath": "/etc/voiceplane/db-ca", "readOnly": True}
+            ],
+        },
+        "operator": {
+            "extraEnv": [{"name": "SSL_CERT_FILE", "value": "/etc/ca/bundle.pem"}],
+            "extraVolumes": [{"name": "ca", "configMap": {"name": "corp-ca"}}],
+            "extraVolumeMounts": [{"name": "ca", "mountPath": "/etc/ca", "readOnly": True}],
+        },
+    }
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump(values, f)
+    docs = render(values_files=[f.name])
+    for dep, comp in (("voiceplane-gateway", "gateway"), ("voiceplane-operator", "operator")):
+        spec = find(docs, "Deployment", dep)["spec"]["template"]["spec"]
+        c = spec["containers"][0]
+        assert values[comp]["extraEnv"][0] in c["env"], dep
+        assert values[comp]["extraVolumeMounts"][0] in c["volumeMounts"], dep
+        assert values[comp]["extraVolumes"][0] in spec["volumes"], dep
+        assert {"name": "tmp", "mountPath": "/tmp"} in c["volumeMounts"], dep  # chart's own kept

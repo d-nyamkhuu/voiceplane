@@ -9,6 +9,7 @@ Voiceplane ships as a hardened Helm chart in [`charts/voiceplane`](../charts/voi
 - **Kubernetes >= 1.30** with `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` enabled.
 - **CNI supporting `NetworkPolicy`** (Cilium, Calico, Antrea, etc.) to enforce tenant pod egress isolation.
 - **External PostgreSQL** (`postgresql+asyncpg://...`) if running more than 1 Gateway replica (the chart rejects `gateway.replicas > 1` with SQLite on a `ReadWriteOnce` PVC).
+- **A default StorageClass** (or `redis.persistence.storageClass` / `existingClaim`): the bundled Valkey always runs on a PersistentVolumeClaim with AOF, because it holds logout and account-disable revocations, SAML replay caches and live-call routing. Use `redis.persistence.existingClaim` for a PVC you created, or `size` / `storageClass` / `accessModes` for the one the chart creates (`<release>-redis-data`, kept on uninstall). There is no emptyDir mode; for multi-node HA set `redis.externalUrl` to a managed Valkey/Redis with persistence.
 - **TLS termination** via Kubernetes Gateway API (`HTTPRoute`, recommended) or `Ingress`.
 
 ---
@@ -133,6 +134,10 @@ helm upgrade --install voiceplane charts/voiceplane \
 
 > **Note:** On startup, the Gateway automatically runs Alembic database migrations (`packages/gateway/voiceplane_gateway/migrations/`) against PostgreSQL or SQLite.
 
+> **Upgrading without your values file:** pass `--reset-then-reuse-values`, not `--reuse-values`. `--reuse-values` re-applies the *previous chart's* defaults too, so new settings are missing and removed ones come back (for example `redis.persistence.enabled`, which the chart now refuses: the bundled Redis is always persistent).
+>
+> **Upgrading to the always-persistent Redis:** the first upgrade from a release whose Redis ran on an emptyDir moves it onto a new, empty PVC, so its in-memory state (logout revocations, SAML replay caches, routing of calls in progress) starts empty once; schedule it outside call hours.
+
 ---
 
 ## Cloud WebRTC Networking Modes (A / B / C)
@@ -211,7 +216,119 @@ Any pod you add to the release namespace yourself needs its own NetworkPolicy, o
 Because offline template rendering has no Kubernetes API access (`lookup` returns empty), set `global.clientSideRender: true` and supply:
 - `networkPolicy.apiServerCidrs` — discover via `kubectl get endpointslice -n default kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'`
 - `gateway.existingSecret`
-- Explicit infrastructure credentials (store encrypted via SOPS / Sealed Secrets): `gateway.proxySharedSecret`, `livekit.apiKey`, `livekit.apiSecret`, `redis.password` (if bundled Redis is enabled), and `coturn.sharedSecret` (if `coturn.enabled: true`).
+- `proxySharedSecret` as a key of `gateway.existingSecret`, and each other infrastructure credential either from its component's Secret (`redis.existingSecret`, `livekit.existingSecret`, `coturn.existingSecret`; see [Pre-Created Credential Secrets](#pre-created-credential-secrets)) or as an explicit value stored encrypted via SOPS / Sealed Secrets: `livekit.apiKey` + `livekit.apiSecret`, `redis.password` (if bundled Redis is enabled), and `coturn.sharedSecret` (if `coturn.enabled: true`).
+
+---
+
+## External Services (Redis, PostgreSQL, S3, LiveKit)
+
+Every stateful dependency can live outside the chart. Credentials are only ever read from Kubernetes Secrets; nothing secret is rendered into a Deployment, ConfigMap or argv.
+
+### Redis / Valkey (`redis.externalUrl`)
+
+```yaml
+redis:
+  externalUrl: "rediss://master.voiceplane.abc123.use1.cache.amazonaws.com:6379/0"  # rediss:// = TLS
+  username: "voiceplane"   # optional ACL user (Redis 6+ / ElastiCache RBAC)
+  existingSecret: voiceplane-redis      # or redis.password (stored in the chart Secret)
+  existingSecretPasswordKey: password
+networkPolicy:
+  gatewayAllowedEgressCidrs: ["10.20.0.0/24"]   # the Redis subnet, if private
+  operatorAllowedEgressCidrs: ["10.20.0.0/24"]
+  livekitAllowedEgressCidrs: ["10.20.0.0/24"]
+```
+
+- Setting `externalUrl` deploys no bundled Valkey (no Deployment, PVC, Service or NetworkPolicy), whatever `redis.enabled` says. `redis.enabled: false` without `externalUrl` fails the render.
+- The URL must not contain credentials: it is plain env in the gateway and operator Deployments, so the render fails on `user:pass@`. The gateway and operator get the password as a separate Secret-backed variable, so it needs no URL escaping.
+- LiveKit, SIP and Egress use the same server: `rediss://` turns on TLS (certificate verified), and `username` and the password are passed through.
+- `rediss://` verifies the server against the public CA bundles in the images; a Redis whose certificate is signed by a private CA is not supported yet.
+
+### PostgreSQL (`gateway.databaseUrl` / `gateway.databaseFromSecret`)
+
+`databaseUrl` is stored in the chart Secret; `databaseFromSecret: true` reads key `databaseUrl` from `gateway.existingSecret` instead. For TLS with full certificate verification against a private CA, append `?ssl=verify-full` and give asyncpg the CA through `PGSSLROOTCERT`:
+
+```yaml
+gateway:
+  databaseFromSecret: true   # databaseUrl: postgresql+asyncpg://vp:...@db.internal:5432/vp?ssl=verify-full
+  extraVolumes:
+    - name: db-ca
+      secret: {secretName: voiceplane-db-ca}   # kubectl create secret generic voiceplane-db-ca --from-file=ca.crt
+  extraVolumeMounts:
+    - {name: db-ca, mountPath: /etc/voiceplane/db-ca, readOnly: true}
+  extraEnv:
+    - {name: PGSSLROOTCERT, value: /etc/voiceplane/db-ca/ca.crt}
+```
+
+`verify-full` always needs a CA file (asyncpg does not use the system trust store for it), including for managed databases: mount the provider's bundle (for example the RDS or Cloud SQL server CA) the same way. `?ssl=require` encrypts without verifying the server.
+
+### S3 Call Recordings (`gateway.recordingStorage`)
+
+```yaml
+gateway:
+  recordingStorage:
+    backend: s3
+    s3:
+      bucket: voiceplane-recordings
+      region: eu-west-1
+      endpoint: ""        # set for MinIO, RustFS, Ceph, Cloudflare R2, ...
+      existingSecret: ""  # static keys: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (+ optional AWS_SESSION_TOKEN)
+  serviceAccount:
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/voiceplane-recordings   # IRSA
+```
+
+With `existingSecret` empty the gateway uses the standard AWS credential chain: IRSA, EKS Pod Identity, `AWS_*` variables from `gateway.extraEnv`, or the instance role, refreshing temporary credentials before they expire. It refuses to start when it finds none instead of sending unsigned requests. IRSA reaches the public STS endpoint through the default egress policy; EKS Pod Identity needs `networkPolicy.gatewayAllowedEgressCidrs: ["169.254.170.23/32"]`, and a private STS VPC endpoint needs its subnet listed there too. The role needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on `arn:aws:s3:::<bucket>/<prefix>/*`.
+
+### Google Cloud Storage Call Recordings (`gateway.recordingStorage.backend: gcs`)
+
+```yaml
+gateway:
+  recordingStorage:
+    backend: gcs
+    gcs:
+      bucket: voiceplane-recordings
+      prefix: recordings
+      existingSecret: ""   # empty = GKE Workload Identity; or a Secret with a service-account JSON key
+      credentialsKey: credentials.json
+  serviceAccount:
+    annotations:
+      iam.gke.io/gcp-service-account: voiceplane-recordings@my-project.iam.gserviceaccount.com
+```
+
+The gateway talks to the Cloud Storage JSON API with OAuth2 tokens and refreshes them before they expire. With `existingSecret` empty it uses Application Default Credentials, which on GKE means Workload Identity:
+
+1. Enable Workload Identity Federation for GKE on the cluster and node pool.
+2. Grant the identity `roles/storage.objectUser` on the bucket: either a Google service account that the Kubernetes ServiceAccount impersonates (`gcloud iam service-accounts add-iam-policy-binding GSA --role roles/iam.workloadIdentityUser --member "serviceAccount:PROJECT.svc.id.goog[voiceplane-system/voiceplane-gateway]"` plus the annotation above), or the Kubernetes ServiceAccount directly as a `principal://iam.googleapis.com/projects/NUMBER/locations/global/workloadIdentityPools/PROJECT.svc.id.goog/subject/ns/voiceplane-system/sa/voiceplane-gateway` member, with no annotation.
+3. Nothing to open by hand: in this mode the chart's gateway egress policy allows exactly the GKE metadata server (`169.254.169.252/32` TCP 987-988 and `169.254.169.254/32` TCP 80, per GKE's network-policy guidance) and nothing else link-local. The gateway's SSRF guard still refuses metadata addresses in tenant-supplied URLs (webhooks, providers).
+
+With `existingSecret` set, the key file is mounted read-only at `/var/run/secrets/voiceplane-gcs/` and the metadata server stays blocked. The gateway refuses to start when it finds no credentials. `endpoint` overrides `https://storage.googleapis.com` for Private Service Connect or an emulator (list a private host in `gateway.allowedInternalHosts`). Recordings are stored as `gs://<bucket>/<prefix>/<namespace>/<session>.<ext>`.
+
+### LiveKit (`livekit.enabled: false`)
+
+Point the gateway, SIP and Egress at your own LiveKit with `livekit.internalUrl` (in-cluster or private URL) and `livekit.clientUrl` (what browsers connect to), and give its API key and secret as `livekit.apiKey` / `livekit.apiSecret` or through `livekit.existingSecret`.
+
+### Pre-Created Credential Secrets
+
+Each credential can come from a Secret you create (External Secrets, Vault, SOPS) or one another tool already made, such as your managed Redis tooling or the LiveKit chart. Point the component at it and name the key; the chart then renders no copy of that credential and every consumer reads your Secret:
+
+| Credential | Setting (key setting, default) | Used by | Rules |
+|---|---|---|---|
+| Dashboard → gateway proxy secret | `gateway.existingSecret` (key `proxySharedSecret`) | gateway, dashboard | 32+ of `A-Z a-z 0-9 . _ ~ + / = -` (nginx sends it in a quoted header) |
+| Redis password | `redis.existingSecret` (`existingSecretPasswordKey`, `password`) | bundled Valkey, gateway, operator, LiveKit, SIP, Egress | 32+ (bundled), 16+ (external); with it set an external Redis is always sent a password |
+| LiveKit API key and secret | `livekit.existingSecret` (`existingSecretApiKeyKey` `apiKey`, `existingSecretApiSecretKey` `apiSecret`) | bundled or external LiveKit, gateway, SIP, Egress | key: letters, digits, `_`, `-`; secret 32+ |
+| TURN shared secret | `coturn.existingSecret` (`existingSecretSharedSecretKey`, `sharedSecret`) | coturn, gateway | 32+ |
+
+```yaml
+redis:
+  existingSecret: elasticache-auth      # created by your Redis tooling
+  existingSecretPasswordKey: auth-token
+livekit:
+  existingSecret: livekit-keys
+  existingSecretApiKeyKey: key
+  existingSecretApiSecretKey: secret
+```
+
+No value may contain a newline. The matching values (`gateway.proxySharedSecret`, `redis.password`, `livekit.apiKey`/`apiSecret`, `coturn.sharedSecret`) must stay empty, and with cluster access `productionGuard` checks each Secret's key at install time. **Upgrading with `gateway.existingSecret`:** that Secret must now also hold `proxySharedSecret` (copy the current value from `<release>-secrets` to keep sessions undisturbed); `productionGuard` names the missing key. Once a component's Secret takes over, the chart deletes its own copy, so moving back to chart-managed credentials generates a new one (set the value explicitly to keep the old one). The chart cannot checksum a Secret it does not render, so pods pick up a rotated value when they next restart; use a reloader (for example stakater/Reloader) to roll them automatically. The bundled Valkey, LiveKit and coturn read these values at start-up (Valkey from stdin, LiveKit from an env config body, coturn into a file on an in-memory volume), never from argv.
 
 ---
 
@@ -249,7 +366,7 @@ Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `100
 Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in recording modes:
 1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures stereo/mixed caller + assistant WAV audio across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`. The runner uploads the WAV to the Gateway, which stores it in `gateway.recordingStorage` (the database keeps only metadata):
    - `backend: filesystem` (default) writes to `/data/recordings` on the Gateway pod. That is durable only as the SQLite PVC of a single replica.
-   - `backend: s3` writes to any S3-compatible store and is required with an external database or `gateway.replicas > 1`; otherwise `/data` is an `emptyDir` wiped on restart, or each replica serves only its own recordings. `productionGuard` refuses those combinations unless you set `gateway.recordingStorage.allowEphemeral: true` (only if you never record calls). For a private endpoint (MinIO, RustFS, Ceph), add its host to `gateway.allowedInternalHosts`.
+   - `backend: s3` (any S3-compatible store) or `backend: gcs` (Google Cloud Storage, see above) is required with an external database or `gateway.replicas > 1`; otherwise `/data` is an `emptyDir` wiped on restart, or each replica serves only its own recordings. `productionGuard` refuses those combinations unless you set `gateway.recordingStorage.allowEphemeral: true` (only if you never record calls). For a private endpoint (MinIO, RustFS, Ceph), add its host to `gateway.allowedInternalHosts`.
 
    ```yaml
    gateway:

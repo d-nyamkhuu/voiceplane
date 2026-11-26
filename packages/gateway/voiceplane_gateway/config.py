@@ -109,14 +109,23 @@ class GatewaySettings(BaseSettings):
     rate_limit_start_rpm: int = 120
 
     # External call recording storage (never stores WAV BLOBs in the OLTP database)
-    recording_storage_backend: Literal["filesystem", "s3"] = "filesystem"
+    recording_storage_backend: Literal["filesystem", "s3", "gcs"] = "filesystem"
     recording_storage_dir: str = ""  # Empty = <sqlite_dir>/recordings or /data/recordings
     recording_s3_bucket: str = ""
     recording_s3_region: str = "us-east-1"
     recording_s3_endpoint: str = ""
     recording_s3_access_key: str = ""
     recording_s3_secret_key: str = ""
+    # Optional, with static temporary keys. Without access/secret keys the gateway uses the AWS
+    # credential chain (IRSA, EKS Pod Identity, AWS_* env, instance role).
+    recording_s3_session_token: str = ""
     recording_s3_prefix: str = "recordings"
+    # Google Cloud Storage (JSON API). No key file = Application Default Credentials (GKE
+    # Workload Identity). Endpoint override for an emulator or Private Service Connect.
+    recording_gcs_bucket: str = ""
+    recording_gcs_prefix: str = "recordings"
+    recording_gcs_endpoint: str = ""
+    recording_gcs_credentials_file: str = ""
 
     # Durable DB-backed outbound webhook delivery worker
     webhook_worker_enabled: bool = True
@@ -183,6 +192,10 @@ class GatewaySettings(BaseSettings):
 
     # Infrastructure
     redis_url: str = "redis://localhost:6379/0"
+    # Credentials kept out of the URL (the chart passes them from a Secret, not in the pod spec);
+    # credentials embedded in redis_url take precedence when both are given.
+    redis_username: str = ""
+    redis_password: str = ""
     database_url: str = "sqlite+aiosqlite:///./voiceplane_sessions.db"
     agents_namespace: str = DEFAULT_AGENTS_NAMESPACE
 

@@ -36,6 +36,8 @@ dependencies = [
   "lxml>=5.0.0",
   "defusedxml>=0.7.1",
   "prometheus-client>=0.20.0",
+  "botocore>=1.35",
+  "google-auth[requests]>=2.30",
 ]
 
 [project.urls]

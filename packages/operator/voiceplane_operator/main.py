@@ -114,6 +114,9 @@ class OperatorConfig(BaseSettings):
     """Operator configuration, read from the environment variables set by the Helm chart."""
 
     redis_url: str = Field("redis://localhost:6379/0", validation_alias="REDIS_URL")
+    # Kept out of the URL; credentials embedded in REDIS_URL take precedence when both are given.
+    redis_username: str = Field("", validation_alias="REDIS_USERNAME")
+    redis_password: str = Field("", validation_alias="REDIS_PASSWORD")
     metrics_port: int = Field(9090, validation_alias="OPERATOR_METRICS_PORT")
     operator_namespace: str = Field(DEFAULT_SYSTEM_NAMESPACE, validation_alias="POD_NAMESPACE")
     leader_election: _EnvBool = Field(False, validation_alias="ENABLE_LEADER_ELECTION")
@@ -223,7 +226,12 @@ async def _init_clients() -> None:
     _custom_api = client.CustomObjectsApi()
     _networking_v1 = client.NetworkingV1Api()
 
-    _redis = Redis.from_url(operator_config.redis_url, decode_responses=True)
+    _redis = Redis.from_url(
+        operator_config.redis_url,
+        decode_responses=True,
+        username=operator_config.redis_username or None,
+        password=operator_config.redis_password or None,
+    )
     _redis_sync = OperatorRedisSync(_redis)
 
 

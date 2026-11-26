@@ -56,16 +56,14 @@ spec:
             # Credentials are expanded by the kubelet from the Secret-backed env vars above.
             - name: EGRESS_CONFIG_BODY
               value: |
-                api_key: "$(LIVEKIT_API_KEY)"
-                api_secret: "$(LIVEKIT_API_SECRET)"
-                ws_url: "ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
+                api_key: |-
+                  $(LIVEKIT_API_KEY)
+                api_secret: |-
+                  $(LIVEKIT_API_SECRET)
+                ws_url: {{ include "voiceplane.livekitInternalUrl" . | quote }}
                 health_port: 8080
                 enable_chrome_sandbox: false
-                redis:
-                  address: {{ include "voiceplane.redisHostPort" . | quote }}
-                  {{- if include "voiceplane.redisPasswordEnabled" . }}
-                  password: "$(REDIS_PASSWORD)"
-                  {{- end }}
+                {{- include "voiceplane.livekitRedisConfig" . | nindent 16 }}
                 {{- if and (eq .Values.livekitEgress.storage.type "s3") .Values.livekitEgress.storage.bucket }}
                 storage:
                   s3:

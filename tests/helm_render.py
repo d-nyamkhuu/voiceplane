@@ -34,8 +34,8 @@ def strong_secret() -> str:
 
 
 API_CIDR: tuple[str, ...] = ("networkPolicy.apiServerCidrs[0]=172.18.0.2/32",)
+# gateway.proxySharedSecret is absent: with gateway.existingSecret it comes from that Secret.
 INFRA_SECRETS: tuple[str, ...] = (
-    f"gateway.proxySharedSecret={strong_secret()}",
     f"livekit.apiKey=API{secrets.token_hex(8)}",
     f"livekit.apiSecret={strong_secret()}",
     f"redis.password={strong_secret()}",
@@ -90,6 +90,14 @@ def render_error(*sets: str, message: str, **kwargs: Any) -> str:
 
 def find(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
     return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
+
+
+def secret_data(docs: list[dict[str, Any]], name: str) -> dict[str, str]:
+    """Decoded data of a rendered Secret (the chart renders base64 data, not stringData)."""
+    import base64
+
+    data = find(docs, "Secret", name).get("data") or {}
+    return {k: base64.b64decode(v).decode() for k, v in data.items()}
 
 
 def container(docs: list[dict[str, Any]], deployment: str) -> dict[str, Any]:

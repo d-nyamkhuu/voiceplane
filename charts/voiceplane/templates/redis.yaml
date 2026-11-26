@@ -1,5 +1,7 @@
-{{- if .Values.redis.enabled }}
-{{- if and .Values.redis.persistence.enabled (not .Values.redis.persistence.existingClaim) }}
+{{- if include "voiceplane.bundledRedis" . }}
+{{- /* Redis holds logout/disable revocations, SAML replay caches and live-call routing: it always
+runs on a PersistentVolumeClaim with AOF, either redis.persistence.existingClaim or one created here. */ -}}
+{{- if not .Values.redis.persistence.existingClaim }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -48,16 +50,20 @@ spec:
       containers:
         - name: redis
           image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.redis.image "digest" .Values.redis.imageDigest) | quote }}
+          # The password reaches Valkey on stdin ("-" reads config from it), never on argv or in a
+          # rendered file; it is escaped for a double-quoted config string. A here-document (not a
+          # pipe) keeps valkey-server as PID 1, so it receives SIGTERM and shuts down cleanly.
+          command: ["/bin/sh", "-c"]
           args:
-            - "redis-server"
-            - "--include"
-            - "/etc/redis-auth/auth.conf"
-            - "--dir"
-            - "/data"
-            {{- if .Values.redis.persistence.enabled }}
-            - "--appendonly"
-            - "yes"
-            {{- end }}
+            - |
+              case "$REDIS_PASSWORD" in *"
+              "*) echo "redisPassword must not contain a newline" >&2; exit 1;; esac
+              esc=$(printf '%s' "$REDIS_PASSWORD" | sed -e 's/[\\"]/\\&/g')
+              exec valkey-server - --port {{ .Values.redis.port }} --dir /data --appendonly yes <<CONF
+              requirepass "$esc"
+              CONF
+          env:
+            {{- include "voiceplane.redisPasswordEnv" . | nindent 12 }}
           ports:
             - containerPort: {{ .Values.redis.port }}
               name: redis
@@ -73,9 +79,6 @@ spec:
             periodSeconds: 10
           {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
           volumeMounts:
-            - name: redis-auth
-              mountPath: /etc/redis-auth
-              readOnly: true
             - name: data
               mountPath: /data
             - name: tmp
@@ -83,21 +86,9 @@ spec:
           resources:
             {{- toYaml .Values.redis.resources | nindent 12 }}
       volumes:
-        - name: redis-auth
-          secret:
-            secretName: {{ include "voiceplane.chartSecretName" . }}
-            defaultMode: 0440
-            items:
-              - key: redisAuthConf
-                path: auth.conf
         - name: data
-          {{- if .Values.redis.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ .Values.redis.persistence.existingClaim | default (printf "%s-redis-data" (include "voiceplane.fullname" .)) }}
-          {{- else }}
-          emptyDir:
-            sizeLimit: 512Mi
-          {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

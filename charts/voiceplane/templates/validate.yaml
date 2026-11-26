@@ -23,6 +23,51 @@
 {{- fail "coturn.tls.enabled=true requires coturn.tls.secretName (a Kubernetes TLS Secret with tls.crt and tls.key)" }}
 {{- end }}
 
+{{- /* redis.persistence.enabled was removed: the bundled Redis is always persistent. Refuse it
+rather than ignore it, so a values file that turned persistence off does not silently change. */ -}}
+{{- if hasKey (.Values.redis.persistence | default dict) "enabled" }}
+{{- fail "redis.persistence.enabled was removed: the bundled Redis always runs on a PersistentVolumeClaim with AOF. Drop the key; set redis.persistence.existingClaim to use your own PVC, or size/storageClass/accessModes for the chart-created one. (helm upgrade --reuse-values re-applies the previous chart's defaults, including this key: use --reset-then-reuse-values instead.)" }}
+{{- end }}
+
+{{- /* Redis: the bundled one or redis.externalUrl, whose URL never carries credentials (it is
+rendered as plain env into the gateway and operator Deployments). */ -}}
+{{- if not (include "voiceplane.redisConfigured" .) }}
+{{- fail "redis.enabled=false requires redis.externalUrl: the gateway, operator and LiveKit need a Redis/Valkey" }}
+{{- end }}
+{{- with toString (.Values.redis.externalUrl | default "") }}
+{{- if not (or (hasPrefix "redis://" .) (hasPrefix "rediss://" .)) }}
+{{- fail (printf "redis.externalUrl must start with redis:// or rediss:// (got %q)" .) }}
+{{- end }}
+{{- if contains "@" (. | trimPrefix "redis://" | trimPrefix "rediss://" | splitList "/" | first) }}
+{{- fail "redis.externalUrl must not contain credentials: it is rendered in plain text into the gateway and operator Deployments. Put the password in redis.password (stored in the chart Secret) or in redis.existingSecret, and an ACL user in redis.username" }}
+{{- end }}
+{{- end }}
+
+{{- /* Recording storage: a known backend, with its bucket. */ -}}
+{{- $recBackend := toString ($g.recordingStorage.backend | default "filesystem") }}
+{{- if not (has $recBackend (list "filesystem" "s3" "gcs")) }}
+{{- fail (printf "gateway.recordingStorage.backend must be filesystem, s3 or gcs (got %q)" $recBackend) }}
+{{- end }}
+{{- if and (eq $recBackend "s3") (not (dig "s3" "bucket" "" $g.recordingStorage)) }}
+{{- fail "gateway.recordingStorage.backend=s3 requires gateway.recordingStorage.s3.bucket" }}
+{{- end }}
+{{- if and (eq $recBackend "gcs") (not (dig "gcs" "bucket" "" $g.recordingStorage)) }}
+{{- fail "gateway.recordingStorage.backend=gcs requires gateway.recordingStorage.gcs.bucket" }}
+{{- end }}
+
+{{- /* nginx sends the proxy secret inside a quoted header value: a quote, backslash or $ would break it. */ -}}
+{{- if and $g.proxySharedSecret (not (regexMatch "^[A-Za-z0-9._~+/=-]+$" (toString $g.proxySharedSecret))) }}
+{{- fail "gateway.proxySharedSecret may only contain letters, digits and ._~+/=- (nginx sends it inside a quoted header value)" }}
+{{- end }}
+
+{{- /* A component's existingSecret replaces its chart-managed credential: refuse the value too. */ -}}
+{{- $infraCreds := include "voiceplane.infraCredentials" . | fromJson }}
+{{- range $id, $c := $infraCreds }}
+{{- if and $c.external $c.value }}
+{{- fail (printf "%s cannot be combined with %s; put the value in that Secret (key %q) instead" $c.valuePath $c.from $c.key) }}
+{{- end }}
+{{- end }}
+
 {{- /* H3: OAuth / SAML must not allow open self-registration unless explicitly requested. */ -}}
 {{- if and $g.auth.oauth2.enabled (not $g.auth.oauth2.allowOpenRegistration) }}
 {{- $groupMap := fromJson (toString ($g.auth.oauth2.groupRoleMapJson | default "{}")) }}
@@ -79,10 +124,10 @@
 {{- $rec := $g.recordingStorage }}
 {{- if and (eq (toString ($rec.backend | default "filesystem")) "filesystem") (not $rec.allowEphemeral) }}
 {{- if gt (int $g.replicas) 1 }}
-{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem with gateway.replicas > 1 keeps each recording on one replica only (playback from the others fails); use backend=s3 (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
+{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem with gateway.replicas > 1 keeps each recording on one replica only (playback from the others fails); use backend=s3 or gcs (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
 {{- end }}
 {{- if not (and (include "voiceplane.gatewayUsesSqlite" .) $g.persistence.enabled) }}
-{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem without the gateway's SQLite PVC stores recordings on an emptyDir that is wiped on every restart; use backend=s3 (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
+{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem without the gateway's SQLite PVC stores recordings on an emptyDir that is wiped on every restart; use backend=s3 or gcs (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
 {{- end }}
 {{- end }}
 
@@ -153,33 +198,21 @@
 {{- /* E3: renders without cluster access (helm template, GitOps) must not weaken egress or rotate secrets. */ -}}
 {{- if not $clusterAccess }}
 {{- if not $clientSide }}
-{{- fail "productionGuard: rendering without cluster access (helm template, helm lint, client-side --dry-run, GitOps). Generated secrets would change on every render. Install with helm install/upgrade, or set global.clientSideRender=true with gateway.existingSecret, networkPolicy.apiServerCidrs and explicit infrastructure secrets" }}
+{{- fail "productionGuard: rendering without cluster access (helm template, helm lint, client-side --dry-run, GitOps). Generated secrets would change on every render. Install with helm install/upgrade, or set global.clientSideRender=true with gateway.existingSecret, networkPolicy.apiServerCidrs and the infrastructure secrets (component existingSecrets or explicit values)" }}
 {{- end }}
 {{- if not $g.existingSecret }}
 {{- fail "productionGuard: global.clientSideRender=true requires gateway.existingSecret (generated application secrets would change on every render)" }}
 {{- end }}
 {{- include "voiceplane.resolveSecrets" . }}
-{{- $rendered := list "proxySharedSecret" }}
-{{- if or .Values.livekit.enabled .Values.livekitSip.enabled .Values.livekitEgress.enabled }}
-{{- $rendered = concat $rendered (list "livekitApiKey" "livekitApiSecret") }}
-{{- end }}
-{{- if or .Values.redis.enabled (include "voiceplane.redisPasswordEnabled" .) }}
-{{- $rendered = append $rendered "redisPassword" }}
-{{- end }}
-{{- if .Values.coturn.enabled }}
-{{- $rendered = append $rendered "turnSharedSecret" }}
-{{- end }}
-{{- $missing := list }}
-{{- range $rendered }}
-{{- if has . $.Values.global.__voiceplaneGenerated }}
-{{- $missing = append $missing . }}
-{{- end }}
-{{- end }}
-{{- if $missing }}
-{{- $paths := dict "proxySharedSecret" "gateway.proxySharedSecret" "livekitApiKey" "livekit.apiKey" "livekitApiSecret" "livekit.apiSecret" "redisPassword" "redis.password" "turnSharedSecret" "coturn.sharedSecret" }}
 {{- $names := list }}
-{{- range $missing }}{{ $names = append $names (get $paths .) }}{{ end }}
-{{- fail (printf "productionGuard: global.clientSideRender=true cannot keep generated infrastructure secrets stable; set %s explicitly (e.g. from an encrypted values file)" (join ", " $names)) }}
+{{- range include "voiceplane.infraUsed" . | fromJsonArray }}
+{{- $c := index $infraCreds . }}
+{{- if and (not $c.external) (has . $.Values.global.__voiceplaneGenerated) }}
+{{- $names = append $names (printf "%s (or %s)" $c.valuePath $c.from) }}
+{{- end }}
+{{- end }}
+{{- if $names }}
+{{- fail (printf "productionGuard: global.clientSideRender=true cannot keep generated infrastructure secrets stable; set %s (values from an encrypted values file, or a pre-created Secret)" (join ", " $names)) }}
 {{- end }}
 {{- end }}
 
@@ -187,6 +220,43 @@
 {{- $api := include "voiceplane.apiServerEndpoints" . | fromJson }}
 {{- if not $api.cidrs }}
 {{- fail "productionGuard: the Kubernetes API endpoints could not be discovered (no cluster access, or no default/kubernetes EndpointSlice); set networkPolicy.apiServerCidrs (e.g. the IPs of `kubectl get endpointslice -n default kubernetes`)" }}
+{{- end }}
+{{- end }}
+
+{{- /* Component existingSecrets: validate the keys the enabled components consume. Values are
+expanded into YAML block scalars and config files, so a newline is refused. */ -}}
+{{- if $clusterAccess }}
+{{- range include "voiceplane.infraUsed" . | fromJsonArray }}
+{{- $id := . }}
+{{- $c := index $infraCreds $id }}
+{{- if $c.external }}
+{{- $ext := lookup "v1" "Secret" $.Release.Namespace $c.secret }}
+{{- if not $ext }}
+{{- fail (printf "productionGuard: %s %q was not found in namespace %q (create it before installing)" $c.from $c.secret $.Release.Namespace) }}
+{{- end }}
+{{- $data := (get $ext "data") | default dict }}
+{{- $val := "" }}
+{{- if hasKey $data $c.key }}{{ $val = index $data $c.key | b64dec }}{{ end }}
+{{- $where := printf "%s %q key %q" $c.from $c.secret $c.key }}
+{{- if not $val }}
+{{- fail (printf "productionGuard: %s is missing (it holds %s)" $where $c.valuePath) }}
+{{- end }}
+{{- if include "voiceplane.isKnownDefault" $val }}
+{{- fail (printf "productionGuard: %s holds a published development default" $where) }}
+{{- end }}
+{{- if lt (len $val) (int $c.min) }}
+{{- fail (printf "productionGuard: %s must be at least %d characters" $where (int $c.min)) }}
+{{- end }}
+{{- if contains "\n" $val }}
+{{- fail (printf "productionGuard: %s must not contain a newline" $where) }}
+{{- end }}
+{{- if and (eq $id "livekitApiKey") (not (regexMatch "^[A-Za-z0-9_-]+$" $val)) }}
+{{- fail (printf "productionGuard: %s may only contain letters, digits, _ and -" $where) }}
+{{- end }}
+{{- if and (eq $id "proxySharedSecret") (not (regexMatch "^[A-Za-z0-9._~+/=-]+$" $val)) }}
+{{- fail (printf "productionGuard: %s may only contain letters, digits and ._~+/=- (nginx sends it inside a quoted header value)" $where) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 

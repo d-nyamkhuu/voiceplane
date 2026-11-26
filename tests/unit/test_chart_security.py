@@ -24,6 +24,7 @@ from helm_render import (
     render,
     render_error,
     requires_helm,
+    secret_data,
     strong_secret,
 )
 from helm_render import (
@@ -68,7 +69,7 @@ def test_default_render_generates_all_chart_secrets_without_published_defaults()
     for bad in KNOWN_DEFAULTS:
         assert bad not in res.stdout, bad
     docs = [d for d in yaml.safe_load_all(res.stdout) if d]
-    secret = find(docs, "Secret", "voiceplane-secrets")["stringData"]
+    secret = secret_data(docs, "voiceplane-secrets")
     for key in (
         "jwtSecret",
         "sessionTokenSecret",
@@ -129,9 +130,12 @@ def test_production_guard_rejects_explicit_dev_defaults() -> None:
 
 def test_existing_secret_render_keeps_infra_secret_and_app_keys_from_existing_secret() -> None:
     docs = render("gateway.existingSecret=x")
-    secret = find(docs, "Secret", "voiceplane-secrets")["stringData"]
+    secret = secret_data(docs, "voiceplane-secrets")
     assert "jwtSecret" not in secret and "adminPassword" not in secret
-    assert {"livekitApiSecret", "redisPassword", "proxySharedSecret"} <= set(secret)
+    assert {"livekitApiSecret", "redisPassword"} <= set(secret)
+    assert "proxySharedSecret" not in secret  # it comes from gateway.existingSecret too
+    proxy = env_of(container(docs, "voiceplane-gateway"))["VOICEPLANE_PROXY_SHARED_SECRET"]
+    assert proxy["valueFrom"]["secretKeyRef"] == {"name": "x", "key": "proxySharedSecret"}
     env = env_of(container(docs, "voiceplane-gateway"))
     assert env["VOICEPLANE_JWT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "x"
     assert env["VOICEPLANE_LIVEKIT_API_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == (
@@ -144,7 +148,7 @@ def test_existing_secret_render_keeps_infra_secret_and_app_keys_from_existing_se
 
 def test_all_consumers_read_credentials_from_secret_refs() -> None:
     docs = render(*COTURN, "livekitSip.enabled=true", "livekitEgress.enabled=true")
-    secret = find(docs, "Secret", "voiceplane-secrets")["stringData"]
+    secret = secret_data(docs, "voiceplane-secrets")
     rendered = yaml.safe_dump_all(d for d in docs if d["kind"] != "Secret")
     for key in ("livekitApiKey", "livekitApiSecret", "redisPassword", "turnSharedSecret"):
         assert secret[key] not in rendered, f"{key} rendered as a literal outside the Secret"
@@ -157,17 +161,28 @@ def test_all_consumers_read_credentials_from_secret_refs() -> None:
         "VOICEPLANE_PROXY_SHARED_SECRET",
     ):
         assert "secretKeyRef" in gw[name]["valueFrom"], name
+    # LiveKit's whole config is an env body: the kubelet expands the Secret-backed variables.
     lk = env_of(container(docs, "voiceplane-livekit"))
-    assert lk["LIVEKIT_KEYS"]["value"] == "$(LIVEKIT_API_KEY): $(LIVEKIT_API_SECRET)"
-    sip = env_of(container(docs, "voiceplane-livekit-sip"))
-    assert "$(LIVEKIT_API_SECRET)" in sip["SIP_CONFIG_BODY"]["value"]
-    assert "$(REDIS_PASSWORD)" in sip["SIP_CONFIG_BODY"]["value"]
-    egress = env_of(container(docs, "voiceplane-livekit-egress"))
-    assert "$(LIVEKIT_API_SECRET)" in egress["EGRESS_CONFIG_BODY"]["value"]
+    lk_cfg = yaml.safe_load(lk["LIVEKIT_CONFIG"]["value"])
+    assert lk_cfg["keys"] == {"$(LIVEKIT_API_KEY)": "$(LIVEKIT_API_SECRET)"}
+    assert lk_cfg["redis"]["password"] == "$(REDIS_PASSWORD)"
+    assert "secretKeyRef" in lk["LIVEKIT_API_SECRET"]["valueFrom"]
+    assert "args" not in container(docs, "voiceplane-livekit")
+    assert not [d for d in docs if d["metadata"]["name"] == "voiceplane-livekit-config"]
+    for dep, var in (("voiceplane-livekit-sip", "SIP_CONFIG_BODY"),
+                     ("voiceplane-livekit-egress", "EGRESS_CONFIG_BODY")):  # fmt: skip
+        body = yaml.safe_load(env_of(container(docs, dep))[var]["value"])
+        assert body["api_secret"] == "$(LIVEKIT_API_SECRET)", dep
+        assert body["redis"]["password"] == "$(REDIS_PASSWORD)", dep
+    # Valkey reads its password from stdin, never from argv or a rendered file.
     redis = container(docs, "voiceplane-redis")
-    assert "--requirepass" not in redis["args"]
-    assert "--include" in redis["args"]
-    assert "/etc/redis-auth/auth.conf" in redis["args"]
+    assert redis["command"] == ["/bin/sh", "-c"]
+    assert "--requirepass" not in redis["args"][0]
+    script = redis["args"][0]
+    assert "exec valkey-server - " in script and "<<CONF" in script  # valkey stays PID 1
+    assert "|" not in script.split("exec valkey-server", 1)[1].splitlines()[0]
+    assert env_of(redis)["REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"] == "redisPassword"
+    assert "redisAuthConf" not in secret
 
 
 def test_auth_mode_and_sso_default_roles_are_validated() -> None:
@@ -187,9 +202,8 @@ def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
     assert env["VOICEPLANE_COOKIE_SECURE"]["value"] == "true"
     assert env["VOICEPLANE_TRUSTED_PROXIES"]["value"] == ""
     assert env["VOICEPLANE_ALLOW_INSECURE_DEFAULTS"]["value"] == "false"
-    lk_cfg = find(docs, "Secret", "voiceplane-livekit-config")["stringData"]["livekit.yaml"]
+    lk_cfg = env_of(container(docs, "voiceplane-livekit"))["LIVEKIT_CONFIG"]["value"]
     assert "enable_loopback_candidate: false" in lk_cfg
-    assert "keys:" not in lk_cfg
 
 
 # ---------------------------------------------------------------- H2: RBAC
@@ -461,7 +475,8 @@ def test_sqlite_with_multiple_replicas_fails_and_external_db_uses_secret() -> No
     assert dep["spec"]["replicas"] == 2
     env = env_of(dep["spec"]["template"]["spec"]["containers"][0])
     assert env["VOICEPLANE_DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "databaseUrl"
-    assert not [d for d in docs if d["kind"] == "PersistentVolumeClaim"]
+    pvcs = [d["metadata"]["name"] for d in docs if d["kind"] == "PersistentVolumeClaim"]
+    assert pvcs == ["voiceplane-redis-data"]  # no gateway-data PVC without SQLite
 
 
 # ---------------------------------------------------------------- H3: OAuth
@@ -510,7 +525,7 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
         *COTURN, "coturn.allowClusterPeers=true",
         "coturn.allowedPeerCidrs={10.244.0.0/16}",
     )  # fmt: skip
-    conf = find(docs, "Secret", "voiceplane-coturn-config")["stringData"]["turnserver.conf"]
+    conf = find(docs, "ConfigMap", "voiceplane-coturn-config")["data"]["turnserver.conf"]
     assert "use-auth-secret" in conf
     assert "lt-cred-mech" not in conf and "user=" not in conf
     for deny in (
@@ -526,9 +541,22 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
     assert "allowed-peer-ip=10.244.0.0-10.244.255.255" in conf
     assert "user-quota=" in conf and "total-quota=" in conf and "no-tcp-relay" in conf
     coturn = container(docs, "voiceplane-coturn")
-    assert "-n" not in coturn["args"]  # -n would make turnserver ignore the config file
-    assert not any("--static-auth-secret" in arg for arg in coturn["args"])
-    assert "static-auth-secret=" in conf
+    script = coturn["args"][0]
+    assert coturn["command"] == ["/bin/sh", "-c"]  # bypasses the image entrypoint's eval
+    assert " -n" not in script  # -n would make turnserver ignore the config file
+    assert "--static-auth-secret" not in script
+    # The secret is appended at start-up into an in-memory file, never into the ConfigMap.
+    assert "static-auth-secret=" not in conf
+    assert "printf 'static-auth-secret=%s\\n' \"$TURN_SHARED_SECRET\"" in script
+    assert "exec turnserver -c /run/coturn/turnserver.conf --db=/var/lib/coturn/turndb" in script
+    assert env_of(coturn)["TURN_SHARED_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == (
+        "turnSharedSecret"
+    )
+    spec = find(docs, "Deployment", "voiceplane-coturn")["spec"]["template"]["spec"]
+    run = next(v for v in spec["volumes"] if v["name"] == "run")
+    assert run["emptyDir"]["medium"] == "Memory"
+    mounts = {m["name"]: m["mountPath"] for m in coturn["volumeMounts"]}
+    assert mounts["run"] == "/run/coturn"
     env = env_of(container(docs, "voiceplane-gateway"))
     assert env["VOICEPLANE_TURN_SHARED_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == (
         "turnSharedSecret"
@@ -559,14 +587,15 @@ def test_gateway_metrics_on_separate_unrouted_port() -> None:
 
 
 def test_dashboard_and_gateway_share_proxy_secret() -> None:
-    docs = render()
-    dash = env_of(container(docs, "voiceplane-dashboard"))
-    gw = env_of(container(docs, "voiceplane-gateway"))
-    for env in (dash, gw):
-        assert env["VOICEPLANE_PROXY_SHARED_SECRET"]["valueFrom"]["secretKeyRef"] == {
-            "name": "voiceplane-secrets",
-            "key": "proxySharedSecret",
-        }
+    for sets, name in (((), "voiceplane-app"), (GUARD_OFF, "voiceplane-secrets")):
+        docs = render(base=sets) if sets else render()  # gateway.existingSecret, or chart-made
+        dash = env_of(container(docs, "voiceplane-dashboard"))
+        gw = env_of(container(docs, "voiceplane-gateway"))
+        for env in (dash, gw):
+            assert env["VOICEPLANE_PROXY_SHARED_SECRET"]["valueFrom"]["secretKeyRef"] == {
+                "name": name,
+                "key": "proxySharedSecret",
+            }
     assert dash["VOICEPLANE_CSP_CONNECT_SRC"]["value"] == (
         "ws://localhost:7880 http://localhost:7880"
     )

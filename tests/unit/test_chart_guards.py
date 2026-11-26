@@ -200,9 +200,12 @@ def test_client_side_render_must_be_declared_with_its_inputs() -> None:
     )
     render_error(
         base=("global.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app"),
-        message="set gateway.proxySharedSecret, livekit.apiKey, livekit.apiSecret, redis.password",
+        message="set redis.password (or redis.existingSecret), livekit.apiKey (or "
+        "livekit.existingSecret), livekit.apiSecret (or livekit.existingSecret)",
     )
-    render_error("coturn.enabled=true", message="set coturn.sharedSecret explicitly")
+    render_error(
+        "coturn.enabled=true", message="set coturn.sharedSecret (or coturn.existingSecret)"
+    )
     render("coturn.enabled=true", f"coturn.sharedSecret={strong_secret()}")
 
 
@@ -297,3 +300,46 @@ def test_kind_enterprise_values_store_recordings_in_rustfs() -> None:
         "rustfs.voiceplane-test-deps.svc.cluster.local"
         in gw["VOICEPLANE_ALLOWED_INTERNAL_HOSTS"]["value"]
     )
+
+
+# ---------------------------------------------------------------- Redis persistence
+
+
+def _redis_data_volume(docs: list[dict]) -> dict:
+    spec = find(docs, "Deployment", "voiceplane-redis")["spec"]["template"]["spec"]
+    return next(v for v in spec["volumes"] if v["name"] == "data")
+
+
+def test_bundled_redis_always_runs_on_a_pvc_with_aof() -> None:
+    # Redis holds logout/disable revocations, SAML replay caches and live-call routing: an
+    # emptyDir would drop them whenever the pod is replaced.
+    docs = render(
+        "redis.persistence.size=5Gi",
+        "redis.persistence.storageClass=fast-ssd",
+    )
+    pvc = find(docs, "PersistentVolumeClaim", "voiceplane-redis-data")
+    assert pvc["spec"]["resources"]["requests"]["storage"] == "5Gi"
+    assert pvc["spec"]["storageClassName"] == "fast-ssd"
+    assert pvc["spec"]["accessModes"] == ["ReadWriteOnce"]
+    assert pvc["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    assert _redis_data_volume(docs) == {
+        "name": "data",
+        "persistentVolumeClaim": {"claimName": "voiceplane-redis-data"},
+    }
+    script = container(docs, "voiceplane-redis")["args"][0]
+    assert "--dir /data --appendonly yes" in script
+
+
+def test_bundled_redis_can_use_an_existing_claim() -> None:
+    docs = render("redis.persistence.existingClaim=my-redis-pvc")
+    assert not [
+        d for d in docs if d["kind"] == "PersistentVolumeClaim" and "redis" in d["metadata"]["name"]
+    ]
+    assert _redis_data_volume(docs)["persistentVolumeClaim"] == {"claimName": "my-redis-pvc"}
+
+
+def test_redis_persistence_cannot_be_turned_off() -> None:
+    for value in ("false", "true"):
+        render_error(
+            f"redis.persistence.enabled={value}", message="redis.persistence.enabled was removed"
+        )

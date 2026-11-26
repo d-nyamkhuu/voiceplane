@@ -43,14 +43,12 @@ spec:
             # the rendered manifest only contains $(VAR) references.
             - name: SIP_CONFIG_BODY
               value: |
-                api_key: "$(LIVEKIT_API_KEY)"
-                api_secret: "$(LIVEKIT_API_SECRET)"
-                ws_url: "ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}"
-                redis:
-                  address: {{ include "voiceplane.redisHostPort" . | quote }}
-                  {{- if include "voiceplane.redisPasswordEnabled" . }}
-                  password: "$(REDIS_PASSWORD)"
-                  {{- end }}
+                api_key: |-
+                  $(LIVEKIT_API_KEY)
+                api_secret: |-
+                  $(LIVEKIT_API_SECRET)
+                ws_url: {{ include "voiceplane.livekitInternalUrl" . | quote }}
+                {{- include "voiceplane.livekitRedisConfig" . | nindent 16 }}
                 sip_port: {{ .Values.livekitSip.sipPort }}
                 rtp_port: {{ .Values.livekitSip.rtpPortRangeStart }}-{{ .Values.livekitSip.rtpPortRangeEnd }}
                 use_external_ip: {{ .Values.livekitSip.useExternalIp }}
