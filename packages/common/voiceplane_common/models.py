@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from voiceplane_common.constants import TransportType
 from voiceplane_common.crd import PoolCounts, VoiceAgentSpec
+from voiceplane_common.transfer import normalize_transfer_target
 
 # RFC 1123 DNS label: Kubernetes object and namespace names.
 DNS_LABEL_PATTERN = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
@@ -491,6 +492,9 @@ class AuthConfigResponse(BaseModel):
 class ScimTokenCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     expiresInDays: int | None = Field(default=None, ge=1, le=3650)
+    # Tenants this IdP may provision into (S9). Omitted = the SCIM default namespace only;
+    # ["*"] (explicit) = every tenant.
+    allowedNamespaces: list[str] | None = Field(default=None, max_length=100)
 
 
 class ScimTokenResponse(BaseModel):
@@ -503,6 +507,7 @@ class ScimTokenResponse(BaseModel):
     expiresAt: datetime | None = None
     revokedAt: datetime | None = None
     isRevoked: bool = False
+    allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
 
 
 class ScimTokenCreatedResponse(ScimTokenResponse):
@@ -657,12 +662,20 @@ class OutboundDialResponse(BaseModel):
     status: str = "dialing"
 
 
+# Call-transfer targets: E.164 (optionally ``tel:``-prefixed), a short dialable extension, or a
+# ``sip:``/``sips:`` URI. Anything else (free text, ``http:``, header injection) is rejected so a
+# transfer can never be pointed at an arbitrary dial string.
 class SessionTransferRequest(BaseModel):
     transferTo: str = Field(..., min_length=2, max_length=256)
     mode: Literal["cold", "warm"] = "cold"
     playDialtone: bool = False
     participantIdentity: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("transferTo")
+    @classmethod
+    def _validate_transfer_to(cls, value: str) -> str:
+        return normalize_transfer_target(value)
 
 
 class SessionTransferResponse(BaseModel):

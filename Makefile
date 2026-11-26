@@ -6,7 +6,7 @@ PYTEST := $(VENV)/bin/pytest
 CLUSTER_NAME ?= voiceplane
 IMAGE_TAG ?= dev
 
-.PHONY: install test test-unit test-integration lint dashboard-build helm-lint docker-build kind-up kind-e2e kind-e2e-enterprise kind-down clean
+.PHONY: install test test-unit test-integration lint dashboard-build helm-lint docker-build kind-up kind-e2e kind-e2e-enterprise kind-e2e-ui kind-down clean
 
 # uv workspace (root pyproject.toml + uv.lock): every package editable, plus the dev group.
 install:
@@ -52,6 +52,10 @@ kind-e2e:
 
 kind-e2e-enterprise:
 	CLUSTER_NAME=$(CLUSTER_NAME) IMAGE_TAG=$(IMAGE_TAG) bash deploy/kind/scripts/kind-e2e-enterprise.sh
+
+# Playwright browser suite against the running kind release (run kind-e2e-enterprise first).
+kind-e2e-ui:
+	bash deploy/kind/scripts/kind-e2e-ui.sh
 
 kind-down:
 	kind delete cluster --name $(CLUSTER_NAME)

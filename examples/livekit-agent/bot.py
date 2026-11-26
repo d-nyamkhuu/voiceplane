@@ -83,17 +83,78 @@ def register_routes(app: FastAPI) -> None:
         }
 
 
+_SYSTEM_PROMPT = (
+    "You are a friendly voice assistant on a phone or web call. Keep replies short, spoken "
+    "and conversational; never use markdown or lists."
+)
+
+
+def _prewarmed_vad() -> Any:
+    vad = _PREWARMED_MODELS.get("vad")
+    return None if isinstance(vad, str) else vad
+
+
+def build_ai_voice_pipeline(transport: Any, vad_analyzer: Any = None) -> Any:
+    """Build the STT -> LLM -> TTS conversation pipeline used by every AI-backed transport.
+
+    Pipecat 1.x LLM services only generate a reply for an ``LLMContextFrame``, which the user
+    context aggregator emits at the end of each user turn; the assistant aggregator records the
+    bot's reply back into the shared context. VAD belongs to the user aggregator (transport
+    params no longer take a ``vad_analyzer``).
+    """
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from pipecat.processors.aggregators.llm_response_universal import (
+        LLMContextAggregatorPair,
+        LLMUserAggregatorParams,
+    )
+    from pipecat.services.deepgram.stt import DeepgramSTTService
+    from pipecat.services.deepgram.tts import DeepgramTTSService
+    from pipecat.services.openai.llm import OpenAILLMService
+
+    stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
+    llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
+    tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
+    context = LLMContext(messages=[{"role": "system", "content": _SYSTEM_PROMPT}])
+    aggregators = LLMContextAggregatorPair(
+        context, user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer)
+    )
+    return Pipeline(
+        [
+            transport.input(),
+            stt,
+            aggregators.user(),
+            llm,
+            tts,
+            transport.output(),
+            aggregators.assistant(),
+        ]
+    )
+
+
+def _new_pipeline_worker(pipeline: Any, runner_args: RunnerArguments) -> Any:
+    from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+
+    return PipelineWorker(
+        pipeline,
+        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=[runner_args.create_timeline_observer()],
+    )
+
+
+async def _run_pipeline_worker(worker: Any) -> None:
+    from pipecat.workers.runner import WorkerRunner
+
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+    await runner.run()
+
+
 async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> bool:
     """Attempt to launch a real Pipecat LiveKit voice pipeline if provider keys are present."""
     if not (os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY")):
         return False
     try:
-        from pipecat.pipeline.pipeline import Pipeline  # type: ignore[import-not-found]
-        from pipecat.pipeline.runner import PipelineRunner  # type: ignore[import-not-found]
-        from pipecat.pipeline.task import PipelineParams, PipelineTask  # type: ignore[import-not-found]
-        from pipecat.services.deepgram.stt import DeepgramSTTService  # type: ignore[import-not-found]
-        from pipecat.services.deepgram.tts import DeepgramTTSService  # type: ignore[import-not-found]
-        from pipecat.services.openai.llm import OpenAILLMService  # type: ignore[import-not-found]
         from pipecat.transports.livekit.transport import (  # type: ignore[import-not-found]
             LiveKitParams,
             LiveKitTransport,
@@ -103,24 +164,10 @@ async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> 
             url=runner_args.url,
             token=runner_args.token,
             room_name=runner_args.room_name,
-            params=LiveKitParams(
-                audio_in_enabled=True,
-                audio_out_enabled=True,
-                vad_analyzer=_PREWARMED_MODELS.get("vad")
-                if not isinstance(_PREWARMED_MODELS.get("vad"), str)
-                else None,
-            ),
+            params=LiveKitParams(audio_in_enabled=True, audio_out_enabled=True),
         )
-        stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
-        tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
-
-        pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
-        task = PipelineTask(
-            pipeline,
-            params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-            observers=[runner_args.create_timeline_observer()],
-        )
+        pipeline = build_ai_voice_pipeline(transport, vad_analyzer=_prewarmed_vad())
+        task = _new_pipeline_worker(pipeline, runner_args)
 
         caller_joined = asyncio.Event()
         call_ended = asyncio.Event()
@@ -192,8 +239,7 @@ async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> 
 
         watcher = asyncio.create_task(watch_cancel())
         try:
-            runner = PipelineRunner(handle_sigint=False)
-            await runner.run(task)
+            await _run_pipeline_worker(task)
         finally:
             watcher.cancel()
         return True
@@ -744,21 +790,12 @@ async def _run_pipecat_transport_pipeline(
         OutputTransportMessageUrgentFrame,
     )
     from pipecat.pipeline.pipeline import Pipeline
-    from pipecat.pipeline.runner import PipelineRunner
-    from pipecat.pipeline.task import PipelineParams, PipelineTask
     from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
     use_ai = bool(os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY"))
 
     if use_ai:
-        from pipecat.services.deepgram.stt import DeepgramSTTService
-        from pipecat.services.deepgram.tts import DeepgramTTSService
-        from pipecat.services.openai.llm import OpenAILLMService
-
-        stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
-        tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
+        pipeline = build_ai_voice_pipeline(transport, vad_analyzer=_prewarmed_vad())
     else:
 
         class _VoiceLoopbackProcessor(FrameProcessor):
@@ -809,11 +846,7 @@ async def _run_pipecat_transport_pipeline(
 
         pipeline = Pipeline([transport.input(), _VoiceLoopbackProcessor(), transport.output()])
 
-    task = PipelineTask(
-        pipeline,
-        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-        observers=[runner_args.create_timeline_observer()],
-    )
+    task = _new_pipeline_worker(pipeline, runner_args)
     session_ended = asyncio.Event()
 
     async def _send_chime() -> None:
@@ -904,8 +937,7 @@ async def _run_pipecat_transport_pipeline(
 
     watcher = asyncio.create_task(_watch_stop())
     try:
-        runner = PipelineRunner(handle_sigint=False)
-        await runner.run(task)
+        await _run_pipeline_worker(task)
     finally:
         watcher.cancel()
 

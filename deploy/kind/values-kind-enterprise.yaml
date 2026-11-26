@@ -54,3 +54,11 @@ networkPolicy:
   gatewayAllowedEgressCidrs:
     - "10.96.0.0/12"
     - "10.244.0.0/16"
+  # The SIP bridge talks SIP/RTP to the in-cluster Asterisk PBX, and Egress uploads to the
+  # in-cluster RustFS S3 endpoint; both live on private kind pod/service ranges.
+  livekitSipAllowedEgressCidrs:
+    - "10.96.0.0/12"
+    - "10.244.0.0/16"
+  livekitEgressAllowedEgressCidrs:
+    - "10.96.0.0/12"
+    - "10.244.0.0/16"

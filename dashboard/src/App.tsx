@@ -44,6 +44,15 @@ export default function App() {
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  // The mobile slide-over closes on Escape, like every other overlay in the dashboard.
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileNavOpen]);
   const [logTarget, setLogTarget] = useState<LogTarget | null>(null);
 
   const [playgroundCallActive, setPlaygroundCallActive] = useState(false);
@@ -374,7 +383,12 @@ export default function App() {
             onClick={() => setMobileNavOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-10 flex h-full w-64 flex-col border-r border-slate-200 bg-slate-100 px-3.5 py-4 shadow-2xl">
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation menu"
+            className="relative z-10 flex h-full w-64 flex-col border-r border-slate-200 bg-slate-100 px-3.5 py-4 shadow-2xl"
+          >
             {renderSidebarContent(false, true)}
           </aside>
         </div>

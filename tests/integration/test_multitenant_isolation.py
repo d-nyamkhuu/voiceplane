@@ -397,7 +397,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
             )
             assert sys_login.status_code == 200
             sys_id = sys_login.json()["user"]["id"]
-            sys_hdr = {"Authorization": f"Bearer {sys_login.cookies["__Host-voiceplane_session"]}"}
+            sys_hdr = {"Authorization": f"Bearer {sys_login.cookies['__Host-voiceplane_session']}"}
 
             # Create scoped org admin, operator, and viewer for team-sales
             for email, role in (
@@ -711,3 +711,150 @@ def test_livekit_room_prefix_is_unambiguous() -> None:
     # A caller cannot pre-supply the prefix to land in another tenant's room.
     assert livekit_room_for("acme", "acme-prod_support") != livekit_room_for("acme-prod", "support")
     assert livekit_room_for("acme-prod", "support") == "acme-prod_support"
+
+
+async def test_project_deletion_purges_tenant_data_and_namespace_is_not_readopted(
+    hardened_gateway, asgi_client, login, k8s
+) -> None:
+    from gateway_profiles import HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD
+    from voiceplane_common.models import SessionEventInput
+
+    async with hardened_gateway() as (app, store), asgi_client(app) as admin:
+        await login(admin, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)
+        ctx = app.state.ctx
+        r = await admin.post("/v1/projects", json={"name": "acme", "namespace": "acme"})
+        assert r.status_code == 200, r.text
+        proj_id = r.json()["id"]
+
+        await k8s.upsert_agent("bot", VoiceAgentSpec(image="repo/a:v1"), namespace="acme")
+        k8s.secrets[("acme", "ai-provider-secrets")] = {"OPENAI_API_KEY": "sk-old-tenant"}
+        await store.create_session(
+            session_id="acme-s1",
+            agent_name="bot",
+            namespace="acme",
+            pod_name="p1",
+            revision="r1",
+            transport="livekit",
+        )
+        await store.append_session_events(
+            "acme-s1",
+            [SessionEventInput(offsetMs=0, category="lifecycle", eventType="x", title="t")],
+        )
+        uri = await ctx.recordings.put(
+            namespace="acme", session_id="acme-s1", data=b"RIFF", content_type="audio/wav"
+        )
+        await store.save_session_recording(
+            session_id="acme-s1",
+            namespace="acme",
+            agent_name="bot",
+            content_type="audio/wav",
+            size_bytes=4,
+            storage_uri=uri,
+        )
+
+        # Cleanup failure fails closed: 502 and the organization (and its data) stays.
+        original = k8s.decommission_tenant_namespace
+        k8s.decommission_tenant_namespace = AsyncMock(side_effect=RuntimeError("boom"))
+        r = await admin.delete(f"/v1/projects/{proj_id}")
+        assert r.status_code == 502, r.text
+        assert await store.get_project(proj_id) is not None
+        k8s.decommission_tenant_namespace = original
+
+        k8s.connected = False
+        assert (await admin.delete(f"/v1/projects/{proj_id}")).status_code == 503
+        k8s.connected = True
+
+        r = await admin.delete(f"/v1/projects/{proj_id}")
+        assert r.status_code == 200, r.text
+        # The namespace the gateway created for the organization goes with it.
+        assert r.json() == {"deleted": True, "namespaceDeleted": True}
+        assert "acme" not in k8s.namespaces
+        assert await k8s.list_tenant_leftovers("acme") == []
+        assert await store.get_session("acme-s1") is None
+        async with store.session_factory() as db:
+            from sqlalchemy import func, select
+            from voiceplane_gateway.db import SessionEventRow
+
+            n_events = await db.scalar(
+                select(func.count()).where(SessionEventRow.session_id == "acme-s1")
+            )
+        assert n_events == 0
+        assert await store.get_session_recording("acme-s1") is None
+        assert await ctx.recordings.delete(uri) is False  # object already gone
+
+        # While Kubernetes is still removing it, the namespace cannot be registered again...
+        k8s.terminating_namespaces.add("acme")
+        r = await admin.post("/v1/projects", json={"name": "acme2", "namespace": "acme"})
+        assert r.status_code == 409 and "still being deleted" in r.json()["detail"], r.text
+        # ...and once it is gone, a new organization gets a fresh, empty one.
+        k8s.terminating_namespaces.discard("acme")
+        r = await admin.post("/v1/projects", json={"name": "acme2", "namespace": "acme"})
+        assert r.status_code == 200, r.text
+        r = await admin.post("/v1/projects", json={"name": "acme3", "namespace": "acme"})
+        assert r.status_code == 409, r.text
+
+
+async def test_deleting_an_organization_keeps_a_namespace_it_did_not_create(
+    hardened_gateway, asgi_client, login, k8s
+) -> None:
+    """A tenant namespace a platform team pre-created (and the gateway only adopted) is emptied
+    but kept; its leftovers still block adoption by a new organization."""
+    from gateway_profiles import HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD
+
+    async with hardened_gateway() as (_app, _store), asgi_client(_app) as admin:
+        await login(admin, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)
+        k8s.namespaces.add("team-owned")  # exists before Voiceplane, so not created by it
+        r = await admin.post("/v1/projects", json={"name": "team", "namespace": "team-owned"})
+        assert r.status_code == 200, r.text
+        proj_id = r.json()["id"]
+        await k8s.upsert_agent("bot", VoiceAgentSpec(image="repo/a:v1"), namespace="team-owned")
+
+        r = await admin.delete(f"/v1/projects/{proj_id}")
+        assert r.status_code == 200, r.text
+        assert r.json() == {"deleted": True, "namespaceDeleted": False}
+        assert "team-owned" in k8s.namespaces
+        assert await k8s.list_tenant_leftovers("team-owned") == []
+
+        k8s.secrets[("team-owned", "ai-provider-secrets")] = {"OPENAI_API_KEY": "sk-old"}
+        r = await admin.post("/v1/projects", json={"name": "team2", "namespace": "team-owned"})
+        assert r.status_code == 409, r.text
+
+
+async def test_creating_an_organization_never_lists_a_namespace_before_rbac_is_bound(
+    hardened_gateway, asgi_client, login, k8s
+) -> None:
+    """Regression (found by the Playwright suite on kind): the S3 leftover check listed Secrets
+    in the tenant namespace before the gateway's tenant RoleBinding existed there, so Kubernetes
+    answered 403 and creating any organization failed with a 500."""
+    from gateway_profiles import HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD
+
+    bound: set[str] = set()
+    listed: list[str] = []
+    real_list = k8s.list_tenant_leftovers
+
+    async def bind(namespace: str, settings: Any) -> None:
+        bound.add(namespace)
+
+    async def list_like_rbac(namespace: str) -> list[str]:
+        listed.append(namespace)
+        if namespace not in bound:
+            raise RuntimeError(f"403 Forbidden: cannot list secrets in {namespace}")
+        return await real_list(namespace)
+
+    k8s.ensure_tenant_role_bindings = bind  # type: ignore[method-assign]
+    k8s.list_tenant_leftovers = list_like_rbac  # type: ignore[method-assign]
+
+    async with hardened_gateway() as (_app, _store), asgi_client(_app) as admin:
+        await login(admin, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)
+        # A namespace the gateway creates now is empty: no listing at all.
+        r = await admin.post("/v1/projects", json={"name": "fresh", "namespace": "fresh-tenant"})
+        assert r.status_code == 200, r.text
+        assert "fresh-tenant" not in listed
+
+        # An existing tenant namespace is bound first, then inspected (and refused if dirty).
+        k8s.namespaces.add("old-tenant")
+        k8s.secrets[("old-tenant", "ai-provider-secrets")] = {"OPENAI_API_KEY": "sk-old"}
+        r = await admin.post("/v1/projects", json={"name": "old", "namespace": "old-tenant"})
+        assert r.status_code == 409, r.text
+        assert "secret/ai-provider-secrets" in r.json()["detail"]
+        assert listed == ["old-tenant"] and "old-tenant" in bound

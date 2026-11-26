@@ -92,8 +92,12 @@ export function PodLogDrawer({
     setRawText("");
     void fetchLogs();
     return () => {
+      // These refs hold the in-flight request and its id (not DOM nodes): cleanup must act on
+      // whichever request is current when it runs, so reading .current here is intended.
+      /* eslint-disable react-hooks/exhaustive-deps */
       abortRef.current?.abort();
       reqIdRef.current++;
+      /* eslint-enable react-hooks/exhaustive-deps */
     };
   }, [targetName, targetNamespace, fetchLogs]);
 

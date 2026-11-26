@@ -139,21 +139,16 @@ def test_client_ip_blocks_x_original_forwarded_for_spoofing() -> None:
 
 def test_scim_db_saml_and_scale_bounds_security_fixes() -> None:
     """SCIM strips before checking '*', DB defaults fail closed, SAML rejects /\\, scale bounded."""
-    # SCIM padded wildcard and reserved namespaces are stripped and ignored
-    assert (
-        _extract_scim_namespaces(
-            {"entitlements": [{"value": " * "}, {"value": " kube-system "}]},
-            default_ns="voiceplane-agents",
-        )
-        == ["voiceplane-agents"]
-    )
-    assert (
-        _extract_scim_namespaces(
-            {"entitlements": [{"value": " * "}, {"value": " team-a "}]},
-            default_ns="voiceplane-agents",
-        )
-        == ["team-a"]
-    )
+    # SCIM entitlements are stripped; '*' and reserved namespaces are then rejected (400) by
+    # _validate_scim_namespaces (see test_scim_rejects_wildcard_and_reserved_entitlements).
+    assert _extract_scim_namespaces(
+        {"entitlements": [{"value": " * "}, {"value": " kube-system "}]},
+        default_ns="voiceplane-agents",
+    ) == ["*", "kube-system"]
+    assert _extract_scim_namespaces(
+        {"entitlements": [{"value": " team-a "}, {"value": "team-a"}]},
+        default_ns="voiceplane-agents",
+    ) == ["team-a"]
 
     # DB namespace parser fails closed on empty/corrupted JSON
     assert _parse_namespaces(None) == []
@@ -375,9 +370,7 @@ def test_cli_path_encoding_blocks_traversal_and_save_config_preserves_parent_mod
         ],
     )
     assert res.exit_code == 0, res.output
-    assert captured_urls == [
-        "DELETE http://gw.local/v1/secrets/foo/keys/..%2F..%2Fagents%2Fprod"
-    ]
+    assert captured_urls == ["DELETE http://gw.local/v1/secrets/foo/keys/..%2F..%2Fagents%2Fprod"]
 
     # save_cli_config must not chmod an already-existing parent directory (e.g. /tmp or $HOME)
     shared_dir = tmp_path / "shared"

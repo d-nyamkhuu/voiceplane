@@ -519,6 +519,7 @@ export function Overview({
               type="button"
               onClick={() => setPodView("cards")}
               aria-label="Card view"
+              aria-pressed={podView === "cards"}
               className={`flex h-7 w-7 items-center justify-center rounded-md transition ${
                 podView === "cards"
                   ? "bg-slate-100 text-slate-900"
@@ -531,6 +532,7 @@ export function Overview({
               type="button"
               onClick={() => setPodView("table")}
               aria-label="Table view"
+              aria-pressed={podView === "table"}
               className={`flex h-7 w-7 items-center justify-center rounded-md transition ${
                 podView === "table"
                   ? "bg-slate-100 text-slate-900"

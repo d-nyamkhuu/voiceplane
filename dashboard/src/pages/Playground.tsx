@@ -325,10 +325,16 @@ export function Playground({
     onSelectedAgentChange?.(selectedAgent);
   }, [selectedAgent, onSelectedAgentChange]);
 
+  // Latest handleDisconnect without re-running the agent-selection effect on every render.
+  const handleDisconnectRef = useRef<() => Promise<void>>(async () => {});
+  useEffect(() => {
+    handleDisconnectRef.current = handleDisconnect;
+  });
+
   useEffect(() => {
     if (initialAgent) {
       if ((connected || session !== null) && initialAgent !== selectedAgent) {
-        void handleDisconnect();
+        void handleDisconnectRef.current();
       }
       setSelectedAgent(initialAgent);
       const found = agents.find((a) => a.name === initialAgent);
@@ -341,8 +347,7 @@ export function Playground({
         setSelectedAgent(agents[0].name);
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, selectedAgent, initialAgent, onConsumeInitialAgent, session, connecting]);
+  }, [agents, selectedAgent, initialAgent, onConsumeInitialAgent, session, connecting, connected]);
 
   useEffect(() => {
     onActiveCallChange?.(connected || session !== null);
@@ -479,6 +484,31 @@ export function Playground({
     const id = ++logSeqRef.current;
     setLogs((prev) => [...prev.slice(-120), { id, time, message }]);
   }, []);
+
+  // End the call here when the agent finishes or the session is stopped elsewhere (Sessions
+  // page, API, max duration). Without this the page kept showing "Live" in an empty room.
+  useEffect(() => {
+    if (!connected || !session) return;
+    const { sessionId, agentName } = session;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      try {
+        const recent = await api.listSessions(agentName, { limit: 25 });
+        const rec = recent.find((s) => s.sessionId === sessionId);
+        if (cancelled || !rec || rec.status === "active") return;
+        // Already over on the server: hang up locally without a redundant stop call.
+        stoppedIdsRef.current.add(sessionId);
+        log(`Session ended by the agent or control plane (status: ${rec.status})`);
+        void handleDisconnectRef.current();
+      } catch {
+        // Transient API errors: keep the call and try again on the next tick.
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [connected, session, log]);
 
   const stopSmallWebRtc = useCallback(() => {
     if (dcRef.current) {

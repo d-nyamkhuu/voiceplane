@@ -12,8 +12,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import random
 import secrets
 import uuid
+import weakref
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -144,6 +146,15 @@ class SessionRow(Base):
             durationMs=self.duration_ms,
             metadata=meta,
         )
+
+
+# Writers that take "max + 1" numbers retry on a unique-index collision with another replica.
+_NUMBERING_ATTEMPTS = 8
+
+
+async def _numbering_backoff(attempt: int) -> None:
+    """Jittered back-off so two replicas racing for the next number do not collide in lockstep."""
+    await asyncio.sleep(random.uniform(0, 0.01 * (attempt + 1)))  # noqa: S311 - not crypto
 
 
 def _key_within_owner_scope(key: ApiKeyRow, owner: UserRow) -> bool:
@@ -367,45 +378,58 @@ class SessionStore:
                 db.expire_all()
             if not updated:
                 return None
-            max_seq_res = await db.execute(
-                select(
-                    func.max(SessionEventRow.seq),
-                    func.max(SessionEventRow.offset_ms),
-                ).where(SessionEventRow.session_id == session_id)
-            )
-            max_seq_val, max_offset_val = max_seq_res.one()
-            next_seq = int(max_seq_val or 0) + 1
-            complete_offset = max(duration_ms, int(max_offset_val or 0))
-            ev_status = (
-                "error"
-                if status in ("error", "timeout")
-                else ("cancelled" if status == "cancelled" else "ok")
-            )
-            db.add(
-                SessionEventRow(
-                    id=str(uuid.uuid4()),
-                    session_id=session_id,
-                    seq=next_seq,
-                    timestamp=now,
-                    offset_ms=complete_offset,
-                    duration_ms=None,
-                    turn_index=None,
-                    category="error" if status in ("error", "timeout") else "lifecycle",
-                    event_type=f"session.{status}",
-                    actor="system",
-                    title=f"Session {status}",
-                    text=exit_reason or f"Session ended ({status}) after {duration_ms / 1000:.1f}s",
-                    status=ev_status,
-                    payload_json=json.dumps(
-                        {
-                            "status": status,
-                            "exitReason": exit_reason,
-                            "durationMs": duration_ms,
-                        }
-                    ),
-                )
-            )
+            # The status change commits on its own: a seq collision on the completion event
+            # (C2: a concurrent timeline flush from another replica) must never roll it back.
             await db.commit()
+
+        ev_status = (
+            "error"
+            if status in ("error", "timeout")
+            else ("cancelled" if status == "cancelled" else "ok")
+        )
+        async with self._key_lock(f"ev:{session_id}"):
+            for attempt in range(_NUMBERING_ATTEMPTS):
+                try:
+                    async with self.session_factory() as db:
+                        max_seq_val, max_offset_val = (
+                            await db.execute(
+                                select(
+                                    func.max(SessionEventRow.seq),
+                                    func.max(SessionEventRow.offset_ms),
+                                ).where(SessionEventRow.session_id == session_id)
+                            )
+                        ).one()
+                        db.add(
+                            SessionEventRow(
+                                id=str(uuid.uuid4()),
+                                session_id=session_id,
+                                seq=int(max_seq_val or 0) + 1,
+                                timestamp=now,
+                                offset_ms=max(duration_ms, int(max_offset_val or 0)),
+                                duration_ms=None,
+                                turn_index=None,
+                                category="error" if status in ("error", "timeout") else "lifecycle",
+                                event_type=f"session.{status}",
+                                actor="system",
+                                title=f"Session {status}",
+                                text=exit_reason
+                                or f"Session ended ({status}) after {duration_ms / 1000:.1f}s",
+                                status=ev_status,
+                                payload_json=json.dumps(
+                                    {
+                                        "status": status,
+                                        "exitReason": exit_reason,
+                                        "durationMs": duration_ms,
+                                    }
+                                ),
+                            )
+                        )
+                        await db.commit()
+                    break
+                except IntegrityError:
+                    if attempt == _NUMBERING_ATTEMPTS - 1:
+                        raise
+                    await _numbering_backoff(attempt)
         return await self.get_session(session_id)
 
     async def get_session(self, session_id: str) -> SessionRecordResponse | None:
@@ -546,11 +570,14 @@ class SessionStore:
         *,
         email: str | None = None,
         external_id: str | None = None,
+        auth_providers: tuple[str, ...] | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> tuple[list[UserResponse], int]:
         """SQL-filtered and paginated user listing (avoids full-table loads in SCIM)."""
         filters = []
+        if auth_providers is not None:
+            filters.append(UserRow.auth_provider.in_(auth_providers))
         if email is not None:
             filters.append(func.lower(UserRow.email) == email.strip().lower())
         if external_id is not None:
@@ -696,6 +723,7 @@ class SessionStore:
                     row.email = norm_email
                 if name.strip():
                     row.name = name.strip()
+                previous_role = row.role
                 if sync_role:
                     row.role = synced_role or default_role
                 elif synced_role:
@@ -709,6 +737,17 @@ class SessionStore:
                     row.allowed_namespaces_json = json.dumps(resolved_ns)
                 elif allowed_namespaces:
                     row.allowed_namespaces_json = json.dumps(allowed_namespaces)
+                if (
+                    row.role != previous_role
+                    and row.role != "system_admin"
+                    and "*" in row.parsed_namespaces()
+                ):
+                    # SSO demoted a system_admin but no namespace mapping replaced its scope
+                    # (S2): never leave the cluster-wide '*' behind on a lower role.
+                    row.allowed_namespaces_json = json.dumps(
+                        [ns for ns in (allowed_namespaces or []) if ns != "*"]
+                        or [default_namespace]
+                    )
                 row.last_login_at = now
                 await _revoke_owner_keys(db, row.id, row)
             await db.commit()
@@ -939,12 +978,27 @@ class SessionStore:
             row = res.scalar_one_or_none()
             return row.to_response() if row else None
 
+    async def list_namespace_recording_uris(self, namespace: str) -> list[str]:
+        """External object-store URIs of every recording stored for ``namespace``."""
+        async with self.session_factory() as db:
+            res = await db.execute(
+                select(SessionRecordingRow.storage_uri).where(
+                    SessionRecordingRow.namespace == namespace,
+                    SessionRecordingRow.storage_uri.is_not(None),
+                )
+            )
+            return [str(u) for u in res.scalars().all() if u]
+
     async def delete_project(self, project_id: str) -> bool:
-        """Delete a project and revoke every grant tied to its namespace (M12).
+        """Delete a project, revoke every grant tied to its namespace (M12) and purge its data.
 
         Users and API keys lose that namespace from their scope (a key left with no scope is
         revoked), and webhooks bound to it are deleted, so access cannot survive deletion or
-        carry over to a future project that reuses the namespace name.
+        carry over to a future project that reuses the namespace name. The tenant's sessions,
+        timelines, recordings, agent revisions and webhook deliveries are purged too (S3), so a
+        later project given the same namespace starts empty. Audit logs are kept on purpose.
+        External recording objects must be deleted by the caller first
+        (:meth:`list_namespace_recording_uris`).
         """
         async with self.session_factory() as db:
             row = await db.get(ProjectRow, project_id)
@@ -952,6 +1006,24 @@ class SessionStore:
                 return False
             namespace = row.namespace
             now = datetime.now(UTC)
+            ns_sessions = select(SessionRow.session_id).where(SessionRow.namespace == namespace)
+            await db.execute(
+                delete(SessionEventRow).where(SessionEventRow.session_id.in_(ns_sessions))
+            )
+            await db.execute(
+                delete(SessionRecordingRow).where(
+                    (SessionRecordingRow.namespace == namespace)
+                    | SessionRecordingRow.session_id.in_(ns_sessions)
+                )
+            )
+            await db.execute(delete(SessionRow).where(SessionRow.namespace == namespace))
+            await db.execute(
+                delete(AgentRevisionRow).where(AgentRevisionRow.namespace == namespace)
+            )
+            ns_hooks = select(WebhookRow.id).where(WebhookRow.namespace == namespace)
+            await db.execute(
+                delete(WebhookDeliveryRow).where(WebhookDeliveryRow.webhook_id.in_(ns_hooks))
+            )
             for user in (await db.execute(select(UserRow))).scalars().all():
                 scopes = json.loads(user.allowed_namespaces_json or "[]")
                 if namespace in scopes:
@@ -1304,13 +1376,20 @@ class SessionStore:
     # ---------- Agent Revision History & Metrics ----------
 
     def _key_lock(self, key: str) -> asyncio.Lock:
-        locks: dict[str, asyncio.Lock] = getattr(self, "_write_locks", None) or {}
-        if not hasattr(self, "_write_locks"):
+        """Per-process lock for ``key``; cuts IntegrityError retries between local writers.
+
+        Weakly held, so an entry disappears once no coroutine holds or waits on it (C2: the old
+        dict was cleared wholesale at 2048 keys, dropping locks that were still held). Across
+        replicas, the unique indexes plus the writers' retry loops keep numbering consistent.
+        """
+        locks: weakref.WeakValueDictionary[str, asyncio.Lock] | None = getattr(
+            self, "_write_locks", None
+        )
+        if locks is None:
+            locks = weakref.WeakValueDictionary()
             self._write_locks = locks
         lock = locks.get(key)
         if lock is None:
-            if len(locks) > 2048:
-                locks.clear()
             lock = asyncio.Lock()
             locks[key] = lock
         return lock
@@ -1327,7 +1406,7 @@ class SessionStore:
         is_rollback: bool = False,
     ) -> AgentRevisionRow:
         async with self._key_lock(f"rev:{namespace}/{agent_name}"):
-            for attempt in range(3):
+            for attempt in range(_NUMBERING_ATTEMPTS):
                 async with self.session_factory() as db:
                     max_num_res = await db.execute(
                         select(func.max(AgentRevisionRow.revision_number)).where(
@@ -1356,8 +1435,9 @@ class SessionStore:
                         await db.commit()
                     except IntegrityError:
                         await db.rollback()
-                        if attempt == 2:
+                        if attempt == _NUMBERING_ATTEMPTS - 1:
                             raise
+                        await _numbering_backoff(attempt)
                         continue
                     await db.refresh(row)
                     return row
@@ -1622,11 +1702,21 @@ class SessionStore:
         is_active: bool | None = None,
         external_id: str | None = None,
         allowed_namespaces: list[str] | None = None,
+        default_namespace: str = DEFAULT_AGENTS_NAMESPACE,
     ) -> UserResponse | None:
         async with self.session_factory() as db:
             row = await db.get(UserRow, user_id)
             if row is None:
                 return None
+            if (
+                role is not None
+                and role != row.role
+                and role != "system_admin"
+                and allowed_namespaces is None
+                and "*" in row.parsed_namespaces()
+            ):
+                # S2: an IdP role change never keeps cluster-wide scope implicitly.
+                allowed_namespaces = [default_namespace]
             if email is not None:
                 norm = email.strip().lower()
                 if norm != row.email:
@@ -1656,6 +1746,7 @@ class SessionStore:
         name: str,
         created_by: str | None = None,
         expires_in_days: int | None = None,
+        allowed_namespaces: list[str] | None = None,
     ) -> ScimTokenCreatedResponse:
         plaintext = f"scim_{secrets.token_urlsafe(32)}"
         prefix = plaintext[:13] + "..."
@@ -1669,6 +1760,7 @@ class SessionStore:
             created_by=created_by,
             created_at=now,
             expires_at=expires_at,
+            allowed_namespaces_json=json.dumps(allowed_namespaces or [DEFAULT_AGENTS_NAMESPACE]),
         )
         await self._insert(row)
         return ScimTokenCreatedResponse(**row.to_response().model_dump(), token=plaintext)
@@ -1707,7 +1799,23 @@ class SessionStore:
         """Persist a bounded batch of runner-emitted call timeline events for ``session_id``."""
         if not events:
             return 0
-        async with self._key_lock(f"ev:{session_id}"), self.session_factory() as db:
+        async with self._key_lock(f"ev:{session_id}"):
+            for attempt in range(_NUMBERING_ATTEMPTS):
+                try:
+                    return await self._insert_session_events(
+                        session_id, events, max_events_per_session
+                    )
+                except IntegrityError:
+                    # Another replica took the same seq numbers: re-read and renumber.
+                    if attempt == _NUMBERING_ATTEMPTS - 1:
+                        raise
+                    await _numbering_backoff(attempt)
+        return 0
+
+    async def _insert_session_events(
+        self, session_id: str, events: list[SessionEventInput], max_events_per_session: int
+    ) -> int:
+        async with self.session_factory() as db:
             count_res = await db.execute(
                 select(func.count(SessionEventRow.id)).where(
                     SessionEventRow.session_id == session_id
@@ -1724,6 +1832,26 @@ class SessionStore:
                 )
             )
             next_seq = int(max_seq_res.scalar_one() or 0) + 1
+
+            # Delivery is at-least-once: a runner that lost the response to a batch the gateway
+            # had already stored sends it again. A runner event's (timestamp, type, offset) is
+            # unique in practice (microsecond timestamps), so skip the ones already stored. A
+            # session holds at most max_events_per_session rows, so reading them is bounded.
+            if any(ev.timestamp is not None for ev in events):
+                seen_res = await db.execute(
+                    select(
+                        SessionEventRow.timestamp,
+                        SessionEventRow.event_type,
+                        SessionEventRow.offset_ms,
+                    ).where(SessionEventRow.session_id == session_id)
+                )
+                seen = {(_as_utc(ts), et, off) for ts, et, off in seen_res.all()}
+                events = [
+                    ev
+                    for ev in events
+                    if ev.timestamp is None
+                    or (_as_utc(ev.timestamp), ev.eventType, ev.offsetMs) not in seen
+                ]
 
             now = datetime.now(UTC)
             to_insert = events[:remaining]
@@ -1748,7 +1876,11 @@ class SessionStore:
                         payload_json=json.dumps(ev.payload or {}, default=str),
                     )
                 )
-            await db.commit()
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                raise
             return len(to_insert)
 
     async def purge_session_events(self, older_than: datetime) -> int:
@@ -2315,7 +2447,14 @@ class SessionRecordingRow(Base):
 class AgentRevisionRow(Base):
     __tablename__ = "agent_revisions"
     __table_args__ = (
-        Index("ix_agent_revisions_ns_agent_num", "namespace", "agent_name", "revision_number"),
+        # Unique (C2): concurrent replicas then collide on commit and retry, never duplicate.
+        Index(
+            "uq_agent_revisions_ns_agent_num",
+            "namespace",
+            "agent_name",
+            "revision_number",
+            unique=True,
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -2391,6 +2530,17 @@ class ScimTokenRow(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # NULL only on tokens created before per-tenant scoping (migration 0009): cluster-wide.
+    allowed_namespaces_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    def parsed_namespaces(self) -> list[str]:
+        if self.allowed_namespaces_json is None:
+            return ["*"]
+        try:
+            parsed = json.loads(self.allowed_namespaces_json)
+        except (TypeError, ValueError):
+            return []
+        return [str(ns) for ns in parsed] if isinstance(parsed, list) else []
 
     def to_response(self) -> ScimTokenResponse:
         return ScimTokenResponse(
@@ -2403,13 +2553,14 @@ class ScimTokenRow(Base):
             expiresAt=self.expires_at,
             revokedAt=self.revoked_at,
             isRevoked=self.revoked_at is not None,
+            allowedNamespaces=self.parsed_namespaces(),
         )
 
 
 class SessionEventRow(Base):
     __tablename__ = "session_events"
     __table_args__ = (
-        Index("ix_session_events_session_seq", "session_id", "seq"),
+        Index("uq_session_events_session_seq", "session_id", "seq", unique=True),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

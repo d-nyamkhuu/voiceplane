@@ -78,7 +78,7 @@ export function AudioWaveform({
 
     let rafId = 0;
     let lastDraw = 0;
-    const heights = new Array<number>(barCount).fill(8);
+    const heights = Array.from<number>({ length: barCount }).fill(8);
 
     const tick = (ts: number) => {
       rafId = requestAnimationFrame(tick);

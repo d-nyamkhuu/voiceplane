@@ -243,6 +243,10 @@ def _overlay_transports(base: dict[str, Any], raw: dict[str, Any]) -> dict[str, 
             moq["allowSessionOverrides"] = bool(val)
         out["moq"] = moq
 
+    found, val = _pick(raw, "transfer_allowlist", "transferAllowlist")
+    if found:
+        out["transferAllowlist"] = _as_str_list(val)
+
     return out
 
 

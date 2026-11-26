@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Header, Query, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 from voiceplane_common.auth import constant_time_compare
-from voiceplane_common.constants import RESERVED_SYSTEM_NAMESPACES
 from voiceplane_common.models import UserResponse
 
-from voiceplane_gateway.auth_service import Principal
+from voiceplane_gateway.auth_service import (
+    Principal,
+    enforce_registered_namespace,
+    is_reserved_system_namespace,
+    revoke_user_sessions,
+)
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.deps import get_ctx
 from voiceplane_gateway.routes.audit import record_audit
@@ -30,6 +33,12 @@ _FILTER_EQ_RE = re.compile(
     r'^\s*([a-zA-Z0-9_.]+)\s+eq\s+"([^"]*)"\s*$', re.IGNORECASE
 )
 _ALLOWED_SCIM_ROLES = frozenset({"viewer", "operator", "admin"})
+# SCIM only manages identities an IdP owns (S9): never local break-glass or OAuth2 accounts.
+_SCIM_MANAGED_PROVIDERS = ("scim", "saml")
+_EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+)
 
 router = APIRouter(prefix="/scim/v2", tags=["scim"])
 
@@ -80,7 +89,7 @@ async def _authenticate_scim(
                 f"SCIM ({db_tok.name})",
                 "admin",
                 "scim",
-                ["*"],
+                list(db_tok.allowedNamespaces),
             ),
             None,
         )
@@ -124,7 +133,62 @@ def _user_to_scim(user: UserResponse, base_url: str) -> dict[str, Any]:
 
 
 class _ScimInvalidValue(ValueError):
-    """A SCIM attribute value that cannot be interpreted safely (returned as 400 invalidValue)."""
+    """A SCIM request that cannot be applied faithfully (returned as 400 with ``scim_type``)."""
+
+    def __init__(self, detail: str, scim_type: str = "invalidValue") -> None:
+        super().__init__(detail)
+        self.scim_type = scim_type
+
+
+def _in_scope(principal: Principal, namespaces: list[str]) -> bool:
+    scope = principal.allowed_namespaces
+    return "*" in scope or (bool(namespaces) and all(ns in scope for ns in namespaces))
+
+
+def _scim_target_error(principal: Principal, target: Any) -> JSONResponse | None:
+    """Refuse accounts this SCIM token may not touch (S9). 404 hides out-of-scope users."""
+    if target is None:
+        return _scim_error(404, "User not found")
+    if target.role == "system_admin":
+        return _scim_error(403, "SCIM cannot modify cluster system_admin accounts")
+    if target.auth_provider not in _SCIM_MANAGED_PROVIDERS:
+        return _scim_error(
+            403, "SCIM can only manage IdP-provisioned accounts (not local or OAuth2 users)"
+        )
+    if not _in_scope(principal, target.parsed_namespaces()):
+        return _scim_error(404, "User not found")
+    return None
+
+
+def _scim_default_namespace(ctx: GatewayContext, principal: Principal) -> str:
+    default_ns = ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
+    if _in_scope(principal, [default_ns]) or not principal.allowed_namespaces:
+        return default_ns
+    return principal.allowed_namespaces[0]
+
+
+async def _validate_scim_namespaces(
+    ctx: GatewayContext, principal: Principal, namespaces: list[str]
+) -> None:
+    """Entitlements must be live tenant namespaces inside the token's scope (S9)."""
+    for ns in namespaces:
+        if ns == "*" or is_reserved_system_namespace(ns):
+            raise _ScimInvalidValue(f"Entitlement '{ns}' is not an assignable namespace")
+        try:
+            await enforce_registered_namespace(ctx, ns)
+        except HTTPException as exc:
+            raise _ScimInvalidValue(f"Entitlement '{ns}' is not a registered namespace") from exc
+        if not _in_scope(principal, [ns]):
+            raise _ScimInvalidValue(f"This SCIM token may not grant namespace '{ns}'")
+
+
+def _valid_email(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip().lower()
+    if len(candidate) > 254 or not _EMAIL_RE.match(candidate):
+        return None
+    return candidate
 
 
 def _parse_scim_bool(value: Any, attribute: str) -> bool:
@@ -146,19 +210,22 @@ def _parse_scim_bool(value: Any, attribute: str) -> bool:
     raise _ScimInvalidValue(f"SCIM attribute '{attribute}' must be a boolean")
 
 
-def _extract_scim_email(body: dict[str, Any]) -> str | None:
-    raw = body.get("userName")
-    if isinstance(raw, str) and "@" in raw:
-        return raw.strip().lower()
-    emails = body.get("emails")
+def _email_from_emails(emails: Any) -> str | None:
     if isinstance(emails, list):
         for entry in emails:
             if isinstance(entry, dict) and entry.get("primary") and entry.get("value"):
-                return str(entry["value"]).strip().lower()
+                return _valid_email(entry["value"])
         for entry in emails:
             if isinstance(entry, dict) and entry.get("value"):
-                return str(entry["value"]).strip().lower()
+                return _valid_email(entry["value"])
     return None
+
+
+def _extract_scim_email(body: dict[str, Any]) -> str | None:
+    raw = body.get("userName")
+    if raw is not None:
+        return _valid_email(raw)
+    return _email_from_emails(body.get("emails"))
 
 
 def _extract_scim_name(body: dict[str, Any], fallback_email: str) -> str:
@@ -176,89 +243,192 @@ def _extract_scim_name(body: dict[str, Any], fallback_email: str) -> str:
     return fallback_email.split("@", 1)[0]
 
 
+def _parse_scim_roles(value: Any) -> str:
+    """A role value (string, ``{"value": ...}`` or a list of them); unknown roles are a 400."""
+    entries = value if isinstance(value, list) else [value]
+    for entry in entries:
+        raw = entry.get("value") if isinstance(entry, dict) else entry
+        val = str(raw or "").strip().lower()
+        if not val:
+            continue
+        if val not in _ALLOWED_SCIM_ROLES:
+            raise _ScimInvalidValue(
+                f"Unsupported role '{val}' (allowed: {', '.join(sorted(_ALLOWED_SCIM_ROLES))})"
+            )
+        return val
+    raise _ScimInvalidValue("roles must contain a role value")
+
+
 def _extract_scim_role(body: dict[str, Any], default_role: str) -> str:
     roles = body.get("roles")
-    if isinstance(roles, list):
-        for entry in roles:
-            val = (
-                str(entry.get("value") or "").strip().lower()
-                if isinstance(entry, dict)
-                else str(entry).strip().lower()
-            )
-            if val in _ALLOWED_SCIM_ROLES:
-                return val
-    return default_role
+    if roles in (None, []):
+        return default_role
+    return _parse_scim_roles(roles)
+
+
+def _parse_scim_entitlements(value: Any) -> list[str]:
+    entries = value if isinstance(value, list) else [value]
+    ns_list: list[str] = []
+    for e in entries:
+        raw = e.get("value") if isinstance(e, dict) else e
+        val = str(raw or "").strip()
+        if val:
+            ns_list.append(val)
+    if not ns_list:
+        raise _ScimInvalidValue("entitlements must contain at least one namespace")
+    return list(dict.fromkeys(ns_list))
 
 
 def _extract_scim_namespaces(body: dict[str, Any], default_ns: str) -> list[str]:
     entitlements = body.get("entitlements")
-    if isinstance(entitlements, list):
-        ns_list: list[str] = []
-        for e in entitlements:
-            if not isinstance(e, dict):
-                continue
-            val = str(e.get("value") or "").strip()
-            if not val or val == "*" or val in RESERVED_SYSTEM_NAMESPACES:
-                continue
-            ns_list.append(val)
-        if ns_list:
-            return list(dict.fromkeys(ns_list))
-    return [default_ns]
+    if entitlements in (None, []):
+        return [default_ns]
+    return _parse_scim_entitlements(entitlements)
 
 
-# PatchOp attribute path (lower-case) -> (update_scim_user keyword, parser). A parser returns
-# None to ignore the value; it gets (value, current role, default namespace).
-_PatchParser = Callable[[Any, str, str], Any]
-_PATCH_ATTRIBUTES: dict[str, tuple[str, _PatchParser]] = {
-    "active": ("is_active", lambda v, _r, _n: _parse_scim_bool(v, "active")),
-    "displayname": ("name", lambda v, _r, _n: v.strip() if isinstance(v, str) else None),
-    "name.formatted": ("name", lambda v, _r, _n: v.strip() if isinstance(v, str) else None),
-    "username": (
-        "email",
-        lambda v, _r, _n: v.strip().lower() if isinstance(v, str) and "@" in v else None,
-    ),
-    "externalid": ("external_id", lambda v, _r, _n: None if v is None else str(v).strip()),
-    "roles": ("role", lambda v, role, _n: _extract_scim_role({"roles": v}, role)),
-    "entitlements": (
-        "allowed_namespaces",
-        lambda v, _r, ns: _extract_scim_namespaces({"entitlements": v}, ns),
-    ),
-}
-# Attributes accepted in a path-less operation's value object (exact-case keys).
-_PATCH_VALUE_KEYS = ("active", "displayName", "userName", "externalId", "roles", "entitlements")
+_CORE_USER_PREFIX = SCHEMA_USER.lower() + ":"
+# `emails[type eq "work"].value`, `roles[primary eq "True"].value`: Voiceplane holds a single
+# email and role, so any value filter on those multi-valued attributes targets that one value.
+_FILTERED_VALUE_PATH_RE = re.compile(r"^(emails|roles|entitlements)\[[^\]]+\](?:\.value)?$")
 
 
-def _patch_changes(ops: list[Any], *, current_role: str, default_ns: str) -> dict[str, Any]:
-    """Fold RFC 7644 PatchOp operations into ``update_scim_user`` keyword arguments.
+def _normalize_patch_path(raw: Any) -> str:
+    path = str(raw or "").strip().lower()
+    if path.startswith(_CORE_USER_PREFIX):
+        path = path[len(_CORE_USER_PREFIX):]
+    m = _FILTERED_VALUE_PATH_RE.match(path)
+    if m:
+        return m.group(1)
+    if path in ("emails.value", "roles.value", "entitlements.value"):
+        return path.split(".", 1)[0]
+    return path
 
-    Raises ``_ScimInvalidValue`` for a value that cannot be interpreted safely.
+
+def _split_name(full_name: str, email: str) -> tuple[str, str]:
+    parts = (full_name or "").strip().split(" ", 1)
+    given = parts[0] if parts and parts[0] else email.split("@", 1)[0]
+    return given, parts[1] if len(parts) > 1 else ""
+
+
+def _text_value(value: Any, attribute: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _ScimInvalidValue(f"'{attribute}' must be a non-empty string")
+    return value.strip()
+
+
+def _patch_changes(
+    ops: list[Any],
+    *,
+    current_name: str,
+    current_email: str,
+    default_role: str,
+    default_ns: str,
+) -> dict[str, Any]:
+    """Fold RFC 7644 §3.5.2 PatchOp operations into ``update_scim_user`` keyword arguments.
+
+    Every operation is either applied or rejected (S10): an unknown or missing ``op`` is
+    ``invalidSyntax``, an unsupported path is ``invalidPath``, a bad value is ``invalidValue``
+    and removing a required attribute is ``mutability``. Nothing is silently dropped, so the
+    IdP never believes a change happened that did not.
     """
     changes: dict[str, Any] = {}
+    given, family = _split_name(current_name, current_email)
+    name_parts_changed = False
 
-    def apply(path: str, value: Any, *, require_text: bool) -> None:
-        field, parse = _PATCH_ATTRIBUTES[path]
-        parsed = parse(value, current_role, default_ns)
-        if parsed is not None and not (require_text and field == "name" and not parsed):
-            changes[field] = parsed
+    def apply(path: str, value: Any, action: str) -> None:
+        nonlocal given, family, name_parts_changed
+        if action == "remove":
+            if path == "active":
+                changes["is_active"] = False
+            elif path == "roles":
+                changes["role"] = default_role
+            elif path == "entitlements":
+                changes["allowed_namespaces"] = [default_ns]
+            elif path == "externalid":
+                changes["external_id"] = ""
+            elif path in _SETTABLE_PATHS:
+                raise _ScimInvalidValue(
+                    f"'{path}' is required and cannot be removed", scim_type="mutability"
+                )
+            else:
+                raise _ScimInvalidValue(f"Unsupported PATCH path '{path}'", "invalidPath")
+            return
+        if path == "active":
+            changes["is_active"] = _parse_scim_bool(value, "active")
+        elif path in ("displayname", "name.formatted"):
+            changes["name"] = _text_value(value, path)
+        elif path == "name.givenname":
+            given, name_parts_changed = _text_value(value, path), True
+        elif path == "name.familyname":
+            family = value.strip() if isinstance(value, str) else ""
+            name_parts_changed = True
+        elif path == "name":
+            if not isinstance(value, dict):
+                raise _ScimInvalidValue("'name' must be an object")
+            for key, sub in value.items():
+                apply(f"name.{str(key).lower()}", sub, action)
+        elif path == "username":
+            email = _valid_email(value)
+            if email is None:
+                raise _ScimInvalidValue("userName must be a valid email address")
+            changes["email"] = email
+        elif path == "emails":
+            email = (
+                _valid_email(value)
+                if isinstance(value, str)
+                else _email_from_emails(value if isinstance(value, list) else [value])
+            )
+            if email is None:
+                raise _ScimInvalidValue("emails must contain a valid email address")
+            changes["email"] = email
+        elif path == "externalid":
+            changes["external_id"] = "" if value is None else str(value).strip()
+        elif path == "roles":
+            changes["role"] = _parse_scim_roles(value)
+        elif path == "entitlements":
+            changes["allowed_namespaces"] = _parse_scim_entitlements(value)
+        else:
+            raise _ScimInvalidValue(f"Unsupported PATCH path '{path}'", "invalidPath")
 
     for op in ops:
         if not isinstance(op, dict):
-            continue
-        action = str(op.get("op") or "replace").strip().lower()
-        path = str(op.get("path") or "").strip().lower()
-        val = op.get("value")
+            raise _ScimInvalidValue("Each PATCH operation must be an object", "invalidSyntax")
+        raw_action = op.get("op")
+        action = str(raw_action or "").strip().lower()
         if action not in ("add", "replace", "remove"):
-            continue
-        if not path and isinstance(val, dict):
-            for key in _PATCH_VALUE_KEYS:
-                if key in val:
-                    apply(key.lower(), val[key], require_text=False)
-        elif path == "active" and action == "remove":
-            changes["is_active"] = False
-        elif path in _PATCH_ATTRIBUTES:
-            # A targeted displayName/name.formatted must be non-blank to apply.
-            apply(path, val, require_text=True)
+            raise _ScimInvalidValue(
+                "PATCH 'op' must be one of add, replace or remove", "invalidSyntax"
+            )
+        path = _normalize_patch_path(op.get("path"))
+        val = op.get("value")
+        if path:
+            apply(path, val, action)
+        elif action == "remove":
+            raise _ScimInvalidValue("A 'remove' operation requires a path", "noTarget")
+        elif isinstance(val, dict):
+            for key, sub in val.items():
+                apply(_normalize_patch_path(key), sub, action)
+        else:
+            raise _ScimInvalidValue(
+                "A PATCH operation without a path needs an object value", "invalidSyntax"
+            )
+
+    if name_parts_changed and "name" not in changes:
+        changes["name"] = f"{given} {family}".strip()
     return changes
+
+
+_SETTABLE_PATHS = frozenset(
+    {
+        "displayname",
+        "name",
+        "name.formatted",
+        "name.givenname",
+        "name.familyname",
+        "username",
+        "emails",
+    }
+)
 
 
 # ---------- Discovery Endpoints ----------
@@ -366,14 +536,17 @@ async def _read_scim_json(request: Request) -> tuple[dict[str, Any] | None, JSON
 async def scim_list_users(
     request: Request,
     filter: str | None = Query(default=None),
-    startIndex: int = Query(default=1, ge=1),
-    count: int = Query(default=100, ge=1, le=200),
+    startIndex: int = Query(default=1),
+    count: int = Query(default=100),
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     ctx = get_ctx(request)
-    _, err = await _authenticate_scim(ctx, authorization)
-    if err is not None:
-        return err
+    principal, err = await _authenticate_scim(ctx, authorization)
+    if err is not None or principal is None:
+        return err or _scim_error(401, "Unauthorized")
+    # RFC 7644 §3.4.2.4: out-of-range values are clamped, not rejected.
+    startIndex = max(1, startIndex)
+    count = min(max(0, count), 200)
 
     email_filter: str | None = None
     ext_filter: str | None = None
@@ -395,12 +568,32 @@ async def scim_list_users(
                 400, f"Unsupported filter attribute '{attr}'", scim_type="invalidFilter"
             )
 
-    page, total = await ctx.sessions.list_users_paginated(
-        email=email_filter,
-        external_id=ext_filter,
-        offset=startIndex - 1,
-        limit=count,
-    )
+    # Only IdP-managed accounts inside this token's tenants are visible (S9).
+    if "*" in principal.allowed_namespaces:
+        page, total = await ctx.sessions.list_users_paginated(
+            email=email_filter,
+            external_id=ext_filter,
+            auth_providers=_SCIM_MANAGED_PROVIDERS,
+            offset=startIndex - 1,
+            limit=max(1, count),
+        )
+    else:
+        everyone, _ = await ctx.sessions.list_users_paginated(
+            email=email_filter,
+            external_id=ext_filter,
+            auth_providers=_SCIM_MANAGED_PROVIDERS,
+            offset=0,
+            limit=10_000,
+        )
+        visible = [
+            u
+            for u in everyone
+            if u.role != "system_admin" and _in_scope(principal, u.allowedNamespaces)
+        ]
+        total = len(visible)
+        page = visible[startIndex - 1 : startIndex - 1 + count]
+    if count == 0:
+        page = []
     base_url = ctx.settings.resolved_scim_base_url()
     return _scim_response(
         {
@@ -420,11 +613,13 @@ async def scim_get_user(
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     ctx = get_ctx(request)
-    _, err = await _authenticate_scim(ctx, authorization)
-    if err is not None:
-        return err
+    principal, err = await _authenticate_scim(ctx, authorization)
+    if err is not None or principal is None:
+        return err or _scim_error(401, "Unauthorized")
     row = await ctx.sessions.get_user_by_id(user_id)
-    if row is None:
+    target_err = _scim_target_error(principal, row)
+    if target_err is not None or row is None:
+        # Never confirm that an unmanaged or out-of-scope account exists.
         return _scim_error(404, f"User '{user_id}' not found")
     return _scim_response(_user_to_scim(row.to_response(), ctx.settings.resolved_scim_base_url()))
 
@@ -455,14 +650,14 @@ async def scim_create_user(
         return _scim_error(409, f"User '{email}' already exists", scim_type="uniqueness")
 
     name = _extract_scim_name(body, email)
-    role = _extract_scim_role(body, ctx.settings.scim_default_role)
-    default_ns = ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
-    namespaces = _extract_scim_namespaces(body, default_ns)
     external_id = str(body["externalId"]).strip() if body.get("externalId") else None
     try:
+        role = _extract_scim_role(body, ctx.settings.scim_default_role)
+        namespaces = _extract_scim_namespaces(body, _scim_default_namespace(ctx, principal))
+        await _validate_scim_namespaces(ctx, principal, namespaces)
         is_active = _parse_scim_bool(body.get("active", True), "active")
     except _ScimInvalidValue as exc:
-        return _scim_error(400, str(exc), scim_type="invalidValue")
+        return _scim_error(400, str(exc), scim_type=exc.scim_type)
 
     try:
         created = await ctx.sessions.create_scim_user(
@@ -506,28 +701,31 @@ async def scim_replace_user(
         return err or _scim_error(401, "Unauthorized")
 
     target = await ctx.sessions.get_user_by_id(user_id)
-    if target is None:
-        return _scim_error(404, f"User '{user_id}' not found")
-    if target.role == "system_admin":
-        return _scim_error(403, "SCIM cannot modify cluster system_admin accounts")
+    target_err = _scim_target_error(principal, target)
+    if target_err is not None or target is None:
+        return target_err or _scim_error(404, f"User '{user_id}' not found")
 
     body, body_err = await _read_scim_json(request)
     if body_err is not None or body is None:
         return body_err or _scim_error(400, "Invalid SCIM payload", scim_type="invalidSyntax")
-    email = _extract_scim_email(body) or target.email
+    has_email = body.get("userName") is not None or bool(body.get("emails"))
+    email = _extract_scim_email(body) if has_email else target.email
+    if not email:
+        return _scim_error(400, "userName must be a valid email address", "invalidValue")
     name = _extract_scim_name(body, email)
-    role = _extract_scim_role(body, target.role)
-    default_ns = ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
-    namespaces = (
-        _extract_scim_namespaces(body, default_ns)
-        if "entitlements" in body
-        else None
-    )
     external_id = str(body["externalId"]).strip() if body.get("externalId") else target.external_id
     try:
+        role = _extract_scim_role(body, target.role)
+        namespaces = (
+            _extract_scim_namespaces(body, _scim_default_namespace(ctx, principal))
+            if "entitlements" in body
+            else None
+        )
+        if namespaces is not None:
+            await _validate_scim_namespaces(ctx, principal, namespaces)
         is_active = _parse_scim_bool(body.get("active", target.is_active), "active")
     except _ScimInvalidValue as exc:
-        return _scim_error(400, str(exc), scim_type="invalidValue")
+        return _scim_error(400, str(exc), scim_type=exc.scim_type)
 
     try:
         updated = await ctx.sessions.update_scim_user(
@@ -538,12 +736,15 @@ async def scim_replace_user(
             is_active=is_active,
             external_id=external_id,
             allowed_namespaces=namespaces,
+            default_namespace=_scim_default_namespace(ctx, principal),
         )
     except (ValueError, IntegrityError) as exc:
         return _scim_error(409, str(exc), scim_type="uniqueness")
 
     if updated is None:
         return _scim_error(404, f"User '{user_id}' not found")
+    if target.is_active and not updated.isActive:
+        await revoke_user_sessions(ctx, updated.id)
     await record_audit(
         ctx,
         request,
@@ -569,10 +770,9 @@ async def scim_patch_user(
         return err or _scim_error(401, "Unauthorized")
 
     target = await ctx.sessions.get_user_by_id(user_id)
-    if target is None:
-        return _scim_error(404, f"User '{user_id}' not found")
-    if target.role == "system_admin":
-        return _scim_error(403, "SCIM cannot modify cluster system_admin accounts")
+    target_err = _scim_target_error(principal, target)
+    if target_err is not None or target is None:
+        return target_err or _scim_error(404, f"User '{user_id}' not found")
 
     body, body_err = await _read_scim_json(request)
     if body_err is not None or body is None:
@@ -583,19 +783,31 @@ async def scim_patch_user(
             400, "SCIM PatchOp requires an 'Operations' array", scim_type="invalidSyntax"
         )
 
-    default_ns = ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
+    default_ns = _scim_default_namespace(ctx, principal)
     try:
-        changes = _patch_changes(ops, current_role=target.role, default_ns=default_ns)
+        changes = _patch_changes(
+            ops,
+            current_name=target.name,
+            current_email=target.email,
+            default_role=ctx.settings.scim_default_role,
+            default_ns=default_ns,
+        )
+        if "allowed_namespaces" in changes:
+            await _validate_scim_namespaces(ctx, principal, changes["allowed_namespaces"])
     except _ScimInvalidValue as exc:
-        return _scim_error(400, str(exc), scim_type="invalidValue")
+        return _scim_error(400, str(exc), scim_type=exc.scim_type)
 
     try:
-        updated = await ctx.sessions.update_scim_user(user_id, **changes)
+        updated = await ctx.sessions.update_scim_user(
+            user_id, **changes, default_namespace=default_ns
+        )
     except (ValueError, IntegrityError) as exc:
         return _scim_error(409, str(exc), scim_type="uniqueness")
 
     if updated is None:
         return _scim_error(404, f"User '{user_id}' not found")
+    if target.is_active and not updated.isActive:
+        await revoke_user_sessions(ctx, updated.id)
     await record_audit(
         ctx,
         request,
@@ -624,10 +836,9 @@ async def scim_delete_user(
         return err or _scim_error(401, "Unauthorized")
 
     target = await ctx.sessions.get_user_by_id(user_id)
-    if target is None:
-        return _scim_error(404, f"User '{user_id}' not found")
-    if target.role == "system_admin":
-        return _scim_error(403, "SCIM cannot delete cluster system_admin accounts")
+    target_err = _scim_target_error(principal, target)
+    if target_err is not None or target is None:
+        return target_err or _scim_error(404, f"User '{user_id}' not found")
 
     await ctx.sessions.delete_user(user_id)
     await record_audit(

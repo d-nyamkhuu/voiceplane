@@ -15,6 +15,7 @@ from voiceplane_common.crd import (
     CanarySpec,
     EnvVarSpec,
     ScalingSpec,
+    TransportsSpec,
     VoiceAgentSpec,
     build_canary_pod_spec,
     compute_revision,
@@ -151,3 +152,60 @@ def test_unlisted_resource_names_are_dropped() -> None:
     assert "amd.com/gpu" not in res["limits"] and "hugepages-2Mi" not in res["limits"]
     assert "example.com/fpga" not in res["requests"]
     assert res["limits"]["ephemeral-storage"] == "2Gi"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "+18005551212",
+        "tel:+442071234567",
+        "2000",
+        "sip:2000@asterisk.test-deps.svc.cluster.local",
+        "sips:support@pbx.example.com:5061;transport=tls",
+    ],
+)
+def test_transfer_target_accepts_dialable_destinations(target: str) -> None:
+    from voiceplane_common.models import SessionTransferRequest
+
+    assert SessionTransferRequest(transferTo=f"  {target} ").transferTo == target
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://evil.example/",
+        "+0123",
+        "tel:18005551212",
+        "sip:@host",
+        "sip:a@b\r\nX-Injected: 1",
+        "+1800555121212345678",
+        "call me maybe",
+    ],
+)
+def test_transfer_target_rejects_non_dialable_strings(target: str) -> None:
+    from pydantic import ValidationError
+    from voiceplane_common.models import SessionTransferRequest
+
+    with pytest.raises(ValidationError):
+        SessionTransferRequest(transferTo=target)
+
+
+def test_transfer_allowlist_matches_exact_and_prefix_only() -> None:
+    from voiceplane_gateway.routes.public import transfer_target_allowed
+
+    allow = ["+1800555*", "sip:2000@pbx.local", "*", " "]
+    assert transfer_target_allowed("+18005551234", allow)
+    assert transfer_target_allowed("sip:2000@pbx.local", allow)
+    assert not transfer_target_allowed("sip:2000@pbx.local.evil", allow[:2])
+    assert not transfer_target_allowed("+19005551234", allow[:2])
+    # A bare "*" is not a wildcard for everything: the prefix must be non-empty.
+    assert not transfer_target_allowed("+19005551234", ["*"])
+    assert not transfer_target_allowed("+18005551234", [])
+
+
+def test_agent_transfer_allowlist_is_validated_on_the_spec() -> None:
+    spec = TransportsSpec(transferAllowlist=[" +1800555* ", "", "sip:2000@pbx.local", "+1800555*"])
+    assert spec.transferAllowlist == ["+1800555*", "sip:2000@pbx.local"]
+    for bad in (["*"], ["http://evil.example"], ["+1 800*"], ["+0123"]):
+        with pytest.raises(ValueError):
+            TransportsSpec(transferAllowlist=bad)

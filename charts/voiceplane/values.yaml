@@ -513,6 +513,9 @@ livekitEgress:
   serviceAccountName: ""
   # Headless Chrome requires >64Mi /dev/shm to avoid renderer crashes during composite recording
   shmSize: "512Mi"
+  # Writable /home/egress (the root filesystem is read-only): pulseaudio state plus the local
+  # staging copy of each recording before upload, so size it for your longest concurrent files.
+  workDirSizeLimit: "10Gi"
   storage:
     type: s3 # "s3" or "gcs"
     bucket: ""
@@ -585,6 +588,19 @@ networkPolicy:
   gatewayAllowedEgressCidrs: []
   # Extra CIDRs the operator may reach (e.g. an external Redis).
   operatorAllowedEgressCidrs: []
+  # Deny all ingress and egress in the release namespace except what the per-component policies
+  # allow (gateway, operator, redis, dashboard, livekit, livekit-sip, livekit-egress, coturn).
+  # Pods you add to the release namespace yourself then need their own NetworkPolicy.
+  defaultDeny: true
+  # The three lists below also need your external Redis/Valkey CIDR when redis.externalUrl is set
+  # (bundled Redis is allowed automatically).
+  # Private CIDRs LiveKit may send media to on any port (e.g. on-prem WebRTC clients/TURN).
+  livekitAllowedEgressCidrs: []
+  # Private CIDRs the LiveKit SIP bridge may reach on any port (on-prem PBX, private SIP trunks).
+  livekitSipAllowedEgressCidrs: []
+  # Private CIDRs LiveKit Egress may reach on any port (in-cluster/private S3-compatible storage).
+  # Public storage (S3/GCS) is reachable on TCP 443 only.
+  livekitEgressAllowedEgressCidrs: []
   # Extra NetworkPolicyPeer entries allowed to reach gateway :8000 (e.g. ingress controller namespace).
   gatewayIngressPeers: []
   # NetworkPolicyPeer entries allowed to scrape :9090 metrics on gateway and operator.

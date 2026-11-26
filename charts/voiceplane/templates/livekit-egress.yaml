@@ -100,6 +100,10 @@ spec:
               mountPath: /dev/shm
             - name: tmp
               mountPath: /tmp
+            # The image's entrypoint starts pulseaudio under /home/egress and egress stages
+            # recordings in /home/egress/tmp, so this must be writable (rootfs is read-only).
+            - name: workdir
+              mountPath: /home/egress
             {{- if $gcsSecretMount }}
             - name: gcs-credentials
               mountPath: /var/run/secrets/voiceplane-egress
@@ -116,6 +120,9 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+        - name: workdir
+          emptyDir:
+            sizeLimit: {{ .Values.livekitEgress.workDirSizeLimit | default "10Gi" }}
         {{- if $gcsSecretMount }}
         - name: gcs-credentials
           secret:

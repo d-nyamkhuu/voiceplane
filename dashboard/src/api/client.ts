@@ -18,6 +18,8 @@ export type TelephonyProviderName =
 
 export interface AgentTransportsSpec {
   default: TransportName;
+  /** Targets a session-token caller may transfer to (exact, or prefix ending in `*`). */
+  transferAllowlist?: string[];
   livekit?: {
     enabled?: boolean;
     url?: string | null;
@@ -191,6 +193,8 @@ export interface ScimTokenRecord {
   expiresAt?: string | null;
   revokedAt?: string | null;
   isRevoked: boolean;
+  /** Tenants this token may provision into; ["*"] = cluster-wide (also every pre-scoping token). */
+  allowedNamespaces?: string[];
 }
 
 export interface ScimTokenCreated extends ScimTokenRecord {
@@ -750,7 +754,7 @@ async function req<T>(url: string, init?: RequestInit, isPublic = false): Promis
     ...init,
     headers: {
       ...authHeaders(isPublic),
-      ...(init?.headers || {})
+      ...init?.headers
     }
   });
   if (!res.ok) {
@@ -814,7 +818,11 @@ export const api = {
 
   // SCIM 2.0 Tokens (system_admin)
   listScimTokens: () => req<ScimTokenRecord[]>("/v1/admin/scim-tokens"),
-  createScimToken: (payload: { name: string; expiresInDays?: number | null }) =>
+  createScimToken: (payload: {
+    name: string;
+    expiresInDays?: number | null;
+    allowedNamespaces?: string[] | null;
+  }) =>
     req<ScimTokenCreated>("/v1/admin/scim-tokens", {
       method: "POST",
       body: JSON.stringify(payload)
@@ -863,7 +871,10 @@ export const api = {
   createProject: (payload: { name: string; namespace: string; description?: string }) =>
     req<ProjectRecord>("/v1/projects", { method: "POST", body: JSON.stringify(payload) }),
   deleteProject: (id: string) =>
-    req<{ deleted: boolean }>(`/v1/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    req<{ deleted: boolean; namespaceDeleted?: boolean }>(
+      `/v1/projects/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
 
   listWebhooks: () => req<WebhookRecord[]>(withNs("/v1/webhooks")),
   createWebhook: (payload: { name: string; url: string; events: string[]; namespace?: string }) =>

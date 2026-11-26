@@ -23,6 +23,7 @@ from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.csrf import CookieOriginCheckMiddleware
 from voiceplane_gateway.db import SessionStore
 from voiceplane_gateway.k8s_client import K8sControlPlane
+from voiceplane_gateway.log_redaction import install_query_string_redaction
 from voiceplane_gateway.pool_manager import PoolManager
 from voiceplane_gateway.recording_storage import RecordingStorage, build_recording_storage
 from voiceplane_gateway.routes import (
@@ -215,6 +216,7 @@ def create_gateway_app(
     """
     cfg = settings or GatewaySettings()
     production = settings is None if enforce_security is None else enforce_security
+    install_query_string_redaction()
     owns_redis = redis_client is None
     owns_k8s = k8s_client is None
     owns_db = session_store is None

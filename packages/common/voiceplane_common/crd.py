@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from voiceplane_common.constants import TELEPHONY_PROVIDERS, ReusePolicy, TransportType
+from voiceplane_common.transfer import normalize_transfer_target
 
 
 class EnvVarSpec(BaseModel):
@@ -130,6 +131,11 @@ class TransportsSpec(BaseModel):
     smallwebrtc: SmallWebRTCTransportSpec = Field(default_factory=SmallWebRTCTransportSpec)
     sip: SipTransportSpec = Field(default_factory=SipTransportSpec)
     moq: MoqTransportSpec = Field(default_factory=MoqTransportSpec)
+    # Call-transfer targets a browser/client holding only the per-session ``sessionToken`` may
+    # reach (S1). Empty (the default) means session-token callers cannot transfer at all; API
+    # keys and dashboard users are unaffected. Entries are exact targets (``sip:2000@pbx.local``)
+    # or prefixes ending in ``*`` (``+1800*``); no other wildcards.
+    transferAllowlist: list[str] = Field(default_factory=list, max_length=100)
 
     @field_validator("default", mode="before")
     @classmethod
@@ -137,6 +143,24 @@ class TransportsSpec(BaseModel):
         if isinstance(value, str) and value.strip().lower() in ("webrtc", "whip"):
             return TransportType.SMALLWEBRTC
         return value
+
+    @field_validator("transferAllowlist")
+    @classmethod
+    def _validate_transfer_allowlist(cls, value: list[str]) -> list[str]:
+        entries: list[str] = []
+        for raw in value:
+            entry = raw.strip()
+            if not entry or entry in entries:
+                continue
+            if len(entry) > 256 or any(ch.isspace() for ch in entry):
+                raise ValueError(f"transferAllowlist entry {entry!r} is invalid")
+            if entry.endswith("*"):
+                if entry == "*":
+                    raise ValueError("transferAllowlist cannot contain a bare '*'")
+            else:
+                normalize_transfer_target(entry)  # exact entries must be dialable targets
+            entries.append(entry)
+        return entries
 
 
 class ObservabilitySpec(BaseModel):

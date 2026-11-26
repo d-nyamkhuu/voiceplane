@@ -191,7 +191,8 @@ def test_nginx_security_headers_in_every_location() -> None:
 def test_dashboard_dockerfile_envsubst_filter_and_plain_npm_ci() -> None:
     dockerfile = (DASHBOARD_DIR / "Dockerfile").read_text(encoding="utf-8")
     assert "npm ci || npm install" not in dockerfile
-    assert "RUN npm ci\n" in dockerfile
+    # Lockfile-exact install with no dependency lifecycle scripts (supply chain).
+    assert "RUN npm ci --ignore-scripts\n" in dockerfile
     for var in ("GATEWAY_UPSTREAM", "VOICEPLANE_PROXY_SHARED_SECRET", "VOICEPLANE_CSP_CONNECT_SRC"):
         assert var in dockerfile.split("NGINX_ENVSUBST_FILTER=")[1].splitlines()[0]
     assert "/etc/nginx/templates/snippets/security-headers.conf.template" in dockerfile

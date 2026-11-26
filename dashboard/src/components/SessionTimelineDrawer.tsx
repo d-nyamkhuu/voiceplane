@@ -244,7 +244,7 @@ export function SessionTimelineDrawer({
     }
   }
 
-  const events = data?.events ?? [];
+  const events = useMemo(() => data?.events ?? [], [data?.events]);
   const summary = data?.summary;
   const turns = data?.turns ?? [];
 
@@ -625,6 +625,20 @@ export function SessionTimelineDrawer({
               >
                 <Download className="h-3.5 w-3.5" /> Download
               </a>
+            </div>
+          </div>
+        )}
+
+        {recording && !recording.available && (recording.egressIds?.length ?? 0) > 0 && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+            <Volume2 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+            <div>
+              <div className="font-semibold text-slate-900">Recorded by LiveKit Egress</div>
+              <div className="mt-0.5">
+                The file is written to the Egress storage bucket and is not streamed through the
+                dashboard. Egress ID{(recording.egressIds?.length ?? 0) > 1 ? "s" : ""}:{" "}
+                <span className="font-mono text-slate-800">{recording.egressIds?.join(", ")}</span>
+              </div>
             </div>
           </div>
         )}

@@ -205,7 +205,8 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
         return {v for r in roles[role]["rules"] if resource in r["resources"] for v in r["verbs"]}
 
     gw = "voiceplane-gateway-cluster"
-    assert verbs(gw, "namespaces") == {"get", "list", "watch", "create"}
+    # delete: removing an organization removes its namespace (the admission policy limits it).
+    assert verbs(gw, "namespaces") == {"get", "list", "watch", "create", "delete"}
     assert verbs(gw, "voiceagents") == {"get", "list", "watch"}
     assert verbs(gw, "rolebindings") == {"get", "list", "create"}
     assert verbs(gw, "networkpolicies") == {"get", "list"}
@@ -256,6 +257,34 @@ def test_validating_admission_policy_scopes_gateway() -> None:
     assert 'namespaceObject.metadata.labels["voiceplane.io/tenant"] == "true"' in exprs
     assert 'object.metadata.labels["voiceplane.io/tenant"] == "true"' in exprs
     assert "voiceplane-gateway-tenant" in exprs and "voiceplane-operator-tenant" in exprs
+    # Namespace deletion: only ones the gateway created, never the release/agents namespace.
+    ns_rule = next(
+        r
+        for r in vap["spec"]["matchConstraints"]["resourceRules"]
+        if "namespaces" in r["resources"]
+    )
+    assert "DELETE" in ns_rule["operations"]
+    delete_rule = next(
+        v["expression"]
+        for v in vap["spec"]["validations"]
+        if 'request.operation != "DELETE"' in v["expression"]
+    )
+    assert 'oldObject.metadata.labels["voiceplane.io/tenant"] == "true"' in delete_rule
+    assert (
+        'oldObject.metadata.labels["app.kubernetes.io/managed-by"] == "voiceplane-operator"'
+        in delete_rule
+    )
+    assert 'oldObject.metadata.name != "voiceplane-system"' in delete_rule
+    assert 'oldObject.metadata.name != "voiceplane-agents"' in delete_rule
+    # The create-time label check must not run on DELETE (object is null there).
+    create_rule = next(
+        v["expression"]
+        for v in vap["spec"]["validations"]
+        if 'object.metadata.labels["voiceplane.io/tenant"]' in v["expression"]
+        and "namespaceObject" not in v["expression"]
+        and "oldObject" not in v["expression"]
+    )
+    assert 'request.operation == "DELETE"' in create_rule
     binding = find(docs, "ValidatingAdmissionPolicyBinding", "voiceplane-gateway-tenant-scope")
     assert binding["spec"]["validationActions"] == ["Deny"]
     assert not [
@@ -689,3 +718,103 @@ def test_helm_redis_isolation_coturn_peer_denials_and_secret_configs() -> None:
     assert "no-loopback-peers" in rendered
     # LiveKit config must be a Secret, not a ConfigMap
     assert "kind: ConfigMap\nmetadata:\n  name: sec-livekit-config" not in rendered
+
+
+# ---------------------------------------------------------------- S4: release-namespace policies
+
+_ALL_MEDIA = (
+    "livekitSip.enabled=true",
+    "livekitEgress.enabled=true",
+    "coturn.enabled=true",
+    "coturn.sharedSecret=coturn-shared-secret-0123456789abcdef",
+)
+
+
+def _internet_rule(rules: list[dict]) -> dict:
+    return next(
+        r for r in rules
+        if r.get("to") and r["to"][0].get("ipBlock", {}).get("cidr") == "0.0.0.0/0"
+    )  # fmt: skip
+
+
+def test_release_namespace_is_default_deny_and_every_component_has_a_policy() -> None:
+    docs = render(*_ALL_MEDIA)
+    nps = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "NetworkPolicy"}
+    deny = nps["voiceplane-default-deny"]
+    assert deny == {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}
+    deployed = {
+        d["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"]
+        for d in docs
+        if d["kind"] in ("Deployment", "StatefulSet", "DaemonSet")
+    }
+    covered = {
+        spec["podSelector"].get("matchLabels", {}).get("app.kubernetes.io/component")
+        for name, spec in nps.items()
+        if name != "voiceplane-agents-isolation"
+    }
+    assert deployed <= covered, deployed - covered
+
+    assert "voiceplane-default-deny" not in {
+        d["metadata"]["name"] for d in render(*_ALL_MEDIA, "networkPolicy.defaultDeny=false")
+    }
+
+
+def test_livekit_egress_is_locked_to_livekit_redis_and_public_https() -> None:
+    spec = find(render(*_ALL_MEDIA), "NetworkPolicy", "voiceplane-livekit-egress")["spec"]
+    assert spec["policyTypes"] == ["Ingress", "Egress"] and "ingress" not in spec
+    internet = _internet_rule(spec["egress"])
+    assert internet["ports"] == [{"protocol": "TCP", "port": 443}]
+    assert set(internet["to"][0]["ipBlock"]["except"]) >= PRIVATE_EXCEPTS  # 169.254/16 metadata
+    # No API-server rule and nothing else on private ranges unless explicitly listed.
+    assert not any(any(p.get("port") == 6443 for p in r.get("ports", [])) for r in spec["egress"])
+    extra = find(
+        render(*_ALL_MEDIA, "networkPolicy.livekitEgressAllowedEgressCidrs[0]=10.96.0.0/12"),
+        "NetworkPolicy",
+        "voiceplane-livekit-egress",
+    )["spec"]["egress"]
+    assert {"to": [{"ipBlock": {"cidr": "10.96.0.0/12"}}]} in extra
+
+
+def test_media_components_never_reach_private_ranges_by_default() -> None:
+    docs = render(*_ALL_MEDIA)
+    for name in ("voiceplane-livekit", "voiceplane-livekit-sip", "voiceplane-coturn"):
+        spec = find(docs, "NetworkPolicy", name)["spec"]
+        internet = _internet_rule(spec["egress"])
+        assert set(internet["to"][0]["ipBlock"]["except"]) >= PRIVATE_EXCEPTS, name
+        private = [
+            r for r in spec["egress"]
+            if r.get("to") and "ipBlock" in r["to"][0] and r is not internet
+        ]  # fmt: skip
+        assert private == [], (name, private)
+    dash = find(docs, "NetworkPolicy", "voiceplane-dashboard")["spec"]
+    assert dash["ingress"] == [{"ports": [{"protocol": "TCP", "port": 8080}]}]
+    assert not any("ipBlock" in str(r) for r in dash["egress"])
+
+
+def test_coturn_cluster_peers_become_ipblocks() -> None:
+    spec = find(
+        render(
+            *_ALL_MEDIA,
+            "coturn.allowClusterPeers=true",
+            "coturn.allowedPeerCidrs={10.244.0.0/16,10.0.0.5,10.1.0.1-10.1.0.9}",
+        ),
+        "NetworkPolicy",
+        "voiceplane-coturn",
+    )["spec"]
+    cidrs = [r["to"][0]["ipBlock"]["cidr"] for r in spec["egress"] if "ipBlock" in str(r)]
+    assert "10.244.0.0/16" in cidrs and "10.0.0.5/32" in cidrs
+    assert not any("-" in c for c in cidrs)
+
+
+def test_livekit_egress_read_only_rootfs_keeps_its_work_dir_writable() -> None:
+    """The egress entrypoint starts pulseaudio under /home/egress and stages recordings in
+    /home/egress/tmp; with a read-only root filesystem that path needs its own volume, or the
+    container exits 1 before logging anything."""
+    docs = render("livekitEgress.enabled=true", "livekitEgress.workDirSizeLimit=20Gi")
+    egress = container(docs, "voiceplane-livekit-egress")
+    assert egress["securityContext"]["readOnlyRootFilesystem"] is True
+    mounts = {m["mountPath"]: m["name"] for m in egress["volumeMounts"]}
+    assert {"/tmp", "/dev/shm", "/home/egress"} <= set(mounts)
+    pod = find(docs, "Deployment", "voiceplane-livekit-egress")["spec"]["template"]["spec"]
+    vols = {v["name"]: v for v in pod["volumes"]}
+    assert vols[mounts["/home/egress"]]["emptyDir"]["sizeLimit"] == "20Gi"

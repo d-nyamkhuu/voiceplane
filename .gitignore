@@ -12,3 +12,7 @@ dashboard/dist/
 *.sqlite3
 .env
 .DS_Store
+dashboard/e2e/.auth/
+dashboard/e2e/.results/
+dashboard/e2e/.report/
+dashboard/e2e/.screenshots/

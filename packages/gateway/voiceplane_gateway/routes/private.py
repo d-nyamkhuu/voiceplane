@@ -384,10 +384,15 @@ async def list_agent_revisions(
     )
     revs = list({r.revision for r in rows})
     metrics_map = await ctx.sessions.compute_revision_metrics(target_ns, name, revisions=revs)
+    # A rollback re-records an older spec, so the same revision hash can appear more than once.
+    # Only the newest entry (rows are newest first) is the live stable/canary one; badging every
+    # match showed two "Current Stable" entries in the dashboard.
+    current_id = next((r.id for r in rows if r.revision == current_rev), None)
+    canary_id = next((r.id for r in rows if canary_rev and r.revision == canary_rev), None)
     return [
         r.to_response(
-            is_current=(r.revision == current_rev),
-            is_canary=(canary_rev is not None and r.revision == canary_rev),
+            is_current=(r.id == current_id),
+            is_canary=(r.id == canary_id),
             metrics=metrics_map.get(r.revision, RevisionMetricsSummary()),
         )
         for r in rows

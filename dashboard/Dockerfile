@@ -2,7 +2,7 @@
 FROM node:24-alpine AS builder
 WORKDIR /build
 COPY dashboard/package.json dashboard/package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 COPY dashboard/index.html dashboard/tsconfig.json dashboard/vite.config.ts ./
 COPY dashboard/src ./src
 RUN npm run build

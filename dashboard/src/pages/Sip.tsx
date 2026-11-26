@@ -527,13 +527,16 @@ export function Sip({
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" />
           <div>
             <strong className="font-semibold text-slate-900">Carrier Webhook Authentication:</strong>{" "}
-            Append{" "}
+            Point your carrier at the <strong className="font-semibold">Inbound Webhook URL</strong>{" "}
+            with{" "}
             <code className="rounded bg-white px-1 py-0.5 font-mono text-indigo-700">
               ?token=&lt;VOICEPLANE_TELEPHONY_AUTH_SECRET&gt;
             </code>{" "}
-            (included in the copied URLs below) or pass{" "}
-            <code className="rounded bg-white px-1 py-0.5 font-mono">Authorization: Bearer pk_...</code>{" "}
-            so inbound carrier requests never fail with <code className="font-mono">401</code>.
+            (included in the copied URLs below); the gateway answers with a stream URL carrying a
+            single-use token. A <strong className="font-semibold">Direct WebSocket URL</strong> never
+            accepts the secret in its query string: send it, or a public key, as{" "}
+            <code className="rounded bg-white px-1 py-0.5 font-mono">Authorization: Bearer …</code>{" "}
+            (carriers that cannot set headers must use the webhook URL).
             Twilio webhooks also verify native{" "}
             <code className="rounded bg-white px-1 py-0.5 font-mono">X-Twilio-Signature</code>{" "}
             automatically when <code className="font-mono">VOICEPLANE_TWILIO_AUTH_TOKEN</code> is
@@ -567,7 +570,9 @@ export function Sip({
                     <th className="whitespace-nowrap px-4 py-2.5">
                       Inbound Webhook URL (?token=...)
                     </th>
-                    <th className="whitespace-nowrap px-4 py-2.5">Direct WebSocket URL</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">
+                      Direct WebSocket URL (Authorization header)
+                    </th>
                     <th className="whitespace-nowrap px-4 py-2.5 text-right">Response</th>
                   </tr>
                 </thead>
@@ -577,7 +582,7 @@ export function Sip({
                     const org = selectedAgent.namespace;
                     const webhookPath = `/v1/public/webhooks/${org}/${selectedAgent.name}/${carrier.id}?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`;
                     const webhookUrl = `${baseHttp}${webhookPath}`;
-                    const wsPath = `/ws/${carrier.id}?namespace=${encodeURIComponent(org)}&agent=${encodeURIComponent(selectedAgent.name)}&token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`;
+                    const wsPath = `/ws/${carrier.id}?namespace=${encodeURIComponent(org)}&agent=${encodeURIComponent(selectedAgent.name)}`;
                     const wsUrl = `${baseWs}${wsPath}`;
                     return (
                       <tr key={carrier.id} className="hover:bg-slate-50/60">
@@ -659,7 +664,7 @@ export function Sip({
                     </button>
                   </div>
                 </div>
-                <pre className="max-h-48 overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-xs text-emerald-300">
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-xs text-emerald-300">
                   {preview.body}
                 </pre>
               </div>

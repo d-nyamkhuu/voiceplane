@@ -7,6 +7,8 @@ the cluster through a writer that skips a check.
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import HTTPException
 from voiceplane_common.constants import canary_code_configmap_name, code_configmap_name
 from voiceplane_common.crd import VoiceAgentSpec
@@ -14,6 +16,8 @@ from voiceplane_common.crd import VoiceAgentSpec
 from voiceplane_gateway.auth_service import Principal
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.webhooks import emit_event
+
+logger = logging.getLogger("voiceplane_gateway.agent_spec_guard")
 
 DOCKER_CONFIG_SECRET_TYPE = "kubernetes.io/dockerconfigjson"
 
@@ -72,6 +76,7 @@ async def _enforce_isolation(ctx: GatewayContext, namespace: str) -> None:
     try:
         await ctx.k8s.ensure_tenant_isolation(namespace, ctx.settings)
     except Exception as exc:
+        logger.exception("Tenant isolation for %s could not be applied", namespace)
         raise HTTPException(
             status_code=502,
             detail=f"Tenant isolation for '{namespace}' could not be verified",

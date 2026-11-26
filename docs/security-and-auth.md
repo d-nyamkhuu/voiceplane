@@ -13,6 +13,7 @@ Voiceplane enforces fail-closed authentication, namespace-scoped RBAC, Kubernete
 - Passwords are hashed with memory-hard `scrypt` (`n=16384, r=8, p=1`) and a random 16-byte salt.
 - On `POST /auth/login`, the Gateway sets an `HttpOnly`, `SameSite=Lax`, `Secure` cookie (`__Host-voiceplane_session`, or `voiceplane_session` when `VOICEPLANE_COOKIE_SECURE=false`). The JWT is never returned in the JSON body.
 - `POST /auth/logout` revokes the JWT server-side in Redis (`voiceplane:jwt-revoked:{jti}`) and clears the cookie.
+- Disabling a user (dashboard, `PATCH /v1/admin/users/{id}` with `isActive: false`, or SCIM `active: false`) ends every session they hold: tokens issued up to that second are refused for good (`voiceplane:user-sessions-revoked:{userId}`, kept for the JWT lifetime), so re-enabling the account does not revive an old or stolen cookie. A password change or reset also ends old sessions, through the credential fingerprint (`cfp`) every dashboard JWT carries.
 - Both IP and email are rate-limited (`VOICEPLANE_RATE_LIMIT_LOGIN_RPM=20`).
 
 ### 2. OAuth2 / OIDC SSO
@@ -47,7 +48,10 @@ Supports Okta, Microsoft Entra ID, Google Workspace, Ping, and Keycloak:
 
 ### 4. SCIM 2.0 Automated Provisioning
 Mounted at `/scim/v2` (`/ServiceProviderConfig`, `/ResourceTypes`, `/Schemas`, `/Users`):
-- Authenticate IdP requests using scoped SCIM bearer tokens created via `POST /v1/admin/scim-tokens` (or static `VOICEPLANE_SCIM_BEARER_TOKEN`).
+- Authenticate IdP requests using SCIM bearer tokens created via `POST /v1/admin/scim-tokens` (or static `VOICEPLANE_SCIM_BEARER_TOKEN`, which is cluster-wide).
+- Tokens are tenant-scoped: `allowedNamespaces` defaults to the SCIM default namespace; pass `["*"]` explicitly for a cluster-wide IdP. Tokens created before this field existed stay cluster-wide. A token can only grant entitlements for registered namespaces inside its scope, and only sees and changes users inside it. A user whose namespaces all fall outside the token's scope (for example after SAML group mapping moved them to another tenant) returns 404 to that token; give an IdP that provisions several tenants one token per tenant, or a cluster-wide token.
+- SCIM only manages IdP-owned accounts (`scim` or `saml`). Local break-glass and OAuth2 accounts are invisible to SCIM and cannot be changed, deactivated or deleted through it. `system_admin` accounts are never touchable.
+- PATCH follows RFC 7644 §3.5.2: Entra-style filtered paths (`emails[type eq "work"].value`, `roles[primary eq "True"].value`) and `name.givenName`/`name.familyName` are applied. `remove` on `roles` falls back to the default role. An unsupported path, a missing or unknown `op`, or an invalid value is rejected with 400 (`invalidPath`, `invalidSyntax`, `invalidValue` or `mutability`) instead of being silently ignored.
 - Automatically provisions, updates, deactivates, and deprovisions users and their namespace grants from Okta, Entra ID, or JumpCloud.
 
 ### 5. Scoped API Keys
@@ -76,7 +80,7 @@ When a `system_admin` creates a project (`POST /v1/projects` or `voiceplane proj
 1. **Namespace Labelling:** Creates/validates the Kubernetes `Namespace` with:
    - `voiceplane.io/tenant: "true"`
    - `pod-security.kubernetes.io/enforce: restricted`
-2. **ValidatingAdmissionPolicy (`K8s >= 1.30`):** Prevents the Gateway `ServiceAccount` from creating `RoleBinding`s or operating in any namespace lacking `voiceplane.io/tenant=true`. Reserved namespaces (`kube-system`, `kube-public`, `kube-node-lease`, `voiceplane-system`) are always blocked.
+2. **ValidatingAdmissionPolicy (`K8s >= 1.30`):** Prevents the Gateway `ServiceAccount` from creating `RoleBinding`s or operating in any namespace lacking `voiceplane.io/tenant=true`, and from deleting any namespace it did not create (see project deletion below). Reserved namespaces (`kube-system`, `kube-public`, `kube-node-lease`, `voiceplane-system`) are always blocked.
 3. **Tenant RBAC:** Binds least-privilege `voiceplane-gateway-tenant` and `voiceplane-operator-tenant` ClusterRoles into the tenant namespace.
 4. **Tenant `NetworkPolicy` (`voiceplane-agents-isolation`) & Active-Call `PodDisruptionBudget` (`voiceplane-active-calls-pdb`):**
    - **Ingress:** Only Gateway pods on `runnerPort` (`8080`).
@@ -84,6 +88,8 @@ When a `system_admin` creates a project (`POST /v1/projects` or `voiceplane proj
    - **Disruption Protection:** Provisions a `maxUnavailable: 0` `PodDisruptionBudget` protecting both `active` and `draining` call pods in every tenant namespace.
 5. **Resource Quotas & LimitRanges:** Applies `tenantDefaults.resourceQuota` (CPU, RAM, ephemeral storage, `requests.nvidia.com/gpu: "0"`, `count/voiceagents.voiceplane.io: "50"`, zero LoadBalancers/NodePorts/PVCs) and `tenantDefaults.limitRange`.
 6. **Tenant Pod Guardrails:** Agent specs cannot set custom `serviceAccountName`, `nodeSelector`, or `tolerations` unless explicitly allowlisted (`agents.allowedServiceAccounts`, `allowedNodeSelectorKeys`, `allowedTolerationKeys`). `secretRefs` must be `Opaque` Secrets; `imagePullSecrets` must be `kubernetes.io/dockerconfigjson`.
+
+When a `system_admin` deletes a project (`DELETE /v1/projects/{id}`), the Gateway fails closed at each step (502, organization kept, safe to retry): it deletes the organization's VoiceAgents and managed Secrets/ConfigMaps, its stored recordings, then **the Kubernetes namespace itself if Voiceplane created it** (labels `voiceplane.io/tenant=true` and `app.kubernetes.io/managed-by=voiceplane-operator`), and finally its database rows (sessions, timelines, revisions, webhooks, grants). The response says `{"deleted": true, "namespaceDeleted": true|false}`. A namespace the Gateway did not create (one a platform team pre-labelled as a tenant and the Gateway adopted), the agents namespace and the release namespace are emptied but kept; the same leftover check refuses to re-adopt one that still holds managed objects. Namespace deletion is asynchronous: until Kubernetes has removed it, registering the same namespace again returns 409 "still being deleted". The Gateway's cluster role has `delete` on namespaces for this, and the admission policy limits it to namespaces carrying both labels above (never `kube-system`, the release namespace or `global.agentsNamespace`).
 
 ---
 

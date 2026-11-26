@@ -31,12 +31,15 @@ from voiceplane_gateway.auth_service import (
     authenticate_private,
     build_oauth2_authorize_redirect,
     can_manage_scoped_resource,
+    enforce_registered_namespace,
     enforce_role_ceiling,
+    enforce_workload_namespace,
     exchange_oauth2_callback,
     map_oidc_groups,
     mint_user_jwt,
     resolve_and_validate_namespaces,
     revoke_user_jwt,
+    revoke_user_sessions,
     session_cookie_name,
 )
 from voiceplane_gateway.context import GatewayContext
@@ -481,10 +484,24 @@ async def create_scim_token(
 ) -> ScimTokenCreatedResponse:
     ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="system_admin")
+    default_ns = ctx.settings.scim_default_namespace.strip() or ctx.settings.agents_namespace
+    requested = req.allowedNamespaces if req.allowedNamespaces is not None else [default_ns]
+    scope = list(dict.fromkeys(ns.strip() for ns in requested if ns and ns.strip()))
+    if not scope:
+        raise HTTPException(
+            status_code=400, detail="allowedNamespaces must contain at least one namespace"
+        )
+    if "*" in scope and len(scope) > 1:
+        raise HTTPException(status_code=400, detail="'*' cannot be combined with namespaces")
+    for ns in scope:
+        if ns != "*":
+            enforce_workload_namespace(ns)
+            await enforce_registered_namespace(ctx, ns)
     created = await ctx.sessions.create_scim_token(
         name=req.name,
         created_by=principal.email,
         expires_in_days=req.expiresInDays,
+        allowed_namespaces=scope,
     )
     await record_audit(
         ctx,
@@ -493,7 +510,7 @@ async def create_scim_token(
         action="scim_token.create",
         resource_type="scim_token",
         resource_id=created.id,
-        details={"name": created.name},
+        details={"name": created.name, "allowedNamespaces": created.allowedNamespaces},
     )
     return created
 
@@ -610,6 +627,16 @@ async def update_user(
             target_role=req.role or target.role,
             default_namespace=ctx.settings.agents_namespace,
         )
+    elif (
+        req.role is not None
+        and req.role != target.role
+        and req.role != "system_admin"
+        and "*" in target.parsed_namespaces()
+    ):
+        # A role change must not silently keep cluster-wide scope (S2): a demoted system_admin
+        # would otherwise stay admin of every tenant, and keep its API keys alive. Granting
+        # '*' to a lower role has to be explicit (allowedNamespaces=["*"], system_admin only).
+        validated_ns = [ctx.settings.agents_namespace]
     updated = await ctx.sessions.update_user(
         user_id=user_id,
         name=req.name,
@@ -620,6 +647,8 @@ async def update_user(
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="User not found")
+    if target.is_active and not updated.isActive:
+        await revoke_user_sessions(ctx, updated.id)
     await record_audit(
         ctx,
         request,

@@ -171,34 +171,54 @@ async def bot(runner_args: RunnerArguments) -> None:
         os.getenv("OPENAI_API_KEY") and os.getenv("DEEPGRAM_API_KEY")
     ):
         from pipecat.pipeline.pipeline import Pipeline
-        from pipecat.pipeline.runner import PipelineRunner
-        from pipecat.pipeline.task import PipelineParams, PipelineTask
+        from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        from pipecat.processors.aggregators.llm_response_universal import (
+            LLMContextAggregatorPair,
+            LLMUserAggregatorParams,
+        )
         from pipecat.services.deepgram.stt import DeepgramSTTService
         from pipecat.services.deepgram.tts import DeepgramTTSService
         from pipecat.services.openai.llm import OpenAILLMService
         from pipecat.transports.livekit.transport import LiveKitParams, LiveKitTransport
+        from pipecat.workers.runner import WorkerRunner
 
         transport = LiveKitTransport(
             url=runner_args.url,
             token=runner_args.token,
             room_name=runner_args.room_name,
-            params=LiveKitParams(
-                audio_in_enabled=True,
-                audio_out_enabled=True,
-                vad_analyzer=_PREWARMED.get("vad"),
-            ),
+            params=LiveKitParams(audio_in_enabled=True, audio_out_enabled=True),
         )
         stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
         llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
         tts = DeepgramTTSService(api_key=os.environ["DEEPGRAM_API_KEY"])
-        pipeline = Pipeline([transport.input(), stt, llm, tts, transport.output()])
-        task = PipelineTask(
+        # The LLM only replies to an LLMContextFrame, which the user aggregator emits at the
+        # end of each user turn; VAD belongs to the user aggregator in pipecat 1.x.
+        context = LLMContext(
+            messages=[{"role": "system", "content": "You are a concise, friendly voice agent."}]
+        )
+        aggregators = LLMContextAggregatorPair(
+            context, user_params=LLMUserAggregatorParams(vad_analyzer=_PREWARMED.get("vad"))
+        )
+        pipeline = Pipeline(
+            [
+                transport.input(),
+                stt,
+                aggregators.user(),
+                llm,
+                tts,
+                transport.output(),
+                aggregators.assistant(),
+            ]
+        )
+        worker = PipelineWorker(
             pipeline,
             params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
             observers=[observer],
         )
-        runner = PipelineRunner(handle_sigint=False)
-        await runner.run(task)
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        await runner.run()
         return
 
     if isinstance(runner_args, WebSocketRunnerArguments):

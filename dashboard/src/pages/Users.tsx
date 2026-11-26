@@ -64,6 +64,8 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
   const [scimModalOpen, setScimModalOpen] = useState(false);
   const [scimTokenName, setScimTokenName] = useState("Okta SCIM Provisioner");
   const [scimExpiryDays, setScimExpiryDays] = useState("365");
+  // Tenants the new SCIM token may provision into; ["*"] = cluster-wide.
+  const [scimNamespaces, setScimNamespaces] = useState<string[]>([]);
   const [createdScimToken, setCreatedScimToken] = useState<ScimTokenCreated | null>(null);
   const [revokeScimTarget, setRevokeScimTarget] = useState<ScimTokenRecord | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -133,9 +135,13 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
     setError(null);
     try {
       const days = scimExpiryDays.trim() ? Number(scimExpiryDays) : null;
+      if (scimNamespaces.length === 0) {
+        throw new Error("Pick at least one organization this token may provision into.");
+      }
       const created = await api.createScimToken({
         name: scimTokenName.trim(),
-        expiresInDays: days && days > 0 ? days : null
+        expiresInDays: days && days > 0 ? days : null,
+        allowedNamespaces: scimNamespaces
       });
       setScimModalOpen(false);
       setCreatedScimToken(created);
@@ -361,6 +367,9 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
                 setError(null);
                 setScimTokenName("Okta SCIM Provisioner");
                 setScimExpiryDays("365");
+                setScimNamespaces(
+                  organizations.some((o) => o.namespace === activeNs) ? [activeNs] : []
+                );
                 setScimModalOpen(true);
               }}
               className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-700"
@@ -503,6 +512,7 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
                       <tr>
                         <th className="whitespace-nowrap px-4 py-2.5">Token Name</th>
                         <th className="whitespace-nowrap px-4 py-2.5">Prefix</th>
+                        <th className="whitespace-nowrap px-4 py-2.5">Scope</th>
                         <th className="whitespace-nowrap px-4 py-2.5">Status</th>
                         <th className="whitespace-nowrap px-4 py-2.5">Last Used</th>
                         <th className="whitespace-nowrap px-4 py-2.5">Expires</th>
@@ -517,6 +527,11 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
                           </td>
                           <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-600">
                             {tok.tokenPrefix}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-[11px] text-slate-600">
+                            {(tok.allowedNamespaces ?? ["*"]).includes("*")
+                              ? "* (all organizations)"
+                              : (tok.allowedNamespaces ?? []).join(", ")}
                           </td>
                           <td className="whitespace-nowrap px-4 py-3">
                             <StatusBadge status={tok.isRevoked ? "Revoked" : "Active"} />
@@ -558,6 +573,7 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search team members"
             placeholder="Search by name, email, or organization..."
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-900 shadow-2xs placeholder:text-slate-400"
           />
@@ -574,6 +590,7 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
               key={r.id}
               type="button"
               onClick={() => setRoleFilter(r.id)}
+              aria-pressed={roleFilter === r.id}
               className={`whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition ${
                 roleFilter === r.id
                   ? "bg-indigo-600 text-white"
@@ -1011,6 +1028,20 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
               className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
             />
           </label>
+          <div className="space-y-1.5 text-xs">
+            <span className="block font-semibold text-slate-800">Provisioning scope</span>
+            <OrgChipsPicker
+              selected={scimNamespaces}
+              organizations={organizations}
+              allowWildcard
+              onChange={setScimNamespaces}
+            />
+            <p className="text-[11px] text-slate-500">
+              The IdP can only see, create and grant access to users in these organizations.
+              Choose <span className="font-mono">*</span> only for an IdP that provisions every
+              tenant; give each tenant&apos;s IdP its own token otherwise.
+            </p>
+          </div>
         </form>
       </Modal>
 

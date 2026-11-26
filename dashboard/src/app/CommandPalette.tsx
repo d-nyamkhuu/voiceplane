@@ -179,6 +179,7 @@ export function CommandPalette({
               setIndex(0);
             }}
             onKeyDown={handleKeyDown}
+            aria-label="Search pages, agents, actions and organizations"
             placeholder="Jump to a page, agent, pod log, action, or org..."
             className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
           />
@@ -243,7 +244,9 @@ export function CommandPalette({
               <CornerDownLeft className="h-3 w-3" /> Select
             </span>
           </span>
-          <span>{filtered.length} results</span>
+          <span>
+            {filtered.length} {filtered.length === 1 ? "result" : "results"}
+          </span>
         </div>
       </div>
     </Modal>

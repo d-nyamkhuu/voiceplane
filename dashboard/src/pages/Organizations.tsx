@@ -190,8 +190,13 @@ export function Organizations({
     if (!deleteTarget) return;
     setBusy(true);
     try {
-      await api.deleteProject(deleteTarget.id);
-      toast.success(`Removed organization '${deleteTarget.name}'`);
+      const res = await api.deleteProject(deleteTarget.id);
+      toast.success(
+        `Removed organization '${deleteTarget.name}'`,
+        res.namespaceDeleted
+          ? `Namespace ${deleteTarget.namespace} is being deleted.`
+          : `Namespace ${deleteTarget.namespace} was emptied and kept (not created by Voiceplane).`
+      );
       setDeleteTarget(null);
       window.dispatchEvent(new Event("voiceplane:projects-changed"));
       await load();
@@ -537,7 +542,7 @@ export function Organizations({
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title={`Remove organization '${deleteTarget?.name}'?`}
-        description={`Removes organization '${deleteTarget?.name}' (${deleteTarget?.namespace}) from the control-plane directory. Existing Kubernetes resources remain intact until deleted.`}
+        description={`Permanently deletes organization '${deleteTarget?.name}': its agents, secrets, sessions, recordings and webhooks, and the Kubernetes namespace ${deleteTarget?.namespace} if Voiceplane created it (a namespace your platform team created is emptied but kept). This cannot be undone.`}
         confirmLabel="Remove Organization"
         busy={busy}
         onConfirm={() => void confirmDelete()}

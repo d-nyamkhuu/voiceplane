@@ -1,0 +1,287 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+Release-namespace default-deny plus one allow policy per media/UI component (S4). Every pod in the
+release namespace is denied all ingress and egress unless a component policy below (or the
+gateway/operator/redis policies in networkpolicy.yaml) allows it. Media components (LiveKit, SIP,
+coturn) listen on public-facing ports and may send media to the public internet, but never to
+private, metadata or reserved ranges unless the operator lists explicit CIDRs.
+
+NetworkPolicies are stateful: reply traffic of an allowed connection (including UDP flows the
+peer opened first, e.g. agents' ICE checks to LiveKit) is always permitted.
+*/ -}}
+{{- if .Values.networkPolicy.defaultDeny }}
+---
+# 7. Default-deny every pod in the release namespace that no other policy selects.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-default-deny
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+{{- end }}
+{{- if .Values.dashboard.enabled }}
+---
+# 8. Dashboard (nginx): serves the UI on :8080 to any client and proxies only to the gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "dashboard") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "dashboard") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    - to:
+        {{- include "voiceplane.releasePeer" (list . "gateway") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 8000
+{{- end }}
+{{- if .Values.livekit.enabled }}
+---
+# 9. LiveKit server: signaling + RTC from anywhere; media out to clients and in-cluster peers.
+#    (No effect when livekit.hostNetwork is true: NetworkPolicy does not apply to host pods.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-livekit
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "livekit") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.livekit.service.wsPort }}
+        - protocol: TCP
+          port: {{ .Values.livekit.service.rtcTcpPort }}
+        {{- if gt (int (.Values.livekit.service.rtcUdpPort | default 0)) 0 }}
+        - protocol: UDP
+          port: {{ .Values.livekit.service.rtcUdpPort }}
+        {{- end }}
+        - protocol: UDP
+          port: {{ .Values.livekit.rtcPortRangeStart }}
+          endPort: {{ .Values.livekit.rtcPortRangeEnd }}
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    {{- if include "voiceplane.bundledRedis" . }}
+    - to:
+        {{- include "voiceplane.releasePeer" (list . "redis") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.redis.port }}
+    {{- end }}
+    # Room/participant webhooks to the gateway.
+    - to:
+        {{- include "voiceplane.releasePeer" (list . "gateway") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 8000
+    # WebRTC media and ICE checks toward in-cluster participants (agents, SIP bridge, egress, TURN).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              voiceplane.io/tenant: "true"
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: voiceplane-operator
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: ["livekit-sip", "livekit-egress", "coturn"]
+      ports:
+        - protocol: UDP
+          port: 1
+          endPort: 65535
+        - protocol: TCP
+          port: 1
+          endPort: 65535
+    # WebRTC media toward external clients, never private/metadata ranges.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- include "voiceplane.deniedCidrs" . | nindent 14 }}
+    {{- range .Values.networkPolicy.livekitAllowedEgressCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+    {{- end }}
+{{- end }}
+{{- if .Values.livekitSip.enabled }}
+---
+# 10. LiveKit SIP bridge: SIP + RTP from carriers/PBXs; joins rooms on LiveKit.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-livekit-sip
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: UDP
+          port: {{ .Values.livekitSip.sipPort }}
+        - protocol: TCP
+          port: {{ .Values.livekitSip.sipPort }}
+        - protocol: UDP
+          port: {{ .Values.livekitSip.rtpPortRangeStart }}
+          endPort: {{ .Values.livekitSip.rtpPortRangeEnd }}
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    {{- if include "voiceplane.bundledRedis" . }}
+    - to:
+        {{- include "voiceplane.releasePeer" (list . "redis") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.redis.port }}
+    {{- end }}
+    {{- include "voiceplane.livekitPeerEgressRule" . | nindent 4 }}
+    # SIP trunks / carriers (signaling + RTP), never private/metadata ranges.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- include "voiceplane.deniedCidrs" . | nindent 14 }}
+    # On-prem PBXs or in-cluster SIP peers (e.g. Asterisk) in private ranges.
+    {{- range .Values.networkPolicy.livekitSipAllowedEgressCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+    {{- end }}
+{{- end }}
+{{- if .Values.livekitEgress.enabled }}
+---
+# 11. LiveKit Egress (headless Chrome, sandbox off): no ingress; egress only to LiveKit, Redis and
+#     HTTPS (S3/GCS, composite templates) on the public internet. Never the API server or metadata.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-livekit-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit-egress") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "livekit-egress") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    {{- if include "voiceplane.bundledRedis" . }}
+    - to:
+        {{- include "voiceplane.releasePeer" (list . "redis") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.redis.port }}
+    {{- end }}
+    {{- include "voiceplane.livekitPeerEgressRule" . | nindent 4 }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- include "voiceplane.deniedCidrs" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 443
+    # Private / in-cluster S3-compatible storage (e.g. MinIO, RustFS) on any port.
+    {{- range .Values.networkPolicy.livekitEgressAllowedEgressCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+    {{- end }}
+{{- end }}
+{{- if .Values.coturn.enabled }}
+---
+# 12. coturn: TURN listener + relay ports from anywhere; relays only to public peers (and
+#     coturn.allowedPeerCidrs when allowClusterPeers is on).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.fullname" . }}-coturn
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "coturn") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: UDP
+          port: 3478
+        - protocol: TCP
+          port: 3478
+        {{- if .Values.coturn.tls.enabled }}
+        - protocol: TCP
+          port: {{ .Values.coturn.tls.port | default 5349 }}
+        - protocol: UDP
+          port: {{ .Values.coturn.tls.port | default 5349 }}
+        {{- end }}
+        - protocol: UDP
+          port: {{ .Values.coturn.minPort }}
+          endPort: {{ .Values.coturn.maxPort }}
+        {{- if not .Values.coturn.noTcpRelay }}
+        - protocol: TCP
+          port: {{ .Values.coturn.minPort }}
+          endPort: {{ .Values.coturn.maxPort }}
+        {{- end }}
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- include "voiceplane.deniedCidrs" . | nindent 14 }}
+    {{- if .Values.coturn.allowClusterPeers }}
+    {{- include "voiceplane.livekitPeerEgressRule" . | nindent 4 }}
+    {{- range .Values.coturn.allowedPeerCidrs }}
+    {{- /* "a.b.c.d-e.f.g.h" ranges cannot be expressed as an ipBlock; list CIDRs for those. */}}
+    {{- if not (contains "-" (toString .)) }}
+    - to:
+        - ipBlock:
+            cidr: {{ ternary (toString .) (printf "%s/32" .) (contains "/" (toString .)) | quote }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}

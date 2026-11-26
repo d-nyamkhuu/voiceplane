@@ -68,6 +68,10 @@ class InMemoryK8s(K8sControlPlane):
         self.secrets: dict[Key, dict[str, str]] = {}
         self.secret_types: dict[Key, str] = {}
         self.namespaces: set[str] = {default_namespace}
+        # Namespaces ensure_namespace() created (so delete_tenant_namespace may remove them),
+        # and ones still Terminating after a deletion.
+        self.created_namespaces: set[str] = set()
+        self.terminating_namespaces: set[str] = set()
         self.network_policies: set[str] = set()
 
     def _key(self, name: str, namespace: str | None) -> Key:
@@ -293,8 +297,43 @@ class InMemoryK8s(K8sControlPlane):
 
     # ---------- Tenant namespaces ----------
 
-    async def ensure_namespace(self, name: str) -> None:
+    async def ensure_namespace(self, name: str) -> bool:
+        if name in self.terminating_namespaces:
+            from voiceplane_gateway.k8s_client import NamespaceTerminatingError
+
+            raise NamespaceTerminatingError(f"Namespace '{name}' is still being deleted")
+        created = name not in self.namespaces
         self.namespaces.add(name)
+        if created:
+            self.created_namespaces.add(name)
+        return created
+
+    async def delete_tenant_namespace(self, namespace: str, *, protected: set[str]) -> bool:
+        """Like the real one: only namespaces this gateway created; the rest are kept."""
+        if namespace in protected or namespace not in self.created_namespaces:
+            return namespace not in self.namespaces and namespace not in protected
+        self.namespaces.discard(namespace)
+        self.created_namespaces.discard(namespace)
+        await self.decommission_tenant_namespace(namespace)
+        return True
+
+    async def ensure_tenant_role_bindings(self, namespace: str, settings: Any) -> None:
+        return None
+
+    async def list_tenant_leftovers(self, namespace: str) -> list[str]:
+        return (
+            [f"voiceagent/{n}" for (ns, n) in self.agents if ns == namespace]
+            + [f"secret/{n}" for (ns, n) in self.secrets if ns == namespace]
+            + [f"configmap/{n}" for (ns, n) in self.configmaps if ns == namespace]
+        )
+
+    async def decommission_tenant_namespace(self, namespace: str) -> None:
+        for ns, name in list(self.agents):
+            if ns == namespace:
+                await self.delete_agent(name, namespace=ns)
+        for store in (self.secrets, self.secret_types, self.configmaps, self.configmap_owners):
+            for key in [k for k in store if k[0] == namespace]:
+                del store[key]
 
     async def ensure_tenant_isolation(self, namespace: str, settings: Any) -> None:
         if not self.connected:
@@ -525,3 +564,79 @@ def live_server(
     for server, thread in reversed(servers):
         server.should_exit = True
         thread.join(timeout=5.0)
+
+
+# --- PostgreSQL backend (testcontainers) -------------------------------------------------------
+# Tests that need the production dialect (SKIP LOCKED, unique-index races, Postgres migrations)
+# use ``postgres_url`` or the ``db_url`` fixture parametrized over SQLite and Postgres.
+# ``VOICEPLANE_TEST_POSTGRES_URL`` points at an existing server instead of starting a container;
+# ``VOICEPLANE_REQUIRE_POSTGRES=1`` (set in CI) turns "Docker unavailable" into a failure.
+_POSTGRES_IMAGE = "postgres:16-alpine"
+
+
+@pytest.fixture(scope="session")
+def postgres_server_url() -> Iterator[str]:
+    import os
+
+    explicit = os.environ.get("VOICEPLANE_TEST_POSTGRES_URL", "").strip()
+    if explicit:
+        yield explicit
+        return
+    try:
+        from testcontainers.community.postgres import PostgresContainer
+
+        container = PostgresContainer(_POSTGRES_IMAGE, driver="asyncpg")
+        container.start()
+    except Exception as exc:  # Docker missing/unreachable, image pull refused, ...
+        if os.environ.get("VOICEPLANE_REQUIRE_POSTGRES") == "1":
+            pytest.fail(f"PostgreSQL test container could not start: {exc}")
+        pytest.skip(f"PostgreSQL test container unavailable: {exc}")
+    try:
+        yield container.get_connection_url()
+    finally:
+        container.stop()
+
+
+async def _fresh_postgres_database(server_url: str) -> tuple[str, Callable[[], Awaitable[None]]]:
+    """Create an empty database on ``server_url``; return its URL and an async dropper."""
+    import uuid
+
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    name = f"vp_test_{uuid.uuid4().hex[:12]}"
+    admin = create_async_engine(server_url, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as conn:
+        await conn.execute(text(f'CREATE DATABASE "{name}"'))
+    await admin.dispose()
+
+    async def drop() -> None:
+        eng = create_async_engine(server_url, isolation_level="AUTOCOMMIT")
+        async with eng.connect() as conn:
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        await eng.dispose()
+
+    return make_url(server_url).set(database=name).render_as_string(hide_password=False), drop
+
+
+@pytest.fixture
+async def postgres_url(postgres_server_url: str) -> AsyncIterator[str]:
+    url, drop = await _fresh_postgres_database(postgres_server_url)
+    try:
+        yield url
+    finally:
+        await drop()
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
+async def db_url(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[str]:
+    """A file-backed database URL shared by several ``SessionStore`` "replicas"."""
+    if request.param == "sqlite":
+        yield f"sqlite+aiosqlite:///{tmp_path / 'shared.db'}"
+        return
+    url, drop = await _fresh_postgres_database(request.getfixturevalue("postgres_server_url"))
+    try:
+        yield url
+    finally:
+        await drop()

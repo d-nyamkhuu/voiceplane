@@ -303,10 +303,19 @@ class SessionTimelineCollector:
         self._closed = True
         self._flush_needed.set()
         if self._flush_task is not None:
-            self._flush_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._flush_task
-            self._flush_task = None
+            # Let a flush that is already on the wire finish: cancelling it after the gateway
+            # stored the batch (but before we dropped it from the buffer) would send it twice.
+            # The loop exits on _closed; the wait outlasts the HTTP client's own timeout.
+            task, self._flush_task = self._flush_task, None
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=15.0)
+            except TimeoutError:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
         try:
             while self._buffer and self.events_url:
                 before_len = len(self._buffer)

@@ -241,6 +241,10 @@ def _revoked_jwt_key(jti: str) -> str:
     return f"voiceplane:jwt-revoked:{jti}"
 
 
+def _sessions_revoked_key(user_id: str) -> str:
+    return f"voiceplane:user-sessions-revoked:{user_id}"
+
+
 def mint_user_jwt(
     secret: str,
     user_id: str,
@@ -279,6 +283,20 @@ async def revoke_user_jwt(ctx: GatewayContext, token: str | None) -> None:
     await ctx.redis.set(_revoked_jwt_key(str(claims["jti"])), "1", ex=ttl)
 
 
+async def revoke_user_sessions(ctx: GatewayContext, user_id: str) -> None:
+    """End every dashboard session the user holds right now (account disabled / deprovisioned).
+
+    The per-request ``is_active`` check only *suspends* a disabled user's sessions; without this
+    cut-off, re-enabling the account would bring every old cookie back to life (including a
+    stolen one). Tokens issued at or before this second stay dead until they would have expired.
+    """
+    await ctx.redis.set(
+        _sessions_revoked_key(user_id),
+        str(int(time.time())),
+        ex=max(1, int(ctx.settings.jwt_ttl_seconds)),
+    )
+
+
 async def _principal_from_user_jwt(
     ctx: GatewayContext, token: str, *, expired_detail: str
 ) -> Principal | None:
@@ -288,6 +306,9 @@ async def _principal_from_user_jwt(
         return None
     jti = claims.get("jti")
     if not jti or await ctx.redis.get(_revoked_jwt_key(str(jti))):
+        raise HTTPException(status_code=401, detail=expired_detail)
+    cutoff = await ctx.redis.get(_sessions_revoked_key(str(claims["sub"])))
+    if cutoff is not None and int(claims.get("iat", 0)) <= int(cutoff):
         raise HTTPException(status_code=401, detail=expired_detail)
     user = await ctx.sessions.get_user_by_id(str(claims["sub"]))
     if user is None or not user.is_active:

@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from kubernetes_asyncio import client, config
@@ -44,6 +44,30 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("voiceplane_gateway.k8s")
 
+_CONFLICT_ATTEMPTS = 5
+
+
+async def _retry_on_conflict(what: str, write: Callable[[], Awaitable[Any]]) -> Any:
+    """Run an idempotent read-then-replace ``write``, retrying a lost resourceVersion race.
+
+    Kubernetes controllers keep rewriting status on the objects the gateway replaces (the
+    operator updates VoiceAgent status, the quota/disruption controllers ResourceQuota/PDB
+    status) whenever pods come and go, so with a busy warm pool a replace can lose to a
+    status write with 409. Each attempt re-reads, so a retry applies the caller's change on
+    top of the latest version. Other errors, and a conflict that persists, propagate.
+    """
+    for attempt in range(1, _CONFLICT_ATTEMPTS + 1):
+        try:
+            return await write()
+        except ApiException as exc:
+            if exc.status != 409 or attempt == _CONFLICT_ATTEMPTS:
+                raise
+            logger.info(
+                "%s conflicted (attempt %d/%d); retrying", what, attempt, _CONFLICT_ATTEMPTS
+            )
+            await asyncio.sleep(0.05 * attempt)
+    raise AssertionError("unreachable")
+
 
 def _crd(namespace: str, **kwargs: Any) -> dict[str, Any]:
     """Keyword arguments addressing VoiceAgent objects in ``namespace``."""
@@ -75,6 +99,11 @@ def _secret_summary(
         keys=sorted((secret.data or {}).keys()) if keys is None else keys,
         **extra,
     )
+
+
+class NamespaceTerminatingError(Exception):
+    """The namespace is still being deleted (a just-removed organization's), so it cannot be
+    registered again until Kubernetes has finished removing it."""
 
 
 class K8sControlPlane:
@@ -163,6 +192,15 @@ class K8sControlPlane:
 
     async def upsert_agent(
         self, name: str, spec: VoiceAgentSpec, namespace: str | None = None
+    ) -> AgentResponse:
+        ns = namespace or self.default_namespace
+        return await _retry_on_conflict(
+            f"VoiceAgent {ns}/{name} update",
+            lambda: self._upsert_agent_once(name, spec, ns),
+        )
+
+    async def _upsert_agent_once(
+        self, name: str, spec: VoiceAgentSpec, namespace: str | None
     ) -> AgentResponse:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
@@ -362,14 +400,9 @@ class K8sControlPlane:
         selector = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
         if agent_name:
             selector = f"{LABEL_AGENT}={agent_name},{selector}"
-        targets = await self._expand_namespaces(ns)
-        pod_lists = await asyncio.gather(
-            *(
-                core.list_namespaced_pod(namespace=target, label_selector=selector)
-                for target in targets
-            )
+        pods = await self._list_in_namespaces(
+            ns, lambda target: core.list_namespaced_pod(namespace=target, label_selector=selector)
         )
-        pods: list[Any] = [pod for pod_list in pod_lists for pod in pod_list.items]
         summaries: list[PodSummary] = []
         for pod in pods:
             d = pod.to_dict()
@@ -378,18 +411,12 @@ class K8sControlPlane:
             status = d.get("status") or {}
             spec = d.get("spec") or {}
             conditions = status.get("conditions") or []
-            ready = any(
-                c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
-            )
+            ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
             waiting_reason: str | None = None
             waiting_message: str | None = None
             c_statuses = list(
-                status.get("init_container_statuses")
-                or status.get("initContainerStatuses")
-                or []
-            ) + list(
-                status.get("container_statuses") or status.get("containerStatuses") or []
-            )
+                status.get("init_container_statuses") or status.get("initContainerStatuses") or []
+            ) + list(status.get("container_statuses") or status.get("containerStatuses") or [])
             for cs in c_statuses:
                 if not isinstance(cs, dict):
                     continue
@@ -528,14 +555,10 @@ class K8sControlPlane:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         selector = None if include_external else f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
-        targets = await self._expand_namespaces(ns)
-        secret_lists = await asyncio.gather(
-            *(
-                core.list_namespaced_secret(namespace=target, label_selector=selector)
-                for target in targets
-            )
+        found = await self._list_in_namespaces(
+            ns,
+            lambda target: core.list_namespaced_secret(namespace=target, label_selector=selector),
         )
-        found: list[Any] = [s for res in secret_lists for s in res.items]
         from voiceplane_gateway.auth_service import is_reserved_system_namespace
 
         attachable_types = {"Opaque", "kubernetes.io/dockerconfigjson"}
@@ -555,10 +578,7 @@ class K8sControlPlane:
     ) -> SecretSetSummary:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        encoded = {
-            k: base64.b64encode(v.encode("utf-8")).decode("ascii")
-            for k, v in data.items()
-        }
+        encoded = {k: base64.b64encode(v.encode("utf-8")).decode("ascii") for k, v in data.items()}
         secret_body = client.V1Secret(
             metadata=client.V1ObjectMeta(
                 name=name,
@@ -751,9 +771,7 @@ class K8sControlPlane:
                 continue
         return decoded
 
-    async def get_secret(
-        self, name: str, namespace: str | None = None
-    ) -> SecretSetSummary | None:
+    async def get_secret(self, name: str, namespace: str | None = None) -> SecretSetSummary | None:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         with ignore_404():
@@ -773,6 +791,34 @@ class K8sControlPlane:
         res = await self._core.list_namespace(label_selector=f"{LABEL_TENANT_NAMESPACE}=true")
         return [n.metadata.name for n in res.items]
 
+    async def _list_in_namespaces(
+        self, namespace: str, list_call: Callable[[str], Awaitable[Any]]
+    ) -> list[Any]:
+        """Run a namespaced list call in ``namespace`` (or every tenant namespace for ``*``).
+
+        For ``*``, a tenant namespace the gateway may not read (403: e.g. one left labelled by
+        an organization whose creation failed before its RoleBinding existed) is skipped with a
+        warning, so one broken tenant does not take down the all-organizations view. Any other
+        error, and every error for a single namespace, still propagates.
+        """
+        targets = await self._expand_namespaces(namespace)
+        results = await asyncio.gather(
+            *(list_call(target) for target in targets), return_exceptions=namespace == "*"
+        )
+        items: list[Any] = []
+        for target, res in zip(targets, results, strict=True):
+            if isinstance(res, BaseException):
+                if isinstance(res, ApiException) and res.status == 403:
+                    logger.warning(
+                        "Skipping tenant namespace %s in a cluster-wide listing: the gateway has "
+                        "no access there (register the organization again to repair its RBAC)",
+                        target,
+                    )
+                    continue
+                raise res
+            items.extend(res.items)
+        return items
+
     async def get_secret_type(self, name: str, namespace: str) -> str | None:
         if not self.connected or self._core is None:
             return None
@@ -781,14 +827,15 @@ class K8sControlPlane:
             return sec.type or "Opaque"
         return None
 
-    async def ensure_namespace(self, name: str) -> None:
+    async def ensure_namespace(self, name: str) -> bool:
         """Create a tenant namespace, or accept an existing one only if it is a tenant (M1).
 
         Existing namespaces without the ``voiceplane.io/tenant=true`` label (default, argocd,
-        vault, monitoring, ...) are never adopted.
+        vault, monitoring, ...) are never adopted. Returns True when the namespace was created
+        by this call (so it cannot hold a previous tenant's objects).
         """
         if not self.connected or self._core is None:
-            return
+            return False
         existing = None
         with ignore_404():
             existing = await self._core.read_namespace(name=name)
@@ -808,22 +855,118 @@ class K8sControlPlane:
                 },
             }
             await self._core.create_namespace(body=body)
-            return
+            return True
+        if (existing.metadata and existing.metadata.deletion_timestamp) or (
+            existing.status and existing.status.phase == "Terminating"
+        ):
+            raise NamespaceTerminatingError(
+                f"Namespace '{name}' is still being deleted; try again once it is gone"
+            )
         labels = (existing.metadata.labels or {}) if existing.metadata else {}
         if labels.get(LABEL_TENANT_NAMESPACE) != "true":
             raise PermissionError(
                 f"Namespace '{name}' exists and is not a Voiceplane tenant namespace; "
                 "refusing to adopt it"
             )
+        return False
+
+    async def list_tenant_leftovers(self, namespace: str) -> list[str]:
+        """Voiceplane-managed objects still in ``namespace`` (``kind/name``), for S3.
+
+        A tenant namespace that still holds VoiceAgents or managed Secrets/ConfigMaps belonged
+        to a previous project; adopting it would hand that data to the new project.
+        """
+        if not self.connected or self._core is None:
+            return []
+        core, custom = self._require_connected()
+        managed = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+        found: list[str] = []
+        with ignore_404():
+            agents = await custom.list_namespaced_custom_object(**_crd(namespace))
+            found += [
+                f"voiceagent/{(i.get('metadata') or {}).get('name')}"
+                for i in agents.get("items", [])
+            ]
+        with ignore_404():
+            secrets = await core.list_namespaced_secret(namespace=namespace, label_selector=managed)
+            found += [f"secret/{s.metadata.name}" for s in secrets.items]
+        with ignore_404():
+            cms = await core.list_namespaced_config_map(namespace=namespace, label_selector=managed)
+            found += [f"configmap/{c.metadata.name}" for c in cms.items]
+        return found
+
+    async def delete_tenant_namespace(self, namespace: str, *, protected: set[str]) -> bool:
+        """Delete a tenant namespace that Voiceplane itself created, with everything left in it.
+
+        Returns True when deletion was requested (or the namespace is already gone) and False
+        when the namespace is kept: one in ``protected`` (the platform's own namespaces), a
+        reserved system namespace, or a namespace the gateway did not create (no
+        ``managed-by=voiceplane-operator`` + ``voiceplane.io/tenant=true`` labels, e.g. one a
+        platform team pre-created and the gateway adopted). The chart's admission policy holds
+        the gateway to the same rule. Deletion is asynchronous: the namespace is Terminating
+        until Kubernetes has removed its contents.
+        """
+        if not self.connected or self._core is None:
+            return False
+        from voiceplane_gateway.auth_service import is_reserved_system_namespace
+
+        if namespace in protected or is_reserved_system_namespace(namespace):
+            return False
+        existing = None
+        with ignore_404():
+            existing = await self._core.read_namespace(name=namespace)
+        if existing is None:
+            return True
+        labels = (existing.metadata.labels or {}) if existing.metadata else {}
+        if (
+            labels.get(LABEL_TENANT_NAMESPACE) != "true"
+            or labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE
+        ):
+            return False
+        with ignore_404():
+            await self._core.delete_namespace(name=namespace)
+        return True
+
+    async def decommission_tenant_namespace(self, namespace: str) -> None:
+        """Delete every VoiceAgent and managed Secret/ConfigMap in a tenant namespace (S3).
+
+        Fails closed: any error propagates so the project is not deleted with data left behind.
+        A namespace the gateway created is then removed by :meth:`delete_tenant_namespace`; one
+        it only adopted is kept, and refused for adoption by :meth:`list_tenant_leftovers` if
+        anything managed remains.
+        """
+        if not self.connected or self._core is None:
+            return
+        core, _ = self._require_connected()
+        for agent in await self.list_agents(namespace=namespace):
+            await self.delete_agent(agent.name, namespace=namespace)
+        managed = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+        secrets = await core.list_namespaced_secret(namespace=namespace, label_selector=managed)
+        for s in secrets.items:
+            with ignore_404():
+                await core.delete_namespaced_secret(name=s.metadata.name, namespace=namespace)
+        cms = await core.list_namespaced_config_map(namespace=namespace, label_selector=managed)
+        for c in cms.items:
+            with ignore_404():
+                await core.delete_namespaced_config_map(name=c.metadata.name, namespace=namespace)
 
     async def ensure_tenant_isolation(self, namespace: str, settings: Any) -> None:
         """Bind tenant roles and apply NetworkPolicy, ResourceQuota and LimitRange.
 
         Fails closed: any error propagates so callers do not activate a project (or deploy an
-        agent) in a namespace without isolation.
+        agent) in a namespace without isolation. A 409 is retried: every step is an idempotent
+        read-then-create-or-replace, and Kubernetes controllers rewrite the ResourceQuota/PDB
+        status (bumping resourceVersion) whenever pods come and go, so a busy warm pool makes
+        the replace lose that race now and then.
         """
         if not self.connected:
             return
+        await _retry_on_conflict(
+            f"Tenant isolation write in {namespace}",
+            lambda: self._ensure_tenant_isolation_once(namespace, settings),
+        )
+
+    async def _ensure_tenant_isolation_once(self, namespace: str, settings: Any) -> None:
         await self._ensure_role_bindings(namespace, settings)
         await self.ensure_project_network_policy(
             namespace,
@@ -876,6 +1019,13 @@ class K8sControlPlane:
             return
         body["metadata"]["resourceVersion"] = current.metadata.resource_version
         await replace(name=name, namespace=namespace, body=body)
+
+    async def ensure_tenant_role_bindings(self, namespace: str, settings: Any) -> None:
+        """Grant the gateway/operator their tenant roles in ``namespace`` (needed before the
+        gateway can even list objects there, e.g. for the S3 leftover check)."""
+        if not self.connected:
+            return
+        await self._ensure_role_bindings(namespace, settings)
 
     async def _ensure_role_bindings(self, namespace: str, settings: Any) -> None:
         """Bind the gateway/operator tenant ClusterRoles in this namespace only (H2)."""
@@ -1037,9 +1187,7 @@ class K8sControlPlane:
                 name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
             )
         if current is None:
-            await self._networking.create_namespaced_network_policy(
-                namespace=namespace, body=body
-            )
+            await self._networking.create_namespaced_network_policy(namespace=namespace, body=body)
             return
         current_spec = self._api_client.sanitize_for_serialization(current.spec)
         if current_spec != desired_spec:
@@ -1102,9 +1250,7 @@ class K8sControlPlane:
                 return
             raise
 
-    async def delete_secret_key(
-        self, name: str, key: str, namespace: str | None = None
-    ) -> bool:
+    async def delete_secret_key(self, name: str, key: str, namespace: str | None = None) -> bool:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         with ignore_404():

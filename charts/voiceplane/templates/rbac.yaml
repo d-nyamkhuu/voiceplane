@@ -4,7 +4,8 @@
 {{- $gwTenant := include "voiceplane.gatewayTenantRole" . -}}
 {{- $opTenant := include "voiceplane.operatorTenantRole" . -}}
 # Least-privilege RBAC (H2):
-# - Cluster-wide bindings only for read access, namespace creation and RoleBinding provisioning.
+# - Cluster-wide bindings only for read access, tenant namespace creation/deletion and
+#   RoleBinding provisioning.
 # - All tenant mutations (secrets, configmaps, pods, ...) come from the *-tenant ClusterRoles,
 #   which are bound per tenant namespace via RoleBindings (Helm: agents namespace; gateway: new
 #   tenant namespaces). A ValidatingAdmissionPolicy restricts where the gateway may bind them.
@@ -31,9 +32,11 @@ metadata:
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
 rules:
+  # delete: removing an organization removes the namespace the gateway created for it. The
+  # admission policy below limits it to namespaces labelled tenant=true + managed-by=voiceplane.
   - apiGroups: [""]
     resources: ["namespaces"]
-    verbs: ["get", "list", "watch", "create"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: ["voiceplane.io"]
     resources: ["voiceagents"]
     verbs: ["get", "list", "watch"]
@@ -217,7 +220,9 @@ subjects:
 {{- if .Values.rbac.admissionPolicy.enabled }}
 ---
 # The gateway may only bind the tenant ClusterRoles (to the platform ServiceAccounts) inside
-# namespaces labelled voiceplane.io/tenant=true, and may only create Namespaces carrying that label.
+# namespaces labelled voiceplane.io/tenant=true, may only create Namespaces carrying that label,
+# and may only delete Namespaces it created itself (tenant=true and managed-by=voiceplane-operator):
+# never kube-system, the release or agents namespace, or anything a platform team owns.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -234,7 +239,7 @@ spec:
         resources: ["rolebindings"]
       - apiGroups: [""]
         apiVersions: ["*"]
-        operations: ["CREATE", "UPDATE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["namespaces"]
   matchConditions:
     - name: is-voiceplane-gateway
@@ -257,11 +262,21 @@ spec:
            object.subjects.all(s, s.kind == "ServiceAccount" && s.namespace == "{{ .Release.Namespace }}" && s.name == "{{ $opSa }}"))))
       message: "the gateway may only bind {{ $gwTenant }} to its own ServiceAccount and {{ $opTenant }} to the operator ServiceAccount"
     - expression: >-
-        request.resource.resource != "namespaces" ||
+        request.resource.resource != "namespaces" || request.operation == "DELETE" ||
         (has(object.metadata.labels) &&
          "voiceplane.io/tenant" in object.metadata.labels &&
          object.metadata.labels["voiceplane.io/tenant"] == "true")
       message: "namespaces created by the gateway must carry the label voiceplane.io/tenant=true"
+    - expression: >-
+        request.resource.resource != "namespaces" || request.operation != "DELETE" ||
+        (oldObject.metadata.name != "{{ .Release.Namespace }}" &&
+         oldObject.metadata.name != "{{ .Values.global.agentsNamespace }}" &&
+         has(oldObject.metadata.labels) &&
+         "voiceplane.io/tenant" in oldObject.metadata.labels &&
+         oldObject.metadata.labels["voiceplane.io/tenant"] == "true" &&
+         "app.kubernetes.io/managed-by" in oldObject.metadata.labels &&
+         oldObject.metadata.labels["app.kubernetes.io/managed-by"] == "voiceplane-operator")
+      message: "the gateway may only delete tenant namespaces it created (voiceplane.io/tenant=true, app.kubernetes.io/managed-by=voiceplane-operator)"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
