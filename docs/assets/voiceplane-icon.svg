@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Voiceplane">
+  <rect width="64" height="64" rx="14" fill="#1f2a44"/>
+  <g fill="none" stroke="#7dd3fc" stroke-width="4" stroke-linecap="round">
+    <path d="M14 32v0"/>
+    <path d="M22 24v16"/>
+    <path d="M30 16v32"/>
+    <path d="M38 22v20"/>
+    <path d="M46 27v10"/>
+    <path d="M52 31v2"/>
+  </g>
+</svg>

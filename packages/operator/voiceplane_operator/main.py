@@ -36,6 +36,7 @@ from voiceplane_common.crd import VoiceAgentSpec, build_canary_pod_spec, compute
 from voiceplane_common.k8s import ignore_404
 from voiceplane_common.state import DEMAND_CHANNEL
 
+from voiceplane_operator.host_network import HostNetworkPolicySync, parse_skeletons
 from voiceplane_operator.leader import LeaseLeaderElector
 from voiceplane_operator.pod_builder import PodSpecRejected, build_agent_pod_manifest
 from voiceplane_operator.reconciler import PodSnapshot, plan_reconciliation
@@ -56,6 +57,8 @@ _redis_sync: OperatorRedisSync | None = None
 _demand_task: asyncio.Task[Any] | None = None
 _leader_elector: LeaseLeaderElector | None = None
 _networking_v1: client.NetworkingV1Api | None = None
+_host_network: HostNetworkPolicySync | None = None
+_host_network_task: asyncio.Task[Any] | None = None
 
 # Per-(namespace, agent) serialization locks to prevent concurrent reconciles from overshooting
 # maxAgents, plus last-patched status cache to skip no-op K8s API status PATCHes.
@@ -156,6 +159,15 @@ class OperatorConfig(BaseSettings):
     expected_policy_spec: Annotated[Any, NoDecode, BeforeValidator(_json_or_none)] = Field(
         None, validation_alias="VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON"
     )
+    # Rule skeletons of the node-address policies for host-network LiveKit/SIP (unset: the
+    # operator neither discovers nor cleans up; {}: it only removes the ones it created).
+    host_network_policies: Annotated[Any, NoDecode, BeforeValidator(parse_skeletons)] = Field(
+        None, validation_alias="VOICEPLANE_HOST_NETWORK_POLICIES_JSON"
+    )
+    host_network_resync_seconds: float = Field(
+        15.0, validation_alias="VOICEPLANE_HOST_NETWORK_RESYNC_SECONDS"
+    )
+    operator_deployment: str | None = Field(None, validation_alias="VOICEPLANE_OPERATOR_DEPLOYMENT")
 
 
 operator_config = OperatorConfig()
@@ -422,6 +434,13 @@ async def reconcile_agent(
         )
 
     # Spawn new pre-warmed pods to satisfy minAgents + demand (stable + canary tracks)
+    if (plan.pods_to_create or plan.canary_pods_to_create) and _host_network is not None:
+        # A new tenant namespace gets its node-address policy before its first agent pod, not
+        # one resync later (the agent could not reach a host-network LiveKit/SIP until then).
+        try:
+            await _host_network.ensure_tenant_namespace(namespace)
+        except Exception as exc:
+            logger.warning("Could not apply host-network NetworkPolicy in %s: %s", namespace, exc)
     if (plan.pods_to_create or plan.canary_pods_to_create) and not await _namespace_isolated(
         namespace
     ):
@@ -663,7 +682,7 @@ async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -
 
 @kopf.on.startup()
 async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
-    global _demand_task, _leader_elector
+    global _demand_task, _leader_elector, _host_network, _host_network_task
     settings.posting.level = logging.WARNING
     settings.watching.connect_timeout = 30
     settings.watching.server_timeout = 60
@@ -686,14 +705,28 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
         )
         await _leader_elector.start()
     _demand_task = asyncio.create_task(_demand_listener_loop(), name="redis-demand-listener")
+    if operator_config.host_network_policies is not None:
+        _host_network = HostNetworkPolicySync(
+            skeletons=operator_config.host_network_policies,
+            release_namespace=operator_config.operator_namespace,
+            operator_deployment=operator_config.operator_deployment,
+            is_leader=_is_active_leader,
+            resync_seconds=operator_config.host_network_resync_seconds,
+        )
+        _host_network_task = asyncio.create_task(
+            _host_network.run(), name="host-network-policies"
+        )
 
 
 @kopf.on.cleanup()
 async def on_cleanup(**_kwargs: Any) -> None:
-    if _demand_task is not None:
-        _demand_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await _demand_task
+    for task in (_demand_task, _host_network_task):
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    if _host_network is not None:
+        await _host_network.close()
     if _leader_elector is not None:
         await _leader_elector.stop()
     if _redis is not None:

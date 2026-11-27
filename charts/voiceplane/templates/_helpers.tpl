@@ -1,11 +1,155 @@
+{{/* Resource-name prefix: fullnameOverride, else the release name. */}}
 {{- define "voiceplane.fullname" -}}
-{{- printf "%s" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- .Values.fullnameOverride | default .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Name of a component resource: <fullname>-<suffix>, with the prefix truncated so the whole name stays
+a valid 63-character DNS label (Services, Pods). Usage: include "voiceplane.name" (list . "gateway")
+*/}}
+{{- define "voiceplane.name" -}}
+{{- $suffix := index . 1 -}}
+{{- printf "%s-%s" (include "voiceplane.fullname" (index . 0) | trunc (int (sub 62 (len $suffix))) | trimSuffix "-") $suffix -}}
+{{- end -}}
+
+{{/* Name of a cluster-scoped resource: unique per release AND release namespace. */}}
+{{- define "voiceplane.clusterName" -}}
+{{- $ctx := index . 0 -}}
+{{- printf "%s-%s-%s" (include "voiceplane.fullname" $ctx) $ctx.Release.Namespace (index . 1) -}}
+{{- end -}}
+
+{{- define "voiceplane.chartLabel" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
 {{- define "voiceplane.labels" -}}
+helm.sh/chart: {{ include "voiceplane.chartLabel" . }}
+app.kubernetes.io/name: {{ .Values.nameOverride | default .Chart.Name | trunc 63 | trimSuffix "-" }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/part-of: voiceplane
+{{- end -}}
+
+{{/*
+Pod-level scheduling and metadata knobs shared by every chart-owned workload. Reads, from the
+component's values: nodeSelector, tolerations, affinity, topologySpreadConstraints,
+priorityClassName. When the component runs more than one replica and sets no
+topologySpreadConstraints, a soft spread across nodes is added. Usage:
+  include "voiceplane.podScheduling" (dict "ctx" $ "values" .Values.gateway "component" "gateway" "replicas" 2)
+*/}}
+{{- define "voiceplane.podScheduling" -}}
+{{- $v := .values | default dict -}}
+{{- with $v.priorityClassName }}
+priorityClassName: {{ . | quote }}
+{{- end }}
+{{- with $v.nodeSelector }}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with $v.tolerations }}
+tolerations:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with $v.affinity }}
+affinity:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- if $v.topologySpreadConstraints }}
+topologySpreadConstraints:
+  {{- toYaml $v.topologySpreadConstraints | nindent 2 }}
+{{- else if gt (int (.replicas | default 1)) 1 }}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list .ctx .component) | nindent 8 }}
+{{- end }}
+{{- end -}}
+
+{{/* Extra pod labels/annotations of a component (podLabels / podAnnotations values). */}}
+{{- define "voiceplane.podLabels" -}}
+{{- with (.podLabels | default dict) }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Checksum of exactly the credentials a component consumes, so a change to one component's secret
+restarts only that component. Each id is a chart credential (see resolveSecrets/infraCredentials)
+or "app:<key>" for a key of the gateway application Secret. Credentials held in a pre-created
+Secret (existingSecret) are hashed from a lookup of that Secret, so rotating it rolls the pods on
+the next helm upgrade (renders without cluster access hash only its name and key).
+Usage: include "voiceplane.secretChecksum" (list . "redisPassword" "app:jwtSecret")
+*/}}
+{{- define "voiceplane.secretChecksum" -}}
+{{- $ctx := index . 0 -}}
+{{- include "voiceplane.resolveSecrets" $ctx -}}
+{{- $s := $ctx.Values.platform.__voiceplaneSecrets -}}
+{{- $creds := include "voiceplane.infraCredentials" $ctx | fromJson -}}
+{{- $used := include "voiceplane.infraUsed" $ctx | fromJsonArray -}}
+{{- $parts := list -}}
+{{- range $id := rest . -}}
+{{- if or (hasPrefix "app:" $id) (hasPrefix "ext:" $id) (not (hasKey $creds $id)) (has $id $used) -}}
+{{- if hasPrefix "ext:" $id -}}
+{{- $ref := splitList "/" (trimPrefix "ext:" $id) -}}
+{{- $parts = append $parts (include "voiceplane.externalSecretDigest" (list $ctx (first $ref) (last $ref))) -}}
+{{- else if hasPrefix "app:" $id -}}
+{{- $key := trimPrefix "app:" $id -}}
+{{- if $ctx.Values.gateway.existingSecret -}}
+{{- $parts = append $parts (include "voiceplane.externalSecretDigest" (list $ctx $ctx.Values.gateway.existingSecret $key)) -}}
+{{- else -}}
+{{- $parts = append $parts (printf "%s=%s" $key (include "voiceplane.appSecretValue" (list $ctx $key))) -}}
+{{- end -}}
+{{- else if hasKey $creds $id -}}
+{{- $c := index $creds $id -}}
+{{- if $c.external -}}
+{{- $parts = append $parts (include "voiceplane.externalSecretDigest" (list $ctx $c.secret $c.key)) -}}
+{{- else -}}
+{{- $parts = append $parts (printf "%s=%s" $id (index $s $id | default "")) -}}
+{{- end -}}
+{{- else -}}
+{{- $parts = append $parts (printf "%s=%s" $id (index $s $id | default "")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- join "\n" $parts | sha256sum -}}
+{{- end -}}
+
+{{/* "<secret>/<key>=<value hash>" of a pre-created Secret key (name and key only without cluster access). */}}
+{{- define "voiceplane.externalSecretDigest" -}}
+{{- $ctx := index . 0 -}}
+{{- $name := index . 1 -}}
+{{- $key := index . 2 -}}
+{{- $found := lookup "v1" "Secret" $ctx.Release.Namespace $name -}}
+{{- $val := "" -}}
+{{- if $found -}}
+{{- $val = dig "data" $key "" $found -}}
+{{- end -}}
+{{- printf "%s/%s=%s" $name $key ($val | sha256sum) -}}
+{{- end -}}
+
+{{/* Value of a gateway application key in the chart-managed Secret (used for checksums). */}}
+{{- define "voiceplane.appSecretValue" -}}
+{{- $ctx := index . 0 -}}
+{{- $key := index . 1 -}}
+{{- $s := $ctx.Values.platform.__voiceplaneSecrets -}}
+{{- $g := $ctx.Values.gateway -}}
+{{- $direct := dict
+  "telephonyAuthSecret" $g.telephonyAuthSecret
+  "oauth2ClientSecret" $g.auth.oauth2.clientSecret
+  "scimBearerToken" $g.auth.scim.bearerToken
+  "dailyApiKey" $g.dailyApiKey
+  "publicApiKeys" $g.publicApiKeys
+  "privateApiKeys" $g.privateApiKeys
+  "databaseUrl" $g.databaseUrl -}}
+{{- if hasKey $direct $key -}}
+{{- index $direct $key | default "" | toString -}}
+{{- else -}}
+{{- index $s $key | default "" | toString -}}
+{{- end -}}
 {{- end -}}
 
 {{/* Labels for a component's resources. Usage: include "voiceplane.componentLabels" (list . "gateway") */}}
@@ -58,29 +202,29 @@ securityContext:
 {{- if .Values.gateway.existingSecret -}}
 {{ .Values.gateway.existingSecret }}
 {{- else -}}
-{{ include "voiceplane.fullname" . }}-secrets
+{{ include "voiceplane.name" (list . "secrets") }}
 {{- end -}}
 {{- end -}}
 
 {{/* Chart-managed Secret, always rendered: the credentials no component Secret supplies. */}}
 {{- define "voiceplane.chartSecretName" -}}
-{{ include "voiceplane.fullname" . }}-secrets
+{{ include "voiceplane.name" (list . "secrets") }}
 {{- end -}}
 
 {{- define "voiceplane.gatewaySaName" -}}
-{{ include "voiceplane.fullname" . }}-gateway
+{{ include "voiceplane.name" (list . "gateway") }}
 {{- end -}}
 
 {{- define "voiceplane.operatorSaName" -}}
-{{ include "voiceplane.fullname" . }}-operator
+{{ include "voiceplane.name" (list . "operator") }}
 {{- end -}}
 
 {{- define "voiceplane.gatewayTenantRole" -}}
-{{ include "voiceplane.fullname" . }}-gateway-tenant
+{{ include "voiceplane.clusterName" (list . "gateway-tenant") }}
 {{- end -}}
 
 {{- define "voiceplane.operatorTenantRole" -}}
-{{ include "voiceplane.fullname" . }}-operator-tenant
+{{ include "voiceplane.clusterName" (list . "operator-tenant") }}
 {{- end -}}
 
 {{/*
@@ -107,12 +251,12 @@ true
 {{- end -}}
 
 {{/*
-Resolve every chart-owned credential exactly once per render (memoized in .Values.global) so all
+Resolve every chart-owned credential exactly once per render (memoized in .Values.platform) so all
 templates see the same value. Precedence: explicit value > existing chart Secret (lookup, kept
 stable across upgrades unless it is a known default or too short) > randAlphaNum.
 */}}
 {{- define "voiceplane.resolveSecrets" -}}
-{{- if not (hasKey .Values.global "__voiceplaneSecrets") -}}
+{{- if not (hasKey .Values.platform "__voiceplaneSecrets") -}}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace (include "voiceplane.chartSecretName" .) -}}
 {{- $data := dict -}}
 {{- if $existing -}}
@@ -124,9 +268,9 @@ stable across upgrades unless it is a known default or too short) > randAlphaNum
   (list "internalAuthSecret" .Values.gateway.internalAuthSecret 32 "")
   (list "adminPassword" .Values.gateway.auth.adminPassword 32 "")
   (list "proxySharedSecret" .Values.gateway.proxySharedSecret 32 "")
-  (list "redisPassword" .Values.redis.password 32 "")
-  (list "livekitApiKey" .Values.livekit.apiKey 8 "API")
-  (list "livekitApiSecret" .Values.livekit.apiSecret 32 "")
+  (list "redisPassword" (include "voiceplane.redisPasswordValue" .) 32 "")
+  (list "livekitApiKey" (include "voiceplane.livekitApiKeyValue" .) 3 "API")
+  (list "livekitApiSecret" (include "voiceplane.livekitApiSecretValue" .) 32 "")
   (list "turnSharedSecret" .Values.coturn.sharedSecret 32 "")
 -}}
 {{- $out := dict -}}
@@ -152,8 +296,8 @@ stable across upgrades unless it is a known default or too short) > randAlphaNum
 {{- $generated = append $generated $key -}}
 {{- end -}}
 {{- end -}}
-{{- $_ := set .Values.global "__voiceplaneSecrets" $out -}}
-{{- $_ := set .Values.global "__voiceplaneGenerated" $generated -}}
+{{- $_ := set .Values.platform "__voiceplaneSecrets" $out -}}
+{{- $_ := set .Values.platform "__voiceplaneGenerated" $generated -}}
 {{- end -}}
 {{- end -}}
 
@@ -219,17 +363,210 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* True when the bundled Redis is deployed: redis.externalUrl always wins over redis.enabled. */}}
+{{/* True when the bundled Valkey subchart is the Redis (validate.yaml refuses it with externalUrl). */}}
 {{- define "voiceplane.bundledRedis" -}}
-{{- if and .Values.redis.enabled (not .Values.redis.externalUrl) -}}
+{{- if and .Values.valkey.enabled (not .Values.redis.externalUrl) -}}
 true
 {{- end -}}
 {{- end -}}
 
+{{/* Values of a subchart (empty dict when absent). Usage: include "voiceplane.sub" (list . "livekit-server") | fromJson */}}
+{{- define "voiceplane.sub" -}}
+{{- index (index . 0).Values (index . 1) | default dict | toJson -}}
+{{- end -}}
+
+{{/* Fullname a standard "helm create" chart gives itself (fullnameOverride, "release contains
+chart name", else <release>-<name>). Usage: include "voiceplane.subFullname" (list . "valkey") */}}
+{{- define "voiceplane.subFullname" -}}
+{{- $ctx := index . 0 -}}
+{{- $chart := index . 1 -}}
+{{- $v := include "voiceplane.sub" (list $ctx $chart) | fromJson -}}
+{{- if $v.fullnameOverride -}}
+{{- $v.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := $v.nameOverride | default $chart -}}
+{{- if contains $name $ctx.Release.Name -}}
+{{- $ctx.Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" $ctx.Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* app.kubernetes.io/name a subchart gives its pods (nameOverride, else the chart name). */}}
+{{- define "voiceplane.subName" -}}
+{{- $v := include "voiceplane.sub" . | fromJson -}}
+{{- $v.nameOverride | default (index . 1) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/* Valkey Service clients use: the HAProxy front end when enabled, else the primary Service. */}}
+{{- define "voiceplane.valkeyService" -}}
+{{- $full := include "voiceplane.subFullname" (list . "valkey") -}}
+{{- if dig "haproxy" "enabled" false .Values.valkey -}}
+{{- printf "%s-haproxy" ($full | trunc 54 | trimSuffix "-") -}}
+{{- else -}}
+{{- $full -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "voiceplane.valkeyPort" -}}
+{{- if dig "haproxy" "enabled" false .Values.valkey -}}
+{{- dig "haproxy" "service" "port" 6379 .Values.valkey -}}
+{{- else -}}
+{{- dig "service" "port" 6379 .Values.valkey -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Valkey server port on the pods (the NetworkPolicy port; HAProxy listens on the same one). */}}
+{{- define "voiceplane.valkeyPodPort" -}}
+{{- dig "service" "port" 6379 .Values.valkey -}}
+{{- end -}}
+
+{{/* podSelector body matching the Valkey server, Sentinel and HAProxy pods of this release. */}}
+{{- define "voiceplane.valkeyPodSelector" -}}
+{{- $n := include "voiceplane.subName" (list . "valkey") -}}
+matchLabels:
+  app.kubernetes.io/instance: {{ .Release.Name | quote }}
+matchExpressions:
+  - key: app.kubernetes.io/name
+    operator: In
+    values:
+      - {{ $n | quote }}
+      - {{ printf "%s-sentinel" ($n | trunc 54 | trimSuffix "-") | quote }}
+      - {{ printf "%s-haproxy" ($n | trunc 55 | trimSuffix "-") | quote }}
+{{- end -}}
+
+{{/* LiveKit server (subchart) Service name and port, and its pods' labels. */}}
+{{- define "voiceplane.livekitServerService" -}}
+{{- include "voiceplane.subFullname" (list . "livekit-server") -}}
+{{- end -}}
+
+{{- define "voiceplane.livekitServerServicePort" -}}
+{{- dig "loadBalancer" "servicePort" 80 (index .Values "livekit-server") -}}
+{{- end -}}
+
+{{/* LiveKit ports from the livekit-server values, as JSON {ws, tcp, udp, rangeStart, rangeEnd}. */}}
+{{- define "voiceplane.livekitPorts" -}}
+{{- $lk := dig "livekit" dict (index .Values "livekit-server") -}}
+{{- $rtc := $lk.rtc | default dict -}}
+{{- dict "ws" (int ($lk.port | default 7880)) "tcp" (int ($rtc.tcp_port | default 0)) "udp" (int ($rtc.udp_port | default 0)) "rangeStart" (int ($rtc.port_range_start | default 50000)) "rangeEnd" (int ($rtc.port_range_end | default 60000)) | toJson -}}
+{{- end -}}
+
+{{- define "voiceplane.livekitPodSelector" -}}
+matchLabels:
+  app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  app.kubernetes.io/name: {{ include "voiceplane.subName" (list . "livekit-server") | quote }}
+{{- end -}}
+
+{{- define "voiceplane.egressPodSelector" -}}
+matchLabels:
+  app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  app.kubernetes.io/name: {{ include "voiceplane.subName" (list . "egress") | quote }}
+{{- end -}}
+
+{{/* PostgreSQL subchart: names, Secret and keys as charts/postgresql computes them. */}}
+{{- define "voiceplane.pgService" -}}
+{{- $v := .Values.postgresql -}}
+{{- if $v.fullnameOverride -}}
+{{- $v.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := $v.nameOverride | default "postgresql" -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "voiceplane.pgUser" -}}
+{{- dig "auth" "username" "" .Values.postgresql | default "postgres" -}}
+{{- end -}}
+
+{{- define "voiceplane.pgDatabase" -}}
+{{- dig "auth" "database" "" .Values.postgresql | default "postgres" -}}
+{{- end -}}
+
+{{- define "voiceplane.pgPort" -}}
+{{- dig "primary" "service" "ports" "postgresql" 5432 .Values.postgresql -}}
+{{- end -}}
+
+{{- define "voiceplane.pgSecretName" -}}
+{{- $ext := dig "auth" "existingSecret" "" .Values.postgresql -}}
+{{- if $ext -}}{{- tpl $ext . -}}{{- else -}}{{- include "voiceplane.pgService" . -}}{{- end -}}
+{{- end -}}
+
+{{- define "voiceplane.pgPasswordKey" -}}
+{{- $ext := dig "auth" "existingSecret" "" .Values.postgresql -}}
+{{- $user := dig "auth" "username" "" .Values.postgresql -}}
+{{- $admin := ternary (dig "auth" "secretKeys" "adminPasswordKey" "postgres-password" .Values.postgresql) "postgres-password" (ne $ext "") -}}
+{{- if or (not $user) (eq $user "postgres") -}}
+{{- $admin -}}
+{{- else if $ext -}}
+{{- dig "auth" "secretKeys" "userPasswordKey" "password" .Values.postgresql -}}
+{{- else -}}
+password
+{{- end -}}
+{{- end -}}
+
+{{- define "voiceplane.pgPodSelector" -}}
+matchLabels:
+  app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  app.kubernetes.io/name: {{ .Values.postgresql.nameOverride | default "postgresql" | quote }}
+  app.kubernetes.io/component: primary
+{{- end -}}
+
+{{/*
+Explicit Redis password: redis.password, else the literal the livekit-server / egress subcharts
+need (validate.yaml requires them to agree). Empty = generated (bundled Valkey).
+*/}}
+{{- define "voiceplane.redisPasswordValue" -}}
+{{- $lk := "" -}}
+{{- $eg := "" -}}
+{{- if dig "enabled" false (index .Values "livekit-server") -}}
+{{- $lk = dig "livekit" "redis" "password" "" (index .Values "livekit-server") | toString -}}
+{{- end -}}
+{{- if dig "enabled" false .Values.egress -}}
+{{- $eg = dig "egress" "redis" "password" "" .Values.egress | toString -}}
+{{- end -}}
+{{- .Values.redis.password | default $lk | default $eg | toString -}}
+{{- end -}}
+
+{{/* Explicit LiveKit API key: livekit.apiKey, else the livekit-server webhook / egress literal. */}}
+{{- define "voiceplane.livekitApiKeyValue" -}}
+{{- $lk := "" -}}
+{{- $eg := "" -}}
+{{- if dig "enabled" false (index .Values "livekit-server") -}}
+{{- $lk = dig "livekit" "webhook" "api_key" "" (index .Values "livekit-server") | toString -}}
+{{- end -}}
+{{- if dig "enabled" false .Values.egress -}}
+{{- $eg = dig "egress" "api_key" "" .Values.egress | toString -}}
+{{- end -}}
+{{- .Values.livekit.apiKey | default $lk | default $eg | toString -}}
+{{- end -}}
+
+{{/* Explicit LiveKit API secret: livekit.apiSecret, else egress.egress.api_secret (egress enabled). */}}
+{{- define "voiceplane.livekitApiSecretValue" -}}
+{{- $eg := "" -}}
+{{- if dig "enabled" false .Values.egress -}}
+{{- $eg = dig "egress" "api_secret" "" .Values.egress | toString -}}
+{{- end -}}
+{{- .Values.livekit.apiSecret | default $eg | toString -}}
+{{- end -}}
+
+{{/* JSON list of the DNS names a Service of the release namespace answers to (short to FQDN). */}}
+{{- define "voiceplane.svcHosts" -}}
+{{- $ctx := index . 0 -}}
+{{- $svc := index . 1 -}}
+{{- $ns := $ctx.Release.Namespace -}}
+{{- list $svc (printf "%s.%s" $svc $ns) (printf "%s.%s.svc" $svc $ns) (printf "%s.%s.svc.cluster.local" $svc $ns) | toJson -}}
+{{- end -}}
+
 {{/* True when consumers must send a Redis password: always for the bundled Redis; for an external
-Redis when redis.password or redis.existingSecret is set. */}}
+Redis when a password is given (redis.password, the livekit-server / egress literal) or
+redis.existingSecret is set. */}}
 {{- define "voiceplane.redisPasswordEnabled" -}}
-{{- if or (include "voiceplane.bundledRedis" .) (and .Values.redis.externalUrl (or .Values.redis.password .Values.redis.existingSecret)) -}}
+{{- if or (include "voiceplane.bundledRedis" .) (and .Values.redis.externalUrl (or (include "voiceplane.redisPasswordValue" .) .Values.redis.existingSecret)) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -271,7 +608,7 @@ from a Secret. Usage: include "voiceplane.redisClientEnv" (list . "VOICEPLANE_")
 {{- if .Values.redis.externalUrl -}}
 {{ .Values.redis.externalUrl }}
 {{- else -}}
-redis://{{ include "voiceplane.fullname" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}/0
+redis://{{ include "voiceplane.valkeyService" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ include "voiceplane.valkeyPort" . }}/0
 {{- end -}}
 {{- end -}}
 
@@ -282,7 +619,7 @@ redis://{{ include "voiceplane.fullname" . }}-redis.{{ .Release.Namespace }}.svc
 {{- $hasPort := ternary (contains "]:" $authority) (contains ":" $authority) (hasPrefix "[" $authority) -}}
 {{- if $hasPort -}}{{ $authority }}{{- else -}}{{ $authority }}:6379{{- end -}}
 {{- else -}}
-{{ include "voiceplane.fullname" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}
+{{ include "voiceplane.valkeyService" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ include "voiceplane.valkeyPort" . }}
 {{- end -}}
 {{- end -}}
 
@@ -320,8 +657,8 @@ else the bundled server, else livekit.clientUrl. */}}
 {{- define "voiceplane.livekitInternalUrl" -}}
 {{- if .Values.livekit.internalUrl -}}
 {{ .Values.livekit.internalUrl }}
-{{- else if .Values.livekit.enabled -}}
-ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.livekit.service.wsPort }}
+{{- else if include "voiceplane.livekitBundled" . -}}
+ws://{{ include "voiceplane.livekitServerService" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ include "voiceplane.livekitServerServicePort" . }}
 {{- else -}}
 {{ .Values.livekit.clientUrl }}
 {{- end -}}
@@ -330,14 +667,28 @@ ws://{{ include "voiceplane.fullname" . }}-livekit.{{ .Release.Namespace }}.svc.
 {{/* True when the gateway uses LiveKit: the bundled server, or an external one whose keys are given
 as values (livekit.apiKey/apiSecret) or through livekit.existingSecret. */}}
 {{- define "voiceplane.livekitGatewayEnabled" -}}
-{{- if or .Values.livekit.enabled (and .Values.livekit.apiKey .Values.livekit.apiSecret) .Values.livekit.existingSecret -}}
+{{- if or (include "voiceplane.livekitBundled" .) (and .Values.livekit.apiKey .Values.livekit.apiSecret) .Values.livekit.existingSecret -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* True when the livekit-server subchart is deployed. */}}
+{{- define "voiceplane.livekitBundled" -}}
+{{- if dig "enabled" false (index .Values "livekit-server") -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* True when the egress subchart is deployed. */}}
+{{- define "voiceplane.egressEnabled" -}}
+{{- if dig "enabled" false .Values.egress -}}
 true
 {{- end -}}
 {{- end -}}
 
 {{/* True when something consumes the LiveKit API key/secret (gateway, SIP or Egress). */}}
 {{- define "voiceplane.livekitKeysUsed" -}}
-{{- if or (include "voiceplane.livekitGatewayEnabled" .) .Values.livekitSip.enabled .Values.livekitEgress.enabled .Values.livekit.apiKey .Values.livekit.apiSecret -}}
+{{- if or (include "voiceplane.livekitGatewayEnabled" .) .Values.sip.enabled (include "voiceplane.egressEnabled" .) .Values.livekit.apiSecret -}}
 true
 {{- end -}}
 {{- end -}}
@@ -371,7 +722,7 @@ true
 {{- end -}}
 
 {{/*
-Mirror rewrite (global.mirrorRegistry): replace the registry host of a qualified reference, or
+Mirror rewrite (platform.mirrorRegistry): replace the registry host of a qualified reference, or
 prefix an unqualified one. Usage: (dict "registry" <mirror> "image" <ref> "digest" <optional>)
 */}}
 {{- define "voiceplane.image" -}}
@@ -392,11 +743,51 @@ prefix an unqualified one. Usage: (dict "registry" <mirror> "image" <ref> "diges
 {{- end -}}
 
 {{/*
+SIP bridge ports read from the sip.sip pass-through config, as JSON:
+{"sip": announced SIP port, "listen": port the container binds (sip_port_listen, else sip_port),
+"rtpStart"/"rtpEnd": the rtp_port range, "health"/"metrics": 0 when disabled}.
+Usage: $p := include "voiceplane.sipPorts" . | fromJson  (numbers come back as float64: use int)
+*/}}
+{{- define "voiceplane.sipPorts" -}}
+{{- $c := .Values.sip.sip | default dict -}}
+{{- $sip := int ($c.sip_port | default 5060) -}}
+{{- $listen := int ($c.sip_port_listen | default $sip) -}}
+{{- $rtp := toString ($c.rtp_port | default "10000-20000") -}}
+{{- if not (regexMatch "^[0-9]+(-[0-9]+)?$" $rtp) -}}
+{{- fail (printf "sip.sip.rtp_port must be a port range like \"10000-10100\" (got %q)" $rtp) -}}
+{{- end -}}
+{{- $parts := splitList "-" $rtp -}}
+{{- $start := int (first $parts) -}}
+{{- $end := int (last $parts) -}}
+{{- if or (lt $start 1) (gt $end 65535) (gt $start $end) -}}
+{{- fail (printf "sip.sip.rtp_port %q is not a valid port range" $rtp) -}}
+{{- end -}}
+{{- toJson (dict "sip" $sip "listen" $listen "rtpStart" $start "rtpEnd" $end "health" (int ($c.health_port | default 0)) "metrics" (int ($c.prometheus_port | default 0))) -}}
+{{- end -}}
+
+{{/*
+Third-party image of a bundled component (coturn, SIP) from its image.repository / image.tag /
+image.digest values: "repository:tag", or "repository:tag@digest" when a digest pins it, then
+rewritten by platform.mirrorRegistry. The tag is required (there is no appVersion to fall back on).
+Usage: include "voiceplane.componentImage" (dict "ctx" $ "key" "coturn")
+*/}}
+{{- define "voiceplane.componentImage" -}}
+{{- $image := index .ctx.Values .key "image" -}}
+{{- if kindIs "string" $image -}}
+{{- fail (printf "%s.image is now a map like the official charts use: set %s.image.repository and %s.image.tag (and %s.image.digest instead of %s.imageDigest)" .key .key .key .key .key) -}}
+{{- end -}}
+{{- if or (not $image.repository) (eq (toString $image.tag) "") -}}
+{{- fail (printf "%s.image.repository and %s.image.tag are required" .key .key) -}}
+{{- end -}}
+{{- include "voiceplane.image" (dict "registry" .ctx.Values.platform.mirrorRegistry "image" (printf "%s:%s" $image.repository (toString $image.tag)) "digest" $image.digest) -}}
+{{- end -}}
+
+{{/*
 First-party image (gateway, operator, dashboard, default runner). Usage:
   (dict "ctx" $ "image" .Values.gateway.image)   repository + tag (empty = Chart.appVersion) / digest
   (dict "ctx" $ "ref" "registry/repo:tag")        a complete reference
-Already-qualified references are used verbatim; unqualified ones get global.imageRegistry.
-global.mirrorRegistry, when set, rewrites the result like every other image (unless noMirror).
+Already-qualified references are used verbatim; unqualified ones get platform.imageRegistry.
+platform.mirrorRegistry, when set, rewrites the result like every other image (unless noMirror).
 */}}
 {{- define "voiceplane.firstPartyImage" -}}
 {{- $ctx := .ctx -}}
@@ -407,20 +798,20 @@ global.mirrorRegistry, when set, rewrites the result like every other image (unl
 {{- $ref = printf "%s@%s" .image.repository .image.digest -}}
 {{- end -}}
 {{- end -}}
-{{- $registry := trimSuffix "/" ($ctx.Values.global.imageRegistry | default "") -}}
+{{- $registry := trimSuffix "/" ($ctx.Values.platform.imageRegistry | default "") -}}
 {{- if and $registry (not (include "voiceplane.hasRegistryHost" $ref)) -}}
 {{- $ref = printf "%s/%s" $registry $ref -}}
 {{- end -}}
 {{- if .noMirror -}}
 {{- $ref -}}
 {{- else -}}
-{{- include "voiceplane.image" (dict "registry" $ctx.Values.global.mirrorRegistry "image" $ref) -}}
+{{- include "voiceplane.image" (dict "registry" $ctx.Values.platform.mirrorRegistry "image" $ref) -}}
 {{- end -}}
 {{- end -}}
 
 {{/*
 Default runner image handed to the gateway (VOICEPLANE_DEFAULT_RUNNER_IMAGE). It becomes a tenant
-spec.image, which the operator rewrites with global.mirrorRegistry (VOICEPLANE_DEFAULT_IMAGE_REGISTRY)
+spec.image, which the operator rewrites with platform.mirrorRegistry (VOICEPLANE_DEFAULT_IMAGE_REGISTRY)
 itself, so it is passed un-mirrored to avoid a double rewrite.
 */}}
 {{- define "voiceplane.runnerImage" -}}
@@ -473,7 +864,8 @@ the same set. Never /internal or /metrics.
 
 {{/* SQLite is used unless an external database URL is configured. */}}
 {{- define "voiceplane.gatewayUsesSqlite" -}}
-{{- if or .Values.gateway.databaseFromSecret .Values.gateway.databaseUrl -}}
+{{- if .Values.postgresql.enabled -}}
+{{- else if or .Values.gateway.databaseFromSecret .Values.gateway.databaseUrl -}}
 {{- if hasPrefix "sqlite" (toString .Values.gateway.databaseUrl) -}}
 true
 {{- end -}}
@@ -619,29 +1011,60 @@ other namespaces). Usage: include "voiceplane.releasePeer" (list . "gateway")
     matchLabels:
       kubernetes.io/metadata.name: {{ $ctx.Release.Namespace | quote }}
   podSelector:
-    matchLabels:
-      app.kubernetes.io/instance: {{ $ctx.Release.Name | quote }}
-      app.kubernetes.io/component: {{ index . 1 | quote }}
+    {{- include "voiceplane.componentPodSelector" . | nindent 4 }}
+{{- end -}}
+
+{{/*
+podSelector body for a component of this release. Chart-owned pods are selected by component;
+subchart pods (which carry only name + instance) by their chart's name label:
+redis -> valkey, livekit -> livekit-server, livekit-egress -> egress, postgresql -> postgresql.
+Usage: include "voiceplane.componentPodSelector" (list . "gateway")
+*/}}
+{{- define "voiceplane.componentPodSelector" -}}
+{{- $ctx := index . 0 -}}
+{{- $c := index . 1 -}}
+{{- if eq $c "redis" -}}
+{{- include "voiceplane.valkeyPodSelector" $ctx -}}
+{{- else if eq $c "livekit" -}}
+{{- include "voiceplane.livekitPodSelector" $ctx -}}
+{{- else if eq $c "livekit-egress" -}}
+{{- include "voiceplane.egressPodSelector" $ctx -}}
+{{- else if eq $c "postgresql" -}}
+{{- include "voiceplane.pgPodSelector" $ctx -}}
+{{- else -}}
+matchLabels:
+  app.kubernetes.io/instance: {{ $ctx.Release.Name | quote }}
+  app.kubernetes.io/component: {{ $c | quote }}
+{{- end -}}
+{{- end -}}
+
+{{/* LiveKit signaling + RTC ports (NetworkPolicyPort list) from the livekit-server values. */}}
+{{- define "voiceplane.livekitPortList" -}}
+{{- $p := include "voiceplane.livekitPorts" . | fromJson -}}
+- protocol: TCP
+  port: {{ $p.ws }}
+{{- if gt (int $p.tcp) 0 }}
+- protocol: TCP
+  port: {{ $p.tcp }}
+{{- end }}
+{{- if gt (int $p.udp) 0 }}
+- protocol: UDP
+  port: {{ $p.udp }}
+{{- end }}
+- protocol: UDP
+  port: {{ $p.rangeStart }}
+  endPort: {{ $p.rangeEnd }}
 {{- end -}}
 
 {{/* Egress rule to the bundled LiveKit server (signaling + RTC), for participants such as the
 SIP bridge, egress and coturn. Empty when LiveKit is not bundled. */}}
 {{- define "voiceplane.livekitPeerEgressRule" -}}
-{{- if .Values.livekit.enabled }}
+{{- if include "voiceplane.livekitBundled" . }}
 - to:
     {{- include "voiceplane.releasePeer" (list . "livekit") | nindent 4 }}
+    {{- with include "voiceplane.hostNetworkPeers" (list $ "livekit") }}{{ . | nindent 4 }}{{- end }}
   ports:
-    - protocol: TCP
-      port: {{ .Values.livekit.service.wsPort }}
-    - protocol: TCP
-      port: {{ .Values.livekit.service.rtcTcpPort }}
-    {{- if gt (int (.Values.livekit.service.rtcUdpPort | default 0)) 0 }}
-    - protocol: UDP
-      port: {{ .Values.livekit.service.rtcUdpPort }}
-    {{- end }}
-    - protocol: UDP
-      port: {{ .Values.livekit.rtcPortRangeStart }}
-      endPort: {{ .Values.livekit.rtcPortRangeEnd }}
+    {{- include "voiceplane.livekitPortList" . | nindent 4 }}
 {{- end }}
 {{- end -}}
 
@@ -672,22 +1095,13 @@ egress:
     ports:
       - protocol: TCP
         port: 8000
-  {{- if .Values.livekit.enabled }}
+  {{- if include "voiceplane.livekitBundled" . }}
   # LiveKit signaling + RTC media.
   - to:
       {{- include "voiceplane.releasePeer" (list . "livekit") | nindent 6 }}
+      {{- with include "voiceplane.hostNetworkPeers" (list $ "livekit") }}{{ . | nindent 6 }}{{- end }}
     ports:
-      - protocol: TCP
-        port: {{ .Values.livekit.service.wsPort }}
-      - protocol: TCP
-        port: {{ .Values.livekit.service.rtcTcpPort }}
-      {{- if gt (int (.Values.livekit.service.rtcUdpPort | default 0)) 0 }}
-      - protocol: UDP
-        port: {{ .Values.livekit.service.rtcUdpPort }}
-      {{- end }}
-      - protocol: UDP
-        port: {{ .Values.livekit.rtcPortRangeStart }}
-        endPort: {{ .Values.livekit.rtcPortRangeEnd }}
+      {{- include "voiceplane.livekitPortList" . | nindent 6 }}
   {{- end }}
   {{- if .Values.coturn.enabled }}
   # coturn listener + relay ports.
@@ -713,18 +1127,20 @@ egress:
         endPort: {{ .Values.coturn.maxPort }}
       {{- end }}
   {{- end }}
-  {{- if .Values.livekitSip.enabled }}
+  {{- if .Values.sip.enabled }}
+  {{- $sp := include "voiceplane.sipPorts" . | fromJson }}
   # LiveKit SIP signaling + RTP.
   - to:
       {{- include "voiceplane.releasePeer" (list . "livekit-sip") | nindent 6 }}
+      {{- with include "voiceplane.hostNetworkPeers" (list $ "livekit-sip") }}{{ . | nindent 6 }}{{- end }}
     ports:
       - protocol: UDP
-        port: {{ .Values.livekitSip.sipPort }}
+        port: {{ int $sp.listen }}
       - protocol: TCP
-        port: {{ .Values.livekitSip.sipPort }}
+        port: {{ int $sp.listen }}
       - protocol: UDP
-        port: {{ .Values.livekitSip.rtpPortRangeStart }}
-        endPort: {{ .Values.livekitSip.rtpPortRangeEnd }}
+        port: {{ int $sp.rtpStart }}
+        endPort: {{ int $sp.rtpEnd }}
   {{- end }}
   {{- if or .Values.gateway.moqRelayUrl .Values.gateway.moqInternalRelayUrl }}
   # In-cluster MOQ relay.
@@ -775,4 +1191,214 @@ egress:
 {{- else -}}
 {{- $in -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Pod template metadata of a chart-owned workload: component labels plus podLabels, the checksum of
+the credentials it consumes plus podAnnotations. Usage:
+  include "voiceplane.podMetadata" (dict "ctx" $ "component" "gateway" "values" .Values.gateway
+    "secrets" (list "proxySharedSecret" "app:jwtSecret") "extraAnnotations" (dict "checksum/config" "..."))
+*/}}
+{{- define "voiceplane.podMetadata" -}}
+{{- $v := .values | default dict -}}
+labels:
+  {{- include "voiceplane.componentLabels" (list .ctx .component) | nindent 2 }}
+  {{- with $v.podLabels }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+annotations:
+  {{- if .secrets }}
+  checksum/secrets: {{ include "voiceplane.secretChecksum" (concat (list .ctx) .secrets) }}
+  {{- end }}
+  {{- range $k, $val := (.extraAnnotations | default dict) }}
+  {{ $k }}: {{ $val | quote }}
+  {{- end }}
+  {{- with $v.podAnnotations }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end -}}
+
+{{/* Components on the host network that networkPolicy.hostNetworkCidrs covers (livekit-sip,
+livekit-server), comma-separated; empty when none. Their traffic comes from, and is addressed to,
+the node, which the label-based policies do not match. */}}
+{{- define "voiceplane.hostNetworkComponents" -}}
+{{- $c := list -}}
+{{- if and .Values.sip.enabled .Values.sip.podHostNetwork -}}{{- $c = append $c "livekit-sip" -}}{{- end -}}
+{{- if and (include "voiceplane.livekitBundled" .) (dig "podHostNetwork" false (index .Values "livekit-server")) -}}{{- $c = append $c "livekit-server" -}}{{- end -}}
+{{- join ", " $c -}}
+{{- end -}}
+
+{{/* NetworkPolicyPeer ipBlocks (networkPolicy.hostNetworkCidrs) standing in for a host-network
+component ("livekit" or "livekit-sip") next to its pod selector, so rules keep their own ports.
+Empty while the component runs in the pod network. Usage: include "voiceplane.hostNetworkPeers" (list . "livekit") */}}
+{{- define "voiceplane.hostNetworkPeers" -}}
+{{- $ctx := index . 0 -}}
+{{- $c := index . 1 -}}
+{{- $on := "" -}}
+{{- if and (eq $c "livekit") (include "voiceplane.livekitBundled" $ctx) (dig "podHostNetwork" false (index $ctx.Values "livekit-server")) -}}{{- $on = "true" -}}{{- end -}}
+{{- if and (eq $c "livekit-sip") $ctx.Values.sip.enabled $ctx.Values.sip.podHostNetwork -}}{{- $on = "true" -}}{{- end -}}
+{{- if $on -}}
+{{- range $ctx.Values.networkPolicy.hostNetworkCidrs }}
+- ipBlock:
+    cidr: {{ . | quote }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/* "true" when the operator discovers node addresses for host-network components
+(networkPolicy.hostNetworkDiscovery.enabled with sip or livekit-server on the host network).
+Not tied to networkPolicy.enabled: the gateway isolates tenant agents either way, so the tenant
+policy is needed either way. */}}
+{{- define "voiceplane.hostNetworkDiscovery" -}}
+{{- if and (dig "hostNetworkDiscovery" "enabled" true .Values.networkPolicy) (include "voiceplane.hostNetworkComponents" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" when the operator also keeps the release-namespace node-address policies: only next
+to the chart's own policies (networkPolicy.enabled). Without them those pods are not isolated,
+and an operator policy would isolate them. */}}
+{{- define "voiceplane.hostNetworkReleaseDiscovery" -}}
+{{- if and .Values.networkPolicy.enabled (include "voiceplane.hostNetworkDiscovery" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/* Name of the operator-owned node-address policy in the agents and tenant namespaces (fixed:
+the gateway, not Helm, creates tenant namespaces). Keep in sync with HOST_NETWORK_TENANT_POLICY. */}}
+{{- define "voiceplane.hostNetworkTenantPolicyName" -}}voiceplane-agents-host-network{{- end -}}
+
+{{/* Names of every operator-owned node-address policy the release namespace may hold, as a JSON
+list (RBAC resourceNames, admission policy, cleanup). */}}
+{{- define "voiceplane.hostNetworkReleasePolicyNames" -}}
+{{- $n := list -}}
+{{- range list "gateway" "valkey" "livekit-sip" "livekit-egress" "coturn" -}}
+{{- $n = append $n (include "voiceplane.name" (list $ (printf "host-network-%s" .))) -}}
+{{- end -}}
+{{- toJson $n -}}
+{{- end -}}
+
+{{/*
+Rule skeletons of the operator-owned node-address policies (VOICEPLANE_HOST_NETWORK_POLICIES_JSON):
+who may reach a host-network LiveKit/SIP, or be reached by it, and on which ports. The operator
+adds the discovered node addresses as each rule's only peers and applies one policy per entry in
+the release namespace ("release") and one in every tenant namespace ("tenant"). These are extra
+policies (NetworkPolicies add up): the Helm and gateway policies are never edited. Same ports as
+the hostNetworkPeers call sites. No "release" entries without networkPolicy.enabled; empty ({})
+when discovery is off.
+*/}}
+{{- define "voiceplane.hostNetworkPolicySkeletons" -}}
+{{- if include "voiceplane.hostNetworkDiscovery" . -}}
+{{- $lk := and (include "voiceplane.livekitBundled" .) (dig "podHostNetwork" false (index .Values "livekit-server")) -}}
+{{- $sip := and .Values.sip.enabled .Values.sip.podHostNetwork -}}
+{{- $sp := include "voiceplane.sipPorts" . | fromJson -}}
+{{- if include "voiceplane.hostNetworkReleaseDiscovery" . }}
+release:
+  - name: {{ include "voiceplane.name" (list . "host-network-gateway") }}
+    podSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 8 }}
+    {{- if $lk }}
+    # LiveKit server webhooks.
+    ingress:
+      - ports:
+          - protocol: TCP
+            port: 8000
+    {{- end }}
+    egress:
+      {{- if $lk }}
+      - ports:
+          - protocol: TCP
+            port: {{ (include "voiceplane.livekitPorts" . | fromJson).ws }}
+      {{- end }}
+      {{- if $sip }}
+      - ports:
+          - protocol: UDP
+            port: {{ int $sp.listen }}
+          - protocol: TCP
+            port: {{ int $sp.listen }}
+      {{- end }}
+  {{- if include "voiceplane.bundledRedis" . }}
+  - name: {{ include "voiceplane.name" (list . "host-network-valkey") }}
+    podSelector:
+      {{- include "voiceplane.valkeyPodSelector" . | nindent 6 }}
+    ingress:
+      - ports:
+          - protocol: TCP
+            port: {{ include "voiceplane.valkeyPodPort" . }}
+  {{- end }}
+  {{- if $lk }}
+  {{- if and .Values.sip.enabled (not .Values.sip.podHostNetwork) }}
+  - name: {{ include "voiceplane.name" (list . "host-network-livekit-sip") }}
+    podSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 8 }}
+    egress:
+      - ports:
+          {{- include "voiceplane.livekitPortList" . | nindent 10 }}
+  {{- end }}
+  {{- if include "voiceplane.egressEnabled" . }}
+  - name: {{ include "voiceplane.name" (list . "host-network-livekit-egress") }}
+    podSelector:
+      {{- include "voiceplane.egressPodSelector" . | nindent 6 }}
+    egress:
+      - ports:
+          {{- include "voiceplane.livekitPortList" . | nindent 10 }}
+  {{- end }}
+  {{- if and .Values.coturn.enabled .Values.coturn.allowClusterPeers (not .Values.coturn.hostNetwork) }}
+  # Only when coturn may relay to in-cluster peers at all (coturn.allowClusterPeers).
+  - name: {{ include "voiceplane.name" (list . "host-network-coturn") }}
+    podSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list . "coturn") | nindent 8 }}
+    egress:
+      - ports:
+          {{- include "voiceplane.livekitPortList" . | nindent 10 }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+tenant:
+  name: {{ include "voiceplane.hostNetworkTenantPolicyName" . }}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: voiceplane-operator
+  egress:
+    {{- if $lk }}
+    # LiveKit signaling + RTC media.
+    - ports:
+        {{- include "voiceplane.livekitPortList" . | nindent 8 }}
+    {{- end }}
+    {{- if $sip }}
+    # LiveKit SIP signaling + RTP.
+    - ports:
+        - protocol: UDP
+          port: {{ int $sp.listen }}
+        - protocol: TCP
+          port: {{ int $sp.listen }}
+        - protocol: UDP
+          port: {{ int $sp.rtpStart }}
+          endPort: {{ int $sp.rtpEnd }}
+    {{- end }}
+{{- else -}}
+{}
+{{- end -}}
+{{- end -}}
+
+{{/* Egress rule to the Redis the release uses: the bundled Valkey pods, or nothing (an external
+Redis is reached through the *AllowedEgressCidrs lists). */}}
+{{- define "voiceplane.redisEgressRule" -}}
+{{- if include "voiceplane.bundledRedis" . }}
+- to:
+    - podSelector:
+        {{- include "voiceplane.valkeyPodSelector" . | nindent 8 }}
+  ports:
+    - protocol: TCP
+      port: {{ include "voiceplane.valkeyPodPort" . }}
+{{- end }}
+{{- end -}}
+
+{{/* Name of the livekit-server key-file Secret this chart renders. */}}
+{{- define "voiceplane.livekitKeysSecret" -}}
+{{- printf "%s-livekit-keys" .Release.Name -}}
+{{- end -}}
+
+{{/* Secret the bundled Valkey reads its password from (only that key: Valkey mounts all of it). */}}
+{{- define "voiceplane.valkeyAuthSecret" -}}
+{{- printf "%s-valkey-auth" .Release.Name -}}
 {{- end -}}

@@ -1,0 +1,122 @@
+{{- /*
+Resources this chart adds around the livekit-server and egress subcharts, which cannot render them
+themselves without templating:
+  - the key-file Secret livekit-server mounts (storeKeysInSecret), built from the chart's resolved
+    LiveKit API key/secret, so the API secret never sits in the subchart's ConfigMap;
+  - the ServiceAccounts both subcharts reference (serviceAccount.create=false + name), with the
+    token not mounted;
+  - the media exposure Service (livekit.service: NodePort/LoadBalancer) selecting the
+    livekit-server pods, with optional fixed nodePorts.
+*/ -}}
+{{- $lks := index .Values "livekit-server" | default dict }}
+{{- if include "voiceplane.livekitBundled" . }}
+{{- $keys := $lks.storeKeysInSecret | default dict }}
+{{- $keyFile := dig "livekit" "key_file" "keys.yaml" $lks }}
+{{- if and $keys.enabled $keys.existingSecret (eq (tpl (toString $keys.existingSecret) .) (include "voiceplane.livekitKeysSecret" .)) }}
+{{- include "voiceplane.resolveSecrets" . }}
+{{- $s := .Values.platform.__voiceplaneSecrets }}
+{{- $creds := include "voiceplane.infraCredentials" . | fromJson }}
+{{- $key := $s.livekitApiKey }}
+{{- $secret := $s.livekitApiSecret }}
+{{- if $creds.livekitApiKey.external }}
+{{- $ext := lookup "v1" "Secret" .Release.Namespace $creds.livekitApiKey.secret }}
+{{- $key = dig "data" $creds.livekitApiKey.key "" $ext | b64dec }}
+{{- $secret = dig "data" $creds.livekitApiSecret.key "" $ext | b64dec }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "voiceplane.livekitKeysSecret" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit") | nindent 4 }}
+type: Opaque
+data:
+  # livekit-server key_file: "<api key>: <api secret>"
+  {{ $keyFile }}: {{ printf "%s: %s\n" ($key | toJson) ($secret | toJson) | b64enc | quote }}
+---
+{{- end }}
+{{- $sa := $lks.serviceAccount | default dict }}
+{{- if and (not $sa.create) $sa.name (ne $sa.name "default") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit") | nindent 4 }}
+  {{- with $sa.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+---
+{{- end }}
+{{- $svc := .Values.livekit.service | default dict }}
+{{- if has (toString $svc.type) (list "NodePort" "LoadBalancer") }}
+{{- $p := include "voiceplane.livekitPorts" . | fromJson }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.name" (list . "livekit") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit") | nindent 4 }}
+  {{- with $svc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $svc.type }}
+  {{- with $svc.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    app.kubernetes.io/name: {{ include "voiceplane.subName" (list . "livekit-server") | quote }}
+  ports:
+    - name: ws
+      port: {{ $p.ws }}
+      targetPort: {{ $p.ws }}
+      protocol: TCP
+      {{- if and (eq $svc.type "NodePort") $svc.wsNodePort }}
+      nodePort: {{ $svc.wsNodePort }}
+      {{- end }}
+    {{- if gt (int $p.tcp) 0 }}
+    - name: rtc-tcp
+      port: {{ $p.tcp }}
+      targetPort: {{ $p.tcp }}
+      protocol: TCP
+      {{- if and (eq $svc.type "NodePort") $svc.rtcTcpNodePort }}
+      nodePort: {{ $svc.rtcTcpNodePort }}
+      {{- end }}
+    {{- end }}
+    {{- if gt (int $p.udp) 0 }}
+    - name: rtc-udp
+      port: {{ $p.udp }}
+      targetPort: {{ $p.udp }}
+      protocol: UDP
+      {{- if and (eq $svc.type "NodePort") $svc.rtcUdpNodePort }}
+      nodePort: {{ $svc.rtcUdpNodePort }}
+      {{- end }}
+    {{- end }}
+---
+{{- end }}
+{{- end }}
+{{- if include "voiceplane.egressEnabled" . }}
+{{- $esa := .Values.egress.serviceAccount | default dict }}
+{{- if and (not $esa.create) $esa.name (ne $esa.name "default") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $esa.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit-egress") | nindent 4 }}
+  {{- with $esa.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+{{- end }}
+{{- end }}

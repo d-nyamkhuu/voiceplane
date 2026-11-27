@@ -315,7 +315,7 @@ async def test_rendered_isolation_policy_survives_api_round_trip() -> None:
     from kubernetes_asyncio.client import ApiClient
     from voiceplane_operator.main import policy_spec_enforces
 
-    docs = render(base=GUARD_OFF, show_only=["templates/operator.yaml"], release="t")
+    docs = render(base=GUARD_OFF, show_only=["templates/operator.yaml"])
     env = next(
         e
         for d in docs

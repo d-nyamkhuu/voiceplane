@@ -1,28 +1,28 @@
 # Production Deployment Guide
 
-Voiceplane ships as a hardened Helm chart in [`charts/voiceplane`](../charts/voiceplane/) targeting Kubernetes **>= 1.30**. By default, `global.productionGuard: true` validates security posture at render time and refuses misconfigured installs.
+Voiceplane ships as a hardened Helm chart in [`charts/voiceplane`](../charts/voiceplane/) targeting Kubernetes **>= 1.30**. By default, `platform.productionGuard: true` validates security posture at render time and refuses misconfigured installs.
 
 ---
 
 ## Prerequisites
 
 - **Kubernetes >= 1.30** with `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` enabled.
-- **CNI supporting `NetworkPolicy`** (Cilium, Calico, Antrea, etc.) to enforce tenant pod egress isolation.
-- **External PostgreSQL** (`postgresql+asyncpg://...`) if running more than 1 Gateway replica (the chart rejects `gateway.replicas > 1` with SQLite on a `ReadWriteOnce` PVC).
-- **A default StorageClass** (or `redis.persistence.storageClass` / `existingClaim`): the bundled Valkey always runs on a PersistentVolumeClaim with AOF, because it holds logout and account-disable revocations, SAML replay caches and live-call routing. Use `redis.persistence.existingClaim` for a PVC you created, or `size` / `storageClass` / `accessModes` for the one the chart creates (`<release>-redis-data`, kept on uninstall). There is no emptyDir mode; for multi-node HA set `redis.externalUrl` to a managed Valkey/Redis with persistence.
+- **CNI supporting `NetworkPolicy`** (Cilium, Calico, Antrea, etc.) to enforce tenant pod egress isolation. On Cilium, `ipBlock` ignores in-cluster IPs by default. Where the API server runs on cluster nodes (self-hosted, as on kind), the `networkPolicy.apiServerCidrs` rule then matches nothing and the gateway cannot reach the Kubernetes API: set Cilium's `policyCIDRMatchMode` to include `nodes`, and `pods` if a `*AllowedEgressCidrs` list names in-cluster pod or Service ranges. Cilium marks this option beta and recommends leaving it off unless needed.
+- **PostgreSQL** if running more than 1 Gateway replica: the bundled one (`postgresql.enabled: true`) or your own (`gateway.databaseUrl` / `databaseFromSecret`). The chart rejects `gateway.replicas > 1` with SQLite on a `ReadWriteOnce` PVC.
+- **A default StorageClass** (or `valkey.persistence.storageClass` / `existingClaim`). The bundled Valkey (the [official Valkey chart](https://valkey.io/valkey-helm/), under `valkey:`) always runs on a PersistentVolumeClaim with AOF. It holds logout and account-disable revocations, SAML replay caches and live-call routing. Use `valkey.persistence.existingClaim` for a PVC you created, or `size` / `storageClass` for the one the chart creates (`<release>-valkey`, kept on uninstall). There is no emptyDir mode. For HA, use the Valkey chart's replication with Sentinel and HAProxy (`valkey.replica`, `valkey.sentinel`, `valkey.haproxy`), or set `redis.externalUrl` to a managed Valkey/Redis.
 - **TLS termination** via Kubernetes Gateway API (`HTTPRoute`, recommended) or `Ingress`.
 
 ---
 
 ## Understanding `productionGuard`
 
-With `global.productionGuard: true` (the default), Helm fails the render if any of these checks fail:
+With `platform.productionGuard: true` (the default), Helm fails the render if any of these checks fail:
 
 1. **Weak or published credentials:** Any secret matching known dev defaults or shorter than the minimum length (32 chars for cryptographic secrets/keys, 12 chars for admin password).
-2. **Insecure switches:** `gateway.auth.mode=optional`, `global.allowInsecureDefaults=true`, `rbac.admissionPolicy.enabled=false`, or setting `global.agentsNamespace` to a reserved namespace (`kube-system`, `default`, release namespace).
-3. **Unqualified or mutable first-party images:** Gateway, Operator, Dashboard, and default Runner images must include a registry host and must not use `dev`/`latest` tags without a `sha256:` digest (kind overrides this with `global.allowLocalDevImages: true`).
+2. **Insecure switches:** `gateway.auth.mode=optional`, `platform.allowInsecureDefaults=true`, `rbac.admissionPolicy.enabled=false`, or setting `platform.agentsNamespace` to a reserved namespace (`kube-system`, `default`, release namespace).
+3. **Unqualified or mutable first-party images:** Gateway, Operator, Dashboard, and default Runner images must include a registry host and must not use `dev`/`latest` tags without a `sha256:` digest (kind overrides this with `platform.allowLocalDevImages: true`).
 4. **Open SSO self-registration with elevated role:** Enabling OAuth2/SAML with `allowOpenRegistration: true` and `defaultRole != viewer`.
-5. **Non-deterministic client-side renders:** Rendering without cluster access (`helm template`, Argo CD, Flux) without `global.clientSideRender=true` plus explicit `gateway.existingSecret`, `networkPolicy.apiServerCidrs`, and infrastructure secrets.
+5. **Non-deterministic client-side renders:** Rendering without cluster access (`helm template`, Argo CD, Flux) without `platform.clientSideRender=true` plus explicit `gateway.existingSecret`, `networkPolicy.apiServerCidrs`, and infrastructure secrets.
 
 ---
 
@@ -47,7 +47,7 @@ Use External Secrets Operator, Sealed Secrets, or Vault to create `voiceplane-ap
 ### 2. Configure `values-prod.yaml`
 
 ```yaml
-global:
+platform:
   agentsNamespace: voiceplane-agents
   imageRegistry: ghcr.io/your-org
 
@@ -77,9 +77,7 @@ gateway:
       - voiceplane.example.com
 
 livekit:
-  enabled: true
   clientUrl: "wss://livekit.example.com"
-  useExternalIp: true
   httpRoute:
     enabled: true
     parentRefs:
@@ -88,6 +86,11 @@ livekit:
         sectionName: https
     hostnames:
       - livekit.example.com
+
+livekit-server:
+  livekit:
+    rtc:
+      use_external_ip: true
 
 observability:
   defaultOtlpEndpoint: "http://otel-collector.monitoring.svc.cluster.local:4317"
@@ -110,7 +113,7 @@ networkPolicy:
     - "10.20.30.0/24"
   livekitSipAllowedEgressCidrs: # only when livekitSip.enabled
     - "10.20.30.0/24"
-  livekitEgressAllowedEgressCidrs: # only when livekitEgress.enabled
+  livekitEgressAllowedEgressCidrs: # only when egress.enabled
     - "10.20.30.0/24"
 
 pdb:
@@ -134,9 +137,9 @@ helm upgrade --install voiceplane charts/voiceplane \
 
 > **Note:** On startup, the Gateway automatically runs Alembic database migrations (`packages/gateway/voiceplane_gateway/migrations/`) against PostgreSQL or SQLite.
 
-> **Upgrading without your values file:** pass `--reset-then-reuse-values`, not `--reuse-values`. `--reuse-values` re-applies the *previous chart's* defaults too, so new settings are missing and removed ones come back (for example `redis.persistence.enabled`, which the chart now refuses: the bundled Redis is always persistent).
+> **Upgrading without your values file:** pass `--reset-then-reuse-values`, not `--reuse-values`. `--reuse-values` re-applies the *previous chart's* values too: new settings are missing and removed keys come back, and the chart refuses them.
 >
-> **Upgrading to the always-persistent Redis:** the first upgrade from a release whose Redis ran on an emptyDir moves it onto a new, empty PVC, so its in-memory state (logout revocations, SAML replay caches, routing of calls in progress) starts empty once; schedule it outside call hours.
+> **Upgrading from chart 0.1.x:** Redis, LiveKit and LiveKit Egress now come from their official charts (`valkey`, `livekit-server`, `egress`), and the `global.*` settings other than `imagePullSecrets` moved to `platform.*`. The render fails on each old key and names its replacement; the [chart README](../charts/voiceplane/README.md#upgrading-from-chart-01x) has the full table. To keep the Valkey data, set `valkey.persistence.existingClaim=<release>-redis-data` (the PVC the old chart kept), plus `valkey.podSecurityContext.runAsUser=999` and `valkey.securityContext.runAsUser=999` so Valkey can reopen the old files. Otherwise the new Valkey starts empty once, losing logout revocations, SAML replay caches and the routing of calls in progress, so schedule the upgrade outside call hours.
 
 ---
 
@@ -149,13 +152,16 @@ By default, bundled LiveKit multiplexes all WebRTC ICE/RTP traffic onto a single
 
 ```yaml
 livekit:
-  enabled: true
   clientUrl: "wss://livekit.example.com"
-  useExternalIp: true
   service:
-    type: LoadBalancer # Exposes 7880/TCP, 7881/TCP, and 7882/UDP single-port mux
-    rtcUdpPort: 7882
-    rtcTcpPort: 7881
+    type: LoadBalancer # exposure Service: 7880/TCP, 7881/TCP and the 7882/UDP single-port mux
+
+livekit-server:
+  livekit:
+    rtc:
+      use_external_ip: true
+      tcp_port: 7881
+      udp_port: 7882
 ```
 
 This avoids opening wide ephemeral NodePort ranges on cloud load balancers while supporting hundreds of concurrent calls per SFU pod.
@@ -164,33 +170,52 @@ This avoids opening wide ephemeral NodePort ranges on cloud load balancers while
 When running **LiveKit SIP** (which requires a contiguous RTP UDP range such as `10000-20000/UDP`), **Coturn** TURN relays, or multi-node high-throughput **LiveKit** SFU pools, schedule media pods onto nodes with public Elastic/Static IPs using `hostNetwork: true` (`dnsPolicy: ClusterFirstWithHostNet` is set automatically):
 
 ```yaml
-livekit:
-  enabled: true
-  hostNetwork: true
-  useExternalIp: true
+livekit-server:
+  podHostNetwork: true
+  livekit:
+    rtc:
+      use_external_ip: true
 
-livekitSip:
+sip:
   enabled: true
-  hostNetwork: true
+  podHostNetwork: true
 
 coturn:
   enabled: true
   hostNetwork: true
 ```
 
-### Mode C: External LiveKit SFU or Non-LiveKit Transports (`livekit.enabled: false`)
+Most CNIs do not apply NetworkPolicy to host-network pods, so the policies the chart renders for these components are not enforced in Mode B. Protect the media nodes with cloud firewall / security-group rules. Their traffic also comes from, and is addressed to, the node, which the label-based policies do not match: a host-network SIP bridge (or livekit-server) could not reach the bundled Valkey, and a host-network livekit-server could not be reached by the gateway, agents, egress and SIP, nor send its webhooks to the gateway.
+
+The operator handles this by default (`networkPolicy.hostNetworkDiscovery.enabled: true`). It reads every node's addresses and keeps extra NetworkPolicies that allow exactly those addresses, on the affected traffic's own ports only (Redis, LiveKit signaling and RTC, SIP/RTP, gateway webhooks). The addresses come from:
+
+| Source | Covers |
+|---|---|
+| Node `InternalIP` | kindnet and other CNIs where host traffic keeps the node IP |
+| Calico node annotations (`IPv4VXLANTunnelAddr`; also read, untested: `IPv4IPIPTunnelAddr`, WireGuard, IPv6) | Calico, where host traffic to a pod on another node leaves with the tunnel address |
+| `CiliumNode` `spec.addresses` (`CiliumInternalIP`) | Cilium tunnel mode, where it leaves with `cilium_host`'s address |
+
+The policies sit next to the chart's and the gateway's (NetworkPolicies add up), so neither is edited: `voiceplane-host-network-*` in the release namespace, owned by the operator Deployment, and `voiceplane-agents-host-network` in every tenant namespace (applied before a namespace's first agent pod starts). Nodes that join, leave or get a new tunnel address are picked up at the next resync (`networkPolicy.hostNetworkDiscovery.resyncSeconds`, 15 s), without a `helm upgrade`. A SIP or LiveKit pod that starts before then (right after host network is turned on, or on a node that just joined) cannot reach Valkey yet and restarts until the policies are in place. If the node list cannot be read, the last addresses stay; with no addresses there is no policy, never a rule open to every source. Adjacent addresses are merged into exact blocks (consecutive node IPs become one entry). With `networkPolicy.enabled: false` only the tenant policy is kept, since the gateway isolates agents either way and the release namespace then has no policies to add to. Turning discovery off makes the operator delete its policies. On `helm uninstall` the release-namespace ones go with the operator Deployment; the tenant ones stay in the tenant namespaces with the rest of what the gateway put there (the agents namespace keeps its isolation policy too, `helm.sh/resource-policy: keep`), and `kubectl delete networkpolicy -A -l voiceplane.io/host-network-peers=true` removes them. List them with `kubectl get networkpolicy -A -l voiceplane.io/host-network-peers=true`. Tested on 3-node kind clusters with kindnet, Calico 3.33 (VXLAN) and Cilium 1.20 (tunnel, `policyCIDRMatchMode: [nodes, pods]`), without `hostNetworkCidrs`: host-network SIP on a different node from Valkey, and host-network livekit-server plus SIP (enterprise E2E and two-way-audio SIP calls). After a node was deleted and re-registered with a new tunnel address / CiliumInternalIP, the policies followed and calls worked without a `helm upgrade`; with discovery off, SIP timed out reaching Redis. Also on kindnet: a namespace created through the gateway (`POST /v1/projects`) had its policy within seconds; with `networkPolicy.enabled: false` only the tenant policies stayed, the agents isolation policies stayed too, and agents and SIP calls kept working; after `helm uninstall` the release-namespace policies were garbage-collected and the tenant ones stayed. (kindnet matches a host-network pod by its labels, so there agents reach LiveKit even without the tenant policy.)
+
+The operator then gains read access to Nodes, CiliumNodes and its own Deployment (the owner of the release-namespace policies; while it cannot be read, no policies are written or removed), and write access to these policies by name only (an admission policy limits create, which RBAC cannot restrict by name). Cilium also needs `policyCIDRMatchMode` to include `nodes`, a cluster-wide Cilium setting; without it Cilium ignores node addresses in any NetworkPolicy. Calico and Cilium always let a node's own host traffic into its local pods, so a single-node test does not show whether this works across nodes. Anything else running on a node's own network reaches those ports too (Redis keeps its password).
+
+`networkPolicy.hostNetworkCidrs` adds static CIDRs to the same rules, rendered by Helm (also with `helm template`), alongside the discovered addresses or instead of them with `hostNetworkDiscovery.enabled: false`. A static list needs the node subnet plus, on Calico, each node's tunnel `/32` and, on Cilium, each node's `CiliumInternalIP` `/32`, and those change when nodes are replaced. The install notes warn when a component uses the host network with neither.
+
+### Mode C: External LiveKit SFU or Non-LiveKit Transports (`livekit-server.enabled: false`)
 If you use LiveKit Cloud, an existing dedicated SFU cluster, or run exclusively over SmallWebRTC/WHIP, WebSockets, Telephony Media Streams, or Daily, disable the bundled SFU and supply external credentials:
 
 ```yaml
 # Option C1: External LiveKit Cloud / dedicated SFU (no in-cluster LiveKit Deployment)
-livekit:
+livekit-server:
   enabled: false
+livekit:
   clientUrl: "wss://your-project.livekit.cloud"
+  internalUrl: "wss://your-project.livekit.cloud"
   apiKey: "APIxxxxxxxxxxxx"
   apiSecret: "<32+ char LiveKit secret>"
 
 # Option C2: Pure SmallWebRTC / Daily / WebSocket / Telephony (no LiveKit keys needed)
-livekit:
+livekit-server:
   enabled: false
 ```
 
@@ -198,7 +223,7 @@ livekit:
 
 ## Network Policies
 
-With `networkPolicy.enabled` (default) the release namespace is **default-deny** (`networkPolicy.defaultDeny: true`). Every bundled component has its own allow policy: gateway, operator, redis, dashboard, livekit, livekit-sip, livekit-egress and coturn. Media components accept traffic on their public ports from anywhere. Their egress reaches only the public internet, never private, metadata or reserved ranges, plus the in-cluster peers they need. LiveKit Egress may reach public HTTPS (S3/GCS) on TCP 443 only.
+With `networkPolicy.enabled` (default) the release namespace is **default-deny** (`networkPolicy.defaultDeny: true`). Every bundled component has its own allow policy: gateway, operator, dashboard, livekit-sip and coturn, and, for the dependency charts' pods (matched by their chart's `app.kubernetes.io/name` and the release's `app.kubernetes.io/instance`), valkey (with its Sentinel and HAProxy pods), postgresql, livekit-server and egress. Media components accept traffic on their public ports from anywhere. Their egress reaches only the public internet, never private, metadata or reserved ranges, plus the in-cluster peers they need. LiveKit Egress may reach public HTTPS (S3/GCS) on TCP 443 only. PostgreSQL accepts only the gateway.
 
 Private destinations must be listed explicitly:
 
@@ -207,26 +232,28 @@ Private destinations must be listed explicitly:
 - `networkPolicy.livekitAllowedEgressCidrs`: private WebRTC clients.
 - `coturn.allowedPeerCidrs`: TURN relay peers, used when `coturn.allowClusterPeers` is true.
 
-Any pod you add to the release namespace yourself needs its own NetworkPolicy, or set `networkPolicy.defaultDeny: false`.
+Any pod you add to the release namespace yourself needs its own NetworkPolicy, or set `networkPolicy.defaultDeny: false`. `helm test` pods get their own policy.
 
 ---
 
 ## GitOps Rendering (Argo CD / Flux / `helm template`)
 
-Because offline template rendering has no Kubernetes API access (`lookup` returns empty), set `global.clientSideRender: true` and supply:
+Because offline template rendering has no Kubernetes API access (`lookup` returns empty), set `platform.clientSideRender: true` and supply:
 - `networkPolicy.apiServerCidrs` — discover via `kubectl get endpointslice -n default kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'`
 - `gateway.existingSecret`
-- `proxySharedSecret` as a key of `gateway.existingSecret`, and each other infrastructure credential either from its component's Secret (`redis.existingSecret`, `livekit.existingSecret`, `coturn.existingSecret`; see [Pre-Created Credential Secrets](#pre-created-credential-secrets)) or as an explicit value stored encrypted via SOPS / Sealed Secrets: `livekit.apiKey` + `livekit.apiSecret`, `redis.password` (if bundled Redis is enabled), and `coturn.sharedSecret` (if `coturn.enabled: true`).
+- `proxySharedSecret` as a key of `gateway.existingSecret`, and each other infrastructure credential either from its component's Secret (`redis.existingSecret`, `livekit.existingSecret`, `coturn.existingSecret`; see [Pre-Created Credential Secrets](#pre-created-credential-secrets)) or as an explicit value stored encrypted via SOPS / Sealed Secrets: `livekit.apiSecret` (the API key defaults to `livekit-server.livekit.webhook.api_key`), `redis.password`, and `coturn.sharedSecret` (if `coturn.enabled: true`). The literals the livekit-server and egress charts need (`livekit-server.livekit.redis.password`, `egress.egress.api_secret`, ...) can stand in for `redis.password` / `livekit.apiSecret`. With `livekit.existingSecret`, also create the livekit-server key file Secret yourself and set `livekit-server.storeKeysInSecret.existingSecret`.
 
 ---
 
 ## External Services (Redis, PostgreSQL, S3, LiveKit)
 
-Every stateful dependency can live outside the chart. Credentials are only ever read from Kubernetes Secrets; nothing secret is rendered into a Deployment, ConfigMap or argv.
+Every stateful dependency can live outside the chart. This chart's own components read credentials only from Kubernetes Secrets: nothing secret is rendered into their Deployments, ConfigMaps or argv. The exception is the official livekit-server and egress charts, which take the Redis password (and, for egress, the LiveKit API secret) as literal values in their ConfigMaps. See the [chart README](../charts/voiceplane/README.md#release-name-and-literal-values).
 
 ### Redis / Valkey (`redis.externalUrl`)
 
 ```yaml
+valkey:
+  enabled: false
 redis:
   externalUrl: "rediss://master.voiceplane.abc123.use1.cache.amazonaws.com:6379/0"  # rediss:// = TLS
   username: "voiceplane"   # optional ACL user (Redis 6+ / ElastiCache RBAC)
@@ -238,12 +265,16 @@ networkPolicy:
   livekitAllowedEgressCidrs: ["10.20.0.0/24"]
 ```
 
-- Setting `externalUrl` deploys no bundled Valkey (no Deployment, PVC, Service or NetworkPolicy), whatever `redis.enabled` says. `redis.enabled: false` without `externalUrl` fails the render.
+- Set `valkey.enabled: false` together with `externalUrl`: the render refuses both a bundled Valkey and an external URL, and `valkey.enabled: false` without `externalUrl`.
 - The URL must not contain credentials: it is plain env in the gateway and operator Deployments, so the render fails on `user:pass@`. The gateway and operator get the password as a separate Secret-backed variable, so it needs no URL escaping.
-- LiveKit, SIP and Egress use the same server: `rediss://` turns on TLS (certificate verified), and `username` and the password are passed through.
+- SIP uses the same server: `rediss://` turns on TLS (certificate verified), and `username` and the password are passed through. livekit-server and egress need the same server as literals (`livekit-server.livekit.redis` / `egress.egress.redis`: `address`, `username`, `password`, `use_tls`), and the render prints the values to set.
 - `rediss://` verifies the server against the public CA bundles in the images; a Redis whose certificate is signed by a private CA is not supported yet.
 
-### PostgreSQL (`gateway.databaseUrl` / `gateway.databaseFromSecret`)
+### Bundled PostgreSQL (`postgresql.enabled: true`)
+
+`charts/postgresql` keeps the Bitnami postgresql chart's value names (`auth.*`, `primary.persistence.*`) on the official `postgres` image. The gateway connects with a password-free URL, and its password comes from the `<release>-postgresql` Secret (key `password`) or `postgresql.auth.existingSecret`. `gateway.databaseUrl` / `databaseFromSecret` must then stay empty.
+
+### External PostgreSQL (`gateway.databaseUrl` / `gateway.databaseFromSecret`)
 
 `databaseUrl` is stored in the chart Secret; `databaseFromSecret: true` reads key `databaseUrl` from `gateway.existingSecret` instead. For TLS with full certificate verification against a private CA, append `?ssl=verify-full` and give asyncpg the CA through `PGSSLROOTCERT`:
 
@@ -303,7 +334,7 @@ The gateway talks to the Cloud Storage JSON API with OAuth2 tokens and refreshes
 
 With `existingSecret` set, the key file is mounted read-only at `/var/run/secrets/voiceplane-gcs/` and the metadata server stays blocked. The gateway refuses to start when it finds no credentials. `endpoint` overrides `https://storage.googleapis.com` for Private Service Connect or an emulator (list a private host in `gateway.allowedInternalHosts`). Recordings are stored as `gs://<bucket>/<prefix>/<namespace>/<session>.<ext>`.
 
-### LiveKit (`livekit.enabled: false`)
+### LiveKit (`livekit-server.enabled: false`)
 
 Point the gateway, SIP and Egress at your own LiveKit with `livekit.internalUrl` (in-cluster or private URL) and `livekit.clientUrl` (what browsers connect to), and give its API key and secret as `livekit.apiKey` / `livekit.apiSecret` or through `livekit.existingSecret`.
 
@@ -314,8 +345,8 @@ Each credential can come from a Secret you create (External Secrets, Vault, SOPS
 | Credential | Setting (key setting, default) | Used by | Rules |
 |---|---|---|---|
 | Dashboard → gateway proxy secret | `gateway.existingSecret` (key `proxySharedSecret`) | gateway, dashboard | 32+ of `A-Z a-z 0-9 . _ ~ + / = -` (nginx sends it in a quoted header) |
-| Redis password | `redis.existingSecret` (`existingSecretPasswordKey`, `password`) | bundled Valkey, gateway, operator, LiveKit, SIP, Egress | 32+ (bundled), 16+ (external); with it set an external Redis is always sent a password |
-| LiveKit API key and secret | `livekit.existingSecret` (`existingSecretApiKeyKey` `apiKey`, `existingSecretApiSecretKey` `apiSecret`) | bundled or external LiveKit, gateway, SIP, Egress | key: letters, digits, `_`, `-`; secret 32+ |
+| Redis password | `redis.existingSecret` (`existingSecretPasswordKey`, `password`) | gateway, operator, SIP; bundled Valkey (point `valkey.auth.usersExistingSecret` / `aclUsers.default.passwordKey` at it) | 32+ (bundled), 16+ (external); with it set an external Redis is always sent a password. livekit-server / egress still take it as a literal |
+| LiveKit API key and secret | `livekit.existingSecret` (`existingSecretApiKeyKey` `apiKey`, `existingSecretApiSecretKey` `apiSecret`) | external LiveKit, gateway, SIP; bundled livekit-server through your key-file Secret (`livekit-server.storeKeysInSecret.existingSecret`) | key: letters, digits, `_`, `-`; secret 32+ |
 | TURN shared secret | `coturn.existingSecret` (`existingSecretSharedSecretKey`, `sharedSecret`) | coturn, gateway | 32+ |
 
 ```yaml
@@ -328,18 +359,26 @@ livekit:
   existingSecretApiSecretKey: secret
 ```
 
-No value may contain a newline. The matching values (`gateway.proxySharedSecret`, `redis.password`, `livekit.apiKey`/`apiSecret`, `coturn.sharedSecret`) must stay empty, and with cluster access `productionGuard` checks each Secret's key at install time. **Upgrading with `gateway.existingSecret`:** that Secret must now also hold `proxySharedSecret` (copy the current value from `<release>-secrets` to keep sessions undisturbed); `productionGuard` names the missing key. Once a component's Secret takes over, the chart deletes its own copy, so moving back to chart-managed credentials generates a new one (set the value explicitly to keep the old one). The chart cannot checksum a Secret it does not render, so pods pick up a rotated value when they next restart; use a reloader (for example stakater/Reloader) to roll them automatically. The bundled Valkey, LiveKit and coturn read these values at start-up (Valkey from stdin, LiveKit from an env config body, coturn into a file on an in-memory volume), never from argv.
+No value may contain a newline. The matching values (`gateway.proxySharedSecret`, `redis.password`, `livekit.apiKey`/`apiSecret`, `coturn.sharedSecret`) must stay empty, and with cluster access `productionGuard` checks each Secret's key at install time. **Upgrading with `gateway.existingSecret`:** that Secret must now also hold `proxySharedSecret` (copy the current value from `<release>-secrets` to keep sessions undisturbed); `productionGuard` names the missing key. Once a component's Secret takes over, the chart deletes its own copy, so moving back to chart-managed credentials generates a new one (set the value explicitly to keep the old one). The chart cannot checksum a Secret it does not render, so pods pick up a rotated value when they next restart; use a reloader (for example stakater/Reloader) to roll them automatically. The bundled Valkey and livekit-server never roll on a credential change of their own (see [Rotating credentials](../charts/voiceplane/README.md#rotating-credentials)): restart them after rotating `redis.password` or `livekit.apiSecret`. The bundled Valkey reads its password from its mounted auth Secret (`<release>-valkey-auth`, holding only that password), livekit-server its keys from the mounted `<release>-livekit-keys` key file, and coturn its secret into a file on an in-memory volume, never from argv.
 
 ---
 
-## Air-Gapped VPC Deployment (`global.mirrorRegistry`)
+## Air-Gapped VPC Deployment (`platform.mirrorRegistry`)
 
 To run completely offline without pulling from Docker Hub, GHCR, or public registries:
 
 ```yaml
-global:
+platform:
   mirrorRegistry: "registry.internal.corp/voiceplane-mirror"
+global:
   imagePullSecrets: ["internal-registry-creds"]
+# The dependency charts' images are not rewritten: the render asks for each one.
+valkey:
+  image:
+    registry: "registry.internal.corp/voiceplane-mirror"
+livekit-server:
+  image:
+    repository: "registry.internal.corp/voiceplane-mirror/livekit/livekit-server"
 
 gateway:
   # Allow outbound calls to on-prem LLM/STT/TTS/webhook hosts
@@ -353,16 +392,18 @@ networkPolicy:
     - "10.50.10.25/32"
 ```
 
-Setting `global.mirrorRegistry` rewrites **every** chart image (Gateway, Operator, Dashboard, Runner base, Valkey/Redis, LiveKit, Coturn, LiveKit SIP, LiveKit Egress) and passes `VOICEPLANE_DEFAULT_IMAGE_REGISTRY` to the Operator so tenant agent pod images are transparently mirrored too.
+Setting `platform.mirrorRegistry` rewrites this chart's images (Gateway, Operator, Dashboard, Runner base, Coturn, LiveKit SIP). It also passes `VOICEPLANE_DEFAULT_IMAGE_REGISTRY` to the Operator, so tenant agent pod images are transparently mirrored too. The dependency charts' images are configured in their own sections (`valkey.image`, `livekit-server.image`, `egress.image`, `postgresql.image`), and the render fails until the Valkey and livekit-server images point at the mirror.
 
 ---
 
 ## Optional Enterprise Add-Ons
 
-### LiveKit SIP Trunking (`livekitSip.enabled: true`)
-Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `10000-10100` for inbound/outbound PSTN calls (Twilio, Telnyx, Asterisk, FreeSWITCH). Manage inbound trunks, outbound trunks, dispatch rules, and outbound dialouts via the Dashboard (`SIP & Telephony`) or `/v1/sip/trunks`, `/v1/sip/outbound-trunks`, `/v1/sip/dispatch-rules`, and `/v1/agents/{name}/dialout` (`operator`+ for active namespace, `system_admin` cluster-wide).
+### LiveKit SIP Trunking (`sip.enabled: true`)
+Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `10000-10100` (`sip.sip.sip_port` / `sip.sip.rtp_port`; `sip.sip` takes any other option of livekit/sip's `config.yaml`) for inbound/outbound PSTN calls (Twilio, Telnyx, Asterisk, FreeSWITCH). Manage inbound trunks, outbound trunks, dispatch rules, and outbound dialouts via the Dashboard (`SIP & Telephony`) or `/v1/sip/trunks`, `/v1/sip/outbound-trunks`, `/v1/sip/dispatch-rules`, and `/v1/agents/{name}/dialout` (`operator`+ for active namespace, `system_admin` cluster-wide).
 
-### Opt-In Call Recording (`spec.observability.autoRecord` & `livekitEgress.enabled: true`)
+The SIP Service (`sip.service`, `LoadBalancer` by default, with `annotations` for your cloud's UDP load balancer) carries SIP signaling only, with `externalTrafficPolicy: Local` so the bridge sees the carrier's own address (trunk IP allow-lists depend on it). RTP goes to the pod itself, so a carrier or PBX outside the cluster needs `sip.podHostNetwork: true` (or routable pod IPs). Tested with an external Asterisk behind MetalLB on kind: in the pod network the call dropped after about 8 seconds because the carrier's ACK went to the pod IP; with `sip.sip.nat_1_to_1_ip` set to the LoadBalancer address the call stayed up but the carrier's audio never reached the bridge. On the host network the call carried audio both ways and hung up cleanly. A rollout drains active calls for up to `sip.terminationGracePeriodSeconds` (3600). With `podHostNetwork` and one replica the chart uses `Recreate`; with more it rolls one pod at a time (`maxSurge: 0`), because a new pod cannot bind the node's SIP port while the old one drains. Set `sip.deploymentStrategy` to override. Readiness follows the bridge's health endpoint (`sip.sip.health_port`): above `max_cpu_utilization` (0.9 by default) it answers 429, and while draining 503, so the pod leaves the Service and new inbound INVITEs go to other replicas. With a single replica inbound calls fail until the load drops; LiveKit already refuses outbound calls to a loaded bridge (`503` from `CreateSIPParticipant`) whatever the probe. Liveness only checks the SIP port over TCP, so Kubernetes never restarts a busy or draining bridge. Override either with `sip.readinessProbe` / `sip.livenessProbe`, but never point liveness at the health endpoint.
+
+### Opt-In Call Recording (`spec.observability.autoRecord` & `egress.enabled: true`)
 Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in recording modes:
 1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures stereo/mixed caller + assistant WAV audio across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`. The runner uploads the WAV to the Gateway, which stores it in `gateway.recordingStorage` (the database keeps only metadata):
    - `backend: filesystem` (default) writes to `/data/recordings` on the Gateway pod. That is durable only as the SQLite PVC of a single replica.
@@ -379,16 +420,28 @@ Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in r
          prefix: recordings
          existingSecret: recordings-s3-creds   # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
    ```
-2. **Cloud Bucket Archival via LiveKit Egress (`livekitEgress.enabled: true`):** Streams LiveKit room recordings directly to S3 or GCS using a credentials Secret (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`):
+2. **Cloud Bucket Archival via LiveKit Egress (`egress.enabled: true`):** Streams LiveKit room recordings directly to S3 or GCS through the [official egress chart](https://github.com/livekit/livekit-helm). Prefer IRSA / Workload Identity through `egress.serviceAccount.annotations` (this chart renders that ServiceAccount, without a mounted token). Static keys (`access_key` / `secret`, `credentials_json`) would sit in the egress ConfigMap:
 
 ```yaml
-livekitEgress:
+egress:
   enabled: true
-  storage:
-    type: s3
-    bucket: my-voiceplane-recordings
-    region: us-east-1
-    existingSecret: egress-s3-creds
+  egress:
+    api_secret: "<the LiveKit API secret>"      # literal, must match livekit.apiSecret
+    redis:
+      address: voiceplane-valkey:6379
+      password: "<the redis password>"          # literal, must match redis.password
+    storage:
+      s3:
+        bucket: my-voiceplane-recordings
+        region: us-east-1
+  serviceAccount:
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/voiceplane-egress
+livekit-server:
+  livekit:
+    redis:
+      address: voiceplane-valkey:6379
+      password: "<the redis password>"
 ```
 
 Trigger audited recordings per session via `POST /v1/sessions/{session_id}/recording/start` and `/recording/{egress_id}/stop`.

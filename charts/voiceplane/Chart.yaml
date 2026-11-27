@@ -2,7 +2,7 @@ apiVersion: v2
 name: voiceplane
 description: Open-source self-hosted Kubernetes platform for Pipecat voice and multimodal AI agents
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "0.1.0"
 # ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1) is required.
 kubeVersion: ">=1.30.0-0"
@@ -13,9 +13,30 @@ keywords:
   - kubernetes-operator
   - webrtc
 home: https://github.com/d-nyamkhuu/voiceplane
+icon: https://raw.githubusercontent.com/d-nyamkhuu/voiceplane/main/docs/assets/voiceplane-icon.svg
 sources:
   - https://github.com/d-nyamkhuu/voiceplane
 maintainers:
   - name: d-nyamkhuu
 annotations:
   licenses: MIT
+dependencies:
+  # Official Valkey chart (valkey-io/valkey-helm). Values under "valkey".
+  - name: valkey
+    version: 1.0.0
+    repository: https://valkey.io/valkey-helm/
+    condition: valkey.enabled
+  # Vendored in charts/postgresql: Bitnami postgresql layout on the official postgres image.
+  # Values under "postgresql".
+  - name: postgresql
+    version: 18.12.28-vp.1
+    condition: postgresql.enabled
+  # Official LiveKit charts (livekit/livekit-helm). Values under "livekit-server" and "egress".
+  - name: livekit-server
+    version: 1.9.0
+    repository: https://helm.livekit.io
+    condition: livekit-server.enabled
+  - name: egress
+    version: 1.8.4
+    repository: https://helm.livekit.io
+    condition: egress.enabled

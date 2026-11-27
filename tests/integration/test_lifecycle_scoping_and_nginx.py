@@ -117,7 +117,11 @@ async def test_all_organizations_wildcard_denied_for_org_scoped_endpoints(
 def test_helm_chart_renders_nginx_dashboard_and_split_ingress() -> None:
     """Helm chart renders dedicated Nginx dashboard service and routes API vs SPA in Ingress."""
     rendered = helm_template(
-        f"coturn.sharedSecret={strong_secret()}", "gateway.ingress.enabled=true", release="web"
+        f"coturn.sharedSecret={strong_secret()}",
+        "gateway.ingress.enabled=true",
+        # livekit-server takes the gateway webhook URL as a literal (defaults fit "voiceplane").
+        "livekit-server.livekit.webhook.urls[0]=http://web-gateway:8000/internal/livekit/webhook",
+        release="web",
     ).stdout
     assert "name: web-dashboard" in rendered
     assert "GATEWAY_UPSTREAM" in rendered

@@ -2,6 +2,25 @@
 {{- $g := .Values.gateway -}}
 {{- $roles := list "viewer" "operator" "admin" -}}
 
+{{- /* Chart-private settings moved from global.* to platform.* (global now only carries values the
+subcharts share). Refuse the old keys rather than silently ignoring them. */ -}}
+{{- range $k := list "agentsNamespace" "createAgentsNamespace" "podSecurityStandardVersion" "productionGuard" "clientSideRender" "allowInsecureDefaults" "imageRegistry" "mirrorRegistry" "allowLocalDevImages" }}
+{{- if hasKey ($.Values.global | default dict) $k }}
+{{- fail (printf "global.%s moved to platform.%s (global only carries values shared with the subcharts). Rename the key; with helm upgrade --reuse-values use --reset-then-reuse-values instead." $k $k) }}
+{{- end }}
+{{- end }}
+
+{{- /* One release per agents namespace: the isolation policy, quota, PDB and RoleBindings in it are
+named per namespace, so a second release pointing at the same one would fight over them. */ -}}
+{{- with lookup "v1" "Namespace" "" (toString .Values.platform.agentsNamespace) }}
+{{- $ann := .metadata.annotations | default dict }}
+{{- $owner := get $ann "meta.helm.sh/release-name" }}
+{{- $ownerNs := get $ann "meta.helm.sh/release-namespace" }}
+{{- if and $owner (or (ne $owner $.Release.Name) (ne $ownerNs $.Release.Namespace)) }}
+{{- fail (printf "platform.agentsNamespace %q already belongs to release %s/%s; give each release its own agents namespace" $.Values.platform.agentsNamespace $ownerNs $owner) }}
+{{- end }}
+{{- end }}
+
 {{- /* Contract with the gateway: only these values are accepted at startup. */ -}}
 {{- if not (has (toString $g.auth.mode) (list "enforced" "optional")) }}
 {{- fail (printf "gateway.auth.mode must be \"enforced\" or \"optional\" (got %q)" (toString $g.auth.mode)) }}
@@ -23,17 +42,48 @@
 {{- fail "coturn.tls.enabled=true requires coturn.tls.secretName (a Kubernetes TLS Secret with tls.crt and tls.key)" }}
 {{- end }}
 
-{{- /* redis.persistence.enabled was removed: the bundled Redis is always persistent. Refuse it
-rather than ignore it, so a values file that turned persistence off does not silently change. */ -}}
-{{- if hasKey (.Values.redis.persistence | default dict) "enabled" }}
-{{- fail "redis.persistence.enabled was removed: the bundled Redis always runs on a PersistentVolumeClaim with AOF. Drop the key; set redis.persistence.existingClaim to use your own PVC, or size/storageClass/accessModes for the chart-created one. (helm upgrade --reuse-values re-applies the previous chart's defaults, including this key: use --reset-then-reuse-values instead.)" }}
+{{- /* Keys moved to the valkey / livekit-server / egress subcharts. Refuse them rather than
+silently ignoring them (helm upgrade --reuse-values re-applies the previous chart's values: use
+--reset-then-reuse-values instead). */ -}}
+{{- $moved := dict
+  "redis" (dict "enabled" "valkey.enabled" "image" "valkey.image (registry/repository/tag)" "imageDigest" "valkey.image.digest" "port" "valkey.service.port" "persistence" "valkey.persistence (reuse the old <release>-redis-data PVC with valkey.persistence.existingClaim)" "resources" "valkey.resources")
+  "livekit" (dict "enabled" "livekit-server.enabled" "replicas" "livekit-server.replicaCount" "image" "livekit-server.image.repository/tag" "imageDigest" "livekit-server.image.tag (tag@sha256:...)" "hostNetwork" "livekit-server.podHostNetwork" "nodeSelector" "livekit-server.nodeSelector" "tolerations" "livekit-server.tolerations" "rtcPortRangeStart" "livekit-server.livekit.rtc.port_range_start" "rtcPortRangeEnd" "livekit-server.livekit.rtc.port_range_end" "enableLoopbackCandidate" "livekit-server.livekit.rtc.enable_loopback_candidate" "useExternalIp" "livekit-server.livekit.rtc.use_external_ip" "nodeIp" "livekit-server.livekit.rtc.node_ip" "resources" "livekit-server.resources") -}}
+{{- range $section, $keys := $moved }}
+{{- range $k, $to := $keys }}
+{{- if hasKey (index $.Values $section | default dict) $k }}
+{{- fail (printf "%s.%s moved to %s (the server now comes from its official subchart). Rename the key; with helm upgrade --reuse-values use --reset-then-reuse-values instead." $section $k $to) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $k, $to := dict "wsPort" "livekit-server.livekit.port" "rtcTcpPort" "livekit-server.livekit.rtc.tcp_port" "rtcUdpPort" "livekit-server.livekit.rtc.udp_port" }}
+{{- if hasKey ($.Values.livekit.service | default dict) $k }}
+{{- fail (printf "livekit.service.%s moved to %s; livekit.service only configures the exposure Service (type, nodePorts)" $k $to) }}
+{{- end }}
+{{- end }}
+{{- if hasKey .Values "livekitEgress" }}
+{{- fail "livekitEgress was replaced by the official egress subchart: configure it under egress (egress.enabled, egress.egress.storage, ...); see values.yaml" }}
+{{- end }}
+{{- if hasKey .Values "livekitSip" }}
+{{- fail "livekitSip moved to sip, laid out like the official LiveKit charts: livekitSip.enabled -> sip.enabled, replicas -> sip.replicaCount, image/imageDigest -> sip.image.repository/tag/digest, hostNetwork -> sip.podHostNetwork, sipPort -> sip.sip.sip_port, rtpPortRangeStart/rtpPortRangeEnd -> sip.sip.rtp_port (\"10000-10100\"), useExternalIp -> sip.sip.use_external_ip, service.sipNodePort -> sip.service.nodePort; nodeSelector, tolerations, affinity, topologySpreadConstraints, priorityClassName, podLabels, podAnnotations and resources keep their names under sip" }}
+{{- end }}
+{{- if hasKey .Values.coturn "imageDigest" }}
+{{- fail "coturn.imageDigest moved to coturn.image.digest (coturn.image is now repository/tag/digest/pullPolicy)" }}
+{{- end }}
+{{- range $k := list "api_key" "api_secret" "ws_url" "redis" }}
+{{- if hasKey ($.Values.sip.sip | default dict) $k }}
+{{- fail (printf "sip.sip.%s is set by this chart (from livekit.apiKey/apiSecret, the bundled or external LiveKit URL and redis.*): remove it" $k) }}
+{{- end }}
 {{- end }}
 
-{{- /* Redis: the bundled one or redis.externalUrl, whose URL never carries credentials (it is
-rendered as plain env into the gateway and operator Deployments). */ -}}
-{{- if not (include "voiceplane.redisConfigured" .) }}
-{{- fail "redis.enabled=false requires redis.externalUrl: the gateway, operator and LiveKit need a Redis/Valkey" }}
+{{- /* Redis: the bundled Valkey subchart or redis.externalUrl, never both; the URL never carries
+credentials (it is rendered as plain env into the gateway and operator Deployments). */ -}}
+{{- if and .Values.valkey.enabled .Values.redis.externalUrl }}
+{{- fail "redis.externalUrl is set but valkey.enabled=true would still deploy the bundled Valkey: set valkey.enabled=false to use the external Redis" }}
 {{- end }}
+{{- if not (include "voiceplane.redisConfigured" .) }}
+{{- fail "valkey.enabled=false requires redis.externalUrl: the gateway, operator and LiveKit need a Redis/Valkey" }}
+{{- end }}
+
 {{- with toString (.Values.redis.externalUrl | default "") }}
 {{- if not (or (hasPrefix "redis://" .) (hasPrefix "rediss://" .)) }}
 {{- fail (printf "redis.externalUrl must start with redis:// or rediss:// (got %q)" .) }}
@@ -82,19 +132,19 @@ rendered as plain env into the gateway and operator Deployments). */ -}}
 {{- end }}
 {{- end }}
 
-{{- if .Values.global.productionGuard }}
+{{- if .Values.platform.productionGuard }}
 {{- $clusterAccess := include "voiceplane.clusterAccess" . }}
-{{- $clientSide := .Values.global.clientSideRender }}
+{{- $clientSide := .Values.platform.clientSideRender }}
 
 {{- /* E2: switches that grant the most. */ -}}
 {{- if and (gt (int .Values.operator.replicas) 1) (not .Values.operator.leaderElection) }}
 {{- fail "productionGuard: operator.replicas > 1 requires operator.leaderElection=true so multiple operators do not reconcile concurrently" }}
 {{- end }}
 {{- if eq (toString $g.auth.mode) "optional" }}
-{{- fail "productionGuard: gateway.auth.mode=optional serves anonymous requests as system_admin; use \"enforced\" (or set global.productionGuard=false for a throwaway cluster)" }}
+{{- fail "productionGuard: gateway.auth.mode=optional serves anonymous requests as system_admin; use \"enforced\" (or set platform.productionGuard=false for a throwaway cluster)" }}
 {{- end }}
-{{- if .Values.global.allowInsecureDefaults }}
-{{- fail "productionGuard: global.allowInsecureDefaults=true turns every gateway startup security check into a warning; it cannot be combined with productionGuard" }}
+{{- if .Values.platform.allowInsecureDefaults }}
+{{- fail "productionGuard: platform.allowInsecureDefaults=true turns every gateway startup security check into a warning; it cannot be combined with productionGuard" }}
 {{- end }}
 {{- if not .Values.rbac.admissionPolicy.enabled }}
 {{- fail "productionGuard: rbac.admissionPolicy.enabled=false removes the only limit on where the gateway can bind its tenant role (Kubernetes >= 1.30 is required)" }}
@@ -102,9 +152,9 @@ rendered as plain env into the gateway and operator Deployments). */ -}}
 {{- if and $clusterAccess (not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")) }}
 {{- fail "productionGuard: the cluster does not serve admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy (Kubernetes >= 1.30 is required)" }}
 {{- end }}
-{{- $agentsNs := toString .Values.global.agentsNamespace }}
+{{- $agentsNs := toString .Values.platform.agentsNamespace }}
 {{- if or (has $agentsNs (list "kube-system" "kube-public" "kube-node-lease" "default")) (eq $agentsNs .Release.Namespace) }}
-{{- fail (printf "productionGuard: global.agentsNamespace %q is reserved (kube-system, kube-public, kube-node-lease, default and the release namespace cannot host tenant agents)" $agentsNs) }}
+{{- fail (printf "productionGuard: platform.agentsNamespace %q is reserved (kube-system, kube-public, kube-node-lease, default and the release namespace cannot host tenant agents)" $agentsNs) }}
 {{- end }}
 {{- range $name, $sso := dict "oauth2" $g.auth.oauth2 "saml" $g.auth.saml }}
 {{- if and $sso.enabled $sso.allowOpenRegistration (ne (toString $sso.defaultRole) "viewer") }}
@@ -132,7 +182,7 @@ rendered as plain env into the gateway and operator Deployments). */ -}}
 {{- end }}
 
 {{- /* E1: first-party images must name a registry and must not use a mutable dev/latest tag without a digest. */ -}}
-{{- if not .Values.global.allowLocalDevImages }}
+{{- if not .Values.platform.allowLocalDevImages }}
 {{- $images := list
   (list "operator.image" (include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.operator.image)))
   (list "gateway.image" (include "voiceplane.firstPartyImage" (dict "ctx" . "image" $g.image)))
@@ -144,7 +194,7 @@ rendered as plain env into the gateway and operator Deployments). */ -}}
 {{- range $images }}
 {{- $problem := include "voiceplane.imageRefProblem" (index . 1) }}
 {{- if $problem }}
-{{- fail (printf "productionGuard: %s %q %s; set global.imageRegistry and a release tag or digest (global.allowLocalDevImages=true only for locally loaded kind images)" (index . 0) (index . 1) $problem) }}
+{{- fail (printf "productionGuard: %s %q %s; set platform.imageRegistry and a release tag or digest (platform.allowLocalDevImages=true only for locally loaded kind images)" (index . 0) (index . 1) $problem) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -169,11 +219,11 @@ rendered as plain env into the gateway and operator Deployments). */ -}}
 {{- end }}
 {{- end }}
 {{- if include "voiceplane.redisPasswordEnabled" . }}
-{{- $checks = append $checks (list "redis.password" .Values.redis.password 32) }}
+{{- $checks = append $checks (list "redis.password (or the livekit-server / egress redis.password)" (include "voiceplane.redisPasswordValue" .) 32) }}
 {{- end }}
-{{- if or .Values.livekit.enabled .Values.livekit.apiSecret .Values.livekit.apiKey }}
-{{- $checks = append $checks (list "livekit.apiSecret" .Values.livekit.apiSecret 32) }}
-{{- $checks = append $checks (list "livekit.apiKey" .Values.livekit.apiKey 3) }}
+{{- if or (include "voiceplane.livekitBundled" .) .Values.livekit.apiSecret }}
+{{- $checks = append $checks (list "livekit.apiSecret (or egress.egress.api_secret)" (include "voiceplane.livekitApiSecretValue" .) 32) }}
+{{- $checks = append $checks (list "livekit.apiKey (or livekit-server.livekit.webhook.api_key / egress.egress.api_key)" (include "voiceplane.livekitApiKeyValue" .) 3) }}
 {{- end }}
 {{- if .Values.coturn.enabled }}
 {{- $checks = append $checks (list "coturn.sharedSecret" .Values.coturn.sharedSecret 32) }}
@@ -198,21 +248,21 @@ rendered as plain env into the gateway and operator Deployments). */ -}}
 {{- /* E3: renders without cluster access (helm template, GitOps) must not weaken egress or rotate secrets. */ -}}
 {{- if not $clusterAccess }}
 {{- if not $clientSide }}
-{{- fail "productionGuard: rendering without cluster access (helm template, helm lint, client-side --dry-run, GitOps). Generated secrets would change on every render. Install with helm install/upgrade, or set global.clientSideRender=true with gateway.existingSecret, networkPolicy.apiServerCidrs and the infrastructure secrets (component existingSecrets or explicit values)" }}
+{{- fail "productionGuard: rendering without cluster access (helm template, helm lint, client-side --dry-run, GitOps). Generated secrets would change on every render. Install with helm install/upgrade, or set platform.clientSideRender=true with gateway.existingSecret, networkPolicy.apiServerCidrs and the infrastructure secrets (component existingSecrets or explicit values)" }}
 {{- end }}
 {{- if not $g.existingSecret }}
-{{- fail "productionGuard: global.clientSideRender=true requires gateway.existingSecret (generated application secrets would change on every render)" }}
+{{- fail "productionGuard: platform.clientSideRender=true requires gateway.existingSecret (generated application secrets would change on every render)" }}
 {{- end }}
 {{- include "voiceplane.resolveSecrets" . }}
 {{- $names := list }}
 {{- range include "voiceplane.infraUsed" . | fromJsonArray }}
 {{- $c := index $infraCreds . }}
-{{- if and (not $c.external) (has . $.Values.global.__voiceplaneGenerated) }}
+{{- if and (not $c.external) (has . $.Values.platform.__voiceplaneGenerated) }}
 {{- $names = append $names (printf "%s (or %s)" $c.valuePath $c.from) }}
 {{- end }}
 {{- end }}
 {{- if $names }}
-{{- fail (printf "productionGuard: global.clientSideRender=true cannot keep generated infrastructure secrets stable; set %s (values from an encrypted values file, or a pre-created Secret)" (join ", " $names)) }}
+{{- fail (printf "productionGuard: platform.clientSideRender=true cannot keep generated infrastructure secrets stable; set %s (values from an encrypted values file, or a pre-created Secret)" (join ", " $names)) }}
 {{- end }}
 {{- end }}
 
@@ -307,3 +357,7 @@ expanded into YAML block scalars and config files, so a newline is refused. */ -
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{- /* Literals passed to the valkey / livekit-server / egress / postgresql subcharts: checked
+last, so the guard reports a weak or missing credential before a literal that does not match it. */ -}}
+{{- include "voiceplane.validateSubcharts" . }}

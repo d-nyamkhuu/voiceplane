@@ -1,0 +1,22 @@
+apiVersion: v2
+name: postgresql
+description: >-
+  PostgreSQL on the official Docker Hub image (docker.io/library/postgres), vendored for Voiceplane.
+  Follows the values layout, resource names and Secret keys of the Bitnami postgresql chart
+  (bitnami/charts postgresql 18.12.28), reimplemented for the official image instead of the
+  Bitnami image and its scripts. Standalone architecture only.
+type: application
+version: 18.12.28-vp.1
+appVersion: "17.12"
+kubeVersion: ">=1.30.0-0"
+keywords:
+  - postgresql
+  - postgres
+  - database
+home: https://github.com/d-nyamkhuu/voiceplane
+sources:
+  - https://github.com/docker-library/postgres
+  - https://github.com/bitnami/charts/tree/main/bitnami/postgresql
+annotations:
+  licenses: Apache-2.0
+  voiceplane.io/derived-from: bitnami/postgresql 18.12.28

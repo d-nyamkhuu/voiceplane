@@ -6,7 +6,10 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: voiceplane-agents-isolation
-  namespace: {{ .Values.global.agentsNamespace }}
+  namespace: {{ .Values.platform.agentsNamespace }}
+  annotations:
+    # Kept with the agents namespace: agents left behind after an uninstall stay isolated.
+    helm.sh/resource-policy: keep
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
 spec:
@@ -16,7 +19,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-gateway-egress
+  name: {{ include "voiceplane.name" (list . "gateway-egress") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
@@ -29,15 +32,7 @@ spec:
   egress:
     {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
     {{- include "voiceplane.apiServerEgressRule" . | nindent 4 }}
-    {{- if include "voiceplane.bundledRedis" . }}
-    - to:
-        - podSelector:
-            matchLabels:
-              {{- include "voiceplane.selectorLabels" (list . "redis") | nindent 14 }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.redis.port }}
-    {{- end }}
+    {{- include "voiceplane.redisEgressRule" . | nindent 4 }}
     # Agent runner pods in tenant namespaces.
     - to:
         - namespaceSelector:
@@ -56,14 +51,23 @@ spec:
       ports:
         - protocol: TCP
           port: 8000
-    {{- if .Values.livekit.enabled }}
+    {{- if include "voiceplane.livekitBundled" . }}
     - to:
         - podSelector:
-            matchLabels:
-              {{- include "voiceplane.selectorLabels" (list . "livekit") | nindent 14 }}
+            {{- include "voiceplane.livekitPodSelector" . | nindent 12 }}
+        {{- with include "voiceplane.hostNetworkPeers" (list $ "livekit") }}{{ . | nindent 8 }}{{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.livekit.service.wsPort }}
+          port: {{ (include "voiceplane.livekitPorts" . | fromJson).ws }}
+    {{- end }}
+    {{- if .Values.postgresql.enabled }}
+    # Bundled PostgreSQL (postgresql subchart).
+    - to:
+        - podSelector:
+            {{- include "voiceplane.pgPodSelector" . | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ dig "containerPorts" "postgresql" 5432 .Values.postgresql }}
     {{- end }}
     {{- if .Values.coturn.enabled }}
     - to:
@@ -82,16 +86,18 @@ spec:
           port: {{ .Values.coturn.tls.port | default 5349 }}
         {{- end }}
     {{- end }}
-    {{- if .Values.livekitSip.enabled }}
+    {{- if .Values.sip.enabled }}
+    {{- $sp := include "voiceplane.sipPorts" . | fromJson }}
     - to:
         - podSelector:
             matchLabels:
               {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 14 }}
+        {{- with include "voiceplane.hostNetworkPeers" (list $ "livekit-sip") }}{{ . | nindent 8 }}{{- end }}
       ports:
         - protocol: UDP
-          port: {{ .Values.livekitSip.sipPort }}
+          port: {{ int $sp.listen }}
         - protocol: TCP
-          port: {{ .Values.livekitSip.sipPort }}
+          port: {{ int $sp.listen }}
     {{- end }}
     # Public internet (webhooks, LLM/STT/TTS providers, OAuth IdP), never private/metadata ranges.
     - to:
@@ -127,7 +133,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-operator-egress
+  name: {{ include "voiceplane.name" (list . "operator-egress") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
@@ -140,15 +146,7 @@ spec:
   egress:
     {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
     {{- include "voiceplane.apiServerEgressRule" . | nindent 4 }}
-    {{- if include "voiceplane.bundledRedis" . }}
-    - to:
-        - podSelector:
-            matchLabels:
-              {{- include "voiceplane.selectorLabels" (list . "redis") | nindent 14 }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.redis.port }}
-    {{- end }}
+    {{- include "voiceplane.redisEgressRule" . | nindent 4 }}
     {{- range .Values.networkPolicy.operatorAllowedEgressCidrs }}
     - to:
         - ipBlock:
@@ -156,37 +154,99 @@ spec:
     {{- end }}
 {{- if include "voiceplane.bundledRedis" . }}
 ---
-# 4. Redis Ingress Isolation: only control-plane pods in the release namespace may reach Redis.
+# 4. Valkey (valkey subchart) isolation: only the Redis clients of this release reach it; its
+#    server, Sentinel and HAProxy pods may talk to each other (replication, failover) and to DNS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-redis-isolation
+  name: {{ include "voiceplane.name" (list . "valkey") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "redis") | nindent 4 }}
 spec:
   podSelector:
-    matchLabels:
-      {{- include "voiceplane.selectorLabels" (list . "redis") | nindent 6 }}
+    {{- include "voiceplane.valkeyPodSelector" . | nindent 4 }}
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     - from:
         - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: ["gateway", "operator", "livekit", "livekit-sip", "livekit-egress"]
+                values: ["gateway", "operator", "livekit-sip"]
+        {{- if include "voiceplane.livekitBundled" . }}
+        - podSelector:
+            {{- include "voiceplane.livekitPodSelector" . | nindent 12 }}
+        {{- end }}
+        {{- if include "voiceplane.egressEnabled" . }}
+        - podSelector:
+            {{- include "voiceplane.egressPodSelector" . | nindent 12 }}
+        {{- end }}
+        - podSelector:
+            {{- include "voiceplane.valkeyPodSelector" . | nindent 12 }}
+    {{- if and .Values.networkPolicy.hostNetworkCidrs (include "voiceplane.hostNetworkComponents" .) }}
+    # Host-network Redis clients ({{ include "voiceplane.hostNetworkComponents" . }}) connect from the
+    # node address (networkPolicy.hostNetworkCidrs).
+    - from:
+        {{- range .Values.networkPolicy.hostNetworkCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.redis.port }}
+          port: {{ include "voiceplane.valkeyPodPort" . }}
+    {{- end }}
+    {{- if dig "metrics" "enabled" false .Values.valkey }}
+    # Prometheus exporter sidecar.
+    - {{- with .Values.networkPolicy.metricsIngressPeers }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ dig "metrics" "exporter" "port" 9121 .Values.valkey }}
+    {{- end }}
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    - to:
+        - podSelector:
+            {{- include "voiceplane.valkeyPodSelector" . | nindent 12 }}
+{{- end }}
+{{- if .Values.postgresql.enabled }}
+---
+# 4b. PostgreSQL (postgresql subchart): only the gateway connects; no egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.name" (list . "postgresql") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "postgresql") | nindent 4 }}
+spec:
+  podSelector:
+    {{- include "voiceplane.pgPodSelector" . | nindent 4 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ dig "containerPorts" "postgresql" 5432 .Values.postgresql }}
 {{- end }}
 ---
 # 5. Gateway Ingress Isolation: restrict :8000 to authorized peers and :9090 to metrics scrapers.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-gateway-ingress
+  name: {{ include "voiceplane.name" (list . "gateway-ingress") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
@@ -203,7 +263,13 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: ["dashboard", "gateway", "livekit"]
+                values: ["dashboard", "gateway", "helm-test"]
+        {{- if include "voiceplane.livekitBundled" . }}
+        # LiveKit server webhooks.
+        - podSelector:
+            {{- include "voiceplane.livekitPodSelector" . | nindent 12 }}
+        {{- with include "voiceplane.hostNetworkPeers" (list $ "livekit") }}{{ . | nindent 8 }}{{- end }}
+        {{- end }}
         # Managed agent runner pods posting internal completion/timeline/recording callbacks
         - namespaceSelector:
             matchLabels:
@@ -230,7 +296,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-operator-ingress
+  name: {{ include "voiceplane.name" (list . "operator-ingress") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}

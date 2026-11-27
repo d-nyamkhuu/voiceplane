@@ -1,0 +1,110 @@
+VoicePlane {{ .Chart.AppVersion }} ({{ .Chart.Name }}-{{ .Chart.Version }}) is installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+Tenant agents run in namespace "{{ .Values.platform.agentsNamespace }}".
+{{- $ns := .Release.Namespace }}
+{{- $g := .Values.gateway }}
+
+Components:
+  gateway x{{ $g.replicas }}, operator x{{ .Values.operator.replicas }}
+  {{- if .Values.dashboard.enabled }}, dashboard{{ end }}
+  {{- if .Values.valkey.enabled }}, valkey{{ else }}, external Redis{{ end }}
+  {{- if .Values.postgresql.enabled }}, postgresql{{ else if include "voiceplane.gatewayUsesSqlite" . }}, SQLite (single gateway){{ else }}, external database{{ end }}
+  {{- if (index .Values "livekit-server").enabled }}, livekit-server x{{ (index .Values "livekit-server").replicaCount }}{{ else }}, external LiveKit{{ end }}
+  {{- if .Values.sip.enabled }}, livekit-sip{{ end }}
+  {{- if .Values.egress.enabled }}, egress{{ end }}
+  {{- if .Values.coturn.enabled }}, coturn{{ end }}
+
+1. Sign in
+{{- if $g.auth.localEnabled }}
+   Admin user: {{ $g.auth.adminEmail }}
+   Password:
+     kubectl get secret {{ include "voiceplane.secretName" . }} -n {{ $ns }} -o jsonpath='{.data.adminPassword}' | base64 -d; echo
+{{- else }}
+   Local sign-in is disabled: use the configured OAuth2 / SAML identity provider.
+{{- end }}
+
+2. Open the dashboard
+{{- if and $g.httpRoute.enabled .Values.dashboard.enabled }}
+{{- range $g.httpRoute.hostnames }}
+   https://{{ . }}/
+{{- end }}
+{{- else if .Values.dashboard.enabled }}
+   kubectl port-forward -n {{ $ns }} svc/{{ include "voiceplane.name" (list . "dashboard") }} 8080:{{ .Values.dashboard.service.port }}
+   then open http://localhost:8080/
+{{- else }}
+   The dashboard is disabled. API:
+   kubectl port-forward -n {{ $ns }} svc/{{ include "voiceplane.name" (list . "gateway") }} 8000:{{ $g.service.port }}
+{{- end }}
+
+   Browsers connect to LiveKit at {{ .Values.livekit.clientUrl }} (livekit.clientUrl): it must be
+   reachable from clients, with WebRTC media over UDP/TCP (hostNetwork, NodePort/LoadBalancer or TURN).
+
+3. Check the release
+   helm test {{ .Release.Name }} -n {{ $ns }}
+{{- if .Values.networkPolicy.enabled }}
+{{- $api := include "voiceplane.apiServerEndpoints" . | fromJson }}
+
+NetworkPolicy: the gateway and operator may reach the Kubernetes API at
+{{- if $api.cidrs }} {{ join ", " $api.cidrs }} (ports {{ join ", " $api.ports }}).
+{{- if not .Values.networkPolicy.apiServerCidrs }}
+   These were discovered at install time. Pin them with networkPolicy.apiServerCidrs so a later
+   control-plane IP change (or an offline render) does not cut the gateway and operator off.
+{{- end }}
+{{- else }} (none: set networkPolicy.apiServerCidrs).
+{{- end }}
+{{- $hostNet := list }}
+{{- if (index .Values "livekit-server").podHostNetwork }}{{ $hostNet = append $hostNet "livekit-server" }}{{ end }}
+{{- if and .Values.sip.enabled .Values.sip.podHostNetwork }}{{ $hostNet = append $hostNet "livekit-sip" }}{{ end }}
+{{- if and .Values.coturn.enabled .Values.coturn.hostNetwork }}{{ $hostNet = append $hostNet "coturn" }}{{ end }}
+{{- if $hostNet }}
+WARNING: hostNetwork is on for {{ join ", " $hostNet }}. Most CNIs do not apply NetworkPolicy to
+   host-network pods: their policies here are not enforced, so restrict those nodes with
+   cloud firewall / security-group rules instead.
+{{- $hnc := include "voiceplane.hostNetworkComponents" . }}
+{{- if $hnc }}
+{{- if include "voiceplane.hostNetworkReleaseDiscovery" . }}
+   {{ $hnc }} use the node address, which the label-based policies do not match: the operator
+   discovers every node's addresses and keeps NetworkPolicies allowing exactly those, on that
+   traffic's own ports (Redis, LiveKit, SIP, webhooks), current as nodes come and go. Check:
+     kubectl get networkpolicy -A -l voiceplane.io/host-network-peers=true
+   On Cilium, policyCIDRMatchMode must include nodes, or Cilium ignores node addresses.
+{{- if .Values.networkPolicy.hostNetworkCidrs }}
+   networkPolicy.hostNetworkCidrs ({{ join ", " .Values.networkPolicy.hostNetworkCidrs }}) is allowed as well.
+{{- end }}
+{{- else if include "voiceplane.hostNetworkDiscovery" . }}
+   {{ $hnc }} use the node address. networkPolicy is off, but the gateway still isolates agents
+   in every tenant namespace: the operator discovers every node's addresses and keeps a policy
+   there letting agents reach {{ $hnc }} on those addresses. Check:
+     kubectl get networkpolicy -A -l voiceplane.io/host-network-peers=true
+   On Cilium, policyCIDRMatchMode must include nodes, or Cilium ignores node addresses.
+{{- else if .Values.networkPolicy.hostNetworkCidrs }}
+   The policies treat networkPolicy.hostNetworkCidrs ({{ join ", " .Values.networkPolicy.hostNetworkCidrs }})
+   as {{ $hnc }}, on that traffic's own ports (Redis, LiveKit, SIP, webhooks).
+{{- else }}
+WARNING: host-network components ({{ $hnc }}) use the node address, which the label-based
+   policies do not match: {{ if .Values.networkPolicy.enabled }}they cannot reach Valkey{{ if (index .Values "livekit-server").podHostNetwork }}, and the gateway, agents and egress cannot reach
+   LiveKit{{ end }}{{ else }}agents (isolated by the gateway) cannot reach them{{ end }}.
+   Turn networkPolicy.hostNetworkDiscovery back on, or set networkPolicy.hostNetworkCidrs to the node subnet plus each node's tunnel address on Calico
+   or CiliumInternalIP on Cilium (see the chart README).
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and .Values.sip.enabled (not .Values.sip.podHostNetwork) }}
+
+Note: the SIP Service ({{ .Values.sip.service.type }}) only carries SIP signaling; RTP (sip.sip.rtp_port) goes
+   to the pod IP. A carrier or PBX outside the cluster cannot reach it: its calls drop after a few
+   seconds (its ACK goes to the pod IP) or, with sip.sip.nat_1_to_1_ip set to the Service address,
+   have one-way audio. For external carriers set sip.podHostNetwork=true (see the host-network
+   caveat about NetworkPolicy).
+{{- end }}
+{{- if not .Values.platform.productionGuard }}
+
+WARNING: platform.productionGuard=false: secure-default checks are off. Use this only for a
+   throwaway cluster.
+{{- end }}
+{{- if or .Values.egress.enabled (dig "livekit" "redis" "password" "" (index .Values "livekit-server")) }}
+
+Note: the livekit-server / egress charts render their config into ConfigMaps without templating,
+so the Redis password{{ if .Values.egress.enabled }} and the LiveKit API secret (egress config) are{{ else }} is{{ end }} stored there in plain text.
+Restrict ConfigMap read access in {{ $ns }} accordingly.
+{{- end }}

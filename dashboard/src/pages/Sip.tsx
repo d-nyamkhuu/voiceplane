@@ -187,7 +187,7 @@ export function Sip({
         if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
         const raw = err instanceof Error ? err.message : String(err);
         if (raw.startsWith("404:") || raw.startsWith("501:") || /not enabled/i.test(raw)) {
-          setSipStatus("LiveKit SIP bridge is not enabled (set livekitSip.enabled=true in Helm).");
+          setSipStatus("LiveKit SIP bridge is not enabled (set sip.enabled=true in Helm).");
         } else {
           setSipStatus(`Failed to load LiveKit SIP resources: ${formatApiError(err)}`);
         }

@@ -4,9 +4,9 @@ Runs pure HTTP + ``kubectl`` verification against a live Voiceplane Helm release
 (brought up by ``make kind-e2e-enterprise`` / ``deploy/kind/scripts/kind-e2e-enterprise.sh``)
 with real Kubernetes Pods for:
 
-- 2-replica Voiceplane Gateway + Operator + Nginx Dashboard + Valkey + LiveKit + LiveKit SIP +
-  LiveKit Egress (installed via the real Helm chart)
-- PostgreSQL 16, Dex OIDC, Keycloak 26 SAML 2.0, Asterisk PJSIP PBX, RustFS S3, and an in-cluster
+- 2-replica Voiceplane Gateway on the bundled PostgreSQL + Operator + Nginx Dashboard + Valkey +
+  LiveKit + LiveKit SIP + LiveKit Egress (installed via the real Helm chart and its dependencies)
+- Dex OIDC, Keycloak 26 SAML 2.0, Asterisk PJSIP PBX, RustFS S3, and an in-cluster
   HMAC webhook sink (declarative K8s Pods in ``voiceplane-test-deps``)
 
 Opt-in via ``VOICEPLANE_KIND_ENTERPRISE_E2E=1`` (or ``make kind-e2e-enterprise``).
@@ -371,7 +371,7 @@ async def _ensure_enterprise_bot_warm(
 
 
 async def test_kind_postgres_multireplica_durable_webhooks_and_analytics() -> None:
-    # Verify 2 Ready Gateway Pods running against PostgreSQL 16
+    # Verify 2 Ready Gateway Pods running against the bundled PostgreSQL
     jp = (
         "jsonpath={range .items[*]}{.metadata.name}:"
         "{.status.conditions[?(@.type=='Ready')].status}{'\\n'}{end}"

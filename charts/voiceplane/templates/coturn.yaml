@@ -2,7 +2,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-coturn-config
+  name: {{ include "voiceplane.name" (list . "coturn-config") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}
@@ -57,7 +57,7 @@ data:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-coturn
+  name: {{ include "voiceplane.name" (list . "coturn") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}
@@ -68,30 +68,20 @@ spec:
       {{- include "voiceplane.selectorLabels" (list . "coturn") | nindent 6 }}
   template:
     metadata:
-      labels:
-        {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 8 }}
-      annotations:
-        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
-        checksum/config: {{ .Values.coturn | toJson | sha256sum }}
+      {{- include "voiceplane.podMetadata" (dict "ctx" . "component" "coturn" "values" .Values.coturn "secrets" (list "turnSharedSecret") "extraAnnotations" (dict "checksum/config" (.Values.coturn | toJson | sha256sum))) | nindent 6 }}
     spec:
       automountServiceAccountToken: false
       {{- if .Values.coturn.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
-      {{- with .Values.coturn.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.coturn.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "voiceplane.podScheduling" (dict "ctx" . "values" .Values.coturn "component" "coturn" "replicas" 1) | nindent 6 }}
       {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
       {{- include "voiceplane.podSecurityContext" (dict "user" 65534 "group" 65534) | nindent 6 }}
       containers:
         - name: coturn
-          image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.coturn.image "digest" .Values.coturn.imageDigest) | quote }}
+          image: {{ include "voiceplane.componentImage" (dict "ctx" . "key" "coturn") | quote }}
+          imagePullPolicy: {{ .Values.coturn.image.pullPolicy | default "IfNotPresent" }}
           # Note: no "-n" (that flag makes turnserver ignore the config file and its peer denies).
           # command bypasses the image entrypoint, which eval's every argument.
           command: ["/bin/sh", "-c"]
@@ -155,7 +145,7 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ include "voiceplane.fullname" . }}-coturn-config
+            name: {{ include "voiceplane.name" (list . "coturn-config") }}
         - name: run
           # In memory, and only for the composed config that holds the shared secret.
           emptyDir:
@@ -177,7 +167,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-coturn
+  name: {{ include "voiceplane.name" (list . "coturn") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}
@@ -190,30 +180,30 @@ spec:
       port: {{ .Values.coturn.service.port | default 3478 }}
       targetPort: 3478
       protocol: UDP
-      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
-      nodePort: {{ .Values.coturn.service.nodePort | default 30478 }}
+      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.service.nodePort }}
+      nodePort: {{ .Values.coturn.service.nodePort }}
       {{- end }}
     - name: turn-tcp
       port: {{ .Values.coturn.service.port | default 3478 }}
       targetPort: 3478
       protocol: TCP
-      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
-      nodePort: {{ .Values.coturn.service.nodePort | default 30478 }}
+      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.service.nodePort }}
+      nodePort: {{ .Values.coturn.service.nodePort }}
       {{- end }}
     {{- if .Values.coturn.tls.enabled }}
     - name: turns-tcp
       port: {{ .Values.coturn.tls.port | default 5349 }}
       targetPort: {{ .Values.coturn.tls.port | default 5349 }}
       protocol: TCP
-      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
-      nodePort: {{ .Values.coturn.tls.nodePort | default 30349 }}
+      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.tls.nodePort }}
+      nodePort: {{ .Values.coturn.tls.nodePort }}
       {{- end }}
     - name: turns-udp
       port: {{ .Values.coturn.tls.port | default 5349 }}
       targetPort: {{ .Values.coturn.tls.port | default 5349 }}
       protocol: UDP
-      {{- if eq (.Values.coturn.service.type | default "ClusterIP") "NodePort" }}
-      nodePort: {{ .Values.coturn.tls.nodePort | default 30349 }}
+      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.tls.nodePort }}
+      nodePort: {{ .Values.coturn.tls.nodePort }}
       {{- end }}
     {{- end }}
 {{- end }}

@@ -1,0 +1,163 @@
+## PostgreSQL on the official image, with the value names of the Bitnami postgresql chart.
+## Only the keys below are implemented; Bitnami keys that are not listed (replication, read
+## replicas, backups, metrics, TLS, LDAP, volumePermissions, ...) are not supported.
+
+## @param nameOverride / fullnameOverride  Same meaning as in the Bitnami chart: the resources
+## are named <release>-postgresql (or <release> when the release name contains "postgresql").
+nameOverride: ""
+fullnameOverride: ""
+## @param clusterDomain Kubernetes cluster domain (used in the NOTES connection string)
+clusterDomain: cluster.local
+commonLabels: {}
+commonAnnotations: {}
+
+image:
+  registry: docker.io
+  repository: library/postgres
+  ## Major 17 is pinned on purpose: the 18+ images move PGDATA under /var/lib/postgresql/<major>.
+  tag: "17.12-alpine"
+  ## Optional sha256 digest; when set it is used instead of the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+  ## Secret names (strings) for pulling the image.
+  pullSecrets: []
+
+auth:
+  ## The "postgres" superuser always exists (the official image requires its password at initdb).
+  enablePostgresUser: true
+  ## Superuser password. Empty = generated and kept stable across upgrades (lookup).
+  postgresPassword: ""
+  ## Optional non-superuser that owns auth.database. Empty = only the postgres superuser.
+  username: ""
+  ## Password of auth.username. Empty = generated and kept stable across upgrades (lookup).
+  password: ""
+  ## Database created on first start (owned by auth.username when set).
+  database: ""
+  ## Existing Secret with the passwords (keys below) instead of the generated Secret. Supports
+  ## templating, e.g. "{{ .Release.Name }}-pg-credentials".
+  existingSecret: ""
+  secretKeys:
+    adminPasswordKey: postgres-password
+    userPasswordKey: password
+  ## Passwords are always handed to PostgreSQL as files (POSTGRES_PASSWORD_FILE); kept for
+  ## Bitnami compatibility.
+  usePasswordFiles: true
+
+## Only "standalone" is implemented.
+architecture: standalone
+
+containerPorts:
+  postgresql: 5432
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+  annotations: {}
+
+primary:
+  name: primary
+  ## postgresql.conf settings appended after the chart's defaults (listen_addresses, port,
+  ## password_encryption), e.g. "max_connections = 200".
+  extendedConfiguration: ""
+  ## Complete pg_hba.conf replacing the default (scram-sha-256 everywhere).
+  pgHbaConfiguration: ""
+  initdb:
+    ## Extra initdb arguments, e.g. "--data-checksums".
+    args: ""
+    ## Extra first-start scripts (*.sh / *.sql) run after the user and database are created.
+    scripts: {}
+    ## Existing ConfigMap with extra first-start scripts.
+    scriptsConfigMap: ""
+  extraEnvVars: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  ## Alpine image: the postgres user is uid/gid 70.
+  podSecurityContext:
+    enabled: true
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    enabled: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    capabilities:
+      drop: ["ALL"]
+  livenessProbe:
+    enabled: true
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+    successThreshold: 1
+  readinessProbe:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+    successThreshold: 1
+  startupProbe:
+    enabled: true
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 60
+    successThreshold: 1
+  terminationGracePeriodSeconds: 60
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  updateStrategy:
+    type: RollingUpdate
+  service:
+    type: ClusterIP
+    ports:
+      postgresql: 5432
+    annotations: {}
+    clusterIP: ""
+  persistence:
+    enabled: true
+    existingClaim: ""
+    mountPath: /var/lib/postgresql/data
+    ## PGDATA is a subdirectory, so initdb (running as the postgres user) owns it.
+    subPath: ""
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 8Gi
+    annotations: {}
+    labels: {}
+  ## StatefulSet PVC retention (Kubernetes >= 1.27). Retain keeps the data on uninstall.
+  persistentVolumeClaimRetentionPolicy:
+    enabled: true
+    whenScaled: Retain
+    whenDeleted: Retain
+  pdb:
+    create: false
+    minAvailable: ""
+    maxUnavailable: ""
+
+## Minimal ingress NetworkPolicy (port 5432 only). The voiceplane parent chart ships its own
+## policies and leaves this off.
+networkPolicy:
+  enabled: false
+  ## NetworkPolicyPeer entries allowed to connect; empty = any pod in the release namespace.
+  ingressPeers: []

@@ -1,0 +1,248 @@
+{{- $p := .Values.primary -}}
+{{- $fullname := include "postgresql.v1.primary.fullname" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "postgresql.v1.labels" . | nindent 4 }}
+    app.kubernetes.io/component: primary
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: 1
+  serviceName: {{ include "postgresql.v1.primary.svc.headless" . }}
+  updateStrategy:
+    {{- toYaml $p.updateStrategy | nindent 4 }}
+  {{- if $p.persistentVolumeClaimRetentionPolicy.enabled }}
+  persistentVolumeClaimRetentionPolicy:
+    whenScaled: {{ $p.persistentVolumeClaimRetentionPolicy.whenScaled }}
+    whenDeleted: {{ $p.persistentVolumeClaimRetentionPolicy.whenDeleted }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "postgresql.v1.primary.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "postgresql.v1.labels" . | nindent 8 }}
+        app.kubernetes.io/component: primary
+        {{- with $p.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/configuration: {{ include (print $.Template.BasePath "/primary/configmap.yaml") . | sha256sum }}
+        checksum/initdb: {{ include (print $.Template.BasePath "/primary/initialization-configmap.yaml") . | sha256sum }}
+        {{- with $p.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "postgresql.v1.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ $p.terminationGracePeriodSeconds }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with $p.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $p.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $p.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $p.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $p.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $p.podSecurityContext.enabled }}
+      securityContext:
+        {{- toYaml (omit $p.podSecurityContext "enabled") | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: postgresql
+          image: {{ include "postgresql.v1.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The official image's entrypoint runs initdb (and /docker-entrypoint-initdb.d) on an
+          # empty PGDATA, then execs postgres with these arguments.
+          args:
+            - postgres
+            - -c
+            - config_file=/etc/postgresql/postgresql.conf
+          {{- if $p.containerSecurityContext.enabled }}
+          securityContext:
+            {{- toYaml (omit $p.containerSecurityContext "enabled") | nindent 12 }}
+          {{- end }}
+          env:
+            - name: PGDATA
+              value: {{ printf "%s/pgdata" $p.persistence.mountPath | quote }}
+            - name: POSTGRES_PASSWORD_FILE
+              value: {{ printf "/opt/postgresql/secrets/%s" (include "postgresql.v1.adminPasswordKey" .) | quote }}
+            {{- with $p.initdb.args }}
+            - name: POSTGRES_INITDB_ARGS
+              value: {{ . | quote }}
+            {{- end }}
+            # Bitnami-compatible names, read by 00-bitnami-compat-user.sh at first start.
+            - name: POSTGRESQL_DATABASE
+              value: {{ .Values.auth.database | quote }}
+            {{- if and .Values.auth.username (ne .Values.auth.username "postgres") }}
+            - name: POSTGRESQL_USERNAME
+              value: {{ .Values.auth.username | quote }}
+            - name: POSTGRESQL_PASSWORD_FILE
+              value: {{ printf "/opt/postgresql/secrets/%s" (include "postgresql.v1.userPasswordKey" .) | quote }}
+            {{- end }}
+            {{- with $p.extraEnvVars }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: tcp-postgresql
+              containerPort: {{ .Values.containerPorts.postgresql }}
+          {{- $probe := list "pg_isready" "-h" "127.0.0.1" "-p" (toString .Values.containerPorts.postgresql) "-U" "postgres" }}
+          {{- range $name := list "startupProbe" "livenessProbe" "readinessProbe" }}
+          {{- $pr := index $p $name }}
+          {{- if $pr.enabled }}
+          {{ $name }}:
+            exec:
+              command: {{ toJson $probe }}
+            initialDelaySeconds: {{ $pr.initialDelaySeconds }}
+            periodSeconds: {{ $pr.periodSeconds }}
+            timeoutSeconds: {{ $pr.timeoutSeconds }}
+            failureThreshold: {{ $pr.failureThreshold }}
+            successThreshold: {{ $pr.successThreshold }}
+          {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml $p.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ $p.persistence.mountPath }}
+              {{- with $p.persistence.subPath }}
+              subPath: {{ . }}
+              {{- end }}
+            - name: configuration
+              mountPath: /etc/postgresql
+              readOnly: true
+            - name: initdb-run
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: secrets
+              mountPath: /opt/postgresql/secrets
+              readOnly: true
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+            {{- with $p.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      initContainers:
+        # The official entrypoint runs the files directly in /docker-entrypoint-initdb.d (no
+        # subdirectories); stage the chart script and any user scripts there, in name order.
+        - name: stage-initdb
+          image: {{ include "postgresql.v1.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              for f in /initdb-chart/* /initdb-user/*; do
+                [ -f "$f" ] || continue
+                cp "$f" /docker-entrypoint-initdb.d/
+              done
+              # Executable .sh files run in their own shell (not sourced into the entrypoint).
+              chmod 0755 /docker-entrypoint-initdb.d/*.sh 2>/dev/null || :
+          {{- if $p.containerSecurityContext.enabled }}
+          securityContext:
+            {{- toYaml (omit $p.containerSecurityContext "enabled") | nindent 12 }}
+          {{- end }}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: initdb
+              mountPath: /initdb-chart
+              readOnly: true
+            {{- if $p.initdb.scriptsConfigMap }}
+            - name: initdb-user
+              mountPath: /initdb-user
+              readOnly: true
+            {{- end }}
+            - name: initdb-run
+              mountPath: /docker-entrypoint-initdb.d
+      volumes:
+        - name: configuration
+          configMap:
+            name: {{ printf "%s-configuration" ($fullname | trunc 49 | trimSuffix "-") }}
+        - name: initdb
+          configMap:
+            name: {{ printf "%s-initdb" ($fullname | trunc 56 | trimSuffix "-") }}
+        {{- if $p.initdb.scriptsConfigMap }}
+        - name: initdb-user
+          configMap:
+            name: {{ tpl $p.initdb.scriptsConfigMap . }}
+        {{- end }}
+        - name: initdb-run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: secrets
+          secret:
+            secretName: {{ include "postgresql.v1.secretName" . }}
+            defaultMode: 0400
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        {{- if and $p.persistence.enabled $p.persistence.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ tpl $p.persistence.existingClaim . }}
+        {{- else if not $p.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- with $p.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  {{- if and $p.persistence.enabled (not $p.persistence.existingClaim) }}
+  volumeClaimTemplates:
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data
+        {{- with $p.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with $p.persistence.labels }}
+        labels:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml $p.persistence.accessModes | nindent 10 }}
+        {{- with $p.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $p.persistence.size | quote }}
+  {{- end }}

@@ -1,10 +1,13 @@
 # Enterprise kind Helm values overlay (layered after deploy/kind/values-kind.yaml by
-# deploy/kind/scripts/kind-e2e-enterprise.sh). Enables multi-replica Gateway on PostgreSQL 16,
-# Dex OIDC, Keycloak SAML 2.0, LiveKit SIP, and LiveKit Egress -> RustFS S3.
+# deploy/kind/scripts/kind-e2e-enterprise.sh). Enables multi-replica Gateway on the bundled
+# PostgreSQL (postgresql subchart), Dex OIDC, Keycloak SAML 2.0, LiveKit SIP, and LiveKit Egress
+# (egress subchart) -> RustFS S3.
+#
+# Test-only literals: livekit-server and egress take their Redis password, the LiveKit API secret
+# and the S3 keys as plain values (see charts/voiceplane/values.yaml); never reuse them.
 
 gateway:
   replicas: 2
-  databaseUrl: "postgresql+asyncpg://voiceplane:voiceplane@postgres.voiceplane-test-deps.svc.cluster.local:5432/voiceplane"
   allowedInternalHosts: "dex.voiceplane-test-deps.svc.cluster.local,webhook-sink.voiceplane-test-deps.svc.cluster.local,rustfs.voiceplane-test-deps.svc.cluster.local"
   # Two replicas on PostgreSQL: recordings go to the shared in-cluster RustFS S3 store (the same
   # bucket LiveKit Egress uses, under its own prefix), never to a per-pod emptyDir.
@@ -38,20 +41,41 @@ gateway:
       groupRoleMapJson: '{"voice-operators":"operator"}'
       groupNamespaceMapJson: '{"voice-operators":["voiceplane-agents"]}'
 
-livekitSip:
+sip:
   enabled: true
-  useExternalIp: false
+  sip:
+    use_external_ip: false
   service:
     type: ClusterIP
 
-livekitEgress:
+postgresql:
   enabled: true
-  storage:
-    type: s3
-    bucket: "voiceplane-recordings"
-    region: "us-east-1"
-    endpoint: "http://rustfs.voiceplane-test-deps.svc.cluster.local:9000"
-    existingSecret: "voiceplane-egress-s3-creds"
+  primary:
+    persistence:
+      size: 1Gi
+
+# SIP and Egress need LiveKit's Redis routing; livekit-server and egress take the block literally.
+livekit-server:
+  livekit:
+    redis:
+      address: voiceplane-valkey:6379
+      password: kind-e2e-test-only-redis-password-0123456789
+
+egress:
+  enabled: true
+  egress:
+    api_secret: kind-e2e-test-only-livekit-api-secret-0123456789
+    redis:
+      address: voiceplane-valkey:6379
+      password: kind-e2e-test-only-redis-password-0123456789
+    storage:
+      s3:
+        bucket: "voiceplane-recordings"
+        region: "us-east-1"
+        endpoint: "http://rustfs.voiceplane-test-deps.svc.cluster.local:9000"
+        force_path_style: true
+        access_key: rustfsadmin
+        secret: rustfsadmin
   resources:
     requests:
       cpu: 250m

@@ -1,0 +1,15 @@
+dependencies:
+- name: valkey
+  repository: https://valkey.io/valkey-helm/
+  version: 1.0.0
+- name: postgresql
+  repository: ""
+  version: 18.12.28-vp.1
+- name: livekit-server
+  repository: https://helm.livekit.io
+  version: 1.9.0
+- name: egress
+  repository: https://helm.livekit.io
+  version: 1.8.4
+digest: sha256:2431dcdf14cd6eb235759cf9fb2ab4c43a56d6b9cd80e9275d1fc92e8e0e0759
+generated: "2026-11-25T23:57:46.563435666-08:00"

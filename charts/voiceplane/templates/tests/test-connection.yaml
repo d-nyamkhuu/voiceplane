@@ -1,0 +1,95 @@
+{{- /*
+helm test: checks that the gateway answers /healthz and /readyz through its Service, and that the
+dashboard serves its health endpoint. Runs the gateway image (it ships Python) under the same
+restricted security context as the gateway, with its own NetworkPolicy so the release namespace's
+default-deny does not block it.
+*/ -}}
+{{- $gateway := printf "http://%s.%s.svc.cluster.local:%v" (include "voiceplane.name" (list . "gateway")) .Release.Namespace .Values.gateway.service.port }}
+{{- $urls := list (printf "%s/healthz" $gateway) (printf "%s/readyz" $gateway) }}
+{{- if .Values.dashboard.enabled }}
+{{- $urls = append $urls (printf "http://%s.%s.svc.cluster.local:%v/nginx-healthz" (include "voiceplane.name" (list . "dashboard")) .Release.Namespace .Values.dashboard.service.port) }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voiceplane.name" (list . "helm-test") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "helm-test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "helm-test") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8000
+    {{- if .Values.dashboard.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "dashboard") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- end }}
+---
+{{- end }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "voiceplane.name" (list . "helm-test") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "helm-test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- include "voiceplane.imagePullSecrets" . | nindent 2 }}
+  {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 2 }}
+  containers:
+    - name: check
+      image: {{ include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.gateway.image) | quote }}
+      imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+      command: ["python", "-c"]
+      args:
+        - |
+          import sys, time, urllib.request
+          for url in sys.argv[1:]:
+              for attempt in range(10):
+                  try:
+                      with urllib.request.urlopen(url, timeout=5) as resp:
+                          print(url, resp.status)
+                          break
+                  except Exception as exc:
+                      print(url, "attempt", attempt + 1, exc)
+                      time.sleep(3)
+              else:
+                  sys.exit(f"{url} did not answer")
+        {{- range $urls }}
+        - {{ . | quote }}
+        {{- end }}
+      {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 6 }}
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi

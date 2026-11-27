@@ -69,43 +69,10 @@ jobs:
         with:
           version: v3.17.2
 
-      - name: Helm lint (default profile)
+      # Lints and renders the default, every-component and Mode C (external LiveKit) profiles,
+      # after checking the vendored subcharts match Chart.lock (see the Makefile).
+      - name: Helm lint and template (default, full, Mode C, kind)
         run: make helm-lint
-
-      - name: Helm lint (all optional components enabled)
-        run: |
-          helm lint charts/voiceplane \
-            --set global.clientSideRender=true \
-            --set gateway.existingSecret=ci-secret \
-            --set "networkPolicy.apiServerCidrs[0]=10.0.0.1/32" \
-            --set "networkPolicy.dns.nodeLocalCidrs[0]=169.254.20.10/32" \
-            --set gateway.proxySharedSecret=ci-proxy-secret-0123456789abcdef \
-            --set livekit.apiKey=lkkey123456 \
-            --set livekit.apiSecret=lksecret0123456789abcdefghijklmnop \
-            --set redis.password=redispass0123456789abcdefghijklmnop \
-            --set coturn.enabled=true \
-            --set coturn.sharedSecret=turnsecret0123456789abcdefghijklmnop \
-            --set coturn.tls.enabled=true \
-            --set coturn.tls.secretName=coturn-tls \
-            --set livekitSip.enabled=true \
-            --set livekitEgress.enabled=true \
-            --set livekitEgress.storage.type=gcs \
-            --set livekitEgress.storage.bucket=voiceplane-recordings \
-            --set livekitEgress.storage.existingSecret=gcs-creds \
-            --set gateway.httpRoute.enabled=true \
-            --set "gateway.httpRoute.parentRefs[0].name=main-gateway" \
-            --set observability.serviceMonitor.enabled=true \
-            --set observability.prometheusRule.enabled=true
-
-      - name: Helm lint (Mode C — bundled LiveKit disabled)
-        run: |
-          helm lint charts/voiceplane \
-            --set global.clientSideRender=true \
-            --set gateway.existingSecret=ci-secret \
-            --set "networkPolicy.apiServerCidrs[0]=10.0.0.1/32" \
-            --set gateway.proxySharedSecret=ci-proxy-secret-0123456789abcdef \
-            --set livekit.enabled=false \
-            --set redis.password=redispass0123456789abcdefghijklmnop
 
   dashboard:
     name: Dashboard Lint, Tests & Build

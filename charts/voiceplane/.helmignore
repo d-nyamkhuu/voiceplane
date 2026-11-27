@@ -1,0 +1,20 @@
+# Patterns to ignore when building packages (helm package / helm dependency build).
+.DS_Store
+.git/
+.gitignore
+.bzr/
+.bzrignore
+.hg/
+.hgignore
+.svn/
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.project
+.idea/
+*.tmproj
+.vscode/
+# Unpacked dependency archives are rebuilt by `helm dependency build`.
+tmpcharts/

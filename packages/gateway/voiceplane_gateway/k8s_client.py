@@ -1027,6 +1027,29 @@ class K8sControlPlane:
             return
         await self._ensure_role_bindings(namespace, settings)
 
+    async def refresh_tenant_role_bindings(self, settings: Any) -> int:
+        """Create any missing tenant RoleBindings in every tenant namespace; returns the number
+        of namespaces checked.
+
+        The bindings are named after the tenant ClusterRoles, which the chart names per release
+        and namespace. After those names change (chart 0.1 -> 0.2) the existing namespaces still
+        hold the old bindings, which point at deleted ClusterRoles: without this the operator
+        cannot reconcile the agents there until something deploys into the namespace again.
+        Best effort per namespace: one that fails is logged and skipped.
+        """
+        if not self.connected or self._rbac is None:
+            return 0
+        checked = 0
+        for namespace in await self._expand_namespaces("*"):
+            try:
+                await self._ensure_role_bindings(namespace, settings)
+                checked += 1
+            except ApiException as exc:
+                logger.warning(
+                    "Could not refresh tenant RoleBindings in %s: %s", namespace, exc.reason
+                )
+        return checked
+
     async def _ensure_role_bindings(self, namespace: str, settings: Any) -> None:
         """Bind the gateway/operator tenant ClusterRoles in this namespace only (H2)."""
         if self._rbac is None:
