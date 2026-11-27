@@ -35,20 +35,21 @@ def strong_secret() -> str:
 
 API_CIDR: tuple[str, ...] = ("networkPolicy.apiServerCidrs[0]=172.18.0.2/32",)
 # gateway.proxySharedSecret is absent: with gateway.existingSecret it comes from that Secret.
+# livekit.apiKey keeps its default ("voiceplane"): it is a non-secret identifier that must match
+# the literal livekit-server.livekit.webhook.api_key.
 INFRA_SECRETS: tuple[str, ...] = (
-    f"livekit.apiKey=API{secrets.token_hex(8)}",
     f"livekit.apiSecret={strong_secret()}",
     f"redis.password={strong_secret()}",
 )
 # coturn.sharedSecret is deliberately absent: renders that enable coturn must supply it.
 CLIENT_SIDE: tuple[str, ...] = (
-    "global.clientSideRender=true",
+    "platform.clientSideRender=true",
     *API_CIDR,
     "gateway.existingSecret=voiceplane-app",
     *INFRA_SECRETS,
 )
 # Chart-generated secrets can only be observed offline with the guard off.
-GUARD_OFF: tuple[str, ...] = ("global.productionGuard=false",)
+GUARD_OFF: tuple[str, ...] = ("platform.productionGuard=false",)
 
 
 def helm_template(
@@ -101,7 +102,21 @@ def secret_data(docs: list[dict[str, Any]], name: str) -> dict[str, str]:
 
 
 def container(docs: list[dict[str, Any]], deployment: str) -> dict[str, Any]:
-    return find(docs, "Deployment", deployment)["spec"]["template"]["spec"]["containers"][0]
+    """The Deployment's first container. Variables it takes from rendered ConfigMaps through
+    envFrom are folded into its env (as plain values, before its own env, which wins), so tests
+    see the environment the pod gets."""
+    c = find(docs, "Deployment", deployment)["spec"]["template"]["spec"]["containers"][0]
+    from_maps: list[dict[str, Any]] = []
+    for src in c.get("envFrom", []):
+        ref = src.get("configMapRef")
+        cms = [d for d in docs if d["kind"] == "ConfigMap" and ref
+               and d["metadata"]["name"] == ref["name"]]  # fmt: skip
+        if cms:
+            from_maps += [{"name": k, "value": v} for k, v in (cms[0].get("data") or {}).items()]
+    if not from_maps:
+        return c
+    own = {e["name"] for e in c.get("env", [])}
+    return {**c, "env": [e for e in from_maps if e["name"] not in own] + c.get("env", [])}
 
 
 def env(c: dict[str, Any]) -> dict[str, dict[str, Any]]:

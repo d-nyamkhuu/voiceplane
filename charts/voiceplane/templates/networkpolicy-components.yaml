@@ -15,7 +15,7 @@ peer opened first, e.g. agents' ICE checks to LiveKit) is always permitted.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-default-deny
+  name: {{ include "voiceplane.name" (list . "default-deny") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
@@ -31,7 +31,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-dashboard
+  name: {{ include "voiceplane.name" (list . "dashboard") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "dashboard") | nindent 4 }}
@@ -54,46 +54,30 @@ spec:
         - protocol: TCP
           port: 8000
 {{- end }}
-{{- if .Values.livekit.enabled }}
+{{- if include "voiceplane.livekitBundled" . }}
 ---
-# 9. LiveKit server: signaling + RTC from anywhere; media out to clients and in-cluster peers.
-#    (No effect when livekit.hostNetwork is true: NetworkPolicy does not apply to host pods.)
+# 9. LiveKit server (livekit-server subchart): signaling + RTC from anywhere; media out to clients
+#    and in-cluster peers. (No effect with livekit-server.podHostNetwork=true: NetworkPolicy does
+#    not apply to host-network pods on most CNIs.)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-livekit
+  name: {{ include "voiceplane.name" (list . "livekit") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "livekit") | nindent 4 }}
 spec:
   podSelector:
-    matchLabels:
-      {{- include "voiceplane.selectorLabels" (list . "livekit") | nindent 6 }}
+    {{- include "voiceplane.livekitPodSelector" . | nindent 4 }}
   policyTypes:
     - Ingress
     - Egress
   ingress:
     - ports:
-        - protocol: TCP
-          port: {{ .Values.livekit.service.wsPort }}
-        - protocol: TCP
-          port: {{ .Values.livekit.service.rtcTcpPort }}
-        {{- if gt (int (.Values.livekit.service.rtcUdpPort | default 0)) 0 }}
-        - protocol: UDP
-          port: {{ .Values.livekit.service.rtcUdpPort }}
-        {{- end }}
-        - protocol: UDP
-          port: {{ .Values.livekit.rtcPortRangeStart }}
-          endPort: {{ .Values.livekit.rtcPortRangeEnd }}
+        {{- include "voiceplane.livekitPortList" . | nindent 8 }}
   egress:
     {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
-    {{- if include "voiceplane.bundledRedis" . }}
-    - to:
-        {{- include "voiceplane.releasePeer" (list . "redis") | nindent 8 }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.redis.port }}
-    {{- end }}
+    {{- include "voiceplane.redisEgressRule" . | nindent 4 }}
     # Room/participant webhooks to the gateway.
     - to:
         {{- include "voiceplane.releasePeer" (list . "gateway") | nindent 8 }}
@@ -115,7 +99,10 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: ["livekit-sip", "livekit-egress", "coturn"]
+                values: ["livekit-sip", "coturn"]
+        {{- if include "voiceplane.egressEnabled" . }}
+        {{- include "voiceplane.releasePeer" (list . "livekit-egress") | nindent 8 }}
+        {{- end }}
       ports:
         - protocol: UDP
           port: 1
@@ -135,13 +122,14 @@ spec:
             cidr: {{ . | quote }}
     {{- end }}
 {{- end }}
-{{- if .Values.livekitSip.enabled }}
+{{- if .Values.sip.enabled }}
+{{- $sp := include "voiceplane.sipPorts" . | fromJson }}
 ---
 # 10. LiveKit SIP bridge: SIP + RTP from carriers/PBXs; joins rooms on LiveKit.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-livekit-sip
+  name: {{ include "voiceplane.name" (list . "livekit-sip") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
@@ -155,21 +143,25 @@ spec:
   ingress:
     - ports:
         - protocol: UDP
-          port: {{ .Values.livekitSip.sipPort }}
+          port: {{ int $sp.listen }}
         - protocol: TCP
-          port: {{ .Values.livekitSip.sipPort }}
+          port: {{ int $sp.listen }}
         - protocol: UDP
-          port: {{ .Values.livekitSip.rtpPortRangeStart }}
-          endPort: {{ .Values.livekitSip.rtpPortRangeEnd }}
-  egress:
-    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
-    {{- if include "voiceplane.bundledRedis" . }}
-    - to:
-        {{- include "voiceplane.releasePeer" (list . "redis") | nindent 8 }}
+          port: {{ int $sp.rtpStart }}
+          endPort: {{ int $sp.rtpEnd }}
+    {{- if $sp.metrics }}
+    # Prometheus metrics scraping
+    - {{- with .Values.networkPolicy.metricsIngressPeers }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.redis.port }}
+          port: {{ int $sp.metrics }}
     {{- end }}
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    {{- include "voiceplane.redisEgressRule" . | nindent 4 }}
     {{- include "voiceplane.livekitPeerEgressRule" . | nindent 4 }}
     # SIP trunks / carriers (signaling + RTP), never private/metadata ranges.
     - to:
@@ -184,33 +176,27 @@ spec:
             cidr: {{ . | quote }}
     {{- end }}
 {{- end }}
-{{- if .Values.livekitEgress.enabled }}
+{{- if include "voiceplane.egressEnabled" . }}
 ---
-# 11. LiveKit Egress (headless Chrome, sandbox off): no ingress; egress only to LiveKit, Redis and
-#     HTTPS (S3/GCS, composite templates) on the public internet. Never the API server or metadata.
+# 11. LiveKit Egress (egress subchart; headless Chrome, sandbox off): no ingress; egress only to
+#     LiveKit, Redis and HTTPS (S3/GCS, composite templates) on the public internet. Never the API
+#     server or metadata.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-livekit-egress
+  name: {{ include "voiceplane.name" (list . "livekit-egress") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "livekit-egress") | nindent 4 }}
 spec:
   podSelector:
-    matchLabels:
-      {{- include "voiceplane.selectorLabels" (list . "livekit-egress") | nindent 6 }}
+    {{- include "voiceplane.egressPodSelector" . | nindent 4 }}
   policyTypes:
     - Ingress
     - Egress
   egress:
     {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
-    {{- if include "voiceplane.bundledRedis" . }}
-    - to:
-        {{- include "voiceplane.releasePeer" (list . "redis") | nindent 8 }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.redis.port }}
-    {{- end }}
+    {{- include "voiceplane.redisEgressRule" . | nindent 4 }}
     {{- include "voiceplane.livekitPeerEgressRule" . | nindent 4 }}
     - to:
         - ipBlock:
@@ -234,7 +220,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-coturn
+  name: {{ include "voiceplane.name" (list . "coturn") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}

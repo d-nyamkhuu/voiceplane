@@ -35,6 +35,7 @@ from sqlalchemy import (
     text,
     update,
 )
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, defer, mapped_column
@@ -210,6 +211,20 @@ async def _touch_credential(db: Any, row: Any, now: datetime) -> Any:
         row.last_used_at = now
         await db.commit()
     return row.to_response()
+
+
+def resolve_database_url(database_url: str, password: str = "") -> str:
+    """Return database_url with `password` set on it, unless the URL already carries one.
+
+    The password is applied through SQLAlchemy's URL object, so it needs no percent-encoding.
+    SQLite URLs (no credentials) are returned unchanged.
+    """
+    if not password or database_url.startswith("sqlite"):
+        return database_url
+    url = make_url(database_url)
+    if url.password:
+        return database_url
+    return url.set(password=password).render_as_string(hide_password=False)
 
 
 class SessionStore:

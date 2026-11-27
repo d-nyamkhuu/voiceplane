@@ -1,7 +1,7 @@
 # Local kind overrides (used by scripts/kind-up.sh). Everything else uses the secure chart
 # defaults, including generated credentials and productionGuard.
 
-global:
+platform:
   # Images are built locally as voiceplane/<name>:dev and loaded with `kind load docker-image`,
   # so they have no registry host and use the mutable dev tag. This is the only productionGuard
   # check kind opts out of; never set it on a real cluster.
@@ -28,12 +28,18 @@ dashboard:
 
 livekit:
   service:
-    # kind-config.yaml maps 127.0.0.1:7880/7881/7882 -> NodePorts 30880/30881/30882
+    # kind-config.yaml maps 127.0.0.1:7880/7881/7882 -> NodePorts 30880/30881/30882 of the exposure
+    # Service this chart renders in front of the livekit-server pods.
     type: NodePort
-    rtcUdpPort: 7882
+    wsNodePort: 30880
+    rtcTcpNodePort: 30881
     rtcUdpNodePort: 30882
-  # Browsers on localhost reach LiveKit media through the 7882 UDP mux and 7881 TCP mappings.
-  enableLoopbackCandidate: true
+
+livekit-server:
+  livekit:
+    rtc:
+      # Browsers on localhost reach LiveKit media through the 7882 UDP mux and 7881 TCP mappings.
+      enable_loopback_candidate: true
 
 agents:
   # Images are loaded with `kind load docker-image` and cannot be pulled from a registry, so agent

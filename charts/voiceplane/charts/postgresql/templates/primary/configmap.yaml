@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-configuration" (include "postgresql.v1.primary.fullname" . | trunc 49 | trimSuffix "-") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "postgresql.v1.labels" . | nindent 4 }}
+    app.kubernetes.io/component: primary
+data:
+  postgresql.conf: |
+    listen_addresses = '*'
+    port = {{ .Values.containerPorts.postgresql }}
+    unix_socket_directories = '/var/run/postgresql'
+    password_encryption = 'scram-sha-256'
+    hba_file = '/etc/postgresql/pg_hba.conf'
+    {{- with .Values.primary.extendedConfiguration }}
+    {{- . | nindent 4 }}
+    {{- end }}
+  pg_hba.conf: |
+    {{- if .Values.primary.pgHbaConfiguration }}
+    {{- .Values.primary.pgHbaConfiguration | nindent 4 }}
+    {{- else }}
+    # TYPE  DATABASE  USER  ADDRESS  METHOD
+    local   all       all            scram-sha-256
+    host    all       all   0.0.0.0/0 scram-sha-256
+    host    all       all   ::/0      scram-sha-256
+    {{- end }}

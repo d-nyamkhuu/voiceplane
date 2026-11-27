@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Enterprise end-to-end verification inside a real `kind` Kubernetes cluster:
-# Deploys PostgreSQL 16, Dex OIDC, Keycloak 26 SAML 2.0, Asterisk PJSIP PBX, RustFS S3, and an
-# in-cluster webhook sink as declarative Kubernetes Pods (`voiceplane-test-deps`), upgrades the
-# real Voiceplane Helm chart with multi-replica Gateway + LiveKit SIP + LiveKit Egress + OIDC +
-# SAML enabled, and runs pure HTTP/kubectl verification in `tests/e2e/test_kind_enterprise.py`.
+# Deploys Dex OIDC, Keycloak 26 SAML 2.0, Asterisk PJSIP PBX, RustFS S3, and an in-cluster
+# webhook sink as declarative Kubernetes Pods (`voiceplane-test-deps`), upgrades the real
+# Voiceplane Helm chart with multi-replica Gateway on the bundled PostgreSQL + LiveKit SIP +
+# LiveKit Egress + OIDC + SAML enabled, and runs pure HTTP/kubectl verification in `tests/e2e/test_kind_enterprise.py`.
 set -euo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-voiceplane}"
@@ -50,7 +50,7 @@ fi
 
 echo "==> [3/8] Loading enterprise dependency images into kind '${CLUSTER_NAME}'..."
 ENTERPRISE_IMAGES=(
-  "postgres:16-alpine"
+  "postgres:17.12-alpine"
   "ghcr.io/dexidp/dex:v2.41.1"
   "quay.io/keycloak/keycloak:26.0"
   "livekit/sip:v1.25.0"
@@ -69,7 +69,7 @@ echo "==> [4/8] Deploying declarative test dependencies in namespace 'voiceplane
 kubectl create namespace voiceplane-system --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f "${ROOT_DIR}/deploy/kind/enterprise/test-deps.yaml"
 
-for dep in postgres dex rustfs webhook-sink asterisk keycloak; do
+for dep in dex rustfs webhook-sink asterisk keycloak; do
   echo "    Waiting for deployment/${dep}..."
   kubectl -n voiceplane-test-deps rollout status "deployment/${dep}" --timeout="${ROLLOUT_TIMEOUT}"
 done
@@ -126,6 +126,15 @@ helm upgrade --install voiceplane "${ROOT_DIR}/charts/voiceplane" \
   --set "gateway.runnerImage.tag=${IMAGE_TAG}" \
   --set-string "gateway.auth.saml.idpX509Cert=${KC_CERT}" \
   --wait --timeout "${HELM_TIMEOUT}"
+
+# On a fresh cluster the VoiceAgent CRD is brand new: the API server refuses VoiceAgents with
+# "status unknown for quota" until the quota controller has counted them once.
+for _ in $(seq 1 60); do
+  used=$(kubectl -n voiceplane-agents get resourcequota voiceplane-tenant-quota \
+    -o jsonpath='{.status.used.count/voiceagents\.voiceplane\.io}' 2>/dev/null || true)
+  [ -n "${used}" ] && break
+  sleep 5
+done
 
 echo "==> [7/8] Running enterprise E2E pytest suite against http://localhost:8000..."
 VOICEPLANE_KIND_ENTERPRISE_E2E=1 "${PYTEST}" "${ROOT_DIR}/tests/e2e/test_kind_enterprise.py" -v -s

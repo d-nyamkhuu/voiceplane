@@ -294,13 +294,20 @@ async def test_runner_sip_and_moq_activation() -> None:
 
 @requires_helm
 def test_helm_renders_coturn_sip_moq_and_networkpolicy() -> None:
+    redis_pw = strong_secret()
     out = helm_template(
         f"coturn.sharedSecret={strong_secret()}",
         "coturn.enabled=true",
         "coturn.allowClusterPeers=true",
         "coturn.service.type=NodePort",
-        "livekitSip.enabled=true",
-        "livekitSip.service.type=NodePort",
+        "coturn.service.nodePort=30478",
+        "sip.enabled=true",
+        "sip.service.type=NodePort",
+        "sip.service.nodePort=30560",
+        # SIP needs LiveKit's Redis routing, which livekit-server takes as literals.
+        "livekit-server.livekit.redis.address=voiceplane-valkey:6379",
+        f"livekit-server.livekit.redis.password={redis_pw}",
+        f"redis.password={redis_pw}",
         "gateway.moqRelayUrl=https://relay.example.com/moq",
         "gateway.sipDefaultDomain=sip.example.com",
     ).stdout

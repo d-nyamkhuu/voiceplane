@@ -3,7 +3,7 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-gateway
+  name: {{ include "voiceplane.name" (list . "gateway") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
@@ -19,8 +19,8 @@ spec:
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-active-agents
-  namespace: {{ .Values.global.agentsNamespace }}
+  name: {{ include "voiceplane.name" (list . "active-agents") }}
+  namespace: {{ .Values.platform.agentsNamespace }}
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
 spec:

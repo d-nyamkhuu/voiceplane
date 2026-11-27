@@ -81,7 +81,8 @@ def test_default_render_generates_all_chart_secrets_without_published_defaults()
         "turnSharedSecret",
     ):
         assert len(secret[key]) == 48 and secret[key].isalnum(), key
-    assert secret["livekitApiKey"].startswith("API")
+    # The API key is an identifier the livekit-server webhook config needs as a literal.
+    assert secret["livekitApiKey"] == "voiceplane"
     # Generated values are independent of each other.
     values = [secret[k] for k in ("jwtSecret", "sessionTokenSecret", "internalAuthSecret")]
     assert len(set(values)) == 3
@@ -89,8 +90,8 @@ def test_default_render_generates_all_chart_secrets_without_published_defaults()
 
 def test_values_yaml_has_no_published_credentials_and_guard_on() -> None:
     values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
-    assert values["global"]["productionGuard"] is True
-    assert values["global"]["allowInsecureDefaults"] is False
+    assert values["platform"]["productionGuard"] is True
+    assert values["platform"]["allowInsecureDefaults"] is False
     assert values["gateway"]["auth"]["adminPassword"] == ""
     assert values["gateway"]["auth"]["jwtSecret"] == ""
     assert values["gateway"]["sessionTokenSecret"] == ""
@@ -108,7 +109,8 @@ def test_production_guard_rejects_explicit_dev_defaults() -> None:
     coturn = "coturn.enabled=true"
     for *flags, message in (
         ("gateway.auth.adminPassword=admin123", "gateway.auth.adminPassword is a published"),
-        ("livekit.apiKey=devkey", "livekit.apiKey is a published"),
+        ("livekit.apiKey=devkey", "livekit.apiKey (or livekit-server.livekit.webhook.api_key"),
+        ("livekit-server.livekit.webhook.api_key=devkey", "is a published development default"),
         (coturn, "coturn.sharedSecret=changeme", "coturn.sharedSecret is a published"),
         (coturn, COTURN[1], "coturn.password=changeme", "coturn.password is no longer supported"),
         (
@@ -117,11 +119,11 @@ def test_production_guard_rejects_explicit_dev_defaults() -> None:
         ),
         (
             "redis.password=dev-insecure-redis-password-change-in-prod",
-            "redis.password is a published",
+            "redis.password (or the livekit-server / egress redis.password) is a published",
         ),
         (
             "livekit.apiSecret=secret-dev-livekit-key-at-least-32-chars",
-            "productionGuard: livekit.apiSecret is a published",
+            "productionGuard: livekit.apiSecret (or egress.egress.api_secret) is a published",
         ),
         ("gateway.sessionTokenSecret=short", "gateway.sessionTokenSecret must be at least 32"),
     ):
@@ -146,12 +148,37 @@ def test_existing_secret_render_keeps_infra_secret_and_app_keys_from_existing_se
     assert admin == {"name": "x", "key": "adminPassword"}
 
 
+def _media_literals(redis_pw: str, lk_secret: str) -> tuple[str, ...]:
+    """SIP + egress on: livekit-server and egress take the Redis block / API secret literally."""
+    return (
+        "sip.enabled=true", "egress.enabled=true",
+        f"livekit.apiSecret={lk_secret}", f"redis.password={redis_pw}",
+        f"egress.egress.api_secret={lk_secret}",
+        "egress.egress.redis.address=voiceplane-valkey:6379",
+        f"egress.egress.redis.password={redis_pw}",
+        "livekit-server.livekit.redis.address=voiceplane-valkey:6379",
+        f"livekit-server.livekit.redis.password={redis_pw}",
+    )  # fmt: skip
+
+
 def test_all_consumers_read_credentials_from_secret_refs() -> None:
-    docs = render(*COTURN, "livekitSip.enabled=true", "livekitEgress.enabled=true")
+    redis_pw, lk_secret = strong_secret(), strong_secret()
+    docs = render(*COTURN, *_media_literals(redis_pw, lk_secret))
     secret = secret_data(docs, "voiceplane-secrets")
-    rendered = yaml.safe_dump_all(d for d in docs if d["kind"] != "Secret")
-    for key in ("livekitApiKey", "livekitApiSecret", "redisPassword", "turnSharedSecret"):
-        assert secret[key] not in rendered, f"{key} rendered as a literal outside the Secret"
+    assert secret["redisPassword"] == redis_pw and secret["livekitApiSecret"] == lk_secret
+    # The official livekit-server / egress charts render their whole config into a ConfigMap,
+    # so the literals they need land there (the documented trade-off) and nowhere else.
+    plain_ok = {("ConfigMap", "voiceplane-livekit-server"), ("ConfigMap", "voiceplane-egress")}
+    for d in docs:
+        if d["kind"] == "Secret" or (d["kind"], d["metadata"]["name"]) in plain_ok:
+            continue
+        rendered = yaml.safe_dump(d)
+        for key in ("livekitApiSecret", "redisPassword", "turnSharedSecret"):
+            assert secret[key] not in rendered, (key, d["kind"], d["metadata"]["name"])
+    lk_cfg = yaml.safe_load(
+        find(docs, "ConfigMap", "voiceplane-livekit-server")["data"]["config.yaml"]
+    )
+    assert lk_secret not in yaml.safe_dump(lk_cfg)  # the API secret only in the key file
 
     gw = env_of(container(docs, "voiceplane-gateway"))
     for name in (
@@ -161,27 +188,22 @@ def test_all_consumers_read_credentials_from_secret_refs() -> None:
         "VOICEPLANE_PROXY_SHARED_SECRET",
     ):
         assert "secretKeyRef" in gw[name]["valueFrom"], name
-    # LiveKit's whole config is an env body: the kubelet expands the Secret-backed variables.
-    lk = env_of(container(docs, "voiceplane-livekit"))
-    lk_cfg = yaml.safe_load(lk["LIVEKIT_CONFIG"]["value"])
-    assert lk_cfg["keys"] == {"$(LIVEKIT_API_KEY)": "$(LIVEKIT_API_SECRET)"}
-    assert lk_cfg["redis"]["password"] == "$(REDIS_PASSWORD)"
-    assert "secretKeyRef" in lk["LIVEKIT_API_SECRET"]["valueFrom"]
-    assert "args" not in container(docs, "voiceplane-livekit")
-    assert not [d for d in docs if d["metadata"]["name"] == "voiceplane-livekit-config"]
-    for dep, var in (("voiceplane-livekit-sip", "SIP_CONFIG_BODY"),
-                     ("voiceplane-livekit-egress", "EGRESS_CONFIG_BODY")):  # fmt: skip
-        body = yaml.safe_load(env_of(container(docs, dep))[var]["value"])
-        assert body["api_secret"] == "$(LIVEKIT_API_SECRET)", dep
-        assert body["redis"]["password"] == "$(REDIS_PASSWORD)", dep
-    # Valkey reads its password from stdin, never from argv or a rendered file.
-    redis = container(docs, "voiceplane-redis")
-    assert redis["command"] == ["/bin/sh", "-c"]
-    assert "--requirepass" not in redis["args"][0]
-    script = redis["args"][0]
-    assert "exec valkey-server - " in script and "<<CONF" in script  # valkey stays PID 1
-    assert "|" not in script.split("exec valkey-server", 1)[1].splitlines()[0]
-    assert env_of(redis)["REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"] == "redisPassword"
+    # livekit-server reads its keys from the chart's key-file Secret, mounted read-only.
+    keys = secret_data(docs, "voiceplane-livekit-keys")
+    assert yaml.safe_load(keys["keys.yaml"]) == {"voiceplane": lk_secret}
+    assert lk_cfg["key_file"] == "keys.yaml" and not lk_cfg.get("keys")
+    spec = find(docs, "Deployment", "voiceplane-livekit-server")["spec"]["template"]["spec"]
+    assert {"name": "keys-volume", "secret": {"secretName": "voiceplane-livekit-keys",
+            "defaultMode": 0o600}} in spec["volumes"]  # fmt: skip
+    # SIP stays bundled: it reads the API secret from Secret-backed env, and its config body
+    # holds only the $(REDIS_PASSWORD) reference the kubelet expands.
+    sip = env_of(container(docs, "voiceplane-livekit-sip"))
+    body = yaml.safe_load(sip["SIP_CONFIG_BODY"]["value"])
+    assert "api_secret" not in body and "secretKeyRef" in sip["LIVEKIT_API_SECRET"]["valueFrom"]
+    assert body["redis"]["password"] == "$(REDIS_PASSWORD)"
+    # Valkey reads its password from the mounted auth Secret, never from argv or env.
+    valkey = container(docs, "voiceplane-valkey")
+    assert redis_pw not in yaml.safe_dump(valkey)
     assert "redisAuthConf" not in secret
 
 
@@ -197,12 +219,18 @@ def test_auth_mode_and_sso_default_roles_are_validated() -> None:
 def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
     docs = render()
     assert find(docs, "Service", "voiceplane-dashboard")["spec"]["type"] == "ClusterIP"
-    assert find(docs, "Service", "voiceplane-livekit")["spec"]["type"] == "ClusterIP"
+    assert find(docs, "Service", "voiceplane-livekit-server")["spec"].get("type", "ClusterIP") == (
+        "ClusterIP"
+    )
+    # The NodePort / LoadBalancer exposure Service is only rendered on request.
+    assert not [
+        d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "voiceplane-livekit"
+    ]
     env = env_of(container(docs, "voiceplane-gateway"))
     assert env["VOICEPLANE_COOKIE_SECURE"]["value"] == "true"
     assert env["VOICEPLANE_TRUSTED_PROXIES"]["value"] == ""
     assert env["VOICEPLANE_ALLOW_INSECURE_DEFAULTS"]["value"] == "false"
-    lk_cfg = env_of(container(docs, "voiceplane-livekit"))["LIVEKIT_CONFIG"]["value"]
+    lk_cfg = find(docs, "ConfigMap", "voiceplane-livekit-server")["data"]["config.yaml"]
     assert "enable_loopback_candidate: false" in lk_cfg
 
 
@@ -212,13 +240,16 @@ def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
 def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     docs = render()
     crbs = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ClusterRoleBinding"}
-    assert set(crbs) == {"voiceplane-gateway-cluster", "voiceplane-operator-cluster"}
+    assert set(crbs) == {
+        "voiceplane-voiceplane-system-gateway-cluster",
+        "voiceplane-voiceplane-system-operator-cluster",
+    }
     roles = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ClusterRole"}
 
     def verbs(role: str, resource: str) -> set[str]:
         return {v for r in roles[role]["rules"] if resource in r["resources"] for v in r["verbs"]}
 
-    gw = "voiceplane-gateway-cluster"
+    gw = "voiceplane-voiceplane-system-gateway-cluster"
     # delete: removing an organization removes its namespace (the admission policy limits it).
     assert verbs(gw, "namespaces") == {"get", "list", "watch", "create", "delete"}
     assert verbs(gw, "voiceagents") == {"get", "list", "watch"}
@@ -227,33 +258,53 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     assert verbs(gw, "secrets") == verbs(gw, "pods") == verbs(gw, "configmaps") == set()
     bind = next(r for r in roles[gw]["rules"] if "clusterroles" in r["resources"])
     assert bind["verbs"] == ["bind"]
-    assert bind["resourceNames"] == ["voiceplane-gateway-tenant", "voiceplane-operator-tenant"]
+    assert bind["resourceNames"] == [
+        "voiceplane-voiceplane-system-gateway-tenant",
+        "voiceplane-voiceplane-system-operator-tenant",
+    ]
 
-    op = "voiceplane-operator-cluster"
+    op = "voiceplane-voiceplane-system-operator-cluster"
     assert verbs(op, "pods") == {"get", "list", "watch"}
-    assert verbs("voiceplane-operator-tenant", "pods") == {"create", "patch", "delete"}
-    assert verbs("voiceplane-gateway-tenant", "secrets") == {
+    assert verbs("voiceplane-voiceplane-system-operator-tenant", "pods") == {
+        "create",
+        "patch",
+        "delete",
+    }
+    assert verbs("voiceplane-voiceplane-system-gateway-tenant", "secrets") == {
         "get", "list", "create", "update", "delete",
     }  # fmt: skip
     # E4: the gateway reads, creates and replaces the isolation policy (k8s_client
     # ensure_project_network_policy); it has no patch/delete on it. Pods: state labels via patch.
-    assert verbs("voiceplane-gateway-tenant", "networkpolicies") == {"get", "create", "update"}
-    assert verbs("voiceplane-gateway-tenant", "poddisruptionbudgets") == {
+    assert verbs("voiceplane-voiceplane-system-gateway-tenant", "networkpolicies") == {
         "get",
         "create",
         "update",
     }
-    assert verbs("voiceplane-gateway-tenant", "resourcequotas") == {"get", "create", "update"}
-    assert verbs("voiceplane-gateway-tenant", "pods") == {"get", "list", "watch", "patch"}
+    assert verbs("voiceplane-voiceplane-system-gateway-tenant", "poddisruptionbudgets") == {
+        "get",
+        "create",
+        "update",
+    }
+    assert verbs("voiceplane-voiceplane-system-gateway-tenant", "resourcequotas") == {
+        "get",
+        "create",
+        "update",
+    }
+    assert verbs("voiceplane-voiceplane-system-gateway-tenant", "pods") == {
+        "get",
+        "list",
+        "watch",
+        "patch",
+    }
 
     rbs = {
         (d["metadata"]["namespace"], d["roleRef"]["name"]): d
         for d in docs
         if d["kind"] == "RoleBinding"
     }
-    assert ("voiceplane-agents", "voiceplane-gateway-tenant") in rbs
-    assert ("voiceplane-agents", "voiceplane-operator-tenant") in rbs
-    sub = rbs[("voiceplane-agents", "voiceplane-operator-tenant")]["subjects"][0]
+    assert ("voiceplane-agents", "voiceplane-voiceplane-system-gateway-tenant") in rbs
+    assert ("voiceplane-agents", "voiceplane-voiceplane-system-operator-tenant") in rbs
+    sub = rbs[("voiceplane-agents", "voiceplane-voiceplane-system-operator-tenant")]["subjects"][0]
     assert sub == {
         "kind": "ServiceAccount",
         "name": "voiceplane-operator",
@@ -263,14 +314,19 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
 
 def test_validating_admission_policy_scopes_gateway() -> None:
     docs = render()
-    vap = find(docs, "ValidatingAdmissionPolicy", "voiceplane-gateway-tenant-scope")
+    vap = find(
+        docs, "ValidatingAdmissionPolicy", "voiceplane-voiceplane-system-gateway-tenant-scope"
+    )
     assert vap["apiVersion"] == "admissionregistration.k8s.io/v1"
     cond = vap["spec"]["matchConditions"][0]["expression"]
     assert "system:serviceaccount:voiceplane-system:voiceplane-gateway" in cond
     exprs = " ".join(v["expression"] for v in vap["spec"]["validations"])
     assert 'namespaceObject.metadata.labels["voiceplane.io/tenant"] == "true"' in exprs
     assert 'object.metadata.labels["voiceplane.io/tenant"] == "true"' in exprs
-    assert "voiceplane-gateway-tenant" in exprs and "voiceplane-operator-tenant" in exprs
+    assert (
+        "voiceplane-voiceplane-system-gateway-tenant" in exprs
+        and "voiceplane-voiceplane-system-operator-tenant" in exprs
+    )
     # Namespace deletion: only ones the gateway created, never the release/agents namespace.
     ns_rule = next(
         r
@@ -299,7 +355,11 @@ def test_validating_admission_policy_scopes_gateway() -> None:
         and "oldObject" not in v["expression"]
     )
     assert 'request.operation == "DELETE"' in create_rule
-    binding = find(docs, "ValidatingAdmissionPolicyBinding", "voiceplane-gateway-tenant-scope")
+    binding = find(
+        docs,
+        "ValidatingAdmissionPolicyBinding",
+        "voiceplane-voiceplane-system-gateway-tenant-scope",
+    )
     assert binding["spec"]["validationActions"] == ["Deny"]
     assert not [
         d for d in render("rbac.admissionPolicy.enabled=false", base=GENERATED)
@@ -317,8 +377,14 @@ def test_agents_namespace_labels_and_gateway_rbac_env() -> None:
     assert env["VOICEPLANE_CONTROL_PLANE_NAMESPACE"]["value"] == "voiceplane-system"
     assert env["VOICEPLANE_GATEWAY_SERVICE_ACCOUNT"]["value"] == "voiceplane-gateway"
     assert env["VOICEPLANE_OPERATOR_SERVICE_ACCOUNT"]["value"] == "voiceplane-operator"
-    assert env["VOICEPLANE_GATEWAY_TENANT_CLUSTERROLE"]["value"] == "voiceplane-gateway-tenant"
-    assert env["VOICEPLANE_OPERATOR_TENANT_CLUSTERROLE"]["value"] == "voiceplane-operator-tenant"
+    assert (
+        env["VOICEPLANE_GATEWAY_TENANT_CLUSTERROLE"]["value"]
+        == "voiceplane-voiceplane-system-gateway-tenant"
+    )
+    assert (
+        env["VOICEPLANE_OPERATOR_TENANT_CLUSTERROLE"]["value"]
+        == "voiceplane-voiceplane-system-operator-tenant"
+    )
 
 
 # ---------------------------------------------------------------- M2: quotas
@@ -345,10 +411,10 @@ def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
     for section in ("default", "defaultRequest", "max"):
         assert container_limit[section]["ephemeral-storage"], section
     for name in (
-        "voiceplane-livekit",
+        "voiceplane-livekit-server",
         "voiceplane-gateway",
         "voiceplane-operator",
-        "voiceplane-redis",
+        "voiceplane-valkey",
     ):
         assert container(docs, name)["resources"]["limits"], name
 
@@ -357,7 +423,7 @@ def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
 
 
 def test_agent_network_policy_is_single_source_of_truth() -> None:
-    docs = render(*COTURN, "livekitSip.enabled=true")
+    docs = render(*COTURN, *_media_literals(strong_secret(), strong_secret()))
     np = find(docs, "NetworkPolicy", "voiceplane-agents-isolation")
     env = env_of(container(docs, "voiceplane-gateway"))
     assert json.loads(env["VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON"]["value"]) == np["spec"]
@@ -393,13 +459,19 @@ def test_agent_network_policy_contents() -> None:
         if "podSelector" in rule["to"][0]:
             assert rule.get("ports"), rule
 
+    # Chart components are selected by component label, subchart pods by their chart name.
     by_component = {
-        r["to"][0]["podSelector"]["matchLabels"].get("app.kubernetes.io/component"): r
+        (labels.get("app.kubernetes.io/component") or labels.get("app.kubernetes.io/name")): r
         for r in egress
         if "podSelector" in r["to"][0]
+        for labels in [r["to"][0]["podSelector"]["matchLabels"]]
     }
     assert by_component["gateway"]["ports"] == [{"protocol": "TCP", "port": 8000}]
-    lk_ports = by_component["livekit"]["ports"]
+    assert by_component["livekit-server"]["to"][0]["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "livekit-server",
+        "app.kubernetes.io/instance": "voiceplane",
+    }
+    lk_ports = by_component["livekit-server"]["ports"]
     assert {"protocol": "UDP", "port": 7882} in lk_ports
     assert {"protocol": "UDP", "port": 50000, "endPort": 50100} in lk_ports
     turn_ports = by_component["coturn"]["ports"]
@@ -451,12 +523,13 @@ def test_gateway_sqlite_on_pvc_with_recreate_and_read_only_root() -> None:
     dep = find(docs, "Deployment", "voiceplane-gateway")
     assert dep["spec"]["replicas"] == 1
     assert dep["spec"]["strategy"] == {"type": "Recreate"}
-    gw_c = dep["spec"]["template"]["spec"]["containers"][0]
+    gw_c = container(docs, "voiceplane-gateway")
     env = env_of(gw_c)
     assert env["VOICEPLANE_DATABASE_URL"]["value"] == "sqlite+aiosqlite:////data/voiceplane.db"
     mounts = {m["mountPath"] for m in gw_c["volumeMounts"]}
     assert {"/data", "/tmp"} <= mounts
-    for name in ("voiceplane-gateway", "voiceplane-operator", "voiceplane-redis"):
+    for name in ("voiceplane-gateway", "voiceplane-operator", "voiceplane-valkey",
+                 "voiceplane-livekit-server"):  # fmt: skip
         assert container(docs, name)["securityContext"]["readOnlyRootFilesystem"] is True, name
 
 
@@ -473,10 +546,10 @@ def test_sqlite_with_multiple_replicas_fails_and_external_db_uses_secret() -> No
     )  # fmt: skip
     dep = find(docs, "Deployment", "voiceplane-gateway")
     assert dep["spec"]["replicas"] == 2
-    env = env_of(dep["spec"]["template"]["spec"]["containers"][0])
+    env = env_of(container(docs, "voiceplane-gateway"))
     assert env["VOICEPLANE_DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "databaseUrl"
     pvcs = [d["metadata"]["name"] for d in docs if d["kind"] == "PersistentVolumeClaim"]
-    assert pvcs == ["voiceplane-redis-data"]  # no gateway-data PVC without SQLite
+    assert pvcs == ["voiceplane-valkey"]  # no gateway-data PVC without SQLite
 
 
 # ---------------------------------------------------------------- H3: OAuth
@@ -606,11 +679,14 @@ def test_dashboard_and_gateway_share_proxy_secret() -> None:
 
 def test_image_digest_pinning() -> None:
     digest = "sha256:" + "a" * 64
-    docs = render(f"gateway.image.digest={digest}", f"livekit.imageDigest={digest}")
+    docs = render(f"gateway.image.digest={digest}", f"livekit-server.image.tag=v1.13.11@{digest}")
     assert container(docs, "voiceplane-gateway")["image"] == (
         f"ghcr.io/d-nyamkhuu/voiceplane/gateway@{digest}"
     )
-    assert container(docs, "voiceplane-livekit")["image"].endswith(f"@{digest}")
+    assert container(docs, "voiceplane-livekit-server")["image"] == (
+        f"livekit/livekit-server:v1.13.11@{digest}"
+    )
+    render_error(f"livekit.imageDigest={digest}", message="moved to livekit-server.image.tag")
     assert container(docs, "voiceplane-operator")["image"] == (
         f"ghcr.io/d-nyamkhuu/voiceplane/operator:{APP_VERSION}"
     )
@@ -681,16 +757,29 @@ def test_python_images_runtime_user_cannot_write_code() -> None:
 
 
 def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
+    redis_pw, lk_secret = strong_secret(), strong_secret()
     docs = render(
         *COTURN,
-        "livekitSip.enabled=true",
-        "livekitEgress.enabled=true",
+        *(
+            v.replace("voiceplane-valkey", "sec-valkey")
+            for v in _media_literals(redis_pw, lk_secret)
+        ),
+        "postgresql.enabled=true",
+        f"postgresql.auth.password={strong_secret()}",
+        f"postgresql.auth.postgresPassword={strong_secret()}",
+        "livekit-server.livekit.webhook.urls[0]=http://sec-gateway:8000/internal/livekit/webhook",
+        "egress.egress.ws_url=ws://sec-livekit-server:80",
+        "gateway.recordingStorage.allowEphemeral=true",
         release="sec",
     )
 
-    deployments = [d for d in docs if d.get("kind") == "Deployment"]
-    assert len(deployments) >= 7
-    for dep in deployments:
+    workloads = [d for d in docs if d.get("kind") in ("Deployment", "StatefulSet")]
+    names = {d["metadata"]["name"] for d in workloads}
+    assert {
+        "sec-gateway", "sec-operator", "sec-dashboard", "sec-coturn", "sec-livekit-sip",
+        "sec-livekit-server", "sec-egress", "sec-valkey", "sec-postgresql",
+    } <= names  # fmt: skip
+    for dep in workloads:
         name = dep["metadata"]["name"]
         pod_spec = dep["spec"]["template"]["spec"]
         pod_sc = pod_spec.get("securityContext", {})
@@ -698,7 +787,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
         assert pod_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault", (
             f"{name} missing seccompProfile"
         )
-        for c in pod_spec["containers"]:
+        for c in pod_spec["containers"] + pod_spec.get("initContainers", []):
             c_sc = c.get("securityContext", {})
             assert c_sc.get("allowPrivilegeEscalation") is False, (
                 f"{name}/{c['name']} allowPrivilegeEscalation"
@@ -706,20 +795,19 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
             assert c_sc.get("capabilities", {}).get("drop") == ["ALL"], (
                 f"{name}/{c['name']} drop ALL"
             )
+        # No subchart pod gets an API token: their ServiceAccounts are rendered by this chart.
+        sa = pod_spec.get("serviceAccountName")
+        if sa and dep["metadata"]["name"] in ("sec-livekit-server", "sec-egress"):
+            assert find(docs, "ServiceAccount", sa)["automountServiceAccountToken"] is False
 
     # Gateway readiness probe hits /readyz and dashboard disables automountServiceAccountToken
-    gw = next(d for d in deployments if d["metadata"]["name"] == "sec-gateway")
+    gw = next(d for d in workloads if d["metadata"]["name"] == "sec-gateway")
     assert (
         gw["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["httpGet"]["path"]
         == "/readyz"
     )
-    dash = next(d for d in deployments if d["metadata"]["name"] == "sec-dashboard")
+    dash = next(d for d in workloads if d["metadata"]["name"] == "sec-dashboard")
     assert dash["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
-
-    # LiveKit Egress mounts /dev/shm emptyDir Memory
-    egress = next(d for d in deployments if d["metadata"]["name"] == "sec-livekit-egress")
-    shm_vol = next(v for v in egress["spec"]["template"]["spec"]["volumes"] if v["name"] == "dshm")
-    assert shm_vol["emptyDir"]["medium"] == "Memory"
 
     # PDB: default gateway.replicas=1 omits gateway PDB; replicas=2 renders it
     pdbs_single = [d for d in docs if d.get("kind") == "PodDisruptionBudget"]
@@ -732,34 +820,44 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
         "gateway.databaseUrl=postgresql+asyncpg://voiceplane:pw@db:5432/voiceplane",
         *S3_RECORDINGS,
         show_only=["templates/pdb.yaml"],
-        release="ha",
     )
-    assert {p["metadata"]["name"] for p in pdbs_ha} == {"ha-gateway", "ha-active-agents"}
+    assert {p["metadata"]["name"] for p in pdbs_ha} == {
+        "voiceplane-gateway",
+        "voiceplane-active-agents",
+    }
 
 
 def test_helm_redis_isolation_coturn_peer_denials_and_secret_configs() -> None:
     # Published defaults failing productionGuard (livekit.apiSecret included) are covered by
     # test_production_guard_rejects_explicit_dev_defaults above.
     # Verify split RBAC, Redis NetPol, Coturn deny rules and that configs are not ConfigMaps.
-    rendered = helm_template(
-        *COTURN,
-        "livekitSip.enabled=true",
-        "livekitEgress.enabled=true",
-        release="sec",
-    ).stdout
-    assert "sec-gateway" in rendered and "sec-operator" in rendered
-    assert "sec-redis-isolation" in rendered
+    docs = render(*COTURN, *_media_literals(strong_secret(), strong_secret()))
+    rendered = yaml.safe_dump_all(docs)
     assert "denied-peer-ip=169.254.0.0-169.254.255.255" in rendered
     assert "no-loopback-peers" in rendered
-    # LiveKit config must be a Secret, not a ConfigMap
-    assert "kind: ConfigMap\nmetadata:\n  name: sec-livekit-config" not in rendered
+    # Valkey (and its Sentinel / HAProxy pods) accept only the release's Redis clients.
+    spec = find(docs, "NetworkPolicy", "voiceplane-valkey")["spec"]
+    assert spec["podSelector"]["matchExpressions"] == [{
+        "key": "app.kubernetes.io/name", "operator": "In",
+        "values": ["valkey", "valkey-sentinel", "valkey-haproxy"],
+    }]  # fmt: skip
+    peers = [p["podSelector"] for r in spec["ingress"] for p in r["from"]]
+    assert {
+        "matchLabels": {"app.kubernetes.io/instance": "voiceplane"},
+        "matchExpressions": [{"key": "app.kubernetes.io/component", "operator": "In",
+                              "values": ["gateway", "operator", "livekit-sip"]}],
+    } in peers  # fmt: skip
+    peers = [p.get("matchLabels") for p in peers]
+    assert {
+        "app.kubernetes.io/instance": "voiceplane",
+        "app.kubernetes.io/name": "livekit-server",
+    } in peers
 
 
 # ---------------------------------------------------------------- S4: release-namespace policies
 
 _ALL_MEDIA = (
-    "livekitSip.enabled=true",
-    "livekitEgress.enabled=true",
+    *_media_literals(strong_secret(), strong_secret()),
     "coturn.enabled=true",
     "coturn.sharedSecret=coturn-shared-secret-0123456789abcdef",
 )
@@ -777,17 +875,22 @@ def test_release_namespace_is_default_deny_and_every_component_has_a_policy() ->
     nps = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "NetworkPolicy"}
     deny = nps["voiceplane-default-deny"]
     assert deny == {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}
-    deployed = {
-        d["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"]
-        for d in docs
-        if d["kind"] in ("Deployment", "StatefulSet", "DaemonSet")
-    }
-    covered = {
-        spec["podSelector"].get("matchLabels", {}).get("app.kubernetes.io/component")
-        for name, spec in nps.items()
-        if name != "voiceplane-agents-isolation"
-    }
-    assert deployed <= covered, deployed - covered
+
+    # Every workload's pod labels are matched by some allow policy other than default-deny.
+    def selects(spec: dict, labels: dict) -> bool:
+        sel = spec["podSelector"]
+        if not sel:
+            return False
+        if any(labels.get(k) != v for k, v in sel.get("matchLabels", {}).items()):
+            return False
+        return all(labels.get(e["key"]) in e["values"] for e in sel.get("matchExpressions", []))
+
+    for d in docs:
+        if d["kind"] not in ("Deployment", "StatefulSet", "DaemonSet"):
+            continue
+        labels = d["spec"]["template"]["metadata"]["labels"]
+        assert any(selects(spec, labels) for name, spec in nps.items()
+                   if name != "voiceplane-agents-isolation"), d["metadata"]["name"]  # fmt: skip
 
     assert "voiceplane-default-deny" not in {
         d["metadata"]["name"] for d in render(*_ALL_MEDIA, "networkPolicy.defaultDeny=false")
@@ -812,7 +915,7 @@ def test_livekit_egress_is_locked_to_livekit_redis_and_public_https() -> None:
 
 def test_media_components_never_reach_private_ranges_by_default() -> None:
     docs = render(*_ALL_MEDIA)
-    for name in ("voiceplane-livekit", "voiceplane-livekit-sip", "voiceplane-coturn"):
+    for name in ("voiceplane-livekit", "voiceplane-livekit-sip", "voiceplane-coturn"):  # policies
         spec = find(docs, "NetworkPolicy", name)["spec"]
         internet = _internet_rule(spec["egress"])
         assert set(internet["to"][0]["ipBlock"]["except"]) >= PRIVATE_EXCEPTS, name
@@ -841,15 +944,13 @@ def test_coturn_cluster_peers_become_ipblocks() -> None:
     assert not any("-" in c for c in cidrs)
 
 
-def test_livekit_egress_read_only_rootfs_keeps_its_work_dir_writable() -> None:
-    """The egress entrypoint starts pulseaudio under /home/egress and stages recordings in
-    /home/egress/tmp; with a read-only root filesystem that path needs its own volume, or the
-    container exits 1 before logging anything."""
-    docs = render("livekitEgress.enabled=true", "livekitEgress.workDirSizeLimit=20Gi")
-    egress = container(docs, "voiceplane-livekit-egress")
-    assert egress["securityContext"]["readOnlyRootFilesystem"] is True
-    mounts = {m["mountPath"]: m["name"] for m in egress["volumeMounts"]}
-    assert {"/tmp", "/dev/shm", "/home/egress"} <= set(mounts)
-    pod = find(docs, "Deployment", "voiceplane-livekit-egress")["spec"]["template"]["spec"]
-    vols = {v["name"]: v for v in pod["volumes"]}
-    assert vols[mounts["/home/egress"]]["emptyDir"]["sizeLimit"] == "20Gi"
+def test_egress_subchart_runs_non_root_with_a_writable_rootfs() -> None:
+    """The official egress chart mounts no volumes, and its entrypoint writes pulseaudio state and
+    staged recordings under /home/egress: the root filesystem stays writable for egress only."""
+    docs = render(*_media_literals(strong_secret(), strong_secret()))
+    egress = container(docs, "voiceplane-egress")
+    assert "readOnlyRootFilesystem" not in egress["securityContext"]
+    assert egress["securityContext"]["allowPrivilegeEscalation"] is False
+    pod = find(docs, "Deployment", "voiceplane-egress")["spec"]["template"]["spec"]
+    assert pod["securityContext"]["runAsUser"] == 1001
+    render_error("livekitEgress.enabled=true", message="livekitEgress was replaced")

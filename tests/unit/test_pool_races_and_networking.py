@@ -137,10 +137,9 @@ def test_canary_scale_from_zero_cold_start_spawns_canary_pod() -> None:
 def test_helm_webrtc_modes_and_control_plane_guards() -> None:
     # Mode A (default): single-port UDP mux 7882 + webhook configured
     docs = render()
-    lk_svc = find(docs, "Service", "voiceplane-livekit")["spec"]
+    lk_svc = find(docs, "Service", "voiceplane-livekit-server")["spec"]
     assert any(p["port"] == 7882 and p["protocol"] == "UDP" for p in lk_svc["ports"])
-    lk_env = {e["name"]: e for e in container(docs, "voiceplane-livekit")["env"]}
-    lk_cfg = lk_env["LIVEKIT_CONFIG"]["value"]
+    lk_cfg = find(docs, "ConfigMap", "voiceplane-livekit-server")["data"]["config.yaml"]
     assert "udp_port: 7882" in lk_cfg
     assert "/internal/livekit/webhook" in lk_cfg
 
@@ -155,15 +154,20 @@ def test_helm_webrtc_modes_and_control_plane_guards() -> None:
     render_error("operator.replicas=2", "operator.leaderElection=false", message="leaderElection")
 
     # Mode B: hostNetwork opt-in sets ClusterFirstWithHostNet on LiveKit, SIP, and Coturn
+    _redis_pw = strong_secret()
     docs_host = render(
         "coturn.enabled=true",
         f"coturn.sharedSecret={strong_secret()}",
-        "livekit.hostNetwork=true",
-        "livekitSip.enabled=true",
-        "livekitSip.hostNetwork=true",
+        "livekit-server.podHostNetwork=true",
+        "sip.enabled=true",
+        "sip.podHostNetwork=true",
+        # SIP needs LiveKit's Redis routing, which livekit-server takes as literals.
+        "livekit-server.livekit.redis.address=voiceplane-valkey:6379",
+        f"livekit-server.livekit.redis.password={_redis_pw}",
+        f"redis.password={_redis_pw}",
         "coturn.hostNetwork=true",
     )
-    for name in ("voiceplane-livekit", "voiceplane-livekit-sip", "voiceplane-coturn"):
+    for name in ("voiceplane-livekit-server", "voiceplane-livekit-sip", "voiceplane-coturn"):
         pod_spec = find(docs_host, "Deployment", name)["spec"]["template"]["spec"]
         assert pod_spec["hostNetwork"] is True
         assert pod_spec["dnsPolicy"] == "ClusterFirstWithHostNet"
@@ -173,10 +177,12 @@ def test_helm_webrtc_modes_and_control_plane_guards() -> None:
 
     # Mode C: livekit.enabled=false renders cleanly in clientSideRender without LiveKit keys
     no_lk_base = (
-        "global.clientSideRender=true",
+        "platform.clientSideRender=true",
         *API_CIDR,
         "gateway.existingSecret=voiceplane-app",
         f"redis.password={strong_secret()}",
     )
-    docs_no_lk = render("livekit.enabled=false", base=no_lk_base)
-    assert not [d for d in docs_no_lk if d["metadata"]["name"] == "voiceplane-livekit"]
+    docs_no_lk = render("livekit-server.enabled=false", base=no_lk_base)
+    assert not [d for d in docs_no_lk if "livekit" in d["metadata"]["name"]
+                and d["kind"] in ("Deployment", "Service", "ConfigMap")]  # fmt: skip
+    render_error("livekit.enabled=false", base=no_lk_base, message="livekit.enabled moved to")

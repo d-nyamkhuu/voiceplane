@@ -197,6 +197,9 @@ class GatewaySettings(BaseSettings):
     redis_username: str = ""
     redis_password: str = ""
     database_url: str = "sqlite+aiosqlite:///./voiceplane_sessions.db"
+    # Database password kept out of database_url (the chart passes it from a Secret, so any
+    # character works without URL-encoding); a password embedded in database_url takes precedence.
+    database_password: str = ""
     agents_namespace: str = DEFAULT_AGENTS_NAMESPACE
 
     # Per-tenant Kubernetes provisioning (H2, H7, M2). The gateway binds these ClusterRoles in

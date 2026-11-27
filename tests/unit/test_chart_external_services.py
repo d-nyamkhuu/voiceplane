@@ -26,23 +26,42 @@ from helm_render import (
 
 pytestmark = requires_helm
 
-EXTERNAL = "redis.externalUrl=rediss://valkey.example.internal:6380/2"
-# CLIENT_SIDE without explicit infrastructure values: every credential comes from a Secret.
+EXTERNAL = ("valkey.enabled=false", "redis.externalUrl=rediss://valkey.example.internal:6380/2")
+# CLIENT_SIDE without explicit infrastructure values: every credential comes from a Secret. The
+# bundled Valkey reads the same pre-created Secret and key as the other components.
 COMPONENT_SECRETS: tuple[str, ...] = (
     "redis.existingSecret=vp-redis",
     "redis.existingSecretPasswordKey=auth-token",
+    "valkey.auth.usersExistingSecret=vp-redis",
+    "valkey.auth.aclUsers.default.passwordKey=auth-token",
     "livekit.existingSecret=vp-livekit",
     "livekit.existingSecretApiKeyKey=key",
     "livekit.existingSecretApiSecretKey=secret",
+    # livekit.existingSecret cannot be read without cluster access: bring the key file too.
+    "livekit-server.storeKeysInSecret.existingSecret=vp-livekit-keyfile",
 )
 SECRETS_BASE: tuple[str, ...] = (
-    "global.clientSideRender=true",
+    "platform.clientSideRender=true",
     *API_CIDR,
     "gateway.existingSecret=voiceplane-app",
     *COMPONENT_SECRETS,
 )
 COTURN_ON = "coturn.enabled=true"
-MEDIA = ("livekitSip.enabled=true", "livekitEgress.enabled=true")
+REDIS_PW = strong_secret()
+LK_SECRET = strong_secret()
+
+
+def media(address: str = "voiceplane-valkey:6379", password: str = REDIS_PW) -> tuple[str, ...]:
+    """SIP + Egress on: livekit-server and egress then need their literal Redis block."""
+    return (
+        "sip.enabled=true",
+        "egress.enabled=true",
+        f"egress.egress.api_secret={LK_SECRET}",
+        f"egress.egress.redis.address={address}",
+        f"egress.egress.redis.password={password}",
+        f"livekit-server.livekit.redis.address={address}",
+        f"livekit-server.livekit.redis.password={password}",
+    )
 
 
 def _names(docs: list[dict[str, Any]]) -> set[tuple[str, str]]:
@@ -67,20 +86,24 @@ def _body(docs: list[dict[str, Any]], deployment: str, var: str) -> dict[str, An
     return yaml.safe_load(env(container(docs, deployment))[var]["value"])
 
 
+def _configmap(docs: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    return yaml.safe_load(find(docs, "ConfigMap", name)["data"]["config.yaml"])
+
+
 # ---------------------------------------------------------------- external Redis
 
 
 def test_external_redis_deploys_no_bundled_valkey() -> None:
-    docs = render(EXTERNAL)  # redis.enabled stays at its default (true)
-    assert not [n for n in _names(docs) if "redis" in n[1]], "bundled Redis objects rendered"
-    # No control-plane egress rule still points at the (absent) bundled Redis pods.
+    docs = render(*EXTERNAL)
+    assert not [n for n in _names(docs) if "valkey" in n[1] or "redis" in n[1]]
+    # No control-plane egress rule still points at the (absent) bundled Valkey pods.
     for policy in ("voiceplane-gateway-egress", "voiceplane-operator-egress"):
         rendered = yaml.safe_dump(find(docs, "NetworkPolicy", policy))
-        assert "app.kubernetes.io/component: redis" not in rendered, policy
+        assert "valkey" not in rendered, policy
 
 
 def test_external_redis_url_stays_credential_free_and_the_password_is_a_secret_ref() -> None:
-    docs = render(EXTERNAL, "redis.username=voiceplane")
+    docs = render(*EXTERNAL, "redis.username=voiceplane")
     for dep, prefix in (("voiceplane-gateway", "VOICEPLANE_"), ("voiceplane-operator", "")):
         e = env(container(docs, dep))
         assert e[f"{prefix}REDIS_URL"]["value"] == "rediss://valkey.example.internal:6380/2"
@@ -89,51 +112,87 @@ def test_external_redis_url_stays_credential_free_and_the_password_is_a_secret_r
             "name": "voiceplane-secrets",
             "key": "redisPassword",
         }
-    # The bundled URL no longer interpolates the password either.
+    # The bundled URL (the valkey subchart's Service) never interpolates the password either.
     bundled = env(container(render(), "voiceplane-gateway"))["VOICEPLANE_REDIS_URL"]["value"]
-    assert bundled == "redis://voiceplane-redis.voiceplane-system.svc.cluster.local:6379/0"
+    assert bundled == "redis://voiceplane-valkey.voiceplane-system.svc.cluster.local:6379/0"
 
 
 def test_external_redis_without_a_password_sends_none() -> None:
     sets = [s for s in INFRA_SECRETS if not s.startswith("redis.password=")]
-    docs = render(EXTERNAL, base=("global.clientSideRender=true", *API_CIDR,
-                                  "gateway.existingSecret=voiceplane-app", *sets))  # fmt: skip
+    docs = render(*EXTERNAL, base=("platform.clientSideRender=true", *API_CIDR,
+                                   "gateway.existingSecret=voiceplane-app", *sets))  # fmt: skip
     assert "VOICEPLANE_REDIS_PASSWORD" not in env(container(docs, "voiceplane-gateway"))
     assert "redisPassword" not in secret_data(docs, "voiceplane-secrets")
 
 
 def test_livekit_sip_and_egress_follow_the_external_redis_tls_user_and_port() -> None:
-    docs = render(EXTERNAL, "redis.username=voiceplane", *MEDIA)
-    expected = {
+    sets = (*media(address="valkey.example.internal:6380"),
+            "livekit-server.livekit.redis.username=voiceplane",
+            "livekit-server.livekit.redis.use_tls=true",
+            "egress.egress.redis.username=voiceplane",
+            "egress.egress.redis.use_tls=true")  # fmt: skip
+    # The egress literals supply the Redis password and the LiveKit API secret.
+    base = tuple(s for s in INFRA_SECRETS
+                 if not s.startswith(("redis.password=", "livekit.apiSecret=")))  # fmt: skip
+    docs = render(*EXTERNAL, "redis.username=voiceplane", *sets,
+                  base=("platform.clientSideRender=true", *API_CIDR,
+                        "gateway.existingSecret=voiceplane-app", *base))  # fmt: skip
+    # The bundled SIP bridge gets it from the chart (password from the Secret via env).
+    assert _body(docs, "voiceplane-livekit-sip", "SIP_CONFIG_BODY")["redis"] == {
         "address": "valkey.example.internal:6380",
         "username": "voiceplane",
         "password": "$(REDIS_PASSWORD)",
         "tls": {"enabled": True, "insecure": False},
     }
-    assert _body(docs, "voiceplane-livekit", "LIVEKIT_CONFIG")["redis"] == expected
-    assert _body(docs, "voiceplane-livekit-sip", "SIP_CONFIG_BODY")["redis"] == expected
-    assert _body(docs, "voiceplane-livekit-egress", "EGRESS_CONFIG_BODY")["redis"] == expected
-    # A plain redis:// URL without a port: no TLS block, default port.
-    docs = render("redis.externalUrl=redis://valkey.example.internal/0")
-    redis = _body(docs, "voiceplane-livekit", "LIVEKIT_CONFIG")["redis"]
-    assert redis["address"] == "valkey.example.internal:6379"
-    assert "tls" not in redis
+    # livekit-server and egress carry the literal values (validated to match).
+    for cm in ("voiceplane-livekit-server", "voiceplane-egress"):
+        redis = _configmap(docs, cm)["redis"]
+        assert redis["address"] == "valkey.example.internal:6380", cm
+        assert redis["use_tls"] is True and redis["username"] == "voiceplane", cm
+    # The literals are the release's Redis password and API secret (stored for the others).
+    chart = secret_data(docs, "voiceplane-secrets")
+    assert chart["redisPassword"] == REDIS_PW and chart["livekitApiSecret"] == LK_SECRET
+    # Mismatched literals are refused with the value to set.
+    render_error(*EXTERNAL, *media(address="valkey.example.internal:6379"),
+                 message='set it to "valkey.example.internal:6380"', base=GUARD_OFF)  # fmt: skip
+    render_error(
+        *EXTERNAL,
+        *media(address="valkey.example.internal:6380"),
+        message="set livekit-server.livekit.redis.use_tls=true",
+        base=GUARD_OFF,
+    )
 
 
 def test_redis_configuration_errors() -> None:
-    render_error("redis.enabled=false", message="redis.enabled=false requires redis.externalUrl")
+    render_error("valkey.enabled=false", message="valkey.enabled=false requires redis.externalUrl")
     for url in ("rediss://:pw@valkey.example:6380/0", "redis://user:pw@valkey.example/0"):
-        render_error(f"redis.externalUrl={url}", message="must not contain credentials")
-    render_error("redis.externalUrl=valkey.example:6379", message="must start with redis://")
-    # externalUrl alone is enough: redis.enabled=false is accepted with it.
-    render("redis.enabled=false", EXTERNAL)
+        render_error("valkey.enabled=false", f"redis.externalUrl={url}",
+                     message="must not contain credentials")  # fmt: skip
+    render_error("valkey.enabled=false", "redis.externalUrl=valkey.example:6379",
+                 message="must start with redis://")  # fmt: skip
+    render_error("redis.externalUrl=redis://valkey.example:6379/0",
+                 message="set valkey.enabled=false to use the external Redis")  # fmt: skip
+    render(*EXTERNAL)
+
+
+def test_removed_redis_livekit_and_egress_keys_are_refused_with_their_new_home() -> None:
+    for sets, message in (
+        (("redis.enabled=false",), "redis.enabled moved to valkey.enabled"),
+        (("redis.persistence.enabled=false",), "redis.persistence moved to valkey.persistence"),
+        (("redis.image=valkey/valkey:9",), "redis.image moved to valkey.image"),
+        (("livekit.enabled=false",), "livekit.enabled moved to livekit-server.enabled"),
+        (("livekit.hostNetwork=true",), "livekit.hostNetwork moved to livekit-server.podHost"),
+        (("livekit.service.wsPort=7880",), "wsPort moved to livekit-server.livekit.port"),
+        (("livekitEgress.enabled=true",), "livekitEgress was replaced by the official egress"),
+    ):  # fmt: skip
+        render_error(*sets, message=message, base=GUARD_OFF)
 
 
 # ---------------------------------------------------------------- component Secrets
 
 
 def test_each_component_reads_its_credential_from_its_own_secret_and_key() -> None:
-    docs = render(COTURN_ON, "coturn.existingSecret=vp-turn", *MEDIA, base=SECRETS_BASE)
+    docs = render(COTURN_ON, "coturn.existingSecret=vp-turn", *media(), base=SECRETS_BASE)
     refs = _secret_refs(docs)
     expected = {
         "VOICEPLANE_PROXY_SHARED_SECRET": ("voiceplane-app", "proxySharedSecret"),
@@ -149,11 +208,18 @@ def test_each_component_reads_its_credential_from_its_own_secret_and_key() -> No
         == expected["VOICEPLANE_PROXY_SHARED_SECRET"]
     )
     assert refs[("voiceplane-operator", "REDIS_PASSWORD")] == ("vp-redis", "auth-token")
-    for dep in ("redis", "livekit", "livekit-sip", "livekit-egress"):
-        assert refs[(f"voiceplane-{dep}", "REDIS_PASSWORD")] == ("vp-redis", "auth-token"), dep
-    for dep in ("livekit", "livekit-sip", "livekit-egress"):
-        assert refs[(f"voiceplane-{dep}", "LIVEKIT_API_SECRET")] == ("vp-livekit", "secret"), dep
+    assert refs[("voiceplane-livekit-sip", "REDIS_PASSWORD")] == ("vp-redis", "auth-token")
+    assert refs[("voiceplane-livekit-sip", "LIVEKIT_API_SECRET")] == ("vp-livekit", "secret")
     assert refs[("voiceplane-coturn", "TURN_SHARED_SECRET")] == ("vp-turn", "sharedSecret")
+    # The Valkey subchart reads the same Secret and key; livekit-server mounts the given key file.
+    valkey = yaml.safe_dump(
+        [d for d in docs if d["metadata"]["name"].startswith("voiceplane-valkey")]
+    )
+    assert "vp-redis" in valkey and "auth-token" in valkey
+    lk = find(docs, "Deployment", "voiceplane-livekit-server")["spec"]["template"]["spec"]
+    assert {"name": "keys-volume", "secret": {"secretName": "vp-livekit-keyfile",
+                                              "defaultMode": 0o600}} in lk["volumes"]  # fmt: skip
+    assert ("Secret", "voiceplane-livekit-keys") not in _names(docs)
     # The chart Secret holds no copy of any of them.
     infra = {"proxySharedSecret", "redisPassword", "livekitApiKey", "livekitApiSecret",
              "turnSharedSecret"}  # fmt: skip
@@ -162,17 +228,21 @@ def test_each_component_reads_its_credential_from_its_own_secret_and_key() -> No
 
 def test_components_without_their_own_secret_keep_the_chart_managed_credential() -> None:
     # Only Redis brings its own Secret; LiveKit's keys stay generated in the chart Secret.
-    docs = render("redis.existingSecret=vp-redis", base=GUARD_OFF)
+    docs = render("redis.existingSecret=vp-redis", "valkey.auth.usersExistingSecret=vp-redis",
+                  "valkey.auth.aclUsers.default.passwordKey=password", base=GUARD_OFF)  # fmt: skip
     refs = _secret_refs(docs)
     assert refs[("voiceplane-gateway", "VOICEPLANE_REDIS_PASSWORD")] == ("vp-redis", "password")
     assert refs[("voiceplane-gateway", "VOICEPLANE_LIVEKIT_API_SECRET")] == (
         "voiceplane-secrets", "livekitApiSecret")  # fmt: skip
     chart = secret_data(docs, "voiceplane-secrets")
     assert "redisPassword" not in chart and "livekitApiSecret" in chart
+    # Valkey left on the chart Secret while the others use vp-redis: refused.
+    render_error("redis.existingSecret=vp-redis", base=GUARD_OFF,
+                 message='set valkey.auth.usersExistingSecret="vp-redis"')  # fmt: skip
 
 
 def test_an_external_redis_secret_always_sends_a_password() -> None:
-    docs = render(EXTERNAL, "redis.existingSecret=vp-redis", base=GUARD_OFF)
+    docs = render(*EXTERNAL, "redis.existingSecret=vp-redis", base=GUARD_OFF)
     assert env(container(docs, "voiceplane-operator"))["REDIS_PASSWORD"]["valueFrom"][
         "secretKeyRef"
     ] == {"name": "vp-redis", "key": "password"}
@@ -201,19 +271,23 @@ def test_proxy_shared_secret_must_be_safe_inside_an_nginx_quoted_header() -> Non
 
 
 def test_client_side_render_names_each_credential_and_its_secret_option() -> None:
-    base = ("global.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app")
+    base = ("platform.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app")
     stderr = render_error(message="cannot keep generated infrastructure secrets", base=base)
     assert "redis.password (or redis.existingSecret)" in stderr
     assert "livekit.apiSecret (or livekit.existingSecret)" in stderr
     assert "proxySharedSecret" not in stderr  # already from gateway.existingSecret
+    assert "livekit.apiKey" not in stderr  # the livekit-server webhook literal supplies it
     render(base=SECRETS_BASE)  # nothing generated: renders
+    # livekit.existingSecret cannot be read offline: the key file must be brought along.
+    render_error(base=tuple(s for s in SECRETS_BASE if "storeKeysInSecret" not in s),
+                 message="livekit.existingSecret without cluster access")  # fmt: skip
 
 
 def test_external_livekit_keys_from_its_own_secret() -> None:
     docs = render(
-        "livekit.enabled=false",
+        "livekit-server.enabled=false",
         "livekit.internalUrl=wss://livekit.example.com",
-        "livekitSip.enabled=true",
+        "sip.enabled=true",
         base=SECRETS_BASE,
     )
     gw = env(container(docs, "voiceplane-gateway"))
@@ -225,7 +299,7 @@ def test_external_livekit_keys_from_its_own_secret() -> None:
     assert _body(docs, "voiceplane-livekit-sip", "SIP_CONFIG_BODY")["ws_url"] == (
         "wss://livekit.example.com"
     )
-    assert ("Deployment", "voiceplane-livekit") not in _names(docs)
+    assert not [n for n in _names(docs) if "livekit-server" in n[1]]
 
 
 # ---------------------------------------------------------------- gateway S3, CA bundles
@@ -300,7 +374,9 @@ def test_gcs_recordings_with_a_service_account_key_never_open_the_metadata_serve
 
 
 def test_recording_storage_backend_and_bucket_are_validated() -> None:
-    render_error("gateway.recordingStorage.backend=azure", message="must be filesystem, s3 or gcs")
+    # values.schema.json rejects it first; templates/validate.yaml keeps the same check.
+    render_error("gateway.recordingStorage.backend=azure",
+                 message='must be one of the following: "filesystem", "s3", "gcs"')  # fmt: skip
     render_error(
         "gateway.recordingStorage.backend=gcs",
         message="requires gateway.recordingStorage.gcs.bucket",

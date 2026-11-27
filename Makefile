@@ -6,7 +6,7 @@ PYTEST := $(VENV)/bin/pytest
 CLUSTER_NAME ?= voiceplane
 IMAGE_TAG ?= dev
 
-.PHONY: install test test-unit test-integration lint dashboard-build helm-lint docker-build kind-up kind-e2e kind-e2e-enterprise kind-e2e-ui kind-down clean
+.PHONY: install test test-unit test-integration lint dashboard-build helm-deps-check helm-lint docker-build kind-up kind-e2e kind-e2e-enterprise kind-e2e-ui kind-down clean
 
 # uv workspace (root pyproject.toml + uv.lock): every package editable, plus the dev group.
 install:
@@ -27,15 +27,63 @@ lint:
 dashboard-build:
 	cd dashboard && npm ci && npm run build
 
-helm-lint:
-	helm lint charts/voiceplane \
-		--set global.clientSideRender=true \
-		--set gateway.existingSecret=ci-secret \
-		--set "networkPolicy.apiServerCidrs[0]=10.0.0.1/32" \
-		--set gateway.proxySharedSecret=ci-proxy-secret-0123456789abcdef \
-		--set livekit.apiKey=lkkey123456 \
-		--set livekit.apiSecret=lksecret0123456789abcdefghijklmnop \
-		--set redis.password=redispass0123456789abcdefghijklmnop
+# Offline (helm lint / template) profiles: a declared client-side render with every secret given.
+HELM_CHART := charts/voiceplane
+HELM_REDIS_PW := redispass0123456789abcdefghijklmnop
+HELM_LK_SECRET := lksecret0123456789abcdefghijklmnop
+HELM_BASE := --set platform.clientSideRender=true \
+	--set gateway.existingSecret=ci-secret \
+	--set "networkPolicy.apiServerCidrs[0]=10.0.0.1/32" \
+	--set livekit.apiSecret=$(HELM_LK_SECRET) \
+	--set redis.password=$(HELM_REDIS_PW)
+# Every optional component: Postgres, SIP, egress (GCS), coturn TLS, HTTPRoutes, monitoring.
+HELM_FULL := $(HELM_BASE) \
+	--set "networkPolicy.dns.nodeLocalCidrs[0]=169.254.20.10/32" \
+	--set postgresql.enabled=true \
+	--set postgresql.auth.password=pgpass0123456789abcdefghijklmnop \
+	--set postgresql.auth.postgresPassword=pgadmin0123456789abcdefghijklmnop \
+	--set gateway.replicas=2 \
+	--set gateway.recordingStorage.backend=gcs \
+	--set gateway.recordingStorage.gcs.bucket=voiceplane-recordings \
+	--set coturn.enabled=true \
+	--set coturn.sharedSecret=turnsecret0123456789abcdefghijklmnop \
+	--set coturn.tls.enabled=true \
+	--set coturn.tls.secretName=coturn-tls \
+	--set sip.enabled=true \
+	--set egress.enabled=true \
+	--set egress.egress.api_secret=$(HELM_LK_SECRET) \
+	--set egress.egress.redis.password=$(HELM_REDIS_PW) \
+	--set egress.egress.storage.gcp.bucket=voiceplane-recordings \
+	--set livekit-server.livekit.redis.address=voiceplane-valkey:6379 \
+	--set livekit-server.livekit.redis.password=$(HELM_REDIS_PW) \
+	--set livekit-server.replicaCount=2 \
+	--set gateway.httpRoute.enabled=true \
+	--set "gateway.httpRoute.parentRefs[0].name=main-gateway" \
+	--set livekit.httpRoute.enabled=true \
+	--set "livekit.httpRoute.parentRefs[0].name=main-gateway" \
+	--set observability.serviceMonitor.enabled=true \
+	--set observability.prometheusRule.enabled=true
+# Mode C: no bundled LiveKit server; the gateway talks to an external one.
+HELM_MODE_C := $(HELM_BASE) \
+	--set livekit-server.enabled=false \
+	--set livekit.apiKey=APIexternal \
+	--set livekit.clientUrl=wss://livekit.example.com \
+	--set livekit.internalUrl=wss://livekit.example.com
+
+# The vendored dependencies (charts/*.tgz, charts/postgresql) must match Chart.lock.
+helm-deps-check:
+	helm dependency list $(HELM_CHART) | awk 'NR > 1 && NF && $$NF != "ok" && $$NF != "unpacked" { print "dependency out of date:", $$0; bad = 1 } END { exit bad }'
+
+# helm lint renders as release "test-release" and only logs `fail` (as [INFO] Fail: lines, e.g.
+# the release-name literal checks); the helm template renders below enforce every guard.
+helm-lint: helm-deps-check
+	helm lint $(HELM_CHART) $(HELM_BASE)
+	helm lint $(HELM_CHART) $(HELM_FULL)
+	helm lint $(HELM_CHART) $(HELM_MODE_C)
+	helm template voiceplane $(HELM_CHART) -n voiceplane-system $(HELM_BASE) > /dev/null
+	helm template voiceplane $(HELM_CHART) -n voiceplane-system $(HELM_FULL) > /dev/null
+	helm template voiceplane $(HELM_CHART) -n voiceplane-system $(HELM_MODE_C) > /dev/null
+	helm template voiceplane $(HELM_CHART) -n voiceplane-system $(HELM_BASE) -f deploy/kind/values-kind.yaml > /dev/null
 
 docker-build:
 	for target in runner-base operator gateway; do \

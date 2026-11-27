@@ -1,13 +1,17 @@
-{{- if .Values.global.createAgentsNamespace }}
+{{- if .Values.platform.createAgentsNamespace }}
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ .Values.global.agentsNamespace }}
+  name: {{ .Values.platform.agentsNamespace }}
+  annotations:
+    # Kept on helm uninstall: deleting it would delete every tenant VoiceAgent, pod and Secret in
+    # it. Delete it yourself (kubectl delete namespace) once the agents are no longer needed.
+    helm.sh/resource-policy: keep
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
     voiceplane.io/tenant: "true"
     pod-security.kubernetes.io/enforce: restricted
-    pod-security.kubernetes.io/enforce-version: {{ .Values.global.podSecurityStandardVersion | default "v1.30" | quote }}
+    pod-security.kubernetes.io/enforce-version: {{ .Values.platform.podSecurityStandardVersion | default "v1.30" | quote }}
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
 ---
@@ -19,7 +23,10 @@ apiVersion: v1
 kind: ResourceQuota
 metadata:
   name: voiceplane-tenant-quota
-  namespace: {{ $.Values.global.agentsNamespace }}
+  namespace: {{ $.Values.platform.agentsNamespace }}
+  annotations:
+    # Kept with the agents namespace so its remaining agents stay bounded after an uninstall.
+    helm.sh/resource-policy: keep
   labels:
     {{- include "voiceplane.labels" $ | nindent 4 }}
 spec:
@@ -32,7 +39,10 @@ apiVersion: v1
 kind: LimitRange
 metadata:
   name: voiceplane-tenant-limits
-  namespace: {{ $.Values.global.agentsNamespace }}
+  namespace: {{ $.Values.platform.agentsNamespace }}
+  annotations:
+    # Kept with the agents namespace so its remaining agents stay bounded after an uninstall.
+    helm.sh/resource-policy: keep
   labels:
     {{- include "voiceplane.labels" $ | nindent 4 }}
 spec:

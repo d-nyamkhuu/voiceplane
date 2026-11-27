@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-operator
+  name: {{ include "voiceplane.name" (list . "operator") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
@@ -18,12 +18,10 @@ spec:
       {{- include "voiceplane.selectorLabels" (list . "operator") | nindent 6 }}
   template:
     metadata:
-      labels:
-        {{- include "voiceplane.componentLabels" (list . "operator") | nindent 8 }}
-      annotations:
-        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+      {{- include "voiceplane.podMetadata" (dict "ctx" . "component" "operator" "values" .Values.operator "secrets" (list "redisPassword" "app:internalAuthSecret")) | nindent 6 }}
     spec:
-      serviceAccountName: {{ include "voiceplane.fullname" . }}-operator
+      serviceAccountName: {{ include "voiceplane.operatorSaName" . }}
+      {{- include "voiceplane.podScheduling" (dict "ctx" . "values" .Values.operator "component" "operator" "replicas" .Values.operator.replicas) | nindent 6 }}
       {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
       {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
       containers:
@@ -44,9 +42,9 @@ spec:
               value: {{ .Values.operator.metricsPort | quote }}
             - name: ENABLE_LEADER_ELECTION
               value: {{ .Values.operator.leaderElection | quote }}
-            {{- if .Values.global.mirrorRegistry }}
+            {{- if .Values.platform.mirrorRegistry }}
             - name: VOICEPLANE_DEFAULT_IMAGE_REGISTRY
-              value: {{ .Values.global.mirrorRegistry | quote }}
+              value: {{ .Values.platform.mirrorRegistry | quote }}
             {{- end }}
             {{- if .Values.global.imagePullSecrets }}
             - name: VOICEPLANE_DEFAULT_IMAGE_PULL_SECRETS
@@ -87,19 +85,19 @@ spec:
           startupProbe:
             httpGet:
               path: /healthz
-              port: 8081
+              port: health
             periodSeconds: 2
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /healthz
-              port: 8081
+              port: health
             initialDelaySeconds: 3
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8081
+              port: health
             initialDelaySeconds: 5
             periodSeconds: 10
           {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
@@ -122,14 +120,15 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-operator
+  name: {{ include "voiceplane.name" (list . "operator") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+    voiceplane.io/metrics: "true"
 spec:
   selector:
     {{- include "voiceplane.selectorLabels" (list . "operator") | nindent 4 }}
   ports:
     - name: metrics
       port: {{ .Values.operator.metricsPort }}
-      targetPort: {{ .Values.operator.metricsPort }}
+      targetPort: metrics

@@ -1,4 +1,17 @@
+# Overrides for the resource names. fullnameOverride replaces the release-name prefix of every
+# resource; nameOverride replaces "voiceplane" in the app.kubernetes.io/name label.
+nameOverride: ""
+fullnameOverride: ""
+
+# Values shared with the subcharts (valkey, postgresql, livekit-server, egress) through Helm's
+# global mechanism. Chart-private settings live under "platform".
 global:
+  # Secret names (strings, e.g. ["my-registry-secret"]) for pulling private images. Used by every
+  # first-party and bundled pod, by operator-spawned agent pods, and by the valkey subchart.
+  imagePullSecrets: []
+
+# Platform-wide settings of this chart (formerly under global; the old global.* keys are refused).
+platform:
   agentsNamespace: voiceplane-agents
   # Create (and label) the Helm agents namespace. If false, label it yourself with
   #   voiceplane.io/tenant=true and pod-security.kubernetes.io/enforce=restricted
@@ -8,7 +21,7 @@ global:
   # Fail Helm install/upgrade if any credential is a known development default, too short,
   # or (with gateway.existingSecret) missing from the referenced Secret; if a first-party image
   # has no registry host or a dev/latest tag without a digest; if gateway.auth.mode=optional,
-  # global.allowInsecureDefaults=true, rbac.admissionPolicy.enabled=false or the agents namespace
+  # platform.allowInsecureDefaults=true, rbac.admissionPolicy.enabled=false or the agents namespace
   # is reserved; and if the render has no cluster access (see clientSideRender).
   productionGuard: true
   # Declare a render WITHOUT cluster access (helm template, Argo CD, Flux with client-side
@@ -40,8 +53,6 @@ global:
   # allows first-party images without a registry host and with the dev/latest tag.
   # Never set on a real cluster: an unqualified name resolves to Docker Hub.
   allowLocalDevImages: false
-  # List of Secret names (strings, e.g. ["my-registry-secret"]) for pulling private images.
-  imagePullSecrets: []
 
 # Per-tenant-namespace defaults. Rendered as ResourceQuota/LimitRange in the agents namespace
 # and passed to the gateway (VOICEPLANE_TENANT_RESOURCE_QUOTA_JSON / VOICEPLANE_TENANT_LIMIT_RANGE_JSON)
@@ -135,6 +146,16 @@ operator:
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
+  # Pod scheduling and metadata. With more than one replica and no topologySpreadConstraints, the
+  # chart adds a soft (ScheduleAnyway) spread across nodes.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  podLabels: {}
+  # e.g. secret.reloader.stakater.com/reload: "<existingSecret>" to restart on Secret rotation
+  podAnnotations: {}
 
 gateway:
   replicas: 1
@@ -150,7 +171,7 @@ gateway:
   service:
     type: ClusterIP
     port: 8000
-    nodePort: 30081
+    nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
     # Preserves external client IP on NodePort / LoadBalancer (ignored on ClusterIP)
     externalTrafficPolicy: Local
   publicUrl: "http://localhost:8000"
@@ -171,7 +192,7 @@ gateway:
   publicApiKeys: ""
   privateApiKeys: ""
   # Comma-separated namespaces the static env public/private keys and the telephony shared secret
-  # may act in (VOICEPLANE_STATIC_KEY_NAMESPACES). Empty = only global.agentsNamespace.
+  # may act in (VOICEPLANE_STATIC_KEY_NAMESPACES). Empty = only platform.agentsNamespace.
   staticKeyNamespaces: ""
   # Empty = generated (randAlphaNum 48) and kept stable across upgrades.
   sessionTokenSecret: ""
@@ -283,13 +304,13 @@ gateway:
   dailyApiUrl: "https://api.daily.co/v1"
   # Image the gateway uses for agents deployed with uploaded bot code and no image
   # (VOICEPLANE_DEFAULT_RUNNER_IMAGE). Resolved like the other first-party images:
-  # global.imageRegistry + repository, tag empty = the chart appVersion.
+  # platform.imageRegistry + repository, tag empty = the chart appVersion.
   runnerImage:
     repository: voiceplane/runner-base
     tag: ""
     digest: ""
   # Optional complete override of the runner image reference (e.g. "registry.corp/x/runner:1.2").
-  # A reference without a registry host still gets global.imageRegistry.
+  # A reference without a registry host still gets platform.imageRegistry.
   defaultRunnerImage: ""
   # Runtime-extensible AI provider catalog entries merged with the built-in Pipecat catalog
   # without code changes or image rebuilds.
@@ -369,6 +390,16 @@ gateway:
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
+  # Pod scheduling and metadata. With more than one replica and no topologySpreadConstraints, the
+  # chart adds a soft (ScheduleAnyway) spread across nodes.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  podLabels: {}
+  # e.g. secret.reloader.stakater.com/reload: "<existingSecret>" to restart on Secret rotation
+  podAnnotations: {}
 
 dashboard:
   enabled: true
@@ -382,7 +413,7 @@ dashboard:
     # Use an HTTPRoute/Ingress (with TLS) to expose the dashboard; deploy/kind overrides to NodePort.
     type: ClusterIP
     port: 80
-    nodePort: 30080
+    nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
     # Preserves external client IP without kube-proxy SNAT on NodePort / LoadBalancer
     externalTrafficPolicy: Local
   # Extra Content-Security-Policy connect-src sources (e.g. external LiveKit/MOQ URLs used by
@@ -395,40 +426,78 @@ dashboard:
     limits:
       cpu: 200m
       memory: 128Mi
+  # Pod scheduling and metadata. With more than one replica and no topologySpreadConstraints, the
+  # chart adds a soft (ScheduleAnyway) spread across nodes.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  podLabels: {}
+  # e.g. secret.reloader.stakater.com/reload: "<existingSecret>" to restart on Secret rotation
+  podAnnotations: {}
 
+# Redis/Valkey client settings shared by the gateway, operator, LiveKit SIP (and, through the
+# literal values below, livekit-server and egress). The bundled server is the "valkey" subchart.
 redis:
-  # Deploy the bundled Valkey. Ignored when externalUrl is set (the external server is used and
-  # nothing is deployed); with enabled=false, externalUrl is required.
-  enabled: true
   # External Redis/Valkey (ElastiCache, Memorystore, ...): redis://host:port/db, or rediss:// for
-  # TLS. Never put credentials in it (the render fails): it is plain env in the Deployments. Set
-  # the password in redis.password (stored in the chart Secret) or redis.existingSecret, and an
-  # ACL user in redis.username.
+  # TLS. Set it to use your own server; valkey.enabled must then be false. Never put credentials
+  # in it (the render fails): it is plain env in the Deployments. Set the password in
+  # redis.password (stored in the chart Secret) or redis.existingSecret, and an ACL user in
+  # redis.username.
   externalUrl: ""
   # ACL username for an external Redis (Redis 6+ ACL / ElastiCache RBAC). Empty = "default".
   username: ""
-  # Valkey (BSD-3 Linux Foundation fork) is a 100% wire-compatible drop-in replacement for Redis OSS.
-  image: valkey/valkey:9.2-alpine
-  # Optional image digest (sha256:...); used as image@digest when set.
-  imageDigest: ""
-  port: 6379
-  password: "" # Empty = generated (bundled Redis); for an external Redis, empty = no password
+  # Empty = generated for the bundled Valkey (kept stable across upgrades); for an external
+  # Redis, empty = no password. When livekit-server/egress need Redis, their literal
+  # livekit.redis.password / egress.redis.password is used instead (see livekit-server below).
+  password: ""
   # Pre-created Secret holding the password instead (External Secrets, Vault, or one your managed
-  # Redis tooling created): bundled Redis (>= 32 chars) or external (>= 16). With it set, an
-  # external Redis is always sent a password, and redis.password must stay empty.
+  # Redis tooling created): bundled Valkey (>= 32 chars) or external (>= 16). For the bundled
+  # Valkey also point valkey.auth.usersExistingSecret and valkey.auth.aclUsers.default.passwordKey
+  # at it. redis.password must then stay empty.
   existingSecret: ""
   existingSecretPasswordKey: "password"
-  # The bundled Redis always runs on a PersistentVolumeClaim with AOF, so logout and account-disable
-  # revocations, SAML replay caches, live session routing and maxAgents tracking survive Redis pod
-  # restarts and reschedules. Either name a PVC you created (existingClaim; size, storageClass and
-  # accessModes are then ignored) or let the chart create "<release>-redis-data" from the settings
-  # below (kept on uninstall). For multi-node HA, configure redis.externalUrl instead.
+
+# Bundled Valkey: the official chart (https://valkey.io/valkey-helm/). Everything under this key is
+# passed to it unchanged; see its values.yaml for every option (replication, Sentinel + HAProxy,
+# metrics, TLS, ...). Holds logout and account-disable revocations, SAML replay caches, live
+# session routing and maxAgents tracking, so it runs persistent with AOF.
+# Upgrading from the chart's former built-in Redis: set persistence.existingClaim to the kept
+# "<release>-redis-data" PVC to keep its data.
+# High availability (replica.enabled + sentinel.enabled + haproxy.enabled): the StatefulSet makes
+# one PVC per pod, so also set persistence.keepOnUninstall=null (standalone-only) and
+# sentinel.password.
+valkey:
+  enabled: true
+  image:
+    tag: "9.2-alpine"
+  auth:
+    enabled: true
+    # The chart renders "<release>-valkey-auth" holding only the Redis password (key
+    # redisPassword); Valkey mounts this whole Secret. Keep these pointing there unless you set
+    # redis.existingSecret (then name that Secret and its key).
+    usersExistingSecret: "{{ .Release.Name }}-valkey-auth"
+    aclUsers:
+      default:
+        permissions: "~* &* +@all"
+        passwordKey: redisPassword
+  extraConfig: |
+    appendonly yes
+  # The official chart's defaults plus runAsNonRoot at pod level (restricted Pod Security).
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 1000
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
   persistence:
-    existingClaim: ""
+    enabled: true
     size: 1Gi
     storageClass: ""
-    accessModes:
-      - ReadWriteOnce
+    existingClaim: ""
+    keepOnUninstall: true
   resources:
     requests:
       cpu: 50m
@@ -437,54 +506,43 @@ redis:
       cpu: 250m
       memory: 256Mi
 
+# LiveKit client and exposure settings of this chart. The server itself is the "livekit-server"
+# subchart; with livekit-server.enabled=false, point clientUrl/internalUrl and the keys at your own
+# LiveKit (Mode C).
 livekit:
-  enabled: true
-  replicas: 1
-  image: livekit/livekit-server:v1.13.11
-  imageDigest: ""
-  apiKey: "" # Empty = generated (when livekit.enabled is true)
-  apiSecret: "" # Empty = generated (when livekit.enabled is true)
-  # Pre-created Secret holding the API key and secret instead (bundled LiveKit, or your own
-  # LiveKit with livekit.enabled=false; also used by SIP and Egress). Key: letters, digits, _ and
-  # - only; secret >= 32 chars. apiKey/apiSecret must then stay empty.
+  # API key: an identifier (not a secret) shared by the gateway, SIP, egress and the server's
+  # webhooks. Empty = livekit-server.livekit.webhook.api_key (or egress.egress.api_key), which
+  # those charts need as literals anyway; else generated. All of them must agree.
+  apiKey: ""
+  # API secret. Empty = generated (kept stable across upgrades) and handed to livekit-server
+  # through the "<release>-livekit-keys" key-file Secret. With egress enabled it is taken from
+  # egress.egress.api_secret, which the egress chart needs as a literal.
+  apiSecret: ""
+  # Pre-created Secret holding the API key and secret instead (letters, digits, _ and - only;
+  # secret >= 32 chars). apiSecret must then stay empty.
   existingSecret: ""
   existingSecretApiKeyKey: "apiKey"
   existingSecretApiSecretKey: "apiSecret"
   clientUrl: "ws://localhost:7880"
-  # Optional cluster-internal URL override when livekit.enabled is false (Mode C external LiveKit)
+  # Cluster-internal URL override (Mode C external LiveKit). Empty = the livekit-server Service.
   internalUrl: ""
-  # Send signed room/participant/SIP/egress webhooks to the Gateway (/internal/livekit/webhook).
+  # Expect signed room/participant/SIP/egress webhooks at the gateway (/internal/livekit/webhook).
+  # livekit-server.livekit.webhook must then name the gateway (validated at render time).
   webhookEnabled: true
-  # Mode B: opt-in hostNetwork for direct node NIC UDP media without kube-proxy NAT overhead.
-  hostNetwork: false
-  nodeSelector: {}
-  tolerations: []
+  # Media exposure Service rendered by this chart for the livekit-server pods (the subchart's own
+  # Service is ClusterIP-only). Mode A: single-port UDP mux (livekit-server.livekit.rtc.udp_port)
+  # + TCP fallback (rtc.tcp_port) + signaling (livekit.port) on one NodePort/LoadBalancer Service.
+  # ClusterIP renders nothing extra.
   service:
-    # Mode A (default): single-port UDP mux on rtcUdpPort (7882) + TCP fallback on rtcTcpPort (7881)
-    # so standard cloud LoadBalancer / NodePort Services work without thousands of UDP ports.
     type: ClusterIP
-    wsPort: 7880
-    wsNodePort: 30880
-    rtcTcpPort: 7881
-    rtcTcpNodePort: 30881
-    rtcUdpPort: 7882
-    rtcUdpNodePort: 30882
-  rtcPortRangeStart: 50000
-  rtcPortRangeEnd: 50100
-  # Advertise a loopback (127.0.0.1) ICE candidate. Only useful for local kind clusters where
-  # browsers reach LiveKit through localhost port mappings (deploy/kind enables it).
-  enableLoopbackCandidate: false
-  useExternalIp: false
-  nodeIp: ""
-  resources:
-    requests:
-      cpu: 250m
-      memory: 256Mi
-    limits:
-      cpu: "2"
-      memory: 1Gi
+    annotations: {}
+    externalTrafficPolicy: Local
+    # Empty = allocated by Kubernetes (deploy/kind pins them to its port mappings).
+    wsNodePort: null
+    rtcTcpNodePort: null
+    rtcUdpNodePort: null
   httpRoute:
-    # Optional Gateway API HTTPRoute for LiveKit WebSocket signaling (wsPort 7880).
+    # Optional Gateway API HTTPRoute for LiveKit WebSocket signaling.
     # WebRTC media still requires direct UDP/TCP (hostNetwork/NodePort/LoadBalancer) or TURN.
     enabled: false
     annotations: {}
@@ -494,14 +552,100 @@ livekit:
     timeouts:
       request: "0s"
 
+# LiveKit server: the official chart (https://helm.livekit.io, livekit-server). Everything under
+# this key is passed to it unchanged. That chart renders the "livekit" block below into a plain
+# ConfigMap without templating, so:
+#   - values that depend on the release are literals. The defaults fit a release named
+#     "voiceplane" (as in the README and deploy/kind); for another name the render fails and
+#     prints the exact values to set.
+#   - livekit.redis.password, when Redis is needed (replicaCount > 1, egress or SIP enabled), is
+#     stored in that ConfigMap in plain text. It then becomes the bundled Valkey password too.
+#   - the API secret is NOT in the ConfigMap: it is in the key file mounted from the
+#     "<release>-livekit-keys" Secret this chart renders.
+livekit-server:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: livekit/livekit-server
+    tag: v1.13.11
+  # Mode B: set true for direct node-NIC UDP media (one LiveKit pod per node).
+  podHostNetwork: false
+  # The livekit-server chart always binds rtc.tcp_port / rtc.udp_port as hostPorts, so a surge
+  # pod cannot start on a node that already runs LiveKit: the Kubernetes default (25% surge,
+  # 0 unavailable with one replica) leaves every rollout Pending on a single node or when each
+  # node already has a LiveKit pod. Replace pods one at a time instead (brief media gap per pod;
+  # with one replica helm --wait does not wait for the new pod).
+  deploymentStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  livekit:
+    port: 7880
+    log_level: info
+    rtc:
+      tcp_port: 7881
+      udp_port: 7882
+      port_range_start: 50000
+      port_range_end: 50100
+      use_external_ip: false
+      # Advertise 127.0.0.1 (only for kind, where browsers reach LiveKit via localhost mappings).
+      enable_loopback_candidate: false
+    key_file: keys.yaml
+    # Needed with replicaCount > 1, egress or SIP. For the bundled Valkey of release "voiceplane":
+    #   redis:
+    #     address: voiceplane-valkey:6379
+    #     password: <at least 32 characters>
+    redis: {}
+    webhook:
+      api_key: voiceplane
+      urls:
+        - http://voiceplane-gateway:8000/internal/livekit/webhook
+    turn:
+      enabled: false
+  storeKeysInSecret:
+    enabled: true
+    existingSecret: "{{ .Release.Name }}-livekit-keys"
+  # This chart renders this ServiceAccount (token not mounted) with these annotations.
+  serviceAccount:
+    create: false
+    name: voiceplane-livekit-server
+    annotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
 coturn:
   enabled: false
-  image: coturn/coturn:4.19.2
-  imageDigest: ""
+  image:
+    repository: coturn/coturn
+    tag: "4.19.2"
+    # Optional sha256:... digest; the image is then referenced as repository:tag@digest.
+    digest: ""
+    pullPolicy: IfNotPresent
   # Mode B: opt-in hostNetwork for wide UDP relay port range (49152-65535) on cloud nodes.
   hostNetwork: false
   nodeSelector: {}
   tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  podLabels: {}
+  podAnnotations: {}
   # TURN REST API shared secret (use-auth-secret). Empty = generated. The gateway mints
   # time-limited credentials from it; there is no static TURN user.
   sharedSecret: ""
@@ -524,7 +668,7 @@ coturn:
     enabled: false
     secretName: ""
     port: 5349
-    nodePort: 30349
+    nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
   # When true, peers in coturn.allowedPeerCidrs are allowed despite the private-range denies.
   allowClusterPeers: false
   # Specific ranges coturn may relay to when allowClusterPeers is true, e.g. your pod CIDR
@@ -540,26 +684,92 @@ coturn:
   service:
     type: ClusterIP # Use LoadBalancer, NodePort, or hostNetwork for external WebRTC clients
     port: 3478
-    nodePort: 30478
+    nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
 
-# Enterprise Tier 3: LiveKit SIP Trunking (PSTN / Twilio / Telnyx / Asterisk SIP Bridge)
-livekitSip:
+# Enterprise Tier 3: LiveKit SIP bridge (PSTN / Twilio / Telnyx / Asterisk). LiveKit publishes no
+# SIP chart, so this chart renders it, with the same value layout as the official livekit-server
+# and egress charts. Objects keep the name <release>-livekit-sip.
+sip:
   enabled: false
-  replicas: 1
-  image: livekit/sip:v1.25.0
-  imageDigest: ""
-  # Recommended on cloud clusters so inbound/outbound SIP RTP (10000-10100/UDP) binds directly on
-  # dedicated media nodes without Kubernetes Service UDP range limitations.
-  hostNetwork: false
+  replicaCount: 1
+  image:
+    repository: livekit/sip
+    tag: v1.25.0
+    # Optional sha256:... digest; the image is then referenced as repository:tag@digest.
+    digest: ""
+    pullPolicy: IfNotPresent
+  # SIGTERM drains: the bridge stops taking calls and waits for active ones to end (like egress).
+  terminationGracePeriodSeconds: 3600
+  # Run on the node's network so SIP and RTP (sip.rtp_port) bind on the node NIC. Needed for any
+  # carrier or PBX outside the cluster: the Service only carries SIP signaling, never the RTP
+  # range. In the pod network behind a LoadBalancer (tested with an external Asterisk on kind +
+  # MetalLB), the call drops after ~8 s because the carrier's ACK goes to the pod IP, unless
+  # sip.sip.nat_1_to_1_ip is the LoadBalancer address; even then the carrier's audio never reaches
+  # the bridge (one-way audio). The pod network only suits in-cluster PBXs or routable pod IPs.
+  podHostNetwork: false
+  # Deployment strategy. Empty = RollingUpdate; with podHostNetwork, Recreate for one replica
+  # and maxSurge 0 / maxUnavailable 1 for more (a surge pod could not bind the node's SIP port
+  # while the old pod drains; with one replica, maxUnavailable 1 would let helm --wait pass
+  # before the new pod is Ready).
+  deploymentStrategy: {}
+  # livekit/sip config.yaml (https://github.com/livekit/sip#config, all options in
+  # https://github.com/livekit/sip/blob/main/pkg/config/config.go), passed
+  # through unchanged. The chart sets api_key / api_secret (livekit.apiKey/apiSecret, as the
+  # LIVEKIT_API_KEY / LIVEKIT_API_SECRET env the bridge falls back to), ws_url (the bundled or
+  # external LiveKit) and redis (from redis.*): leave those four out. Set non-integer numbers
+  # (max_cpu_utilization: 0.8) in a values file or with --set-json: --set passes them as strings,
+  # which the bridge rejects at start-up.
+  sip:
+    sip_port: 5060
+    rtp_port: 10000-10100
+    use_external_ip: true
+    # HTTP health endpoint (GET / = 200 OK, 429 above max_cpu_utilization, 503 starting or
+    # draining), used by the readiness probe. 0 = none (readiness falls back to TCP on the SIP
+    # port). With podHostNetwork it binds on the node.
+    health_port: 8080
+    # Prometheus metrics on the cluster-internal <release>-livekit-sip-metrics Service (scraped
+    # by observability.serviceMonitor). 0 = no metrics. With podHostNetwork it binds on the node.
+    prometheus_port: 9090
+    logging:
+      level: info
+  # Probe overrides (empty = the chart's). Default readiness is GET / on health_port, so a
+  # loaded or draining bridge leaves the Service and new inbound INVITEs go to other replicas;
+  # with one replica inbound calls fail until load drops (LiveKit refuses outbound calls to a
+  # loaded bridge either way). Default liveness is TCP on the SIP port: never point liveness at
+  # the health endpoint, or Kubernetes restarts busy bridges mid-call.
+  readinessProbe: {}
+  livenessProbe: {}
+  service:
+    # SIP signaling only (UDP + TCP on sip.sip_port).
+    type: LoadBalancer
+    annotations: {}
+    nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
+    # Local (LoadBalancer / NodePort): traffic only goes to nodes running the bridge, without
+    # kube-proxy SNAT, so the bridge sees the carrier's own address (trunk allowed_addresses /
+    # IP-based auth depend on it). With Cluster, a packet that lands on another node arrives from
+    # that node's address instead.
+    externalTrafficPolicy: Local
+  podAnnotations:
+    sidecar.istio.io/inject: "false"
+    linkerd.io/inject: disabled
+  podLabels: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
   nodeSelector: {}
   tolerations: []
-  sipPort: 5060
-  rtpPortRangeStart: 10000
-  rtpPortRangeEnd: 10100
-  useExternalIp: true
-  service:
-    type: LoadBalancer
-    sipNodePort: 30560
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
   resources:
     requests:
       cpu: 250m
@@ -568,30 +778,55 @@ livekitSip:
       cpu: 1000m
       memory: 1Gi
 
-# Enterprise Tier 3: LiveKit Egress (Opt-in S3 / GCS Call Recording; disabled by default for HIPAA)
-livekitEgress:
+# LiveKit Egress (opt-in S3 / GCS call recording; disabled by default for HIPAA): the official
+# chart (https://helm.livekit.io, egress). Everything under this key is passed to it unchanged.
+# Like livekit-server it renders its "egress" block into a plain ConfigMap without templating:
+# api_key/api_secret, ws_url and redis are literals (validated against this chart at render time)
+# and S3 access keys, when not using IRSA / Workload Identity, are stored there in plain text.
+egress:
   enabled: false
-  replicas: 1
-  image: livekit/egress:v1.15.0
-  imageDigest: ""
-  # Optional pre-created ServiceAccount annotated for AWS IRSA or GKE Workload Identity
-  # (sets automountServiceAccountToken: true when specified).
-  serviceAccountName: ""
-  # Headless Chrome requires >64Mi /dev/shm to avoid renderer crashes during composite recording
-  shmSize: "512Mi"
-  # Writable /home/egress (the root filesystem is read-only): pulseaudio state plus the local
-  # staging copy of each recording before upload, so size it for your longest concurrent files.
-  workDirSizeLimit: "10Gi"
-  storage:
-    type: s3 # "s3" or "gcs"
-    bucket: ""
-    region: "us-east-1"
-    endpoint: ""
-    # Optional K8s Secret:
-    # - S3: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY via envFrom
-    # - GCS: mounted at /var/run/secrets/voiceplane-egress/<gcsCredentialsKey>
-    existingSecret: ""
-    gcsCredentialsKey: "credentials.json"
+  replicaCount: 1
+  image:
+    repository: livekit/egress
+    tag: v1.15.0
+  egress:
+    log_level: info
+    health_port: 8080
+    prometheus_port: 9090
+    api_key: voiceplane
+    # Required when enabled; becomes livekit.apiSecret (>= 32 characters).
+    api_secret: ""
+    ws_url: ws://voiceplane-livekit-server:80
+    # Required when enabled; password: becomes the Valkey password (>= 32 characters).
+    redis:
+      address: voiceplane-valkey:6379
+      password: ""
+    # storage:
+    #   s3:
+    #     bucket: my-recordings
+    #     region: us-east-1
+    #     # endpoint + force_path_style: true for S3-compatible stores (MinIO, RustFS, ...)
+    #     # access_key/secret: omit to use IRSA (serviceAccount annotations) or the node role
+    #   # gcp: {bucket: my-recordings}  # Workload Identity, or credentials_json
+  # This chart renders this ServiceAccount (token not mounted) with these annotations, e.g.
+  # eks.amazonaws.com/role-arn (IRSA) or iam.gke.io/gcp-service-account for bucket uploads.
+  serviceAccount:
+    create: false
+    name: voiceplane-egress
+    annotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    fsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
+  # The egress chart mounts no volumes, so headless Chrome and pulseaudio need a writable root
+  # filesystem (no read-only rootfs here, unlike the other components).
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
   resources:
     requests:
       cpu: 1000m
@@ -600,12 +835,38 @@ livekitEgress:
       cpu: 2000m
       memory: 2Gi
 
+# Bundled PostgreSQL for the gateway: charts/postgresql, the Bitnami postgresql chart's layout and
+# value names on the official postgres image. Everything under this key is passed to it unchanged.
+# When enabled the gateway uses it instead of SQLite (gateway.databaseUrl / databaseFromSecret
+# must stay empty) and gateway.replicas may exceed 1.
+postgresql:
+  enabled: false
+  auth:
+    username: voiceplane
+    database: voiceplane
+    # Empty = generated by the subchart and kept stable across upgrades (Secret
+    # "<release>-postgresql", key "password"); or name your own Secret (supports templating).
+    password: ""
+    postgresPassword: ""
+    existingSecret: ""
+  primary:
+    persistence:
+      enabled: true
+      size: 8Gi
+      storageClass: ""
+
 observability:
   defaultOtlpEndpoint: ""
   serviceMonitor:
     enabled: false
+    # Extra labels, e.g. {release: kube-prometheus-stack} for that stack's serviceMonitorSelector.
+    labels: {}
+    interval: 15s
+    scrapeTimeout: ""
   prometheusRule:
     enabled: false
+    # Extra labels, e.g. {release: kube-prometheus-stack} for that stack's ruleSelector.
+    labels: {}
   grafanaDashboard:
     enabled: true
 
@@ -644,10 +905,14 @@ networkPolicy:
       port: 443
   # Kubernetes API endpoints for the gateway/operator egress policies (ports 443/6443).
   # Empty = discovered at install time from the default/kubernetes EndpointSlice. Renders without
-  # cluster access (helm template, Argo CD, Flux; see global.clientSideRender) MUST set this:
+  # cluster access (helm template, Argo CD, Flux; see platform.clientSideRender) MUST set this:
   # productionGuard fails otherwise, and with the guard off no API-server rule is rendered at all
   # (the gateway and operator then cannot reach the API). A port-only rule is never emitted.
   # Find the addresses with: kubectl get endpointslice -n default kubernetes
+  # On Cilium, ipBlock does not match node IPs unless policyCIDRMatchMode includes nodes (a
+  # beta Cilium option): where the API server runs on cluster nodes (self-hosted, e.g. kind) the
+  # gateway then cannot reach the API and crash-loops. Every *AllowedEgressCidrs list that names in-cluster pod or Service ranges
+  # likewise needs policyCIDRMatchMode to include pods.
   apiServerCidrs: []
   apiServerPorts: [443, 6443]
   # Extra private CIDRs the gateway may reach (on-prem LLM/STT endpoints, webhooks, external DB).
@@ -667,6 +932,25 @@ networkPolicy:
   # Private CIDRs LiveKit Egress may reach on any port (in-cluster/private S3-compatible storage).
   # Public storage (S3/GCS) is reachable on TCP 443 only.
   livekitEgressAllowedEgressCidrs: []
+  # Node addresses of host-network pods (sip.podHostNetwork, livekit-server.podHostNetwork).
+  # Those pods use the node IP, which the label-based policies do not match: without this list
+  # they cannot reach Valkey, and a host-network LiveKit is unreachable for the gateway, agents,
+  # egress and SIP (and its webhooks for the gateway). Each policy that selects LiveKit or SIP by
+  # label also lists these CIDRs, on that rule's own ports only (Redis 6379, LiveKit signaling
+  # and RTC, SIP/RTP, gateway 8000); nothing is rendered while both run in the pod network.
+  # List the node subnet, plus the address host traffic leaves a node with when it crosses to
+  # a pod on another node, which depends on the CNI (tested on kind, 3-node Calico and Cilium):
+  #   kindnet: the node IP (tested on one node only).
+  #   Calico VXLAN: each node's tunnel address, a /32 from the pod pool (annotation
+  #     projectcalico.org/IPv4VXLANTunnelAddr; IP-in-IP presumably IPv4IPIPTunnelAddr, untested).
+  #   Cilium (tunnel mode): each node's CiliumInternalIP (cilium_host), a /32 from the pod
+  #     range (kubectl get ciliumnodes), and policyCIDRMatchMode must include nodes.
+  # Calico and Cilium let a node's own host traffic into its local pods regardless of policy,
+  # so a single-node test does not show the cross-node case. The /32s change when nodes are
+  # replaced: keep them in your node provisioning. Anything else on those nodes then reaches
+  # those ports too (Redis keeps its password). Valkey's CLIENT LIST is no guide on kind (it
+  # shows the node's 10.244.x.1 after SNAT) but shows the tunnel address on Calico.
+  hostNetworkCidrs: []
   # Extra NetworkPolicyPeer entries allowed to reach gateway :8000 (e.g. ingress controller namespace).
   gatewayIngressPeers: []
   # NetworkPolicyPeer entries allowed to scrape :9090 metrics on gateway and operator.

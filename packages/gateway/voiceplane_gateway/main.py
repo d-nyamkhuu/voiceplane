@@ -21,7 +21,7 @@ from voiceplane_gateway.auth_service import SECURE_SESSION_COOKIE_NAME, SESSION_
 from voiceplane_gateway.config import GatewaySettings
 from voiceplane_gateway.context import GatewayContext
 from voiceplane_gateway.csrf import CookieOriginCheckMiddleware
-from voiceplane_gateway.db import SessionStore
+from voiceplane_gateway.db import SessionStore, resolve_database_url
 from voiceplane_gateway.k8s_client import K8sControlPlane
 from voiceplane_gateway.log_redaction import install_query_string_redaction
 from voiceplane_gateway.pool_manager import PoolManager
@@ -238,7 +238,9 @@ def create_gateway_app(
         k8s = k8s_client or K8sControlPlane(default_namespace=cfg.agents_namespace)
         if owns_k8s:
             await k8s.connect()
-        db = session_store or SessionStore(cfg.database_url)
+        db = session_store or SessionStore(
+            resolve_database_url(cfg.database_url, cfg.database_password)
+        )
         await db.init_db()
         recordings = recording_storage or build_recording_storage(cfg)
         if cfg.local_auth_enabled:
@@ -292,6 +294,11 @@ def create_gateway_app(
             if has_retention
             else None
         )
+        if owns_k8s:
+            try:
+                await k8s.refresh_tenant_role_bindings(cfg)
+            except Exception:  # noqa: BLE001 - never block start-up on this repair
+                logger.warning("Could not refresh tenant RoleBindings", exc_info=True)
         reaper_task = (
             asyncio.create_task(
                 _reap_orphaned_sessions_loop(app.state.ctx), name="voiceplane-session-reaper"

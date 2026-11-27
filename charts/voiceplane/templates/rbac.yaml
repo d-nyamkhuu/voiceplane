@@ -1,4 +1,3 @@
-{{- $fullname := include "voiceplane.fullname" . -}}
 {{- $gwSa := include "voiceplane.gatewaySaName" . -}}
 {{- $opSa := include "voiceplane.operatorSaName" . -}}
 {{- $gwTenant := include "voiceplane.gatewayTenantRole" . -}}
@@ -32,7 +31,7 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ $fullname }}-gateway-cluster
+  name: {{ include "voiceplane.clusterName" (list . "gateway-cluster") }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
 rules:
@@ -60,13 +59,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ $fullname }}-gateway-cluster
+  name: {{ include "voiceplane.clusterName" (list . "gateway-cluster") }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ $fullname }}-gateway-cluster
+  name: {{ include "voiceplane.clusterName" (list . "gateway-cluster") }}
 subjects:
   - kind: ServiceAccount
     name: {{ $gwSa }}
@@ -110,7 +109,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ $fullname }}-operator-cluster
+  name: {{ include "voiceplane.clusterName" (list . "operator-cluster") }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
 rules:
@@ -136,13 +135,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ $fullname }}-operator-cluster
+  name: {{ include "voiceplane.clusterName" (list . "operator-cluster") }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ $fullname }}-operator-cluster
+  name: {{ include "voiceplane.clusterName" (list . "operator-cluster") }}
 subjects:
   - kind: ServiceAccount
     name: {{ $opSa }}
@@ -165,7 +164,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $gwTenant }}
-  namespace: {{ .Values.global.agentsNamespace }}
+  namespace: {{ .Values.platform.agentsNamespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
 roleRef:
@@ -181,7 +180,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $opTenant }}
-  namespace: {{ .Values.global.agentsNamespace }}
+  namespace: {{ .Values.platform.agentsNamespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
 roleRef:
@@ -197,7 +196,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $fullname }}-operator-leader
+  name: {{ include "voiceplane.name" (list . "operator-leader") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
@@ -209,14 +208,14 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $fullname }}-operator-leader
+  name: {{ include "voiceplane.name" (list . "operator-leader") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ $fullname }}-operator-leader
+  name: {{ include "voiceplane.name" (list . "operator-leader") }}
 subjects:
   - kind: ServiceAccount
     name: {{ $opSa }}
@@ -230,7 +229,7 @@ subjects:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: {{ $fullname }}-gateway-tenant-scope
+  name: {{ include "voiceplane.clusterName" (list . "gateway-tenant-scope") }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
 spec:
@@ -274,7 +273,7 @@ spec:
     - expression: >-
         request.resource.resource != "namespaces" || request.operation != "DELETE" ||
         (oldObject.metadata.name != "{{ .Release.Namespace }}" &&
-         oldObject.metadata.name != "{{ .Values.global.agentsNamespace }}" &&
+         oldObject.metadata.name != "{{ .Values.platform.agentsNamespace }}" &&
          has(oldObject.metadata.labels) &&
          "voiceplane.io/tenant" in oldObject.metadata.labels &&
          oldObject.metadata.labels["voiceplane.io/tenant"] == "true" &&
@@ -285,10 +284,10 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: {{ $fullname }}-gateway-tenant-scope
+  name: {{ include "voiceplane.clusterName" (list . "gateway-tenant-scope") }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
 spec:
-  policyName: {{ $fullname }}-gateway-tenant-scope
+  policyName: {{ include "voiceplane.clusterName" (list . "gateway-tenant-scope") }}
   validationActions: ["Deny"]
 {{- end }}

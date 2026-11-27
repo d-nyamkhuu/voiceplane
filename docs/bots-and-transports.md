@@ -95,7 +95,7 @@ Test any transport live from the Dashboard's built-in **Voice Playground**:
 ### 1. LiveKit (Default / First-Class)
 - Set `transports.default: livekit` (and `createLiveKitRoom: true` in `/start`).
 - The Gateway provisions an isolated, tenant-prefixed LiveKit room (`<namespace>_<room>`) and returns `livekitUrl`, `livekitToken` (for the client), and `roomName`, while handing the bot pod a separate internal URL (`VOICEPLANE_LIVEKIT_INTERNAL_URL`) and bot JWT.
-- Supports bundled LiveKit (`livekit.enabled: true` with single-port `7882/UDP` mux), inbound/outbound SIP trunking (`livekitSip.enabled: true` + `/internal/livekit/webhook` / `/v1/public/webhooks/livekit`), cold/warm call transfers, and opt-in S3/GCS Egress recording (`livekitEgress.enabled: true`).
+- Supports bundled LiveKit (the `livekit-server` dependency chart, with single-port `7882/UDP` mux), inbound/outbound SIP trunking (`sip.enabled: true` + `/internal/livekit/webhook` / `/v1/public/webhooks/livekit`), cold/warm call transfers, and opt-in S3/GCS Egress recording (`egress.enabled: true`).
 
 ### 2. Generic WebSockets
 - Start a session with `{"transport": "websocket"}` to receive a one-time signed `wsUrl` (`/ws/session/{session_id}?token=...`) and `sessionToken`.

@@ -1,6 +1,6 @@
 """Helm chart rendering tests for Kubernetes Gateway API (HTTPRoute) and Ingress.
 
-Renders start from helm_render.CLIENT_SIDE (see global.clientSideRender in values.yaml and
+Renders start from helm_render.CLIENT_SIDE (see platform.clientSideRender in values.yaml and
 tests/unit/test_chart_guards.py). The gateway's public path list is shared by both templates
 (voiceplane.gatewayPublicPaths); /internal and /metrics must never be routed.
 """
@@ -100,4 +100,7 @@ def test_httproute_livekit_signaling(render: Render) -> None:
     )
     assert lk["metadata"]["name"] == "voiceplane-livekit"
     assert lk["spec"]["rules"][0]["timeouts"] == {"request": "0s"}
-    assert lk["spec"]["rules"][0]["backendRefs"] == [{"name": "voiceplane-livekit", "port": 7880}]
+    # The backend is the livekit-server subchart's Service (its signaling port is 80).
+    assert lk["spec"]["rules"][0]["backendRefs"] == [
+        {"name": "voiceplane-livekit-server", "port": 80}
+    ]

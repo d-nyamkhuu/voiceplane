@@ -145,6 +145,7 @@ jobs:
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
+          make helm-deps-check  # vendored subcharts must match Chart.lock
           helm package charts/voiceplane \
             --version "${VERSION}" \
             --app-version "${VERSION}" \

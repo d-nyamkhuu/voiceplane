@@ -1,0 +1,9 @@
+PostgreSQL {{ .Chart.AppVersion }} ({{ include "postgresql.v1.image" . }})
+
+  Host:     {{ include "postgresql.v1.primary.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.primary.service.ports.postgresql }}
+  Database: {{ include "postgresql.v1.database" . }}
+  User:     {{ .Values.auth.username | default "postgres" }}
+  Password: kubectl -n {{ .Release.Namespace }} get secret {{ include "postgresql.v1.secretName" . }} -o jsonpath='{.data.{{ include "postgresql.v1.userPasswordKey" . }}}' | base64 -d
+
+Passwords are applied at the first start only (initdb). Changing them later in the Secret does not
+change the roles: run ALTER ROLE ... PASSWORD as well.

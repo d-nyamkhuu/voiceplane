@@ -1,82 +1,122 @@
-{{- if .Values.livekitSip.enabled }}
+{{- if .Values.sip.enabled }}
+{{- $s := .Values.sip }}
+{{- $p := include "voiceplane.sipPorts" . | fromJson }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-livekit-sip
+  name: {{ include "voiceplane.name" (list . "livekit-sip") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
 spec:
-  replicas: {{ .Values.livekitSip.replicas }}
+  replicas: {{ $s.replicaCount }}
+  {{- if $s.deploymentStrategy }}
+  strategy:
+    {{- toYaml $s.deploymentStrategy | nindent 4 }}
+  {{- else if and $s.podHostNetwork (le (int $s.replicaCount) 1) }}
+  # A surge pod cannot bind the node's SIP port while the old one drains; Recreate (unlike
+  # maxUnavailable: 1) also keeps helm --wait waiting for the new pod to become Ready.
+  strategy:
+    type: Recreate
+  {{- else if $s.podHostNetwork }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 6 }}
   template:
     metadata:
-      labels:
-        {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 8 }}
-      annotations:
-        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+      {{- include "voiceplane.podMetadata" (dict "ctx" . "component" "livekit-sip" "values" $s "secrets" (list "livekitApiKey" "livekitApiSecret" "redisPassword")) | nindent 6 }}
     spec:
       automountServiceAccountToken: false
-      {{- if .Values.livekitSip.hostNetwork }}
+      terminationGracePeriodSeconds: {{ $s.terminationGracePeriodSeconds }}
+      {{- if $s.podHostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
-      {{- with .Values.livekitSip.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.livekitSip.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "voiceplane.podScheduling" (dict "ctx" . "values" $s "component" "livekit-sip" "replicas" $s.replicaCount) | nindent 6 }}
       {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
-      {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
+      {{- with $s.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: livekit-sip
-          image: {{ include "voiceplane.image" (dict "registry" .Values.global.mirrorRegistry "image" .Values.livekitSip.image "digest" .Values.livekitSip.imageDigest) | quote }}
+          image: {{ include "voiceplane.componentImage" (dict "ctx" . "key" "sip") | quote }}
+          imagePullPolicy: {{ $s.image.pullPolicy | default "IfNotPresent" }}
           env:
             {{- include "voiceplane.livekitKeyEnv" . | nindent 12 }}
             {{- include "voiceplane.redisPasswordEnv" . | nindent 12 }}
-            # Credentials are expanded by the kubelet from the Secret-backed env vars above;
-            # the rendered manifest only contains $(VAR) references.
+            # sip.sip plus the connection settings this chart owns. The bridge reads api_key and
+            # api_secret from LIVEKIT_API_KEY / LIVEKIT_API_SECRET above (config.go NewConfig); the
+            # Redis password is a $(VAR) the kubelet expands, so the manifest holds no secret.
             - name: SIP_CONFIG_BODY
               value: |
-                api_key: |-
-                  $(LIVEKIT_API_KEY)
-                api_secret: |-
-                  $(LIVEKIT_API_SECRET)
+                {{- with $s.sip }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
                 ws_url: {{ include "voiceplane.livekitInternalUrl" . | quote }}
                 {{- include "voiceplane.livekitRedisConfig" . | nindent 16 }}
-                sip_port: {{ .Values.livekitSip.sipPort }}
-                rtp_port: {{ .Values.livekitSip.rtpPortRangeStart }}-{{ .Values.livekitSip.rtpPortRangeEnd }}
-                use_external_ip: {{ .Values.livekitSip.useExternalIp }}
-                logging:
-                  level: info
           ports:
             - name: sip-udp
-              containerPort: {{ .Values.livekitSip.sipPort }}
+              containerPort: {{ int $p.listen }}
               protocol: UDP
             - name: sip-tcp
-              containerPort: {{ .Values.livekitSip.sipPort }}
+              containerPort: {{ int $p.listen }}
               protocol: TCP
+            {{- if $p.health }}
+            - name: health
+              containerPort: {{ int $p.health }}
+              protocol: TCP
+            {{- end }}
+            {{- if $p.metrics }}
+            - name: metrics
+              containerPort: {{ int $p.metrics }}
+              protocol: TCP
+            {{- end }}
+          # Readiness: GET / on the health port answers 200 once started, 429 above
+          # max_cpu_utilization and 503 while draining. Either takes the pod out of the Service, so
+          # new inbound INVITEs go to other replicas (LiveKit already stops sending a loaded bridge
+          # outbound calls). Liveness only checks the SIP port: restarting a loaded or draining
+          # bridge would drop its calls.
           readinessProbe:
-            tcpSocket:
-              port: {{ .Values.livekitSip.sipPort }}
+            {{- if $s.readinessProbe }}
+            {{- toYaml $s.readinessProbe | nindent 12 }}
+            {{- else if $p.health }}
+            httpGet:
+              path: /
+              port: health
             initialDelaySeconds: 2
             periodSeconds: 5
-          livenessProbe:
+            failureThreshold: 3
+            {{- else }}
             tcpSocket:
-              port: {{ .Values.livekitSip.sipPort }}
+              port: sip-tcp
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            {{- end }}
+          livenessProbe:
+            {{- if $s.livenessProbe }}
+            {{- toYaml $s.livenessProbe | nindent 12 }}
+            {{- else }}
+            tcpSocket:
+              port: sip-tcp
             initialDelaySeconds: 5
             periodSeconds: 10
+            {{- end }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-          {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
+          {{- with $s.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           resources:
-            {{- toYaml .Values.livekitSip.resources | nindent 12 }}
+            {{- toYaml $s.resources | nindent 12 }}
       volumes:
         - name: tmp
           emptyDir:
@@ -85,27 +125,49 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-livekit-sip
+  name: {{ include "voiceplane.name" (list . "livekit-sip") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
+  {{- with $s.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
-  type: {{ .Values.livekitSip.service.type }}
+  type: {{ $s.service.type }}
+  {{- if and $s.service.externalTrafficPolicy (has $s.service.type (list "NodePort" "LoadBalancer")) }}
+  externalTrafficPolicy: {{ $s.service.externalTrafficPolicy }}
+  {{- end }}
   selector:
     {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 4 }}
   ports:
-    - name: sip-udp
-      port: {{ .Values.livekitSip.sipPort }}
-      targetPort: {{ .Values.livekitSip.sipPort }}
-      protocol: UDP
-      {{- if eq .Values.livekitSip.service.type "NodePort" }}
-      nodePort: {{ .Values.livekitSip.service.sipNodePort | default 30560 }}
+    {{- range list "udp" "tcp" }}
+    - name: sip-{{ . }}
+      port: {{ int $p.sip }}
+      targetPort: sip-{{ . }}
+      protocol: {{ upper . }}
+      {{- if and (eq $s.service.type "NodePort") $s.service.nodePort }}
+      nodePort: {{ $s.service.nodePort }}
       {{- end }}
-    - name: sip-tcp
-      port: {{ .Values.livekitSip.sipPort }}
-      targetPort: {{ .Values.livekitSip.sipPort }}
-      protocol: TCP
-      {{- if eq .Values.livekitSip.service.type "NodePort" }}
-      nodePort: {{ .Values.livekitSip.service.sipNodePort | default 30560 }}
-      {{- end }}
+    {{- end }}
+{{- if $p.metrics }}
+---
+# Cluster-internal metrics Service (the SIP Service above may be a public LoadBalancer).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.name" (list . "livekit-sip-metrics") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
+    voiceplane.io/metrics: "true"
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ int $p.metrics }}
+      targetPort: metrics
+{{- end }}
 {{- end }}

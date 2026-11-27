@@ -24,6 +24,7 @@ from helm_render import (
     render,
     render_error,
     requires_helm,
+    secret_data,
     strong_secret,
 )
 
@@ -50,9 +51,11 @@ def test_first_party_images_are_registry_qualified_at_app_version() -> None:
     assert gw["VOICEPLANE_DEFAULT_RUNNER_IMAGE"]["value"] == (
         f"{REGISTRY}/voiceplane/runner-base:{APP_VERSION}"
     )
-    # The first-party registry does not touch third-party or tenant images.
-    assert container(docs, "voiceplane-livekit")["image"].startswith("livekit/livekit-server:")
-    assert container(docs, "voiceplane-redis")["image"].startswith("valkey/valkey:")
+    # The first-party registry does not touch third-party (subchart) or tenant images.
+    assert (
+        container(docs, "voiceplane-livekit-server")["image"] == "livekit/livekit-server:v1.13.11"
+    )
+    assert container(docs, "voiceplane-valkey")["image"] == "docker.io/valkey/valkey:9.2-alpine"
     assert "VOICEPLANE_DEFAULT_IMAGE_REGISTRY" not in env(container(docs, "voiceplane-operator"))
 
 
@@ -74,12 +77,21 @@ def test_qualified_repositories_are_used_verbatim() -> None:
 
 def test_mirror_registry_rewrites_every_image_once() -> None:
     mirror = "registry.corp/mirror"
-    docs = render(f"global.mirrorRegistry={mirror}")
+    # Subchart images are not rewritten by this chart: the guard asks for each one explicitly.
+    render_error(f"platform.mirrorRegistry={mirror}",
+                 message=f'also set valkey.image.registry="{mirror}"')  # fmt: skip
+    render_error(
+        f"platform.mirrorRegistry={mirror}",
+        f"valkey.image.registry={mirror}",
+        message=f'livekit-server.image.repository="{mirror}/livekit/livekit-server"',
+    )
+    docs = render(f"platform.mirrorRegistry={mirror}", f"valkey.image.registry={mirror}",
+                  f"livekit-server.image.repository={mirror}/livekit/livekit-server")  # fmt: skip
     assert container(docs, "voiceplane-gateway")["image"] == (
         f"{mirror}/d-nyamkhuu/voiceplane/gateway:{APP_VERSION}"
     )
-    assert container(docs, "voiceplane-livekit")["image"].startswith(f"{mirror}/livekit/")
-    assert container(docs, "voiceplane-redis")["image"].startswith(f"{mirror}/valkey/")
+    assert container(docs, "voiceplane-livekit-server")["image"].startswith(f"{mirror}/livekit/")
+    assert container(docs, "voiceplane-valkey")["image"].startswith(f"{mirror}/valkey/")
     op = env(container(docs, "voiceplane-operator"))
     assert op["VOICEPLANE_DEFAULT_IMAGE_REGISTRY"]["value"] == mirror
     # The operator mirrors tenant images (including the default runner) itself.
@@ -91,7 +103,7 @@ def test_mirror_registry_rewrites_every_image_once() -> None:
 
 def test_guard_rejects_unqualified_or_mutable_first_party_images() -> None:
     for value, message in (
-        ("global.imageRegistry=", 'operator.image "voiceplane/operator:'),
+        ("platform.imageRegistry=", 'operator.image "voiceplane/operator:'),
         ("gateway.image.tag=dev", "gateway.image"),
         ("gateway.image.tag=latest", 'mutable tag "latest"'),
         ("dashboard.image.tag=dev", 'dashboard.image "ghcr.io/d-nyamkhuu/'),
@@ -107,9 +119,9 @@ def test_guard_rejects_unqualified_or_mutable_first_party_images() -> None:
 
 def test_kind_values_use_local_dev_images_with_a_narrow_opt_out() -> None:
     kind = yaml.safe_load(KIND_VALUES.read_text(encoding="utf-8"))
-    assert kind["global"]["imageRegistry"] == ""
-    assert kind["global"]["allowLocalDevImages"] is True
-    assert "productionGuard" not in kind["global"]
+    assert kind["platform"]["imageRegistry"] == ""
+    assert kind["platform"]["allowLocalDevImages"] is True
+    assert "productionGuard" not in kind["platform"]
     assert "auth" not in kind.get("gateway", {})
     docs = render(values_files=[KIND_VALUES])
     for name in ("gateway", "operator", "dashboard"):
@@ -117,7 +129,7 @@ def test_kind_values_use_local_dev_images_with_a_narrow_opt_out() -> None:
     gw = env(container(docs, "voiceplane-gateway"))
     assert gw["VOICEPLANE_DEFAULT_RUNNER_IMAGE"]["value"] == "voiceplane/runner-base:dev"
     render_error(
-        "global.allowLocalDevImages=false", values_files=[KIND_VALUES],
+        "platform.allowLocalDevImages=false", values_files=[KIND_VALUES],
         message="has no registry host",
     )  # fmt: skip
 
@@ -152,7 +164,7 @@ def test_guard_rejects_weak_scim_token_and_oauth_client_secret() -> None:
 
 def test_guard_rejects_dangerous_switches() -> None:
     render_error("gateway.auth.mode=optional", message="gateway.auth.mode=optional")
-    render_error("global.allowInsecureDefaults=true", message="global.allowInsecureDefaults")
+    render_error("platform.allowInsecureDefaults=true", message="platform.allowInsecureDefaults")
     render_error("rbac.admissionPolicy.enabled=false", message="rbac.admissionPolicy.enabled")
 
 
@@ -160,7 +172,7 @@ def test_guard_rejects_dangerous_switches() -> None:
     "namespace", ["kube-system", "kube-public", "kube-node-lease", "default", "voiceplane-system"]
 )
 def test_guard_rejects_reserved_agents_namespace(namespace: str) -> None:
-    render_error(f"global.agentsNamespace={namespace}", message="is reserved")
+    render_error(f"platform.agentsNamespace={namespace}", message="is reserved")
 
 
 def test_saml_requires_restricted_registration_and_pinned_idp() -> None:
@@ -195,13 +207,13 @@ def test_client_side_render_must_be_declared_with_its_inputs() -> None:
     render_error(base=(), message="rendering without cluster access")
     render_error(base=API_CIDR, message="rendering without cluster access")
     render_error(
-        base=("global.clientSideRender=true", *API_CIDR, *INFRA_SECRETS),
-        message="global.clientSideRender=true requires gateway.existingSecret",
+        base=("platform.clientSideRender=true", *API_CIDR, *INFRA_SECRETS),
+        message="platform.clientSideRender=true requires gateway.existingSecret",
     )
     render_error(
-        base=("global.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app"),
-        message="set redis.password (or redis.existingSecret), livekit.apiKey (or "
-        "livekit.existingSecret), livekit.apiSecret (or livekit.existingSecret)",
+        base=("platform.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app"),
+        message="set redis.password (or redis.existingSecret), livekit.apiSecret (or "
+        "livekit.existingSecret)",
     )
     render_error(
         "coturn.enabled=true", message="set coturn.sharedSecret (or coturn.existingSecret)"
@@ -210,17 +222,36 @@ def test_client_side_render_must_be_declared_with_its_inputs() -> None:
 
 
 def test_client_side_render_is_stable() -> None:
+    lk_secret = strong_secret()
+    redis_pw = strong_secret()
+    base = (
+        "platform.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app",
+        f"livekit.apiSecret={lk_secret}", f"redis.password={redis_pw}",
+    )  # fmt: skip
     every_component = (
         "coturn.enabled=true", f"coturn.sharedSecret={strong_secret()}",
-        "livekitSip.enabled=true", "livekitEgress.enabled=true",
+        "sip.enabled=true", "egress.enabled=true",
+        f"egress.egress.api_secret={lk_secret}",
+        "egress.egress.redis.address=voiceplane-valkey:6379",
+        f"egress.egress.redis.password={redis_pw}",
+        "livekit-server.livekit.redis.address=voiceplane-valkey:6379",
+        f"livekit-server.livekit.redis.password={redis_pw}",
+        "postgresql.enabled=true", f"postgresql.auth.password={strong_secret()}",
+        f"postgresql.auth.postgresPassword={strong_secret()}",
+        "gateway.recordingStorage.allowEphemeral=true",
         "gateway.httpRoute.enabled=true", "gateway.httpRoute.parentRefs[0].name=gw",
         "observability.serviceMonitor.enabled=true",
     )  # fmt: skip
-    assert helm_template(*every_component).stdout == helm_template(*every_component).stdout
+    first = helm_template(*every_component, base=base).stdout
+    assert first == helm_template(*every_component, base=base).stdout
 
 
 def test_guard_requires_api_server_cidrs_without_cluster_access() -> None:
-    base = ("global.clientSideRender=true", "gateway.existingSecret=voiceplane-app", *INFRA_SECRETS)
+    base = (
+        "platform.clientSideRender=true",
+        "gateway.existingSecret=voiceplane-app",
+        *INFRA_SECRETS,
+    )
     render_error(base=base, message="set networkPolicy.apiServerCidrs")
 
 
@@ -287,6 +318,8 @@ def test_kind_enterprise_values_store_recordings_in_rustfs() -> None:
         "gateway.auth.saml.idpX509Cert=MIIBfake",
         f"gateway.auth.oauth2.clientSecret={strong_secret()}",
         values_files=[KIND_VALUES, enterprise],
+        # redis.password / livekit.apiSecret come from the overlay's subchart literals.
+        base=("platform.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app"),
     )
     gw = env(container(docs, "voiceplane-gateway"))
     assert gw["VOICEPLANE_RECORDING_STORAGE_BACKEND"]["value"] == "s3"
@@ -302,44 +335,61 @@ def test_kind_enterprise_values_store_recordings_in_rustfs() -> None:
     )
 
 
-# ---------------------------------------------------------------- Redis persistence
+# ---------------------------------------------------------------- Valkey persistence
 
 
-def _redis_data_volume(docs: list[dict]) -> dict:
-    spec = find(docs, "Deployment", "voiceplane-redis")["spec"]["template"]["spec"]
-    return next(v for v in spec["volumes"] if v["name"] == "data")
+def _valkey_data_volume(docs: list[dict]) -> dict:
+    spec = find(docs, "Deployment", "voiceplane-valkey")["spec"]["template"]["spec"]
+    return next(v for v in spec["volumes"] if v["name"] == "valkey-data")
 
 
-def test_bundled_redis_always_runs_on_a_pvc_with_aof() -> None:
-    # Redis holds logout/disable revocations, SAML replay caches and live-call routing: an
+def test_bundled_valkey_always_runs_on_a_kept_pvc_with_aof() -> None:
+    # Valkey holds logout/disable revocations, SAML replay caches and live-call routing: an
     # emptyDir would drop them whenever the pod is replaced.
-    docs = render(
-        "redis.persistence.size=5Gi",
-        "redis.persistence.storageClass=fast-ssd",
-    )
-    pvc = find(docs, "PersistentVolumeClaim", "voiceplane-redis-data")
+    docs = render("valkey.persistence.size=5Gi", "valkey.persistence.storageClass=fast-ssd")
+    pvc = find(docs, "PersistentVolumeClaim", "voiceplane-valkey")
     assert pvc["spec"]["resources"]["requests"]["storage"] == "5Gi"
     assert pvc["spec"]["storageClassName"] == "fast-ssd"
     assert pvc["spec"]["accessModes"] == ["ReadWriteOnce"]
     assert pvc["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    assert _redis_data_volume(docs) == {
-        "name": "data",
-        "persistentVolumeClaim": {"claimName": "voiceplane-redis-data"},
+    assert _valkey_data_volume(docs) == {
+        "name": "valkey-data",
+        "persistentVolumeClaim": {"claimName": "voiceplane-valkey"},
     }
-    script = container(docs, "voiceplane-redis")["args"][0]
-    assert "--dir /data --appendonly yes" in script
+    conf = find(docs, "ConfigMap", "voiceplane-valkey-config")["data"]["valkey.conf"]
+    assert "appendonly yes" in conf
 
 
-def test_bundled_redis_can_use_an_existing_claim() -> None:
-    docs = render("redis.persistence.existingClaim=my-redis-pvc")
-    assert not [
-        d for d in docs if d["kind"] == "PersistentVolumeClaim" and "redis" in d["metadata"]["name"]
-    ]
-    assert _redis_data_volume(docs)["persistentVolumeClaim"] == {"claimName": "my-redis-pvc"}
+def test_bundled_valkey_can_reuse_the_old_redis_claim() -> None:
+    docs = render("valkey.persistence.existingClaim=voiceplane-redis-data")
+    assert not [d for d in docs if d["kind"] == "PersistentVolumeClaim"
+                and "valkey" in d["metadata"]["name"]]  # fmt: skip
+    assert _valkey_data_volume(docs)["persistentVolumeClaim"] == {
+        "claimName": "voiceplane-redis-data"
+    }
 
 
-def test_redis_persistence_cannot_be_turned_off() -> None:
+def test_valkey_persistence_and_auth_cannot_be_turned_off() -> None:
+    # The Valkey subchart refuses persistence.enabled=false next to the size this chart sets; with
+    # the size cleared too, this chart's guard says why it must stay on.
+    render_error("valkey.persistence.enabled=false", message="persistence.enabled is false")
+    render_error("valkey.persistence.enabled=false", "valkey.persistence.size=null",
+                 message="valkey.persistence.enabled must stay true")  # fmt: skip
+    render_error("valkey.auth.enabled=false", message="valkey.auth.enabled must stay true")
+    render_error("valkey.sentinel.enabled=true", "valkey.replica.enabled=true",
+                 "valkey.persistence.keepOnUninstall=null",
+                 f"valkey.sentinel.password={strong_secret()}",
+                 message="requires valkey.haproxy.enabled")  # fmt: skip
     for value in ("false", "true"):
-        render_error(
-            f"redis.persistence.enabled={value}", message="redis.persistence.enabled was removed"
-        )
+        render_error(f"redis.persistence.enabled={value}",
+                     message="redis.persistence moved to valkey.persistence")  # fmt: skip
+
+
+def test_valkey_reads_only_the_redis_password() -> None:
+    docs = render()
+    assert secret_data(docs, "voiceplane-valkey-auth") == {
+        "redisPassword": secret_data(docs, "voiceplane-secrets")["redisPassword"]
+    }
+    spec = find(docs, "Deployment", "voiceplane-valkey")["spec"]["template"]["spec"]
+    secrets_mounted = {v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v}
+    assert secrets_mounted == {"voiceplane-valkey-auth"}

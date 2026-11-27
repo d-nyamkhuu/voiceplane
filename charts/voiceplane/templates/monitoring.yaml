@@ -2,29 +2,41 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-metrics
+  name: {{ include "voiceplane.name" (list . "metrics") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
+    {{- with .Values.observability.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-  # Only the dedicated metrics ports (gateway-metrics and operator Services); never the public port.
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      app.kubernetes.io/part-of: voiceplane
+      # Only the dedicated metrics Services (gateway-metrics, operator); never the public port
+      # and never a subchart Service that happens to name a port "metrics".
+      voiceplane.io/metrics: "true"
   endpoints:
     - port: metrics
       path: /metrics
-      interval: 15s
+      interval: {{ .Values.observability.serviceMonitor.interval | quote }}
+      {{- with .Values.observability.serviceMonitor.scrapeTimeout }}
+      scrapeTimeout: {{ . | quote }}
+      {{- end }}
 {{- end }}
 {{- if .Values.observability.prometheusRule.enabled }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-alerts
+  name: {{ include "voiceplane.name" (list . "alerts") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
+    {{- with .Values.observability.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   groups:
     - name: voiceplane.rules
@@ -56,38 +68,12 @@ spec:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "voiceplane.fullname" . }}-grafana-dashboard
+  name: {{ include "voiceplane.name" (list . "grafana-dashboard") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}
     grafana_dashboard: "1"
 data:
-  voiceplane.json: |
-    {
-      "title": "Voiceplane — Voice Agent Pool",
-      "uid": "voiceplane-pool",
-      "schemaVersion": 39,
-      "panels": [
-        {
-          "type": "stat",
-          "title": "Pre-Warmed Pods",
-          "targets": [{"expr": "sum(voiceplane_operator_pool_pods{state=\"warm\"})"}]
-        },
-        {
-          "type": "stat",
-          "title": "Active Calls",
-          "targets": [{"expr": "sum(voiceplane_operator_pool_pods{state=\"active\"})"}]
-        },
-        {
-          "type": "timeseries",
-          "title": "Pod Claim Latency (p95)",
-          "targets": [{"expr": "histogram_quantile(0.95, sum(rate(voiceplane_gateway_pod_claim_seconds_bucket[5m])) by (le, claim_type))"}]
-        },
-        {
-          "type": "timeseries",
-          "title": "429 Rejections (maxAgents Saturation)",
-          "targets": [{"expr": "sum(rate(voiceplane_gateway_rejected_429_total[5m])) by (agent)"}]
-        }
-      ]
-    }
+  voiceplane.json: |-
+    {{- .Files.Get "files/grafana-dashboard.json" | nindent 4 }}
 {{- end }}
