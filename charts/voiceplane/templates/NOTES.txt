@@ -61,14 +61,30 @@ WARNING: hostNetwork is on for {{ join ", " $hostNet }}. Most CNIs do not apply 
    cloud firewall / security-group rules instead.
 {{- $hnc := include "voiceplane.hostNetworkComponents" . }}
 {{- if $hnc }}
+{{- if include "voiceplane.hostNetworkReleaseDiscovery" . }}
+   {{ $hnc }} use the node address, which the label-based policies do not match: the operator
+   discovers every node's addresses and keeps NetworkPolicies allowing exactly those, on that
+   traffic's own ports (Redis, LiveKit, SIP, webhooks), current as nodes come and go. Check:
+     kubectl get networkpolicy -A -l voiceplane.io/host-network-peers=true
+   On Cilium, policyCIDRMatchMode must include nodes, or Cilium ignores node addresses.
 {{- if .Values.networkPolicy.hostNetworkCidrs }}
+   networkPolicy.hostNetworkCidrs ({{ join ", " .Values.networkPolicy.hostNetworkCidrs }}) is allowed as well.
+{{- end }}
+{{- else if include "voiceplane.hostNetworkDiscovery" . }}
+   {{ $hnc }} use the node address. networkPolicy is off, but the gateway still isolates agents
+   in every tenant namespace: the operator discovers every node's addresses and keeps a policy
+   there letting agents reach {{ $hnc }} on those addresses. Check:
+     kubectl get networkpolicy -A -l voiceplane.io/host-network-peers=true
+   On Cilium, policyCIDRMatchMode must include nodes, or Cilium ignores node addresses.
+{{- else if .Values.networkPolicy.hostNetworkCidrs }}
    The policies treat networkPolicy.hostNetworkCidrs ({{ join ", " .Values.networkPolicy.hostNetworkCidrs }})
    as {{ $hnc }}, on that traffic's own ports (Redis, LiveKit, SIP, webhooks).
 {{- else }}
 WARNING: host-network components ({{ $hnc }}) use the node address, which the label-based
-   policies do not match: they cannot reach Valkey{{ if (index .Values "livekit-server").podHostNetwork }}, and the gateway, agents and egress cannot reach
-   LiveKit{{ end }}. Set networkPolicy.hostNetworkCidrs to the node subnet, plus each node's
-   tunnel address on Calico or CiliumInternalIP on Cilium (see the chart README).
+   policies do not match: {{ if .Values.networkPolicy.enabled }}they cannot reach Valkey{{ if (index .Values "livekit-server").podHostNetwork }}, and the gateway, agents and egress cannot reach
+   LiveKit{{ end }}{{ else }}agents (isolated by the gateway) cannot reach them{{ end }}.
+   Turn networkPolicy.hostNetworkDiscovery back on, or set networkPolicy.hostNetworkCidrs to the node subnet plus each node's tunnel address on Calico
+   or CiliumInternalIP on Cilium (see the chart README).
 {{- end }}
 {{- end }}
 {{- end }}

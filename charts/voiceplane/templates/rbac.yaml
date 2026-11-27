@@ -2,6 +2,10 @@
 {{- $opSa := include "voiceplane.operatorSaName" . -}}
 {{- $gwTenant := include "voiceplane.gatewayTenantRole" . -}}
 {{- $opTenant := include "voiceplane.operatorTenantRole" . -}}
+{{- $hnDiscovery := include "voiceplane.hostNetworkDiscovery" . -}}
+{{- $hnReleaseDiscovery := include "voiceplane.hostNetworkReleaseDiscovery" . -}}
+{{- $hnTenant := include "voiceplane.hostNetworkTenantPolicyName" . -}}
+{{- $hnRelease := include "voiceplane.hostNetworkReleasePolicyNames" . | fromJsonArray -}}
 # Least-privilege RBAC (H2):
 # - Cluster-wide bindings only for read access, tenant namespace creation/deletion and
 #   RoleBinding provisioning.
@@ -131,6 +135,15 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list"]
+  {{- if $hnDiscovery }}
+  # networkPolicy.hostNetworkDiscovery: node addresses of host-network LiveKit/SIP.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnodes"]
+    verbs: ["get", "list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -158,6 +171,18 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "patch", "delete"]
+  # Its own node-address policy for host-network LiveKit/SIP (networkPolicy.hostNetworkDiscovery);
+  # delete stays allowed with discovery off so it can remove the policy. create cannot be limited
+  # by name in RBAC (the admission policy below does that).
+  {{- if $hnDiscovery }}
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create"]
+  {{- end }}
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    resourceNames: [{{ $hnTenant | quote }}]
+    verbs: {{ if $hnDiscovery }}["get", "update", "delete"]{{ else }}["delete"]{{ end }}
 ---
 # Tenant RoleBindings for the Helm-managed agents namespace.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -220,6 +245,94 @@ subjects:
   - kind: ServiceAccount
     name: {{ $opSa }}
     namespace: {{ .Release.Namespace }}
+---
+# Node-address policies for host-network LiveKit/SIP in the release namespace
+# (networkPolicy.hostNetworkDiscovery with networkPolicy.enabled), and the operator Deployment
+# they are owned by; delete only otherwise, to remove them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "voiceplane.name" (list . "operator-host-network") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+rules:
+  {{- if $hnReleaseDiscovery }}
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: [{{ include "voiceplane.name" (list . "operator") | quote }}]
+    verbs: ["get"]
+  {{- end }}
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    resourceNames:
+      {{- range $hnRelease }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: {{ if $hnReleaseDiscovery }}["get", "update", "delete"]{{ else }}["delete"]{{ end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "voiceplane.name" (list . "operator-host-network") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "voiceplane.name" (list . "operator-host-network") }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $opSa }}
+    namespace: {{ .Release.Namespace }}
+{{- if and .Values.rbac.admissionPolicy.enabled $hnDiscovery }}
+---
+# RBAC cannot limit create by name: the operator may only create (and update) its own
+# node-address policies, never one named like the isolation policy or any other.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "voiceplane.clusterName" (list . "operator-host-network") }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: is-voiceplane-operator
+      expression: 'request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ $opSa }}"'
+  validations:
+    - expression: >-
+        (request.namespace == "{{ .Release.Namespace }}" &&
+         object.metadata.name in [{{ range $i, $n := $hnRelease }}{{ if $i }}, {{ end }}"{{ $n }}"{{ end }}]) ||
+        (request.namespace != "{{ .Release.Namespace }}" &&
+         object.metadata.name == "{{ $hnTenant }}")
+      message: "the operator may only write its host-network NetworkPolicies"
+    - expression: >-
+        has(object.metadata.labels) &&
+        "voiceplane.io/host-network-peers" in object.metadata.labels &&
+        object.metadata.labels["voiceplane.io/host-network-peers"] == "true"
+      message: "operator NetworkPolicies must carry voiceplane.io/host-network-peers=true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "voiceplane.clusterName" (list . "operator-host-network") }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "operator") | nindent 4 }}
+spec:
+  policyName: {{ include "voiceplane.clusterName" (list . "operator-host-network") }}
+  validationActions: ["Deny"]
+{{- end }}
 {{- if .Values.rbac.admissionPolicy.enabled }}
 ---
 # The gateway may only bind the tenant ClusterRoles (to the platform ServiceAccounts) inside

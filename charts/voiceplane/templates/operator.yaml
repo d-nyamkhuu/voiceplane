@@ -60,6 +60,15 @@ spec:
             # E4: the operator verifies the live isolation policy still enforces this spec.
             - name: VOICEPLANE_AGENT_NETWORK_POLICY_SPEC_JSON
               value: {{ include "voiceplane.agentNetworkPolicySpec" . | fromYaml | toJson | quote }}
+            # Node-address policies for host-network LiveKit/SIP. Always set: {} (discovery or
+            # networkPolicy off) makes the operator remove the ones it created earlier, which
+            # would otherwise keep isolating the pods they select.
+            - name: VOICEPLANE_HOST_NETWORK_POLICIES_JSON
+              value: {{ include "voiceplane.hostNetworkPolicySkeletons" . | fromYaml | toJson | quote }}
+            - name: VOICEPLANE_HOST_NETWORK_RESYNC_SECONDS
+              value: {{ dig "hostNetworkDiscovery" "resyncSeconds" 15 .Values.networkPolicy | quote }}
+            - name: VOICEPLANE_OPERATOR_DEPLOYMENT
+              value: {{ include "voiceplane.name" (list . "operator") | quote }}
             - name: VOICEPLANE_ALLOWED_AGENT_SERVICE_ACCOUNTS
               value: {{ join "," (.Values.agents.allowedServiceAccounts | default list) | quote }}
             - name: VOICEPLANE_ALLOWED_TOLERATION_KEYS

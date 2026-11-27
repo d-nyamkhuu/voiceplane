@@ -1245,6 +1245,141 @@ Empty while the component runs in the pod network. Usage: include "voiceplane.ho
 {{- end -}}
 {{- end -}}
 
+{{/* "true" when the operator discovers node addresses for host-network components
+(networkPolicy.hostNetworkDiscovery.enabled with sip or livekit-server on the host network).
+Not tied to networkPolicy.enabled: the gateway isolates tenant agents either way, so the tenant
+policy is needed either way. */}}
+{{- define "voiceplane.hostNetworkDiscovery" -}}
+{{- if and (dig "hostNetworkDiscovery" "enabled" true .Values.networkPolicy) (include "voiceplane.hostNetworkComponents" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" when the operator also keeps the release-namespace node-address policies: only next
+to the chart's own policies (networkPolicy.enabled). Without them those pods are not isolated,
+and an operator policy would isolate them. */}}
+{{- define "voiceplane.hostNetworkReleaseDiscovery" -}}
+{{- if and .Values.networkPolicy.enabled (include "voiceplane.hostNetworkDiscovery" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/* Name of the operator-owned node-address policy in the agents and tenant namespaces (fixed:
+the gateway, not Helm, creates tenant namespaces). Keep in sync with HOST_NETWORK_TENANT_POLICY. */}}
+{{- define "voiceplane.hostNetworkTenantPolicyName" -}}voiceplane-agents-host-network{{- end -}}
+
+{{/* Names of every operator-owned node-address policy the release namespace may hold, as a JSON
+list (RBAC resourceNames, admission policy, cleanup). */}}
+{{- define "voiceplane.hostNetworkReleasePolicyNames" -}}
+{{- $n := list -}}
+{{- range list "gateway" "valkey" "livekit-sip" "livekit-egress" "coturn" -}}
+{{- $n = append $n (include "voiceplane.name" (list $ (printf "host-network-%s" .))) -}}
+{{- end -}}
+{{- toJson $n -}}
+{{- end -}}
+
+{{/*
+Rule skeletons of the operator-owned node-address policies (VOICEPLANE_HOST_NETWORK_POLICIES_JSON):
+who may reach a host-network LiveKit/SIP, or be reached by it, and on which ports. The operator
+adds the discovered node addresses as each rule's only peers and applies one policy per entry in
+the release namespace ("release") and one in every tenant namespace ("tenant"). These are extra
+policies (NetworkPolicies add up): the Helm and gateway policies are never edited. Same ports as
+the hostNetworkPeers call sites. No "release" entries without networkPolicy.enabled; empty ({})
+when discovery is off.
+*/}}
+{{- define "voiceplane.hostNetworkPolicySkeletons" -}}
+{{- if include "voiceplane.hostNetworkDiscovery" . -}}
+{{- $lk := and (include "voiceplane.livekitBundled" .) (dig "podHostNetwork" false (index .Values "livekit-server")) -}}
+{{- $sip := and .Values.sip.enabled .Values.sip.podHostNetwork -}}
+{{- $sp := include "voiceplane.sipPorts" . | fromJson -}}
+{{- if include "voiceplane.hostNetworkReleaseDiscovery" . }}
+release:
+  - name: {{ include "voiceplane.name" (list . "host-network-gateway") }}
+    podSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 8 }}
+    {{- if $lk }}
+    # LiveKit server webhooks.
+    ingress:
+      - ports:
+          - protocol: TCP
+            port: 8000
+    {{- end }}
+    egress:
+      {{- if $lk }}
+      - ports:
+          - protocol: TCP
+            port: {{ (include "voiceplane.livekitPorts" . | fromJson).ws }}
+      {{- end }}
+      {{- if $sip }}
+      - ports:
+          - protocol: UDP
+            port: {{ int $sp.listen }}
+          - protocol: TCP
+            port: {{ int $sp.listen }}
+      {{- end }}
+  {{- if include "voiceplane.bundledRedis" . }}
+  - name: {{ include "voiceplane.name" (list . "host-network-valkey") }}
+    podSelector:
+      {{- include "voiceplane.valkeyPodSelector" . | nindent 6 }}
+    ingress:
+      - ports:
+          - protocol: TCP
+            port: {{ include "voiceplane.valkeyPodPort" . }}
+  {{- end }}
+  {{- if $lk }}
+  {{- if and .Values.sip.enabled (not .Values.sip.podHostNetwork) }}
+  - name: {{ include "voiceplane.name" (list . "host-network-livekit-sip") }}
+    podSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 8 }}
+    egress:
+      - ports:
+          {{- include "voiceplane.livekitPortList" . | nindent 10 }}
+  {{- end }}
+  {{- if include "voiceplane.egressEnabled" . }}
+  - name: {{ include "voiceplane.name" (list . "host-network-livekit-egress") }}
+    podSelector:
+      {{- include "voiceplane.egressPodSelector" . | nindent 6 }}
+    egress:
+      - ports:
+          {{- include "voiceplane.livekitPortList" . | nindent 10 }}
+  {{- end }}
+  {{- if and .Values.coturn.enabled .Values.coturn.allowClusterPeers (not .Values.coturn.hostNetwork) }}
+  # Only when coturn may relay to in-cluster peers at all (coturn.allowClusterPeers).
+  - name: {{ include "voiceplane.name" (list . "host-network-coturn") }}
+    podSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list . "coturn") | nindent 8 }}
+    egress:
+      - ports:
+          {{- include "voiceplane.livekitPortList" . | nindent 10 }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+tenant:
+  name: {{ include "voiceplane.hostNetworkTenantPolicyName" . }}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: voiceplane-operator
+  egress:
+    {{- if $lk }}
+    # LiveKit signaling + RTC media.
+    - ports:
+        {{- include "voiceplane.livekitPortList" . | nindent 8 }}
+    {{- end }}
+    {{- if $sip }}
+    # LiveKit SIP signaling + RTP.
+    - ports:
+        - protocol: UDP
+          port: {{ int $sp.listen }}
+        - protocol: TCP
+          port: {{ int $sp.listen }}
+        - protocol: UDP
+          port: {{ int $sp.rtpStart }}
+          endPort: {{ int $sp.rtpEnd }}
+    {{- end }}
+{{- else -}}
+{}
+{{- end -}}
+{{- end -}}
+
 {{/* Egress rule to the Redis the release uses: the bundled Valkey pods, or nothing (an external
 Redis is reached through the *AllowedEgressCidrs lists). */}}
 {{- define "voiceplane.redisEgressRule" -}}

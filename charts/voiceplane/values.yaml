@@ -932,24 +932,36 @@ networkPolicy:
   # Private CIDRs LiveKit Egress may reach on any port (in-cluster/private S3-compatible storage).
   # Public storage (S3/GCS) is reachable on TCP 443 only.
   livekitEgressAllowedEgressCidrs: []
-  # Node addresses of host-network pods (sip.podHostNetwork, livekit-server.podHostNetwork).
-  # Those pods use the node IP, which the label-based policies do not match: without this list
-  # they cannot reach Valkey, and a host-network LiveKit is unreachable for the gateway, agents,
-  # egress and SIP (and its webhooks for the gateway). Each policy that selects LiveKit or SIP by
-  # label also lists these CIDRs, on that rule's own ports only (Redis 6379, LiveKit signaling
-  # and RTC, SIP/RTP, gateway 8000); nothing is rendered while both run in the pod network.
-  # List the node subnet, plus the address host traffic leaves a node with when it crosses to
-  # a pod on another node, which depends on the CNI (tested on kind, 3-node Calico and Cilium):
-  #   kindnet: the node IP (tested on one node only).
+  # Host-network pods (sip.podHostNetwork, livekit-server.podHostNetwork) use the node's address,
+  # which the label-based policies do not match: unless that address is allowed they cannot reach
+  # Valkey, and a host-network LiveKit is unreachable for the gateway, agents, egress and SIP (and
+  # its webhooks for the gateway). Nothing here applies while both run in the pod network.
+  hostNetworkDiscovery:
+    # The operator reads every node's addresses (InternalIP, Calico tunnel/WireGuard addresses,
+    # Cilium's CiliumInternalIP) and keeps extra NetworkPolicies that allow exactly those
+    # addresses, on the affected ports only (Redis 6379, LiveKit signaling and RTC, SIP/RTP,
+    # gateway 8000), in every tenant namespace (the gateway isolates agents even with enabled=false
+    # above) and, with networkPolicy.enabled, the release namespace. Nodes that join, leave
+    # or change address are picked up within resyncSeconds; no helm upgrade is needed. The
+    # operator gains read access to nodes (and CiliumNodes) and may write only these policies.
+    # Cilium additionally needs policyCIDRMatchMode to include nodes (cluster-wide), or it
+    # ignores node addresses in NetworkPolicy. Anything else running on a node's own network
+    # can then reach those ports too (Redis keeps its password).
+    enabled: true
+    resyncSeconds: 15
+  # Static node CIDRs, added to every rule above alongside (or instead of, with
+  # hostNetworkDiscovery.enabled=false) the discovered addresses. Rendered by Helm, so it also
+  # works with `helm template`. List the node subnet plus the address host traffic leaves a node
+  # with toward a pod on another node, which depends on the CNI (tested on kind, 3-node Calico
+  # and Cilium):
+  #   kindnet: the node IP.
   #   Calico VXLAN: each node's tunnel address, a /32 from the pod pool (annotation
   #     projectcalico.org/IPv4VXLANTunnelAddr; IP-in-IP presumably IPv4IPIPTunnelAddr, untested).
   #   Cilium (tunnel mode): each node's CiliumInternalIP (cilium_host), a /32 from the pod
   #     range (kubectl get ciliumnodes), and policyCIDRMatchMode must include nodes.
   # Calico and Cilium let a node's own host traffic into its local pods regardless of policy,
   # so a single-node test does not show the cross-node case. The /32s change when nodes are
-  # replaced: keep them in your node provisioning. Anything else on those nodes then reaches
-  # those ports too (Redis keeps its password). Valkey's CLIENT LIST is no guide on kind (it
-  # shows the node's 10.244.x.1 after SNAT) but shows the tunnel address on Calico.
+  # replaced, which is what hostNetworkDiscovery handles for you.
   hostNetworkCidrs: []
   # Extra NetworkPolicyPeer entries allowed to reach gateway :8000 (e.g. ingress controller namespace).
   gatewayIngressPeers: []

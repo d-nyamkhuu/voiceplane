@@ -10,6 +10,7 @@ from __future__ import annotations
 import yaml
 from helm_render import (
     API_CIDR,
+    GUARD_OFF,
     container,
     env,
     find,
@@ -250,7 +251,8 @@ def _valkey_ip_rules(docs: list[dict]) -> list[dict]:
 def test_host_network_cidrs_admit_host_network_redis_clients_on_the_redis_port_only() -> None:
     cidrs = ("networkPolicy.hostNetworkCidrs[0]=172.18.0.0/16",
              "networkPolicy.hostNetworkCidrs[1]=10.244.0.1/32")  # fmt: skip
-    # Host-network SIP without the list: no ipBlock peer (the install notes warn instead).
+    # Host-network SIP without the list: no ipBlock peer in the Helm policy (the operator's
+    # discovered-address policies cover it; see the hostNetworkDiscovery tests below).
     assert _valkey_ip_rules(_sip("sip.podHostNetwork=true")) == []
     # A leftover list opens nothing while every Redis client runs in the pod network.
     assert _valkey_ip_rules(_sip(*cidrs)) == []
@@ -339,3 +341,181 @@ def test_sip_service_keeps_the_carrier_address() -> None:
     assert etp("sip.service.type=NodePort") == "Local"
     assert etp("sip.service.type=ClusterIP") is None
     assert etp("sip.service.externalTrafficPolicy=Cluster") == "Cluster"
+
+
+# ------------------------------------------------- host network: operator-discovered addresses
+
+OPERATOR = "voiceplane-operator"
+CLUSTER_ROLE = "voiceplane-voiceplane-system-operator-cluster"
+# Operator-owned policy (skeleton) -> the Helm policy whose hostNetworkCidrs rule it mirrors.
+_SKELETON_TWIN = {
+    "voiceplane-host-network-gateway": {
+        "ingress": "voiceplane-gateway-ingress",
+        "egress": "voiceplane-gateway-egress",
+    },
+    "voiceplane-host-network-valkey": {"ingress": "voiceplane-valkey"},
+    "voiceplane-host-network-livekit-sip": {"egress": "voiceplane-livekit-sip"},
+    "voiceplane-host-network-livekit-egress": {"egress": "voiceplane-livekit-egress"},
+    "voiceplane-host-network-coturn": {"egress": "voiceplane-coturn"},
+    "voiceplane-agents-host-network": {"egress": "voiceplane-agents-isolation"},
+}
+
+
+def _skeletons(docs: list[dict]) -> dict:
+    import json
+
+    value = env(container(docs, OPERATOR))["VOICEPLANE_HOST_NETWORK_POLICIES_JSON"]["value"]
+    return json.loads(value)
+
+
+def _skeleton_ports(skel: dict) -> dict[tuple[str, str], list[dict]]:
+    out: dict[tuple[str, str], list[dict]] = {}
+    for s in [*skel.get("release", []), *([skel["tenant"]] if skel.get("tenant") else [])]:
+        for direction in ("ingress", "egress"):
+            for rule in s.get(direction, []):
+                assert rule["ports"], "a skeleton rule without ports would open every port"
+                assert set(rule) == {"ports"}, "skeletons carry no peers; the operator adds them"
+                twin = _SKELETON_TWIN[s["name"]][direction]
+                out.setdefault((twin, direction), []).extend(rule["ports"])
+    return out
+
+
+def _rules_of(docs: list[dict], kind: str) -> list[dict]:
+    return [r for d in docs if d["kind"] == kind for r in d.get("rules", [])]
+
+
+def test_discovery_is_off_while_livekit_and_sip_use_the_pod_network() -> None:
+    docs = _sip()
+    assert _skeletons(docs) == {}
+    cluster_rules = find(docs, "ClusterRole", CLUSTER_ROLE)["rules"]
+    assert not any("nodes" in r["resources"] for r in cluster_rules)
+    # The operator may still delete its own policies, by name only, so switching discovery off
+    # removes them (left behind they would keep isolating the pods they select).
+    role = find(docs, "Role", "voiceplane-operator-host-network")["rules"]
+    assert role == [
+        {
+            "apiGroups": ["networking.k8s.io"],
+            "resources": ["networkpolicies"],
+            "resourceNames": [
+                "voiceplane-host-network-gateway",
+                "voiceplane-host-network-valkey",
+                "voiceplane-host-network-livekit-sip",
+                "voiceplane-host-network-livekit-egress",
+                "voiceplane-host-network-coturn",
+            ],
+            "verbs": ["delete"],
+        }
+    ]
+    tenant = find(docs, "ClusterRole", "voiceplane-voiceplane-system-operator-tenant")["rules"]
+    assert [r for r in tenant if r["resources"] == ["networkpolicies"]] == [
+        {
+            "apiGroups": ["networking.k8s.io"],
+            "resources": ["networkpolicies"],
+            "resourceNames": ["voiceplane-agents-host-network"],
+            "verbs": ["delete"],
+        }
+    ]
+    # Also with networkPolicy off: the operator then removes what it created earlier.
+    assert _skeletons(_sip("networkPolicy.enabled=false")) == {}
+    off = _sip("sip.podHostNetwork=true", "networkPolicy.hostNetworkDiscovery.enabled=false")
+    assert _skeletons(off) == {}
+
+
+def test_discovered_policies_mirror_the_host_network_cidr_rules() -> None:
+    # Same pods, directions and ports as the static networkPolicy.hostNetworkCidrs rules.
+    cidr = "172.20.0.0/16"
+    with_all = (
+        "livekit-server.podHostNetwork=true",
+        "coturn.enabled=true",
+        "coturn.existingSecret=voiceplane-coturn",
+        "egress.enabled=true",
+        f"egress.egress.api_secret={LK_SECRET}",
+        f"egress.egress.redis.password={REDIS_PW}",
+        "egress.egress.storage.gcp.bucket=recordings",
+    )
+    # coturn reaches LiveKit only with allowClusterPeers, in both paths.
+    with_peers = (*with_all, "coturn.allowClusterPeers=true")
+    cases = [
+        ("sip.podHostNetwork=true",),
+        ("livekit-server.podHostNetwork=true",),
+        with_all,
+        with_peers,
+    ]
+    for host_net in cases:
+        skel = _skeletons(_sip(*host_net))
+        assert skel["tenant"]["name"] == "voiceplane-agents-host-network"
+        assert skel["tenant"]["podSelector"] == {
+            "matchLabels": {"app.kubernetes.io/managed-by": "voiceplane-operator"}
+        }
+        static = _cidr_rules(_sip(*host_net, f"networkPolicy.hostNetworkCidrs[0]={cidr}"), cidr)
+        assert _skeleton_ports(skel) == static
+    names = {s["name"] for s in skel["release"]}  # the last case: with_peers
+    assert {"voiceplane-host-network-coturn", "voiceplane-host-network-livekit-egress"} <= names
+    no_peers = {s["name"] for s in _skeletons(_sip(*with_all))["release"]}
+    assert "voiceplane-host-network-coturn" not in no_peers
+
+
+def test_discovery_grants_node_reads_and_writes_to_its_own_policies_only() -> None:
+    docs = _sip("sip.podHostNetwork=true")
+    cluster_rules = find(docs, "ClusterRole", CLUSTER_ROLE)["rules"]
+    assert {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list"]} in cluster_rules
+    assert {
+        "apiGroups": ["cilium.io"],
+        "resources": ["ciliumnodes"],
+        "verbs": ["get", "list"],
+    } in cluster_rules
+    # No cluster-wide NetworkPolicy writes.
+    assert all(
+        set(r["verbs"]) <= {"get", "list", "watch"}
+        for r in cluster_rules
+        if "networkpolicies" in r["resources"]
+    )
+    role = find(docs, "Role", "voiceplane-operator-host-network")["rules"]
+    named = [r for r in role if r["resources"] == ["networkpolicies"] and "resourceNames" in r]
+    assert named[0]["verbs"] == ["get", "update", "delete"]
+    # create cannot be limited by name in RBAC: the admission policy limits it.
+    vap = find(
+        docs, "ValidatingAdmissionPolicy", "voiceplane-voiceplane-system-operator-host-network"
+    )
+    expr = vap["spec"]["validations"][0]["expression"]
+    assert '"voiceplane-agents-host-network"' in expr and '"voiceplane-host-network-valkey"' in expr
+    assert "voiceplane-agents-isolation" not in expr
+    assert vap["spec"]["matchConditions"][0]["expression"].endswith(
+        '"system:serviceaccount:voiceplane-system:voiceplane-operator"'
+    )
+    no_vap = _sip(
+        "sip.podHostNetwork=true", "rbac.admissionPolicy.enabled=false", *GUARD_OFF
+    )
+    assert not [
+        d
+        for d in no_vap
+        if d["kind"] == "ValidatingAdmissionPolicy" and "host-network" in d["metadata"]["name"]
+    ]
+
+
+def test_without_network_policy_only_the_tenant_policy_is_discovered() -> None:
+    # The gateway isolates tenant agents even with networkPolicy.enabled=false (the static
+    # hostNetworkCidrs reach it too), so they still need the node addresses of a host-network
+    # LiveKit/SIP. The release namespace then has no policies; one from the operator would
+    # isolate the pods it selects, so it only keeps the right to delete them.
+    docs = _sip(
+        "networkPolicy.enabled=false",
+        "livekit-server.podHostNetwork=true",
+        "sip.podHostNetwork=true",
+    )
+    skel = _skeletons(docs)
+    assert "release" not in skel
+    assert skel["tenant"]["name"] == "voiceplane-agents-host-network"
+    assert len(skel["tenant"]["egress"]) == 2  # LiveKit, SIP
+    cluster_rules = find(docs, "ClusterRole", CLUSTER_ROLE)["rules"]
+    assert {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list"]} in cluster_rules
+    tenant = find(docs, "ClusterRole", "voiceplane-voiceplane-system-operator-tenant")["rules"]
+    assert [r["verbs"] for r in tenant if r["resources"] == ["networkpolicies"]] == [
+        ["create"],
+        ["get", "update", "delete"],
+    ]
+    role = find(docs, "Role", "voiceplane-operator-host-network")["rules"]
+    assert [r["verbs"] for r in role] == [["delete"]]
+    assert find(
+        docs, "ValidatingAdmissionPolicy", "voiceplane-voiceplane-system-operator-host-network"
+    )

@@ -1644,6 +1644,17 @@
         "livekitEgressAllowedEgressCidrs": {
           "type": "array"
         },
+        "hostNetworkDiscovery": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "resyncSeconds": {
+              "type": "integer"
+            }
+          }
+        },
         "hostNetworkCidrs": {
           "type": "array"
         },
