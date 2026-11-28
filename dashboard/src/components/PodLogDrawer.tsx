@@ -30,8 +30,28 @@ export function PodLogDrawer({
   pods?: PodSummary[];
   onClose: () => void;
 }) {
+  if (!target) return null;
+  return (
+    <PodLogDrawerBody
+      key={`${target.namespace}/${target.name}`}
+      target={target}
+      pods={pods}
+      onClose={onClose}
+    />
+  );
+}
+
+function PodLogDrawerBody({
+  target,
+  pods,
+  onClose
+}: {
+  target: LogTarget;
+  pods?: PodSummary[];
+  onClose: () => void;
+}) {
   const [rawText, setRawText] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [tail, setTail] = useState(300);
   const [search, setSearch] = useState("");
   const [wrapLines, setWrapLines] = useState(true);
@@ -40,21 +60,18 @@ export function PodLogDrawer({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const reqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const targetName = target?.name ?? null;
-  const targetNamespace = target?.namespace ?? null;
+  const targetName = target.name;
+  const targetNamespace = target.namespace;
   const matchedPod = useMemo(
     () =>
-      targetName && targetNamespace
-        ? pods?.find((p) => p.name === targetName && p.namespace === targetNamespace) ?? null
-        : null,
+      pods?.find((p) => p.name === targetName && p.namespace === targetNamespace) ?? null,
     [pods, targetName, targetNamespace]
   );
-  const waitingReason = matchedPod?.waitingReason ?? target?.waitingReason ?? null;
-  const waitingMessage = matchedPod?.waitingMessage ?? target?.waitingMessage ?? null;
+  const waitingReason = matchedPod?.waitingReason ?? target.waitingReason ?? null;
+  const waitingMessage = matchedPod?.waitingMessage ?? target.waitingMessage ?? null;
 
   const fetchLogs = useCallback(
     async (silent = false) => {
-      if (!targetName || !targetNamespace) return;
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -74,7 +91,8 @@ export function PodLogDrawer({
         }
         setRawText(`Error fetching logs: ${formatApiError(err)}`);
       } finally {
-        if (!silent && reqId === reqIdRef.current) setLoading(false);
+        // Clear loading whenever the latest request finishes (even if a silent follow poll superseded a manual refresh).
+        if (reqId === reqIdRef.current) setLoading(false);
       }
     },
     [targetName, targetNamespace, tail]
@@ -82,27 +100,36 @@ export function PodLogDrawer({
 
   useEffect(() => {
     abortRef.current?.abort();
-    reqIdRef.current++;
-    if (!targetName || !targetNamespace) {
-      setFollow(false);
-      setSearch("");
-      setRawText("");
-      return;
-    }
-    setRawText("");
-    void fetchLogs();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+    void api
+      .getPodLogs(targetName, tail, targetNamespace, controller.signal)
+      .then((txt) => {
+        if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+        setRawText(txt || "(no log output yet)");
+      })
+      .catch((err) => {
+        if (
+          reqId !== reqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setRawText(`Error fetching logs: ${formatApiError(err)}`);
+      })
+      .finally(() => {
+        if (reqId === reqIdRef.current) setLoading(false);
+      });
     return () => {
-      // These refs hold the in-flight request and its id (not DOM nodes): cleanup must act on
-      // whichever request is current when it runs, so reading .current here is intended.
-      /* eslint-disable react-hooks/exhaustive-deps */
-      abortRef.current?.abort();
-      reqIdRef.current++;
-      /* eslint-enable react-hooks/exhaustive-deps */
+      controller.abort();
+      reqIdRef.current += 1;
     };
-  }, [targetName, targetNamespace, fetchLogs]);
+  }, [targetName, targetNamespace, tail]);
 
   useEffect(() => {
-    if (!targetName || !targetNamespace || !follow) return;
+    if (!follow) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const schedule = () => {
@@ -120,7 +147,7 @@ export function PodLogDrawer({
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [targetName, targetNamespace, follow, fetchLogs]);
+  }, [follow, fetchLogs]);
 
   useEffect(() => {
     if (follow && scrollRef.current) {

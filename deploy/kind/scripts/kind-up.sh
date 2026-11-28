@@ -4,6 +4,8 @@ set -euo pipefail
 CLUSTER_NAME="${CLUSTER_NAME:-voiceplane}"
 IMAGE_TAG="${IMAGE_TAG:-dev}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+# shellcheck source=deploy/kind/scripts/lib.sh
+source "${ROOT_DIR}/deploy/kind/scripts/lib.sh"
 
 echo "==> [1/4] Ensuring kind cluster '${CLUSTER_NAME}' exists..."
 if ! kind get clusters | grep -qx "${CLUSTER_NAME}"; then
@@ -28,10 +30,12 @@ kind load docker-image "voiceplane/runner-base:${IMAGE_TAG}" --name "${CLUSTER_N
 kind load docker-image "voiceplane/example-livekit-agent:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
 
 echo "==> [4/4] Installing voiceplane Helm chart..."
+api_server_cidr_args
 helm upgrade --install voiceplane "${ROOT_DIR}/charts/voiceplane" \
   --namespace voiceplane-system \
   --create-namespace \
   -f "${ROOT_DIR}/deploy/kind/values-kind.yaml" \
+  "${API_SERVER_ARGS[@]}" \
   --set "operator.image.tag=${IMAGE_TAG}" \
   --set "gateway.image.tag=${IMAGE_TAG}" \
   --set "dashboard.image.tag=${IMAGE_TAG}" \

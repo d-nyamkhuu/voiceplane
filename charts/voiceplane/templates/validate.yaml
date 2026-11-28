@@ -35,6 +35,15 @@ named per namespace, so a second release pointing at the same one would fight ov
 {{- if and (include "voiceplane.gatewayUsesSqlite" .) (gt (int $g.replicas) 1) }}
 {{- fail "gateway.replicas > 1 requires an external database (gateway.databaseUrl or gateway.databaseFromSecret); SQLite on a ReadWriteOnce volume supports a single replica" }}
 {{- end }}
+{{- if and (include "voiceplane.gatewayUsesSqlite" .) $g.autoscaling.enabled }}
+{{- fail "gateway.autoscaling.enabled requires an external database (gateway.databaseUrl, gateway.databaseFromSecret or postgresql.enabled); SQLite on a ReadWriteOnce volume supports a single replica" }}
+{{- end }}
+{{- if and (include "voiceplane.gatewayUsesSqlite" .) $g.deploymentStrategy (ne (toString (dig "type" "" $g.deploymentStrategy)) "Recreate") }}
+{{- fail "gateway.deploymentStrategy must be type Recreate with SQLite (a second pod cannot open the ReadWriteOnce volume); leave it empty for the chart default" }}
+{{- end }}
+{{- if and (not (kindIs "invalid" .Values.pdb.gatewayMinAvailable)) (not (kindIs "invalid" .Values.pdb.gatewayMaxUnavailable)) }}
+{{- fail "pdb.gatewayMinAvailable and pdb.gatewayMaxUnavailable cannot both be set (a PodDisruptionBudget takes one of them)" }}
+{{- end }}
 {{- if and $g.databaseFromSecret (not $g.existingSecret) }}
 {{- fail "gateway.databaseFromSecret=true requires gateway.existingSecret (with a databaseUrl key); otherwise set gateway.databaseUrl" }}
 {{- end }}
@@ -173,8 +182,8 @@ credentials (it is rendered as plain env into the gateway and operator Deploymen
        replicas each keeps its own files (playback misses on the others). */ -}}
 {{- $rec := $g.recordingStorage }}
 {{- if and (eq (toString ($rec.backend | default "filesystem")) "filesystem") (not $rec.allowEphemeral) }}
-{{- if gt (int $g.replicas) 1 }}
-{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem with gateway.replicas > 1 keeps each recording on one replica only (playback from the others fails); use backend=s3 or gcs (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
+{{- if or (gt (int $g.replicas) 1) $g.autoscaling.enabled }}
+{{- fail "productionGuard: gateway.recordingStorage.backend=filesystem with gateway.replicas > 1 (or autoscaling) keeps each recording on one replica only (playback from the others fails); use backend=s3 or gcs (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
 {{- end }}
 {{- if not (and (include "voiceplane.gatewayUsesSqlite" .) $g.persistence.enabled) }}
 {{- fail "productionGuard: gateway.recordingStorage.backend=filesystem without the gateway's SQLite PVC stores recordings on an emptyDir that is wiped on every restart; use backend=s3 or gcs (or set gateway.recordingStorage.allowEphemeral=true if call recording is not used)" }}
@@ -261,17 +270,34 @@ credentials (it is rendered as plain env into the gateway and operator Deploymen
 {{- $names = append $names (printf "%s (or %s)" $c.valuePath $c.from) }}
 {{- end }}
 {{- end }}
+{{- /* OPS-2: the bundled PostgreSQL subchart generates its passwords with randAlphaNum when lookup
+returns nothing, i.e. on every render here. The database keeps its initdb password, so the
+gateways would crash-loop after their next restart. */ -}}
+{{- if .Values.postgresql.enabled }}
+{{- $pg := .Values.postgresql.auth | default dict }}
+{{- if not $pg.existingSecret }}
+{{- $missing := list }}
+{{- if not $pg.postgresPassword }}{{ $missing = append $missing "postgresql.auth.postgresPassword" }}{{ end }}
+{{- if and $pg.username (ne (toString $pg.username) "postgres") (not $pg.password) }}{{ $missing = append $missing "postgresql.auth.password" }}{{ end }}
+{{- if $missing }}
+{{- $names = append $names (printf "%s (or postgresql.auth.existingSecret)" (join " and " $missing)) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if $names }}
 {{- fail (printf "productionGuard: platform.clientSideRender=true cannot keep generated infrastructure secrets stable; set %s (values from an encrypted values file, or a pre-created Secret)" (join ", " $names)) }}
 {{- end }}
 {{- end }}
 
-{{- if .Values.networkPolicy.enabled }}
+{{- /* OPS-6: discovered API-server addresses would be frozen into the policies as /32s; a managed
+control plane that changes its IPs then cuts the gateway and operator off. */ -}}
+{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.apiServerCidrs) }}
 {{- $api := include "voiceplane.apiServerEndpoints" . | fromJson }}
-{{- if not $api.cidrs }}
-{{- fail "productionGuard: the Kubernetes API endpoints could not be discovered (no cluster access, or no default/kubernetes EndpointSlice); set networkPolicy.apiServerCidrs (e.g. the IPs of `kubectl get endpointslice -n default kubernetes`)" }}
+{{- $found := "" }}
+{{- if $api.cidrs }}{{ $found = printf " (discovered now: %s; pin the stable ranges, not only today's IPs)" (join ", " $api.cidrs) }}{{ end }}
+{{- fail (printf "productionGuard: set networkPolicy.apiServerCidrs to the Kubernetes API server addresses: the control-plane endpoints and the default/kubernetes Service IP%s. Discovered addresses would be frozen into the NetworkPolicies, and a control-plane IP change (EKS, GKE, AKS) would cut the gateway and operator off. Find them with `kubectl get endpointslice -n default kubernetes` and `kubectl get svc -n default kubernetes`" $found) }}
 {{- end }}
-{{- end }}
+
 
 {{- /* Component existingSecrets: validate the keys the enabled components consume. Values are
 expanded into YAML block scalars and config files, so a newline is refused. */ -}}

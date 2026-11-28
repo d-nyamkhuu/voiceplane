@@ -23,9 +23,10 @@ test-integration:
 
 lint:
 	$(VENV)/bin/ruff check packages tests examples scripts
+	$(VENV)/bin/ruff format --check packages tests examples scripts
 
 dashboard-build:
-	cd dashboard && npm ci && npm run build
+	cd dashboard && npm ci --ignore-scripts && npm run build
 
 # Offline (helm lint / template) profiles: a declared client-side render with every secret given.
 HELM_CHART := charts/voiceplane
@@ -103,7 +104,7 @@ kind-e2e-enterprise:
 
 # Playwright browser suite against the running kind release (run kind-e2e-enterprise first).
 kind-e2e-ui:
-	bash deploy/kind/scripts/kind-e2e-ui.sh
+	CLUSTER_NAME=$(CLUSTER_NAME) bash deploy/kind/scripts/kind-e2e-ui.sh
 
 kind-down:
 	kind delete cluster --name $(CLUSTER_NAME)

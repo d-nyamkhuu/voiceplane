@@ -426,8 +426,9 @@ spec:
             periodSeconds: 3
         # Creates the recordings bucket (gateway recordings + LiveKit Egress) whenever RustFS
         # starts, using the gateway image's own SigV4 signer; idempotent, then idles.
+        # `${IMAGE_TAG}` is substituted by deploy/kind/scripts/kind-e2e-enterprise.sh.
         - name: bucket-init
-          image: voiceplane/gateway:dev
+          image: voiceplane/gateway:${IMAGE_TAG}
           imagePullPolicy: IfNotPresent
           command: ["python", "/etc/bucket-init/bucket_init.py"]
           env:
@@ -509,7 +510,7 @@ spec:
     - port: 9000
       targetPort: 9000
 ---
-# 6. In-cluster Webhook Sink (reuses voiceplane/gateway:dev image — zero extra image pull)
+# 6. In-cluster Webhook Sink (reuses voiceplane/gateway:${IMAGE_TAG} image — zero extra image pull)
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -580,7 +581,7 @@ spec:
     spec:
       containers:
         - name: sink
-          image: voiceplane/gateway:dev
+          image: voiceplane/gateway:${IMAGE_TAG}
           imagePullPolicy: IfNotPresent
           command: ["python", "/etc/sink/sink.py"]
           ports:

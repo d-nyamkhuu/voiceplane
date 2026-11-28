@@ -40,6 +40,7 @@ topologySpreadConstraints, a soft spread across nodes is added. Usage:
 */}}
 {{- define "voiceplane.podScheduling" -}}
 {{- $v := .values | default dict -}}
+{{- /* "zoneSpread" true (gateway) also spreads the pods across zones, still ScheduleAnyway. */ -}}
 {{- with $v.priorityClassName }}
 priorityClassName: {{ . | quote }}
 {{- end }}
@@ -66,6 +67,14 @@ topologySpreadConstraints:
     labelSelector:
       matchLabels:
         {{- include "voiceplane.selectorLabels" (list .ctx .component) | nindent 8 }}
+  {{- if .zoneSpread }}
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        {{- include "voiceplane.selectorLabels" (list .ctx .component) | nindent 8 }}
+  {{- end }}
 {{- end }}
 {{- end -}}
 
@@ -403,7 +412,8 @@ chart name", else <release>-<name>). Usage: include "voiceplane.subFullname" (li
 {{- define "voiceplane.valkeyService" -}}
 {{- $full := include "voiceplane.subFullname" (list . "valkey") -}}
 {{- if dig "haproxy" "enabled" false .Values.valkey -}}
-{{- printf "%s-haproxy" ($full | trunc 54 | trimSuffix "-") -}}
+{{- /* valkey.fullnameWithSuffix: <fullname truncated to 62 - len("haproxy")>-haproxy */ -}}
+{{- printf "%s-haproxy" ($full | trunc 55 | trimSuffix "-") -}}
 {{- else -}}
 {{- $full -}}
 {{- end -}}
@@ -417,9 +427,21 @@ chart name", else <release>-<name>). Usage: include "voiceplane.subFullname" (li
 {{- end -}}
 {{- end -}}
 
-{{/* Valkey server port on the pods (the NetworkPolicy port; HAProxy listens on the same one). */}}
+{{/* Valkey client-facing port on the pods (HAProxy's containerPort when enabled, else Valkey's). */}}
 {{- define "voiceplane.valkeyPodPort" -}}
-{{- dig "service" "port" 6379 .Values.valkey -}}
+{{- include "voiceplane.valkeyPort" . -}}
+{{- end -}}
+
+{{/* NetworkPolicyPort list for client traffic to Valkey pods (Valkey port, plus HAProxy's when HAProxy is enabled). */}}
+{{- define "voiceplane.valkeyPodPortList" -}}
+{{- $ports := list (int (dig "service" "port" 6379 .Values.valkey)) -}}
+{{- if dig "haproxy" "enabled" false .Values.valkey -}}
+{{- $ports = append $ports (int (dig "haproxy" "service" "port" 6379 .Values.valkey)) -}}
+{{- end -}}
+{{- range uniq $ports }}
+- protocol: TCP
+  port: {{ . }}
+{{- end }}
 {{- end -}}
 
 {{/* podSelector body matching the Valkey server, Sentinel and HAProxy pods of this release. */}}
@@ -844,10 +866,22 @@ uses the mutable tag {{ $tag | quote }} without a digest
 {{- end -}}
 {{- end -}}
 
+{{/* Deduplicated Secret names from global.imagePullSecrets (supports string or {name: ...} entries), as JSON array. */}}
+{{- define "voiceplane.imagePullSecretNames" -}}
+{{- $names := list -}}
+{{- range (.Values.global.imagePullSecrets | default list) -}}
+{{- $name := . -}}
+{{- if kindIs "map" . -}}{{- $name = .name -}}{{- end -}}
+{{- if $name -}}{{- $names = append $names (toString $name) -}}{{- end -}}
+{{- end -}}
+{{- uniq $names | toJson -}}
+{{- end -}}
+
 {{- define "voiceplane.imagePullSecrets" -}}
-{{- if .Values.global.imagePullSecrets }}
+{{- $names := include "voiceplane.imagePullSecretNames" . | fromJsonArray -}}
+{{- if $names }}
 imagePullSecrets:
-{{- range .Values.global.imagePullSecrets }}
+{{- range $names }}
   - name: {{ . }}
 {{- end }}
 {{- end }}
@@ -1201,8 +1235,15 @@ the credentials it consumes plus podAnnotations. Usage:
 */}}
 {{- define "voiceplane.podMetadata" -}}
 {{- $v := .values | default dict -}}
+{{- $ctx := .ctx -}}
 labels:
-  {{- include "voiceplane.componentLabels" (list .ctx .component) | nindent 2 }}
+  {{- /* No helm.sh/chart or app.kubernetes.io/version: a chart bump alone must not restart
+  pods (SIP and coturn would drop their live calls). The selector labels are a subset. */}}
+  app.kubernetes.io/name: {{ $ctx.Values.nameOverride | default $ctx.Chart.Name | trunc 63 | trimSuffix "-" }}
+  app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
+  app.kubernetes.io/instance: {{ $ctx.Release.Name }}
+  app.kubernetes.io/part-of: voiceplane
+  app.kubernetes.io/component: {{ .component }}
   {{- with $v.podLabels }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
@@ -1320,8 +1361,7 @@ release:
       {{- include "voiceplane.valkeyPodSelector" . | nindent 6 }}
     ingress:
       - ports:
-          - protocol: TCP
-            port: {{ include "voiceplane.valkeyPodPort" . }}
+          {{- include "voiceplane.valkeyPodPortList" . | nindent 10 }}
   {{- end }}
   {{- if $lk }}
   {{- if and .Values.sip.enabled (not .Values.sip.podHostNetwork) }}
@@ -1388,8 +1428,7 @@ Redis is reached through the *AllowedEgressCidrs lists). */}}
     - podSelector:
         {{- include "voiceplane.valkeyPodSelector" . | nindent 8 }}
   ports:
-    - protocol: TCP
-      port: {{ include "voiceplane.valkeyPodPort" . }}
+    {{- include "voiceplane.valkeyPodPortList" . | nindent 4 }}
 {{- end }}
 {{- end -}}
 
@@ -1401,4 +1440,199 @@ Redis is reached through the *AllowedEgressCidrs lists). */}}
 {{/* Secret the bundled Valkey reads its password from (only that key: Valkey mounts all of it). */}}
 {{- define "voiceplane.valkeyAuthSecret" -}}
 {{- printf "%s-valkey-auth" .Release.Name -}}
+{{- end -}}
+
+{{/* Bytes of a Kubernetes memory quantity (plain bytes, k/M/G/T or Ki/Mi/Gi/Ti); 0 when unparsable. */}}
+{{- define "voiceplane.memoryBytes" -}}
+{{- $q := toString . | trim -}}
+{{- $units := dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "k" 1000 "K" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 -}}
+{{- $m := regexFindAll "^([0-9]+)([KMGT]i|[kKMGT])?$" $q 1 -}}
+{{- if $m -}}
+{{- $num := regexReplaceAll "[^0-9]" $q "" | int64 -}}
+{{- $suffix := regexReplaceAll "^[0-9]+" $q "" -}}
+{{- if $suffix -}}{{- mul $num (index $units $suffix) -}}{{- else -}}{{- $num -}}{{- end -}}
+{{- else -}}
+0
+{{- end -}}
+{{- end -}}
+
+{{/*
+Valkey memory settings, included from valkey.extraConfig (rendered by the valkey subchart through
+tpl, so "." is the subchart's context): maxmemory at 75% of resources.limits.memory, leaving room
+for the AOF rewrite fork's copy-on-write pages, and noeviction, so a full Valkey refuses writes
+instead of being OOM-killed or evicting claim/owner/revocation keys. Without a memory limit only
+the policy is set.
+*/}}
+{{- define "voiceplane.valkeyMemoryConfig" -}}
+{{- $limits := (.Values.resources | default dict).limits | default dict -}}
+{{- $limit := int64 (include "voiceplane.memoryBytes" ($limits.memory | default "")) -}}
+{{- if gt $limit 0 -}}
+maxmemory {{ div (mul $limit 3) 4 }}
+{{ end -}}
+maxmemory-policy noeviction
+{{- end -}}
+
+{{/* Gateway replicas for sizing (PDB, spread, drain, pools): 1 with SQLite, the HPA maximum with autoscaling. */}}
+{{- define "voiceplane.gatewayMaxReplicas" -}}
+{{- if include "voiceplane.gatewayUsesSqlite" . -}}
+1
+{{- else if .Values.gateway.autoscaling.enabled -}}
+{{- max (int .Values.gateway.autoscaling.maxReplicas) (int .Values.gateway.replicas) -}}
+{{- else -}}
+{{- int .Values.gateway.replicas -}}
+{{- end -}}
+{{- end -}}
+
+{{/* "true" when the gateway may run more than one pod (replicas > 1 or autoscaling, never SQLite). */}}
+{{- define "voiceplane.gatewayMulti" -}}
+{{- if and (not (include "voiceplane.gatewayUsesSqlite" .)) (or .Values.gateway.autoscaling.enabled (gt (int .Values.gateway.replicas) 1)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* VOICEPLANE_SHUTDOWN_DRAIN_SECONDS: the grace period minus 15 s for the final shutdown, at least 5. */}}
+{{- define "voiceplane.gatewayDrainSeconds" -}}
+{{- max 5 (sub (int .Values.gateway.terminationGracePeriodSeconds) 15) -}}
+{{- end -}}
+
+{{/*
+The gateway's database connection env (VOICEPLANE_DATABASE_URL and, for the bundled PostgreSQL,
+VOICEPLANE_DATABASE_PASSWORD), as a YAML list. Shared by the gateway Deployment and the
+pre-upgrade migrations Job. Pass either the root context `.` or `(dict "ctx" . "secretName" "...")`
+to override the chart-managed Secret name (used by the pre-upgrade hook Secret).
+*/}}
+{{- define "voiceplane.gatewayDatabaseEnv" -}}
+{{- $ctx := . -}}
+{{- $secretOverride := "" -}}
+{{- if hasKey . "ctx" -}}
+{{- $ctx = .ctx -}}
+{{- $secretOverride = .secretName | default "" -}}
+{{- end -}}
+- name: VOICEPLANE_DATABASE_URL
+  {{- if $ctx.Values.postgresql.enabled }}
+  # Bundled PostgreSQL (postgresql subchart); the password comes separately below.
+  value: {{ printf "postgresql+asyncpg://%s@%s.%s.svc.cluster.local:%v/%s" (include "voiceplane.pgUser" $ctx) (include "voiceplane.pgService" $ctx) $ctx.Release.Namespace (include "voiceplane.pgPort" $ctx) (include "voiceplane.pgDatabase" $ctx) | quote }}
+- name: VOICEPLANE_DATABASE_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretOverride | default (include "voiceplane.pgSecretName" $ctx) }}
+      key: {{ include "voiceplane.pgPasswordKey" $ctx }}
+  {{- else if $ctx.Values.gateway.databaseFromSecret }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "voiceplane.secretName" $ctx }}
+      key: databaseUrl
+  {{- else if $ctx.Values.gateway.databaseUrl }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretOverride | default (include "voiceplane.chartSecretName" $ctx) }}
+      key: databaseUrl
+  {{- else }}
+  value: "sqlite+aiosqlite:////data/voiceplane.db"
+  {{- end }}
+{{- end -}}
+
+{{/*
+Credential payload for the pre-upgrade migrations hook Secret, as JSON {"key": ..., "value": ...},
+or "{}" when the migrations Job should read an external Secret directly (gateway.databaseFromSecret
+or postgresql.auth.existingSecret) or no chart-managed value is available offline.
+*/}}
+{{- define "voiceplane.gatewayMigrationsHookSecretData" -}}
+{{- if .Values.postgresql.enabled -}}
+{{- $pgAuth := .Values.postgresql.auth | default dict -}}
+{{- if not $pgAuth.existingSecret -}}
+{{- $pgKey := include "voiceplane.pgPasswordKey" . -}}
+{{- $pgUser := dig "username" "" $pgAuth | toString -}}
+{{- $val := ternary ($pgAuth.postgresPassword | default "" | toString) ($pgAuth.password | default "" | toString) (or (not $pgUser) (eq $pgUser "postgres")) -}}
+{{- if not $val -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "voiceplane.pgService" .) -}}
+{{- if $existing -}}{{- $val = dig "data" $pgKey "" $existing | b64dec -}}{{- end -}}
+{{- end -}}
+{{- if $val -}}
+{{- dict "key" $pgKey "value" $val | toJson -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- else if and (not .Values.gateway.databaseFromSecret) .Values.gateway.databaseUrl -}}
+{{- dict "key" "databaseUrl" "value" (toString .Values.gateway.databaseUrl) | toJson -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when the pre-upgrade migrations Job should run: .Release.IsUpgrade is true (helm upgrade,
+or helm template --is-upgrade), gateway.migrationsJob.enabled is true, an external or bundled
+PostgreSQL is configured, and (when cluster access is available) the target database/Secret already
+exists: the bundled PostgreSQL StatefulSet, or the databaseUrl key in gateway.existingSecret when
+gateway.databaseFromSecret is true. Standard helm template (without --is-upgrade, e.g. Argo CD or
+Flux) leaves .Release.IsUpgrade false so the Job is omitted and the gateway migrates at startup.
+*/}}
+{{- define "voiceplane.gatewayMigrationsJob" -}}
+{{- if and .Release.IsUpgrade .Values.gateway.migrationsJob.enabled (not (include "voiceplane.gatewayUsesSqlite" .)) -}}
+{{- $ok := true -}}
+{{- if include "voiceplane.clusterAccess" . -}}
+{{- if .Values.postgresql.enabled -}}
+{{- $ok = not (empty (lookup "apps/v1" "StatefulSet" .Release.Namespace (include "voiceplane.pgService" .))) -}}
+{{- else if .Values.gateway.databaseFromSecret -}}
+{{- $sec := lookup "v1" "Secret" .Release.Namespace (include "voiceplane.secretName" .) -}}
+{{- $ok = hasKey (dig "data" dict $sec) "databaseUrl" -}}
+{{- end -}}
+{{- end -}}
+{{- if $ok -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Digests of the credentials the bundled servers read only at start-up (Valkey: the Redis password;
+livekit-server: the API key file), as JSON {component: digest}. Chart-managed credentials are
+hashed from their resolved value, pre-created Secrets from a lookup (so a rotation there shows up
+too). templates/subchart-values/.../server-credential-annotations.yaml puts them on those servers'
+pods so they roll with the credential; the "<release>-server-credentials" ConfigMap keeps them for
+NOTES, which compares the previous one to say which servers this upgrade restarts.
+*/}}
+{{- define "voiceplane.serverCredentialDigests" -}}
+{{- include "voiceplane.resolveSecrets" . -}}
+{{- $s := .Values.platform.__voiceplaneSecrets -}}
+{{- $creds := include "voiceplane.infraCredentials" . | fromJson -}}
+{{- $out := dict -}}
+{{- $ids := dict -}}
+{{- if include "voiceplane.bundledRedis" . -}}{{- $_ := set $ids "valkey" (list "redisPassword") -}}{{- end -}}
+{{- if include "voiceplane.livekitBundled" . -}}{{- $_ := set $ids "livekit-server" (list "livekitApiKey" "livekitApiSecret") -}}{{- end -}}
+{{- range $component, $list := $ids -}}
+{{- $parts := list -}}
+{{- range $id := $list -}}
+{{- $c := index $creds $id -}}
+{{- if $c.external -}}
+{{- $parts = append $parts (include "voiceplane.externalSecretDigest" (list $ $c.secret $c.key)) -}}
+{{- else -}}
+{{- $parts = append $parts (index $s $id | default "" | toString | sha256sum) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $out $component (join "," $parts | sha256sum | trunc 16) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
+The bundled servers whose start-up credentials changed since the previous release (lookup of
+"<release>-server-credentials"), comma-separated. Empty on a first install and without cluster
+access.
+*/}}
+{{- define "voiceplane.rotatedServers" -}}
+{{- $prev := lookup "v1" "ConfigMap" .Release.Namespace (include "voiceplane.name" (list . "server-credentials")) -}}
+{{- $old := dig "data" dict $prev -}}
+{{- $new := include "voiceplane.serverCredentialDigests" . | fromJson -}}
+{{- $out := list -}}
+{{- range $component, $digest := $new -}}
+{{- if and (hasKey $old $component) (ne (index $old $component) $digest) -}}
+{{- $out = append $out $component -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $out -}}
 {{- end -}}

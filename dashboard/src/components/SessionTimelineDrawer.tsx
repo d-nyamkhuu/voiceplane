@@ -83,17 +83,31 @@ interface SwimlaneSpan {
   isPoint?: boolean;
 }
 
-export function SessionTimelineDrawer({
+export function SessionTimelineDrawer(props: Props) {
+  if (!props.session) return null;
+  return (
+    <SessionTimelineDrawerBody
+      key={props.session.sessionId}
+      session={props.session}
+      canOperate={props.canOperate}
+      onClose={props.onClose}
+      onInspectPodLogs={props.onInspectPodLogs}
+      onRefresh={props.onRefresh}
+    />
+  );
+}
+
+function SessionTimelineDrawerBody({
   session,
   canOperate = true,
   onClose,
   onInspectPodLogs,
   onRefresh
-}: Props) {
+}: Omit<Props, "session"> & { session: SessionRecord }) {
   const toast = useToast();
   const [data, setData] = useState<SessionTimelineResponse | null>(null);
   const [recording, setRecording] = useState<SessionRecordingInfoResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [viewTab, setViewTab] = useState<ViewTab>("timeline");
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
@@ -112,14 +126,13 @@ export function SessionTimelineDrawer({
   const [dtmfDigits, setDtmfDigits] = useState("");
   const [dtmfBusy, setDtmfBusy] = useState(false);
 
-  const sessionId = session?.sessionId ?? null;
-  const sessionStatus = session?.status ?? null;
+  const sessionId = session.sessionId;
+  const sessionStatus = session.status;
   const loadReqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(
     async (silent = false) => {
-      if (!sessionId) return;
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -144,46 +157,50 @@ export function SessionTimelineDrawer({
         }
         setError(formatApiError(err));
       } finally {
-        if (!silent && reqId === loadReqIdRef.current) setLoading(false);
+        // Clear loading whenever the latest request finishes, even if a silent 3s poll superseded a manual refresh.
+        if (reqId === loadReqIdRef.current) setLoading(false);
       }
     },
     [sessionId]
   );
 
   useEffect(() => {
-    if (!sessionId) {
-      abortRef.current?.abort();
-      loadReqIdRef.current += 1;
-      setData(null);
-      setRecording(null);
-      setSelectedEventId(null);
-      setExpandedTools({});
-      setActiveControlPanel("none");
-      setError(null);
-      return;
-    }
-    setData(null);
-    setRecording(null);
-    setSelectedEventId(null);
-    setExpandedTools({});
-    setActiveControlPanel("none");
-    setTransferTo("");
-    setTransferMode("cold");
-    setPlayDialtone(false);
-    setDtmfDigits("");
-    setViewTab("timeline");
-    setCategoryFilter("all");
-    setSearch("");
-    void load();
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+    void Promise.all([
+      api.getSessionTimeline(sessionId, controller.signal),
+      api.getSessionRecording(sessionId, controller.signal).catch(() => null)
+    ])
+      .then(([res, rec]) => {
+        if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
+        setData(res);
+        setRecording(rec);
+        setError(null);
+      })
+      .catch((err) => {
+        if (
+          reqId !== loadReqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError(formatApiError(err));
+      })
+      .finally(() => {
+        if (reqId === loadReqIdRef.current) setLoading(false);
+      });
     return () => {
-      abortRef.current?.abort();
+      controller.abort();
       loadReqIdRef.current += 1;
     };
-  }, [sessionId, load]);
+  }, [sessionId]);
 
   // Auto-poll live calls every 3s while drawer is open and tab is visible (non-overlapping)
   useEffect(() => {
-    if (!sessionId || (data?.session.status ?? sessionStatus) !== "active") return;
+    if ((data?.session.status ?? sessionStatus) !== "active") return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const schedule = () => {
@@ -612,19 +629,27 @@ export function SessionTimelineDrawer({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
-              <audio
-                controls
-                preload="metadata"
-                src={audioSrc}
-                className="h-9 w-full max-w-xs sm:w-64"
-              />
-              <a
-                href={audioSrc}
-                download={`session-${activeSession.sessionId.slice(0, 12)}.wav`}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-50"
-              >
-                <Download className="h-3.5 w-3.5" /> Download
-              </a>
+              {canOperate ? (
+                <>
+                  <audio
+                    controls
+                    preload="metadata"
+                    src={audioSrc}
+                    className="h-9 w-full max-w-xs sm:w-64"
+                  />
+                  <a
+                    href={audioSrc}
+                    download={`session-${activeSession.sessionId.slice(0, 12)}.wav`}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-50"
+                  >
+                    <Download className="h-3.5 w-3.5" /> Download
+                  </a>
+                </>
+              ) : (
+                <span className="text-[11px] font-medium text-slate-500">
+                  Audio playback and download require Operator role or higher.
+                </span>
+              )}
             </div>
           </div>
         )}

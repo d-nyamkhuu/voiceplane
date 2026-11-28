@@ -34,9 +34,7 @@ async def prepare(start: SessionStart) -> None:
             # Static host/scheme/IP policy already passed; offline DNS in airgapped setups is ok.
             pass
         except SSRFBlockedError as exc:
-            raise HTTPException(
-                status_code=400, detail=f"Invalid moqRelayUrl: {exc}"
-            ) from exc
+            raise HTTPException(status_code=400, detail=f"Invalid moqRelayUrl: {exc}") from exc
     client_relay = req.moqRelayUrl or moq_spec.relayUrl or settings.moq_relay_url
     internal_relay = (
         req.moqRelayUrl

@@ -1,8 +1,0 @@
-# Standard dashboard container builds run from the repository root (`docker build -f dashboard/Dockerfile .`),
-# where the root .dockerignore applies. This file is kept for standalone context builds inside `dashboard/`.
-node_modules
-dist
-.git
-.env
-*.log
-.vite

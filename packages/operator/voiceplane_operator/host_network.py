@@ -22,9 +22,10 @@ import hashlib
 import ipaddress
 import json
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
+import aiohttp
 from kubernetes_asyncio import client
 from kubernetes_asyncio.client.exceptions import ApiException
 from voiceplane_common.constants import (
@@ -55,6 +56,48 @@ NODE_ADDRESS_ANNOTATIONS = (
 # status.podIP of a host-network pod is the node's InternalIP.
 NODE_ADDRESS_TYPES = frozenset({"InternalIP"})
 
+# Errors a single API call can end with once every call carries a timeout (RES-1).
+API_CALL_ERRORS: tuple[type[BaseException], ...] = (ApiException, TimeoutError, aiohttp.ClientError)
+LIST_PAGE_SIZE = 500
+
+
+def _describe(exc: BaseException) -> str:
+    if isinstance(exc, ApiException):
+        return f"{exc.status} {exc.reason}"
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+def _continue_token(page: Any) -> str | None:
+    """The ``metadata.continue`` of a typed list object or of its JSON (dict) form."""
+    if isinstance(page, dict):
+        token = (page.get("metadata") or {}).get("continue")
+    else:
+        token = getattr(getattr(page, "metadata", None), "_continue", None)
+    return token or None
+
+
+async def list_all_pages(
+    list_fn: Callable[..., Awaitable[Any]], *, request_timeout: float, **kwargs: Any
+) -> list[Any]:
+    """All pages of a LIST (HN-2): bounded responses instead of one huge one."""
+    pages: list[Any] = []
+    token: str | None = None
+    while True:
+        call_kwargs = dict(kwargs, limit=LIST_PAGE_SIZE, _request_timeout=request_timeout)
+        if token:
+            call_kwargs["_continue"] = token
+        page = await list_fn(**call_kwargs)
+        pages.append(page)
+        token = _continue_token(page)
+        if not token:
+            return pages
+
+
+def _page_items(page: Any) -> list[Any]:
+    if isinstance(page, dict):
+        return list(page.get("items") or [])
+    return list(getattr(page, "items", None) or [])
+
 
 def _host_cidr(value: Any) -> str | None:
     """``"10.0.0.5"`` or ``"10.0.0.5/16"`` -> ``"10.0.0.5/32"``; None for anything else."""
@@ -68,11 +111,20 @@ def _host_cidr(value: Any) -> str | None:
 
 
 def node_addresses(node: dict[str, Any]) -> set[str]:
-    """Host CIDRs (/32, /128) of one Node (API JSON form)."""
-    out: set[str] = set()
+    """Host CIDRs (/32, /128) of one Node (API JSON form).
+
+    Prefers ``InternalIP`` (the address kubelet assigns to host-network pods); falls back
+    to ``ExternalIP`` only when a node reports no ``InternalIP`` (L-11).
+    """
+    internal: set[str] = set()
+    external: set[str] = set()
     for addr in (node.get("status") or {}).get("addresses") or []:
-        if addr.get("type") in NODE_ADDRESS_TYPES and (cidr := _host_cidr(addr.get("address"))):
-            out.add(cidr)
+        addr_type = addr.get("type")
+        if addr_type in NODE_ADDRESS_TYPES and (cidr := _host_cidr(addr.get("address"))):
+            internal.add(cidr)
+        elif addr_type == "ExternalIP" and (cidr := _host_cidr(addr.get("address"))):
+            external.add(cidr)
+    out: set[str] = set(internal) if internal else set(external)
     annotations = (node.get("metadata") or {}).get("annotations") or {}
     for key in NODE_ADDRESS_ANNOTATIONS:
         if cidr := _host_cidr(annotations.get(key)):
@@ -207,6 +259,8 @@ class HostNetworkPolicySync:
         operator_deployment: str | None,
         is_leader: Callable[[], bool],
         resync_seconds: float = 15.0,
+        request_timeout: float = 15.0,
+        max_parallel: int = 8,
     ) -> None:
         self.release = [s for s in skeletons.get("release") or [] if s.get("name")]
         tenant = skeletons.get("tenant") or {}
@@ -222,29 +276,48 @@ class HostNetworkPolicySync:
         self._apps = client.AppsV1Api()
         self._cilium_available = True
         self._owner_refs: list[dict[str, Any]] | None = None
+        self.request_timeout = float(request_timeout)
+        self.max_parallel = max(1, int(max_parallel))
+        # Serializes full resync passes only. The per-agent pod-create path never takes it
+        # (HN-1): it uses a per-namespace lock and a timeout instead.
         self._lock = asyncio.Lock()
+        self._discover_lock = asyncio.Lock()
+        self._ns_locks: dict[str, asyncio.Lock] = {}
+        # Spec hash last confirmed in each tenant namespace, so the pod-create path does not
+        # re-read the policy on every reconcile once it is in place.
+        self._tenant_applied: dict[str, str] = {}
 
     @property
     def enabled(self) -> bool:
         return bool(self.release or self.tenant)
+
+    def reset_cache(self) -> None:
+        """Clear cached policy hashes and discovered CIDRs on leadership change (M-14)."""
+        self._tenant_applied.clear()
+        self.cidrs = None
 
     # ----------------------------------------------------------------- discovery
 
     async def discover(self) -> set[str] | None:
         """Current node addresses; None when they could not be read (keep the last set)."""
         try:
-            nodes = await self._core.list_node()
-        except ApiException as exc:
-            logger.warning("Could not list nodes for host-network policies: %s", exc.reason)
+            pages = await list_all_pages(self._core.list_node, request_timeout=self.request_timeout)
+        except API_CALL_ERRORS as exc:
+            logger.warning("Could not list nodes for host-network policies: %s", _describe(exc))
             return None
-        node_dicts = self._core.api_client.sanitize_for_serialization(nodes).get("items", [])
+        sanitize = self._core.api_client.sanitize_for_serialization
+        node_dicts = [n for page in pages for n in sanitize(page).get("items", [])]
         cilium: list[dict[str, Any]] = []
         if self._cilium_available:
             try:
-                res = await self._custom.list_cluster_custom_object(
-                    group="cilium.io", version="v2", plural="ciliumnodes"
+                cpages = await list_all_pages(
+                    self._custom.list_cluster_custom_object,
+                    request_timeout=self.request_timeout,
+                    group="cilium.io",
+                    version="v2",
+                    plural="ciliumnodes",
                 )
-                cilium = res.get("items", [])
+                cilium = [cn for page in cpages for cn in _page_items(page)]
             except ApiException as exc:
                 if exc.status in (403, 404):
                     # No Cilium (or no RBAC for it): node addresses and annotations only.
@@ -252,6 +325,9 @@ class HostNetworkPolicySync:
                 else:
                     logger.warning("Could not list CiliumNodes: %s", exc.reason)
                     return None
+            except API_CALL_ERRORS as exc:
+                logger.warning("Could not list CiliumNodes: %s", _describe(exc))
+                return None
         return discover_cidrs(node_dicts, cilium)
 
     async def _owner_references(self) -> list[dict[str, Any]]:
@@ -259,7 +335,9 @@ class HostNetworkPolicySync:
         if self._owner_refs is None and self.operator_deployment:
             try:
                 dep = await self._apps.read_namespaced_deployment(
-                    name=self.operator_deployment, namespace=self.release_namespace
+                    name=self.operator_deployment,
+                    namespace=self.release_namespace,
+                    _request_timeout=self.request_timeout,
                 )
                 self._owner_refs = [
                     {
@@ -269,21 +347,26 @@ class HostNetworkPolicySync:
                         "uid": dep.metadata.uid,
                     }
                 ]
-            except ApiException as exc:
+            except API_CALL_ERRORS as exc:
                 # Never write them ownerless: helm uninstall would then leave them behind. The
                 # caller skips this pass (existing policies stay) and retries at the next resync.
                 raise RuntimeError(
-                    f"Could not read operator Deployment for ownerReferences: {exc.reason}"
+                    f"Could not read operator Deployment for ownerReferences: {_describe(exc)}"
                 ) from exc
         return self._owner_refs or []
 
     # ------------------------------------------------------------------- desired
 
     async def _tenant_namespaces(self) -> list[str]:
-        res = await self._core.list_namespace(label_selector=f"{LABEL_TENANT_NAMESPACE}=true")
+        pages = await list_all_pages(
+            self._core.list_namespace,
+            request_timeout=self.request_timeout,
+            label_selector=f"{LABEL_TENANT_NAMESPACE}=true",
+        )
         return [
             ns.metadata.name
-            for ns in res.items
+            for page in pages
+            for ns in _page_items(page)
             if not (ns.status and ns.status.phase == "Terminating")
         ]
 
@@ -307,17 +390,25 @@ class HostNetworkPolicySync:
 
     # --------------------------------------------------------------------- apply
 
-    async def _apply(self, body: dict[str, Any], existing: Any | None) -> None:
+    async def _apply(self, body: dict[str, Any], existing: Any | None) -> bool:
+        """Create or update one policy; only writes when its content changed. True when the
+        live policy matches ``body`` afterwards."""
         ns, name = body["metadata"]["namespace"], body["metadata"]["name"]
         if existing is None:
+            if not self.is_leader():  # HN-3: re-check right before every write
+                return False
             try:
-                await self._net.create_namespaced_network_policy(namespace=ns, body=body)
+                await self._net.create_namespaced_network_policy(
+                    namespace=ns, body=body, _request_timeout=self.request_timeout
+                )
                 logger.info("Created host-network NetworkPolicy %s/%s", ns, name)
-                return
+                return True
             except ApiException as exc:
                 if exc.status != 409:
                     raise
-                existing = await self._net.read_namespaced_network_policy(name=name, namespace=ns)
+                existing = await self._net.read_namespaced_network_policy(
+                    name=name, namespace=ns, _request_timeout=self.request_timeout
+                )
         annotations = existing.metadata.annotations or {}
         labels = existing.metadata.labels or {}
         md = body["metadata"]
@@ -326,18 +417,51 @@ class HostNetworkPolicySync:
             and all(labels.get(k) == v for k, v in md["labels"].items())
             and _owner_uids(existing) == {o["uid"] for o in md.get("ownerReferences", [])}
         ):
-            return
+            return True
+        if not self.is_leader():
+            return False
         body["metadata"]["resourceVersion"] = existing.metadata.resource_version
-        await self._net.replace_namespaced_network_policy(name=name, namespace=ns, body=body)
+        try:
+            await self._net.replace_namespaced_network_policy(
+                name=name, namespace=ns, body=body, _request_timeout=self.request_timeout
+            )
+        except ApiException as exc:
+            if exc.status == 409:
+                # Another writer (the resync or the pod-create path) changed it since it was
+                # read; whoever won wrote the same desired content or the next pass fixes it.
+                logger.info("NetworkPolicy %s/%s changed concurrently; retrying later", ns, name)
+                return False
+            raise
         logger.info("Updated host-network NetworkPolicy %s/%s", ns, name)
+        return True
 
     async def _owned_policies(self) -> dict[tuple[str, str], Any]:
-        res = await self._net.list_network_policy_for_all_namespaces(
+        pages = await list_all_pages(
+            self._net.list_network_policy_for_all_namespaces,
+            request_timeout=self.request_timeout,
             label_selector=(
                 f"{LABEL_HOST_NETWORK_POLICY}=true,{LABEL_OWNER_NAMESPACE}={self.release_namespace}"
-            )
+            ),
         )
-        return {(p.metadata.namespace, p.metadata.name): p for p in res.items}
+        return {
+            (p.metadata.namespace, p.metadata.name): p for page in pages for p in _page_items(page)
+        }
+
+    async def _is_tenant_namespace(self, namespace: str) -> bool:
+        """Return whether ``namespace`` is an active tenant-labeled namespace (M-14)."""
+        read_ns = getattr(self._core, "read_namespace", None)
+        if read_ns is None:
+            return True
+        try:
+            ns_obj = await read_ns(name=namespace, _request_timeout=self.request_timeout)
+        except ApiException as exc:
+            if exc.status == 404:
+                return False
+            raise
+        if ns_obj.status and ns_obj.status.phase == "Terminating":
+            return False
+        labels = (ns_obj.metadata.labels or {}) if ns_obj.metadata else {}
+        return labels.get(LABEL_TENANT_NAMESPACE) == "true"
 
     async def sync_once(self) -> bool:
         """One reconcile pass (leader only). True when it completed."""
@@ -354,47 +478,111 @@ class HostNetworkPolicySync:
                     self.cidrs = found
                 if self.cidrs is None:
                     return False
-            desired = await self._desired(self.cidrs or set()) if self.enabled else {}
+            # M-14: list existing policies BEFORE desired namespaces so a policy created
+            # concurrently by ensure_tenant_namespace for a brand-new namespace is never
+            # misclassified in (existing - desired) and deleted.
             existing = await self._owned_policies()
-            ok = True
-            for key, body in desired.items():
-                try:
-                    await self._apply(body, existing.get(key))
-                except ApiException as exc:
-                    ok = False
-                    logger.warning("Could not apply NetworkPolicy %s/%s: %s", *key, exc.reason)
-            for key in existing.keys() - desired.keys():
-                try:
-                    await self._net.delete_namespaced_network_policy(name=key[1], namespace=key[0])
-                    logger.info("Deleted host-network NetworkPolicy %s/%s", *key)
-                except ApiException as exc:
-                    if exc.status != 404:
-                        ok = False
-                        logger.warning(
-                            "Could not delete NetworkPolicy %s/%s: %s", *key, exc.reason
-                        )
-            return ok
+            desired = await self._desired(self.cidrs or set()) if self.enabled else {}
+            # HN-2: writes run in bounded parallel; _apply only writes changed policies.
+            sem = asyncio.Semaphore(self.max_parallel)
 
-    async def ensure_tenant_namespace(self, namespace: str) -> None:
-        """Apply the tenant policy in ``namespace`` now (before agent pods start there)."""
+            async def apply_one(key: tuple[str, str], body: dict[str, Any]) -> bool:
+                async with sem:
+                    try:
+                        ok = await self._apply(body, existing.get(key))
+                    except API_CALL_ERRORS as exc:
+                        logger.warning(
+                            "Could not apply NetworkPolicy %s/%s: %s", *key, _describe(exc)
+                        )
+                        return False
+                    if ok and key[1] == HOST_NETWORK_TENANT_POLICY:
+                        self._tenant_applied[key[0]] = body["metadata"]["annotations"][
+                            ANNOTATION_SPEC_HASH
+                        ]
+                    return ok
+
+            async def delete_one(key: tuple[str, str]) -> bool:
+                async with sem:
+                    if key[1] == HOST_NETWORK_TENANT_POLICY:
+                        self._tenant_applied.pop(key[0], None)
+                    if not self.is_leader():
+                        return False
+                    try:
+                        await self._net.delete_namespaced_network_policy(
+                            name=key[1], namespace=key[0], _request_timeout=self.request_timeout
+                        )
+                        logger.info("Deleted host-network NetworkPolicy %s/%s", *key)
+                    except ApiException as exc:
+                        if exc.status != 404:
+                            logger.warning(
+                                "Could not delete NetworkPolicy %s/%s: %s", *key, exc.reason
+                            )
+                            return False
+                    except API_CALL_ERRORS as exc:
+                        logger.warning(
+                            "Could not delete NetworkPolicy %s/%s: %s", *key, _describe(exc)
+                        )
+                        return False
+                    return True
+
+            results = await asyncio.gather(
+                *(apply_one(key, body) for key, body in desired.items()),
+                *(delete_one(key) for key in existing.keys() - desired.keys()),
+            )
+            # Forget namespaces that are gone or no longer tenants: a namespace re-created under
+            # the same name must get its policy again on the pod-create path, and per-namespace
+            # locks must not grow unboundedly (M-14).
+            current = {ns for ns, name in desired if name == HOST_NETWORK_TENANT_POLICY}
+            for ns in list(self._tenant_applied):
+                if ns not in current:
+                    self._tenant_applied.pop(ns, None)
+            for ns in list(self._ns_locks):
+                if ns not in current and not self._ns_locks[ns].locked():
+                    self._ns_locks.pop(ns, None)
+            return all(results) and self.is_leader()
+
+    async def ensure_tenant_namespace(self, namespace: str, timeout: float = 10.0) -> None:
+        """Apply the tenant policy in ``namespace`` now (before agent pods start there).
+
+        Runs on the per-agent pod-create path, so it never waits for a full resync pass
+        (HN-1): it takes only a per-namespace lock, returns at once when this namespace's
+        policy is already known to be current, and gives up after ``timeout`` seconds.
+        """
         if self.tenant is None or not self.is_leader():
             return
-        async with self._lock:
-            if self.cidrs is None:
-                self.cidrs = await self.discover()
-            spec = build_policy_spec(self.tenant, self.cidrs or set())
-            if spec is None:
-                return
-            body = build_policy(HOST_NETWORK_TENANT_POLICY, namespace, spec, self.release_namespace)
-            existing = None
-            try:
-                existing = await self._net.read_namespaced_network_policy(
-                    name=HOST_NETWORK_TENANT_POLICY, namespace=namespace
+        async with asyncio.timeout(timeout):
+            lock = self._ns_locks.setdefault(namespace, asyncio.Lock())
+            async with lock:
+                if self.cidrs is None:
+                    async with self._discover_lock:
+                        if self.cidrs is None:
+                            self.cidrs = await self.discover()
+                spec = build_policy_spec(self.tenant, self.cidrs or set())
+                if spec is None:
+                    return
+                body = build_policy(
+                    HOST_NETWORK_TENANT_POLICY, namespace, spec, self.release_namespace
                 )
-            except ApiException as exc:
-                if exc.status != 404:
-                    raise
-            await self._apply(body, existing)
+                want = body["metadata"]["annotations"][ANNOTATION_SPEC_HASH]
+                if self._tenant_applied.get(namespace) == want:
+                    return
+                # M-14: align with sync_once() so non-tenant-labeled or terminating namespaces
+                # do not get a policy that sync_once() deletes 15s later.
+                if not await self._is_tenant_namespace(namespace):
+                    self._tenant_applied.pop(namespace, None)
+                    return
+                existing = None
+                try:
+                    existing = await self._net.read_namespaced_network_policy(
+                        name=HOST_NETWORK_TENANT_POLICY,
+                        namespace=namespace,
+                        _request_timeout=self.request_timeout,
+                    )
+                except ApiException as exc:
+                    if exc.status != 404:
+                        raise
+                if await self._apply(body, existing):
+                    self._tenant_applied[namespace] = want
 
     async def run(self) -> None:
         """Resync loop. With discovery off, runs until one cleanup pass has completed."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import sys
+import threading
 import wave
 from array import array
 from typing import Literal
@@ -125,6 +126,7 @@ class SessionAudioRecorder:
         # Keep max_pcm_bytes aligned to 2-byte int16 sample boundaries.
         self.max_pcm_bytes = max(2, max_pcm_bytes - (max_pcm_bytes % 2))
         self._max_samples = self.max_pcm_bytes // 2
+        self._lock = threading.Lock()
         self._pcm = bytearray()
         self._user_cursor_samples = 0
         self._bot_cursor_samples = 0
@@ -133,16 +135,28 @@ class SessionAudioRecorder:
 
     @property
     def has_audio(self) -> bool:
-        return self._frames_captured > 0 and len(self._pcm) > 0
+        with self._lock:
+            return self._frames_captured > 0 and len(self._pcm) > 0
 
     @property
     def size_bytes(self) -> int:
-        return len(self._pcm)
+        with self._lock:
+            return len(self._pcm)
 
     @property
     def duration_ms(self) -> int:
-        total_samples = len(self._pcm) // 2
+        with self._lock:
+            total_samples = len(self._pcm) // 2
         return int(total_samples * 1000 / self.sample_rate)
+
+    def clear(self) -> None:
+        """Release buffered PCM audio safely across worker and event-loop threads (M-19)."""
+        with self._lock:
+            self._pcm.clear()
+            self._user_cursor_samples = 0
+            self._bot_cursor_samples = 0
+            self._frames_captured = 0
+            self.truncated = False
 
     def append_frame(
         self,
@@ -166,70 +180,73 @@ class SessionAudioRecorder:
         if chunk_samples <= 0:
             return 0
 
-        cursor = self._user_cursor_samples if track == "user" else self._bot_cursor_samples
-        if offset_ms is not None and offset_ms > 0:
-            offset_samples = int(offset_ms * self.sample_rate // 1000)
-            # Jump forward on silence gaps (>100ms), while keeping burst chunks contiguous.
-            gap_threshold = self.sample_rate // 10
-            start_sample = offset_samples if offset_samples > cursor + gap_threshold else cursor
-        else:
-            start_sample = cursor
+        with self._lock:
+            cursor = self._user_cursor_samples if track == "user" else self._bot_cursor_samples
+            if offset_ms is not None and offset_ms > 0:
+                offset_samples = int(offset_ms * self.sample_rate // 1000)
+                # Jump forward on silence gaps (>100ms), while keeping burst chunks contiguous.
+                gap_threshold = self.sample_rate // 10
+                start_sample = offset_samples if offset_samples > cursor + gap_threshold else cursor
+            else:
+                start_sample = cursor
 
-        if start_sample >= self._max_samples:
-            self.truncated = True
-            return 0
+            if start_sample >= self._max_samples:
+                self.truncated = True
+                return 0
 
-        if start_sample + chunk_samples > self._max_samples:
-            chunk_samples = self._max_samples - start_sample
-            mono_16k = mono_16k[: chunk_samples * 2]
-            self.truncated = True
+            if start_sample + chunk_samples > self._max_samples:
+                chunk_samples = self._max_samples - start_sample
+                mono_16k = mono_16k[: chunk_samples * 2]
+                self.truncated = True
 
-        start_byte = start_sample * 2
-        end_byte = start_byte + len(mono_16k)
-        cur_len = len(self._pcm)
+            start_byte = start_sample * 2
+            end_byte = start_byte + len(mono_16k)
+            cur_len = len(self._pcm)
 
-        if start_byte >= cur_len:
-            if start_byte > cur_len:
-                self._pcm.extend(b"\x00" * (start_byte - cur_len))
-            self._pcm.extend(mono_16k)
-        else:
-            # Mix overlapping slice with saturated 16-bit addition, then append any tail.
-            overlap_end = min(cur_len, end_byte)
-            overlap_bytes = overlap_end - start_byte
-            existing = array("h")
-            existing.frombytes(self._pcm[start_byte:overlap_end])
-            incoming = array("h")
-            incoming.frombytes(mono_16k[:overlap_bytes])
-            if sys.byteorder != "little":
-                existing.byteswap()
-                incoming.byteswap()
-            for i in range(len(existing)):
-                mixed = existing[i] + incoming[i]
-                if mixed > 32767:
-                    mixed = 32767
-                elif mixed < -32768:
-                    mixed = -32768
-                existing[i] = mixed
-            if sys.byteorder != "little":
-                existing.byteswap()
-            self._pcm[start_byte:overlap_end] = existing.tobytes()
-            if end_byte > cur_len:
-                self._pcm.extend(mono_16k[overlap_bytes:])
+            if start_byte >= cur_len:
+                if start_byte > cur_len:
+                    self._pcm.extend(b"\x00" * (start_byte - cur_len))
+                self._pcm.extend(mono_16k)
+            else:
+                # Mix overlapping slice with saturated 16-bit addition, then append any tail.
+                overlap_end = min(cur_len, end_byte)
+                overlap_bytes = overlap_end - start_byte
+                existing = array("h")
+                existing.frombytes(self._pcm[start_byte:overlap_end])
+                incoming = array("h")
+                incoming.frombytes(mono_16k[:overlap_bytes])
+                if sys.byteorder != "little":
+                    existing.byteswap()
+                    incoming.byteswap()
+                for i in range(len(existing)):
+                    mixed = existing[i] + incoming[i]
+                    if mixed > 32767:
+                        mixed = 32767
+                    elif mixed < -32768:
+                        mixed = -32768
+                    existing[i] = mixed
+                if sys.byteorder != "little":
+                    existing.byteswap()
+                self._pcm[start_byte:overlap_end] = existing.tobytes()
+                if end_byte > cur_len:
+                    self._pcm.extend(mono_16k[overlap_bytes:])
 
-        new_cursor = start_sample + chunk_samples
-        if track == "user":
-            self._user_cursor_samples = new_cursor
-        else:
-            self._bot_cursor_samples = new_cursor
-        self._frames_captured += 1
-        return chunk_samples
+            new_cursor = start_sample + chunk_samples
+            if track == "user":
+                self._user_cursor_samples = new_cursor
+            else:
+                self._bot_cursor_samples = new_cursor
+            self._frames_captured += 1
+            return chunk_samples
 
     def to_wav_bytes(self) -> bytes:
         """Serialize the recorded 16kHz 16-bit mono PCM buffer into RIFF WAVE bytes."""
+        with self._lock:
+            pcm_copy = bytes(self._pcm)
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(self.sample_rate)
-            wf.writeframes(bytes(self._pcm))
+            wf.writeframes(pcm_copy)
         return buf.getvalue()

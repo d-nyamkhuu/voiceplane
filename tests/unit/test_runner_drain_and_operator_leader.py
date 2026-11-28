@@ -13,6 +13,13 @@ from typing import Any
 import httpx
 import pytest
 from kubernetes_asyncio.client.exceptions import ApiException
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    InputDTMFFrame,
+    KeypadEntry,
+    OutputAudioRawFrame,
+    OutputDTMFFrame,
+)
 from voiceplane_common.constants import PodState, TransportType
 from voiceplane_common.models import ActivatePodRequest
 from voiceplane_operator.leader import LeaseLeaderElector
@@ -139,23 +146,24 @@ async def test_runner_auto_record_uploads_wav_with_retry_on_503(
         assert args.timeline is not None
         obs = SessionTimelineObserver(args.timeline)
 
-        class InputAudioRawFrame:
-            id = 101
-            audio = _pcm16(16000, 100)
-            sample_rate = 16000
-            num_channels = 1
-
-        class OutputAudioRawFrame:
-            id = 102
-            audio = _pcm16(16000, 100)
-            sample_rate = 16000
-            num_channels = 1
-
+        # Timeline frames are matched with isinstance against the real pipecat classes.
         await obs.on_push_frame(
-            SimpleNamespace(frame=InputAudioRawFrame(), source="in", first_push=True)
+            SimpleNamespace(
+                frame=InputAudioRawFrame(
+                    audio=_pcm16(16000, 100), sample_rate=16000, num_channels=1
+                ),
+                source="in",
+                first_push=True,
+            )
         )
         await obs.on_push_frame(
-            SimpleNamespace(frame=OutputAudioRawFrame(), source="out", first_push=True)
+            SimpleNamespace(
+                frame=OutputAudioRawFrame(
+                    audio=_pcm16(16000, 100), sample_rate=16000, num_channels=1
+                ),
+                source="out",
+                first_push=True,
+            )
         )
 
     runner = AgentRunner(bot_fn=rec_bot, auto_exit_on_complete=False)
@@ -185,16 +193,12 @@ async def test_timeline_observer_captures_input_and_output_dtmf_frames() -> None
     collector = SessionTimelineCollector(session_id="dtmf-obs-1", pod_name="dtmf-pod-1")
     obs = SessionTimelineObserver(collector)
 
-    class InputDTMFFrame:
-        id = 1
-        button = SimpleNamespace(value="7")
+    # Timeline frames are matched with isinstance against the real pipecat classes.
+    in_dtmf = InputDTMFFrame(button=KeypadEntry.SEVEN)
+    out_dtmf = OutputDTMFFrame(buttons=[KeypadEntry.NINE, KeypadEntry.POUND])
 
-    class OutputDTMFFrame:
-        id = 2
-        buttons = [SimpleNamespace(value="9"), SimpleNamespace(value="#")]
-
-    await obs.on_push_frame(SimpleNamespace(frame=InputDTMFFrame(), source="in", first_push=True))
-    await obs.on_push_frame(SimpleNamespace(frame=OutputDTMFFrame(), source="out", first_push=True))
+    await obs.on_push_frame(SimpleNamespace(frame=in_dtmf, source="in", first_push=True))
+    await obs.on_push_frame(SimpleNamespace(frame=out_dtmf, source="out", first_push=True))
 
     evts = collector.recorded_events
     assert [(e.eventType, e.actor, e.payload["digit"]) for e in evts] == [
@@ -248,8 +252,15 @@ async def test_operator_lease_leader_election_acquire_renew_failover_and_conflic
     assert await op1.try_acquire_or_renew() is True
     assert op1.is_leader is True
 
-    # Expire lease -> op2 takes over
+    # A back-dated renew_time alone (e.g. a skewed clock) no longer expires the lease (RES-6):
+    # op2 judges expiry only by its own monotonic clock since it last saw the lease change.
     api.lease.spec.renew_time = datetime.now(UTC) - timedelta(seconds=30)
+    assert await op2.try_acquire_or_renew() is False
+    assert op2.is_leader is False
+
+    # op1 stops renewing; once op2 has seen the same lease unchanged for longer than its
+    # duration, op2 takes over.
+    op2._observed_at_monotonic -= 11
     assert await op2.try_acquire_or_renew() is True
     assert op2.is_leader is True
 

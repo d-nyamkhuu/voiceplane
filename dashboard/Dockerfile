@@ -1,14 +1,21 @@
 # Stage 1: Build React SPA
-FROM node:24-alpine AS builder
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS builder
 WORKDIR /build
 COPY dashboard/package.json dashboard/package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY dashboard/index.html dashboard/tsconfig.json dashboard/vite.config.ts ./
+COPY dashboard/public ./public
 COPY dashboard/src ./src
 RUN npm run build
 
 # Stage 2: Official unprivileged NGINX serving SPA + proxying API/WS to Gateway
-FROM nginx/nginx-unprivileged:1.30-alpine
+FROM nginx/nginx-unprivileged:1.30-alpine@sha256:637c35e46af7bc0dd3d3bcf7162e004e13ab3b370fde7cd416e2ac410b5a985a
+
+# Pull Alpine security fixes the upstream image tag has not been rebuilt with yet (e.g. libxml2),
+# then drop back to the image's numeric unprivileged UID (101) so runAsNonRoot stays satisfied.
+USER root
+RUN apk upgrade --no-cache
+USER 101
 
 # Only these variables are substituted by the image's envsubst entrypoint; nginx's own $vars
 # are left untouched. Empty defaults keep the literal ${...} out of the rendered config.

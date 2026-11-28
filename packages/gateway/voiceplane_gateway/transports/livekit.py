@@ -111,9 +111,7 @@ def mint_livekit_sip_token(
     return _mint(api_key, api_secret, ttl_seconds, grants)
 
 
-def _mint_room_admin_token(
-    api_key: str, api_secret: str, room_name: str | None = None
-) -> str:
+def _mint_room_admin_token(api_key: str, api_secret: str, room_name: str | None = None) -> str:
     """Short-lived ``roomCreate``/``roomAdmin`` token for RoomService RPCs (no ``jti``)."""
     video: dict[str, object] = {"roomCreate": True, "roomAdmin": True, "roomList": True}
     if room_name:
@@ -529,9 +527,7 @@ async def _build_custom_livekit_provisioner(
             resolve_dns=False,
         )
     except SSRFBlockedError as exc:
-        raise HTTPException(
-            status_code=400, detail=f"Invalid LiveKit internal URL: {exc}"
-        ) from exc
+        raise HTTPException(status_code=400, detail=f"Invalid LiveKit internal URL: {exc}") from exc
     return LiveKitProvisioner(
         client_url=custom_lk_url,
         internal_url=custom_lk_internal,
@@ -548,10 +544,16 @@ async def resolve_agent_livekit_provisioner(
     """Resolve the custom per-agent LiveKitProvisioner if configured, else platform LiveKit."""
     if ctx.k8s.connected:
         try:
-            agent = await ctx.k8s.get_agent(agent_name, namespace=namespace)
-        except Exception:
-            logger.debug("Could not load agent %s/%s for LiveKit resolution", namespace, agent_name)
-            return ctx.livekit
+            agent = await ctx.k8s.get_agent_cached(agent_name, namespace=namespace)
+        except Exception as exc:
+            # Never fall back to the platform server here: an agent with its own LiveKit
+            # would have its room deletion, transfer or recording sent to the wrong server.
+            logger.warning(
+                "Could not load agent %s/%s for LiveKit resolution: %s", namespace, agent_name, exc
+            )
+            raise HTTPException(
+                status_code=503, detail="Could not resolve the agent's LiveKit server"
+            ) from exc
         if agent is not None:
             # Propagate HTTPException (SSRF / missing custom credentials) instead of silently
             # falling back to the shared platform LiveKit server.

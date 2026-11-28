@@ -55,6 +55,39 @@ PrewarmFunc = Callable[[], Awaitable[Any] | Any]
 _COMPLETE_RETRY_BACKOFFS: tuple[float, ...] = (0.2, 0.6, 1.5)
 _RECORDING_RETRY_BACKOFFS: tuple[float, ...] = (0.2, 0.6)
 
+# SessionCompletionRequest.exitReason is capped at 1024 characters; stay safely under it.
+_MAX_EXIT_REASON_CHARS = 1000
+# Deadlines for the post-session I/O, which runs in its own task (see _finish_session).
+_TIMELINE_CLOSE_TIMEOUT_SECONDS = 20.0
+_RECORDING_UPLOAD_TIMEOUT_SECONDS = 30.0
+_COMPLETE_CALLBACK_TIMEOUT_SECONDS = 45.0
+_SESSION_CLEANUP_TIMEOUT_SECONDS = (
+    _TIMELINE_CLOSE_TIMEOUT_SECONDS
+    + _RECORDING_UPLOAD_TIMEOUT_SECONDS
+    + _COMPLETE_CALLBACK_TIMEOUT_SECONDS
+    + 5.0
+)
+# /stop: how long the bot gets to exit on its own before its task is cancelled, and how long
+# /stop then waits for the cleanup. The gateway's /stop client gives up after 10 s.
+_STOP_GRACE_WS_SECONDS = 0.5
+_STOP_GRACE_SECONDS = 5.0
+_STOP_CLEANUP_WAIT_SECONDS = 2.0
+
+
+def _truncate_exit_reason(reason: str | None) -> str | None:
+    if reason is None or len(reason) <= _MAX_EXIT_REASON_CHARS:
+        return reason
+    return reason[: _MAX_EXIT_REASON_CHARS - 1] + "…"
+
+
+async def _wait_event(event: asyncio.Event, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``event``; return whether it is set."""
+    if event.is_set():
+        return True
+    with suppress(TimeoutError):
+        await asyncio.wait_for(event.wait(), timeout=timeout)
+    return event.is_set()
+
 
 def load_bot_entrypoint(target: str) -> tuple[BotFunc, PrewarmFunc | None, Any]:
     """Load `module:func` entrypoint, optional `prewarm` hook, and optional `register_routes`."""
@@ -92,9 +125,7 @@ class AgentRunner:
         self.command_key = os.getenv("VOICEPLANE_RUNNER_COMMAND_KEY", "")
         self.callback_key = os.getenv("VOICEPLANE_RUNNER_CALLBACK_KEY", "")
         self.reuse_policy = (
-            ReusePolicy(reuse_policy)
-            if isinstance(reuse_policy, str)
-            else reuse_policy
+            ReusePolicy(reuse_policy) if isinstance(reuse_policy, str) else reuse_policy
         )
         self.auto_exit_on_complete = auto_exit_on_complete
         self.dev_mode = dev_mode
@@ -117,6 +148,12 @@ class AgentRunner:
         self._offer_received = asyncio.Event()
         self._active_session_done = asyncio.Event()
         self._active_session_done.set()
+        # Set once the session's bot coroutine has returned/raised (its cleanup may still run).
+        self._bot_exited = asyncio.Event()
+        self._bot_exited.set()
+        # Post-session cleanup tasks (timeline flush, recording, completion callback). Held
+        # here so they aren't garbage-collected, and so begin_drain can wait for them.
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
         self._smallwebrtc_handler: Any = None
         self._smallwebrtc_pc_id: str | None = None
         self._dtmf_history: list[str] = []
@@ -178,6 +215,7 @@ class AgentRunner:
             self._ws_connected = asyncio.Event()
             self._offer_received = asyncio.Event()
             self._active_session_done = asyncio.Event()
+            self._bot_exited = asyncio.Event()
 
             if req.transport in (
                 TransportType.LIVEKIT,
@@ -186,10 +224,7 @@ class AgentRunner:
                 TransportType.MOQ,
             ):
                 runner_args = self._build_outbound_args(req)
-                self._active_task = asyncio.create_task(
-                    self._run_session_wrapper(req, runner_args),
-                    name=f"session-{req.sessionId}",
-                )
+                self._active_task = self._start_session_task(req, runner_args)
             elif req.transport in (TransportType.WEBSOCKET, TransportType.SMALLWEBRTC):
                 self._connect_watchdog_task = asyncio.create_task(
                     self._watch_inbound_connect(req),
@@ -203,14 +238,54 @@ class AgentRunner:
                 "transport": req.transport,
             }
 
+    def _terminate_preconnect_locked(
+        self,
+        expected_req: ActivatePodRequest | None,
+        *,
+        status: str,
+        exit_reason: str,
+    ) -> tuple[asyncio.Task[Any] | None, asyncio.Event | None]:
+        """Claim and spawn cleanup for an active pre-connect session (caller holds _get_lock()).
+
+        Idempotent and identity-guarded (H-10): returns ``(cleanup_task, done_event)`` if this
+        call claimed teardown, or ``(None, existing_done_event)`` if teardown already started.
+        """
+        req = self._active_request
+        if (
+            self.state not in (PodState.ACTIVE, PodState.DRAINING)
+            or req is None
+            or self._active_task is not None
+        ):
+            return None, None
+        if expected_req is not None and req is not expected_req:
+            return None, None
+        done_event = self._active_session_done
+        if self._bot_exited.is_set():
+            return None, done_event
+        # Mark bot_exited synchronously so no concurrent /stop, timeout, or late inbound
+        # WS/WebRTC connection can start a bot or duplicate teardown for this session.
+        self._bot_exited.set()
+        self._cancel_connect_watchdog()
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        handler, self._smallwebrtc_handler = self._smallwebrtc_handler, None
+        self._smallwebrtc_pc_id = None
+        cleanup = self._spawn_cleanup(
+            req,
+            None,
+            status,
+            exit_reason,
+            done_event,
+            smallwebrtc_handler=handler,
+        )
+        return cleanup, done_event
+
     async def _watch_inbound_connect(self, req: ActivatePodRequest) -> None:
         """Fail-safe handshake watchdog if a WS or SmallWebRTC client never connects."""
         connect_timeout_env = float(os.getenv("VOICEPLANE_CONNECT_TIMEOUT_SECONDS", "45"))
         timeout_secs = max(0.05, min(connect_timeout_env, float(req.idleTimeoutSeconds)))
         ready_ev = (
-            self._ws_connected
-            if req.transport == TransportType.WEBSOCKET
-            else self._offer_received
+            self._ws_connected if req.transport == TransportType.WEBSOCKET else self._offer_received
         )
         try:
             await asyncio.wait_for(ready_ev.wait(), timeout=timeout_secs)
@@ -220,11 +295,13 @@ class AgentRunner:
         except asyncio.CancelledError:
             return
 
+        cleanup: asyncio.Task[Any] | None = None
         async with self._get_lock():
             if (
                 self.state not in (PodState.ACTIVE, PodState.DRAINING)
                 or self._active_request is not req
                 or ready_ev.is_set()
+                or self._active_task is not None
             ):
                 return
             logger.warning(
@@ -233,40 +310,16 @@ class AgentRunner:
                 req.transport,
                 timeout_secs,
             )
-            if self._smallwebrtc_handler is not None:
-                with suppress(Exception):
-                    await self._smallwebrtc_handler.close()
-                self._smallwebrtc_handler = None
-            self._smallwebrtc_pc_id = None
-            self._active_request = None
-            self._active_task = None
-            self._active_runner_args = None
-            self._cancel_event = None
             self._connect_watchdog_task = None
-
-        await self._notify_gateway_complete(
-            req,
-            "timeout",
-            "Client did not connect within handshake timeout",
-            metrics={},
-        )
-
-        should_exit = False
-        async with self._get_lock():
-            if self.draining or self.reuse_policy == ReusePolicy.NEVER:
-                self.state = PodState.TERMINATED
-                should_exit = self.auto_exit_on_complete and not self.draining
-            else:
-                self.state = PodState.WARM
-            self._active_session_done.set()
-
-        if should_exit:
-            logger.info(
-                "Session %s connect-timed-out (reusePolicy=%s); terminating pod cleanly",
-                req.sessionId,
-                self.reuse_policy,
+            cleanup, _ = self._terminate_preconnect_locked(
+                req,
+                status="timeout",
+                exit_reason="Client did not connect within handshake timeout",
             )
-            asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
+
+        if cleanup is not None:
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(cleanup)
 
     def _build_outbound_args(self, req: ActivatePodRequest) -> RunnerArguments:
         assert self._cancel_event is not None
@@ -333,8 +386,10 @@ class AgentRunner:
             if req.transport != TransportType.WEBSOCKET:
                 await websocket.close(code=1008, reason="Active session is not WebSocket")
                 return
-            if self._ws_connected.is_set() or (
-                self._active_task is not None and not self._active_task.done()
+            if (
+                self._ws_connected.is_set()
+                or self._bot_exited.is_set()
+                or (self._active_task is not None and not self._active_task.done())
             ):
                 await websocket.close(code=1008, reason="Session already has an active connection")
                 return
@@ -357,10 +412,7 @@ class AgentRunner:
                 cancel_event=cancel_event,
             )
             self._active_ws = websocket
-            bot_task = asyncio.create_task(
-                self._run_session_wrapper(req, runner_args),
-                name=f"session-{req.sessionId}",
-            )
+            bot_task = self._start_session_task(req, runner_args)
             self._active_task = bot_task
 
         try:
@@ -407,7 +459,11 @@ class AgentRunner:
 
         async with self._get_lock():
             req = self._active_request
-            if self.state not in (PodState.ACTIVE, PodState.DRAINING) or req is None:
+            if (
+                self.state not in (PodState.ACTIVE, PodState.DRAINING)
+                or req is None
+                or self._bot_exited.is_set()
+            ):
                 raise HTTPException(status_code=409, detail="No active SmallWebRTC session")
             if req.transport != TransportType.SMALLWEBRTC:
                 raise HTTPException(status_code=400, detail="Active session is not SmallWebRTC")
@@ -425,10 +481,19 @@ class AgentRunner:
 
         async def _on_connection(webrtc_connection: Any) -> None:
             async with self._get_lock():
-                self._offer_received.set()
-                self._cancel_connect_watchdog()
-                # Guard against duplicate bot pipelines during WebRTC SDP renegotiations.
-                if self._active_task is None or self._active_task.done():
+                # POD-11: a late callback from an earlier session's in-flight offer must not
+                # start that session's bot (or mark the offer received) for the current one.
+                stale = self._active_request is not req or self._cancel_event is not cancel_event
+                if not stale:
+                    self._offer_received.set()
+                    self._cancel_connect_watchdog()
+                # Guard against duplicate bot pipelines during WebRTC SDP renegotiations, and
+                # against restarting the bot while a finished session is still cleaning up.
+                if (
+                    not stale
+                    and (self._active_task is None or self._active_task.done())
+                    and not self._bot_exited.is_set()
+                ):
                     runner_args = SmallWebRTCRunnerArguments(
                         session_id=req.sessionId,
                         body=req.body,
@@ -438,10 +503,14 @@ class AgentRunner:
                         offer_type=offer_type,
                         ice_servers=req.iceServers or [],
                     )
-                    self._active_task = asyncio.create_task(
-                        self._run_session_wrapper(req, runner_args),
-                        name=f"session-{req.sessionId}",
-                    )
+                    self._active_task = self._start_session_task(req, runner_args)
+            if stale:
+                logger.warning(
+                    "Ignoring SmallWebRTC connection for session %s: no longer the active session",
+                    req.sessionId,
+                )
+                with suppress(Exception):
+                    await webrtc_connection.disconnect()
 
         sw_req = SmallWebRTCRequest(
             sdp=sdp_str,
@@ -569,56 +638,35 @@ class AgentRunner:
 
         task = self._active_task
         if task is not None and not task.done() and task is not asyncio.current_task():
-            wait_secs = 0.5 if ws is not None else 5.0
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=wait_secs)
-            except TimeoutError:
+            bot_exited = self._bot_exited
+            session_done = self._active_session_done
+            grace = _STOP_GRACE_WS_SECONDS if ws is not None else _STOP_GRACE_SECONDS
+            # Wait for the bot itself to exit, not for the whole session: the timeline flush,
+            # recording upload and completion callback run in their own task, which cancelling
+            # the session task cannot interrupt (POD-3).
+            if not await _wait_event(bot_exited, grace):
                 logger.warning(
                     "Pod %s active session did not exit within %.1fs on /stop; cancelling task",
                     self.pod_name,
-                    wait_secs,
+                    grace,
                 )
                 task.cancel()
-                with suppress(TimeoutError, asyncio.CancelledError, Exception):
-                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
-            except (asyncio.CancelledError, Exception):
-                pass
+            await _wait_event(session_done, _STOP_CLEANUP_WAIT_SECONDS)
         elif task is None and self.state in (PodState.ACTIVE, PodState.DRAINING):
-            # Session was stopped before any inbound WS/WebRTC client connected.
-            pending_req: ActivatePodRequest | None = None
-            should_exit = False
+            # Session was stopped before any inbound WS/WebRTC client connected (H-10):
+            # route through _terminate_preconnect_locked -> _spawn_cleanup so teardown is
+            # identity-guarded, tracked in _cleanup_tasks, and releases Cooldown pods to WARM
+            # before notifying the gateway (POD-10) even if /stop's request handler is cancelled.
+            done_event: asyncio.Event | None = None
             async with self._get_lock():
                 if self._active_task is None and self.state in (PodState.ACTIVE, PodState.DRAINING):
-                    pending_req = self._active_request
-                    if self._smallwebrtc_handler is not None:
-                        with suppress(Exception):
-                            await self._smallwebrtc_handler.close()
-                        self._smallwebrtc_handler = None
-                    self._smallwebrtc_pc_id = None
-
-            if pending_req is not None:
-                await self._notify_gateway_complete(
-                    pending_req, "cancelled", reason, metrics={}
-                )
-
-            async with self._get_lock():
-                if (
-                    self._active_task is None
-                    and self._active_request is pending_req
-                    and self.state in (PodState.ACTIVE, PodState.DRAINING)
-                ):
-                    self._active_request = None
-                    self._active_runner_args = None
-                    self._cancel_event = None
-                    if self.draining or self.reuse_policy == ReusePolicy.NEVER:
-                        self.state = PodState.TERMINATED
-                        should_exit = self.auto_exit_on_complete and not self.draining
-                    else:
-                        self.state = PodState.WARM
-                    self._active_session_done.set()
-
-            if should_exit:
-                asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
+                    _, done_event = self._terminate_preconnect_locked(
+                        None,
+                        status="cancelled",
+                        exit_reason=reason,
+                    )
+            if done_event is not None:
+                await _wait_event(done_event, _STOP_CLEANUP_WAIT_SECONDS)
 
         return {"stopped": True, "reason": reason}
 
@@ -626,9 +674,7 @@ class AgentRunner:
         """Mark pod as draining; wait for active calls unless force-stopped."""
         self.draining = True
         if self.state in (PodState.ACTIVE, PodState.DRAINING):
-            if self._force_stop or (
-                self._cancel_event is not None and self._cancel_event.is_set()
-            ):
+            if self._force_stop or (self._cancel_event is not None and self._cancel_event.is_set()):
                 logger.info(
                     "Pod %s shutting down after explicit stop; cancelling any remaining task",
                     self.pod_name,
@@ -637,6 +683,11 @@ class AgentRunner:
                 task = self._active_task
                 if task is not None and not task.done():
                     task.cancel()
+                elif task is None:
+                    async with self._get_lock():
+                        self._terminate_preconnect_locked(
+                            None, status="cancelled", exit_reason="Pod shutting down"
+                        )
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._active_session_done.wait(), timeout=5.0)
             else:
@@ -657,13 +708,96 @@ class AgentRunner:
                     task = self._active_task
                     if task is not None and not task.done():
                         task.cancel()
+                    elif task is None:
+                        async with self._get_lock():
+                            self._terminate_preconnect_locked(
+                                None, status="timeout", exit_reason="Pod drain timed out"
+                            )
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self._active_session_done.wait(), timeout=5.0)
+        # The session releases the pod before its completion callback is sent (POD-10), so the
+        # state can already be WARM/TERMINATED while that callback (and the recording upload)
+        # is in flight. Don't let shutdown cut it off.
+        pending_cleanup = [t for t in self._cleanup_tasks if not t.done()]
+        if pending_cleanup:
+            logger.info(
+                "Pod %s waiting for %d session cleanup task(s) before shutdown",
+                self.pod_name,
+                len(pending_cleanup),
+            )
+            await asyncio.wait(pending_cleanup, timeout=_SESSION_CLEANUP_TIMEOUT_SECONDS)
         self.state = PodState.TERMINATED
 
-    async def _run_session_wrapper(
+    def _start_session_task(
         self, req: ActivatePodRequest, runner_args: RunnerArguments
+    ) -> asyncio.Task[Any]:
+        """Create the session task; a done-callback covers a cancel that lands before it starts."""
+        done_event = self._active_session_done
+        bot_exited = self._bot_exited
+        task = asyncio.create_task(
+            self._run_session_wrapper(
+                req, runner_args, done_event=done_event, bot_exited=bot_exited
+            ),
+            name=f"session-{req.sessionId}",
+        )
+        task.add_done_callback(lambda t: self._on_session_task_done(t, req, done_event, bot_exited))
+        return task
+
+    def _on_session_task_done(
+        self,
+        task: asyncio.Task[Any],
+        req: ActivatePodRequest,
+        done_event: asyncio.Event,
+        bot_exited: asyncio.Event,
     ) -> None:
+        # The wrapper sets bot_exited first thing in its finally. If it is unset, the task was
+        # cancelled before its first step, so its try/finally never ran and nothing would
+        # release the pod or report the session.
+        if bot_exited.is_set():
+            return
+        bot_exited.set()
+        try:
+            self._spawn_cleanup(
+                req, None, "cancelled", "Session cancelled before it started", done_event
+            )
+        except RuntimeError:  # event loop is closing
+            self._release_session(req)
+            done_event.set()
+
+    def _spawn_cleanup(
+        self,
+        req: ActivatePodRequest,
+        collector: SessionTimelineCollector | None,
+        status: str,
+        exit_reason: str | None,
+        done_event: asyncio.Event,
+        smallwebrtc_handler: Any = None,
+    ) -> asyncio.Task[Any]:
+        cleanup = asyncio.get_running_loop().create_task(
+            self._finish_session(
+                req,
+                collector,
+                status,
+                exit_reason,
+                done_event,
+                smallwebrtc_handler=smallwebrtc_handler,
+            ),
+            name=f"session-cleanup-{req.sessionId}",
+        )
+        self._cleanup_tasks.add(cleanup)
+        cleanup.add_done_callback(self._cleanup_tasks.discard)
+        return cleanup
+
+    async def _run_session_wrapper(
+        self,
+        req: ActivatePodRequest,
+        runner_args: RunnerArguments,
+        *,
+        done_event: asyncio.Event | None = None,
+        bot_exited: asyncio.Event | None = None,
+    ) -> None:
+        done_event = done_event if done_event is not None else self._active_session_done
+        bot_exited = bot_exited if bot_exited is not None else self._bot_exited
         status = "completed"
         exit_reason: str | None = None
         collector = SessionTimelineCollector(
@@ -721,58 +855,128 @@ class AgentRunner:
             )
             logger.exception("Session %s failed with error", req.sessionId)
         finally:
+            # Everything up to the spawn is synchronous, so a cancel can't interrupt it.
             reset_current_runner_args(ctx_token)
+            bot_exited.set()
             self._cancel_connect_watchdog()
-            if self._smallwebrtc_handler is not None:
-                with suppress(Exception):
-                    await self._smallwebrtc_handler.close()
-                self._smallwebrtc_handler = None
+            handler, self._smallwebrtc_handler = self._smallwebrtc_handler, None
             self._smallwebrtc_pc_id = None
-            with suppress(Exception):
-                await collector.close()
-
-            recorder = collector.audio_recorder
-            if req.recordAudio and recorder is not None and recorder.has_audio:
-                try:
-                    wav_bytes = await asyncio.to_thread(recorder.to_wav_bytes)
-                    if self.dev_mode:
-                        self._last_recording_wav = wav_bytes
-                    recording_url = derive_recording_url(req.gatewayCallbackUrl)
-                    if recording_url:
-                        await self._upload_session_recording(req, recording_url, wav_bytes)
-                except Exception:
-                    logger.warning(
-                        "Failed preparing/uploading audio recording for session %s",
-                        req.sessionId,
-                        exc_info=True,
-                    )
-                finally:
-                    if not self.dev_mode:
-                        recorder._pcm.clear()
-
-            await self._notify_gateway_complete(
-                req, status, exit_reason, metrics=collector.summary_metrics()
+            # The slow I/O (timeline flush, recording upload, completion callback) and the state
+            # reset run in their own task with their own deadlines (POD-3): cancelling this task
+            # (/stop, drain) only stops the wait below, never the callback or the reset.
+            cleanup = self._spawn_cleanup(
+                req, collector, status, exit_reason, done_event, smallwebrtc_handler=handler
             )
-            should_exit = False
-            async with self._get_lock():
-                self._active_request = None
-                self._active_task = None
-                self._active_runner_args = None
-                self._cancel_event = None
-                if self.draining or self.reuse_policy == ReusePolicy.NEVER:
-                    self.state = PodState.TERMINATED
-                    should_exit = self.auto_exit_on_complete and not self.draining
-                else:
-                    self.state = PodState.WARM
-                self._active_session_done.set()
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                logger.info(
+                    "Session %s task cancelled during cleanup; cleanup continues in background",
+                    req.sessionId,
+                )
+                raise
 
+    async def _finish_session(
+        self,
+        req: ActivatePodRequest,
+        collector: SessionTimelineCollector | None,
+        status: str,
+        exit_reason: str | None,
+        done_event: asyncio.Event,
+        *,
+        smallwebrtc_handler: Any = None,
+    ) -> None:
+        """Post-session I/O, then release the pod. The release and done event always happen."""
+        released = False
+        should_exit = False
+        try:
+            if smallwebrtc_handler is not None:
+                with suppress(Exception):
+                    async with asyncio.timeout(5.0):
+                        await smallwebrtc_handler.close()
+            if collector is not None:
+                await self._flush_session_artifacts(req, collector)
+            metrics = collector.summary_metrics() if collector is not None else {}
+            # POD-10: a reusable pod goes back to WARM before the gateway hears of completion,
+            # since the gateway re-registers it as warm then and a claim must not get 409.
+            # Pods that won't be reused (Never policy, draining) still flip to TERMINATED only
+            # after the callback, as before.
+            if not self.draining and self.reuse_policy != ReusePolicy.NEVER:
+                should_exit = self._release_session(req)
+                released = True
+            try:
+                async with asyncio.timeout(_COMPLETE_CALLBACK_TIMEOUT_SECONDS):
+                    await self._notify_gateway_complete(req, status, exit_reason, metrics=metrics)
+            except TimeoutError:
+                logger.warning(
+                    "Completion callback for session %s timed out after %.0fs",
+                    req.sessionId,
+                    _COMPLETE_CALLBACK_TIMEOUT_SECONDS,
+                )
+        except Exception:
+            logger.exception("Session %s cleanup failed", req.sessionId)
+        finally:
+            if not released:
+                should_exit = self._release_session(req)
+            done_event.set()
             if should_exit:
                 logger.info(
                     "Session %s finished (reusePolicy=%s); terminating pod cleanly",
                     req.sessionId,
                     self.reuse_policy,
                 )
-                asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
+                with suppress(RuntimeError):
+                    asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
+
+    async def _flush_session_artifacts(
+        self, req: ActivatePodRequest, collector: SessionTimelineCollector
+    ) -> None:
+        """Ship the remaining timeline events and the call recording, each under a deadline."""
+        try:
+            async with asyncio.timeout(_TIMELINE_CLOSE_TIMEOUT_SECONDS):
+                await collector.close()
+        except Exception:  # includes TimeoutError
+            logger.warning("Failed flushing timeline for session %s", req.sessionId, exc_info=True)
+
+        recorder = collector.audio_recorder
+        if not (req.recordAudio and recorder is not None and recorder.has_audio):
+            return
+        try:
+            async with asyncio.timeout(_RECORDING_UPLOAD_TIMEOUT_SECONDS):
+                wav_bytes = await asyncio.to_thread(recorder.to_wav_bytes)
+                if self.dev_mode and self._last_timeline is collector:
+                    self._last_recording_wav = wav_bytes
+                recording_url = derive_recording_url(req.gatewayCallbackUrl)
+                if recording_url:
+                    await self._upload_session_recording(req, recording_url, wav_bytes)
+        except Exception:  # includes TimeoutError
+            logger.warning(
+                "Failed preparing/uploading audio recording for session %s",
+                req.sessionId,
+                exc_info=True,
+            )
+        finally:
+            if not self.dev_mode:
+                recorder.clear()
+
+    def _release_session(self, req: ActivatePodRequest) -> bool:
+        """Return the pod to WARM (or TERMINATED) after ``req``; return whether to exit.
+
+        Synchronous on purpose: with no ``await`` it can't be interrupted by a cancel and
+        can't interleave with ``activate`` (which mutates the same fields without awaiting).
+        Identity-guarded and idempotent: it never touches a later session's state.
+        """
+        if self._active_request is not req:
+            return False
+        self._active_request = None
+        self._active_task = None
+        self._active_runner_args = None
+        self._cancel_event = None
+        if self.draining or self.reuse_policy == ReusePolicy.NEVER:
+            self.state = PodState.TERMINATED
+            return self.auto_exit_on_complete and not self.draining
+        self.state = PodState.WARM
+        return False
 
     async def _upload_session_recording(
         self, req: ActivatePodRequest, recording_url: str, wav_bytes: bytes
@@ -790,9 +994,9 @@ class AgentRunner:
                 )
                 if resp.status_code < 400:
                     return
-                if (
-                    resp.status_code >= 500 or resp.status_code == 401
-                ) and attempt < len(_RECORDING_RETRY_BACKOFFS):
+                if (resp.status_code >= 500 or resp.status_code == 401) and attempt < len(
+                    _RECORDING_RETRY_BACKOFFS
+                ):
                     await asyncio.sleep(_RECORDING_RETRY_BACKOFFS[attempt])
                     continue
                 logger.warning(
@@ -821,13 +1025,23 @@ class AgentRunner:
     ) -> None:
         if not req.gatewayCallbackUrl:
             return
-        payload = SessionCompletionRequest(
-            podName=self.pod_name,
-            status=status,  # type: ignore[arg-type]
-            exitReason=exit_reason,
-            metrics=metrics or {},
-        )
-        raw_body = payload.model_dump_json().encode("utf-8")
+        try:
+            # exitReason is capped at 1024 chars by the model; a bot that died with a long
+            # error message must still report (POD-3).
+            payload = SessionCompletionRequest(
+                podName=self.pod_name,
+                status=status,  # type: ignore[arg-type]
+                exitReason=_truncate_exit_reason(exit_reason),
+                metrics=metrics or {},
+            )
+            raw_body = payload.model_dump_json().encode("utf-8")
+        except Exception:
+            logger.warning(
+                "Could not build completion callback for session %s",
+                req.sessionId,
+                exc_info=True,
+            )
+            return
         max_attempts = len(_COMPLETE_RETRY_BACKOFFS) + 1
         for attempt in range(max_attempts):
             try:
@@ -839,9 +1053,9 @@ class AgentRunner:
                 )
                 if resp.status_code < 400:
                     return
-                if (
-                    resp.status_code >= 500 or resp.status_code == 401
-                ) and attempt < len(_COMPLETE_RETRY_BACKOFFS):
+                if (resp.status_code >= 500 or resp.status_code == 401) and attempt < len(
+                    _COMPLETE_RETRY_BACKOFFS
+                ):
                     await asyncio.sleep(_COMPLETE_RETRY_BACKOFFS[attempt])
                     continue
                 logger.warning(
@@ -890,9 +1104,7 @@ def _format_whip_ice_link_headers(ice_servers: list[dict[str, Any]] | None) -> l
             parts = [f"<{u}>", 'rel="ice-server"']
             if username:
                 safe_u = (
-                    _sanitize_header_token(str(username))
-                    .replace("\\", "\\\\")
-                    .replace('"', '\\"')
+                    _sanitize_header_token(str(username)).replace("\\", "\\\\").replace('"', '\\"')
                 )
                 parts.append(f'username="{safe_u}"')
             if credential:
@@ -1050,9 +1262,7 @@ def create_runner_app(
             ):
                 return
             # Fail closed (M3): no key means no gateway can be authenticated.
-            raise HTTPException(
-                status_code=503, detail="Runner command key is not configured"
-            )
+            raise HTTPException(status_code=503, detail="Runner command key is not configured")
         body = await request.body()
         nonce_hdr = request.headers.get("X-Voiceplane-Nonce")
         ok = verify_internal_request(

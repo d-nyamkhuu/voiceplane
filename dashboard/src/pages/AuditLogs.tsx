@@ -39,6 +39,7 @@ export function AuditLogs() {
   const { copied: copiedJson, copy: copyJson, reset: resetCopiedJson } = useCopyFeedback();
   const [error, setError] = useState<string | null>(null);
   const loadReqIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -50,24 +51,36 @@ export function AuditLogs() {
 
   const load = useCallback(
     async (manual = false) => {
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
       const reqId = ++loadReqIdRef.current;
       if (manual) setRefreshing(true);
       try {
-        const data = await api.listAuditLogs({
-          action: debouncedAction || undefined,
-          actor: debouncedActor || undefined,
-          limit: 200
-        });
-        if (reqId !== loadReqIdRef.current) return;
+        const data = await api.listAuditLogs(
+          {
+            action: debouncedAction || undefined,
+            actor: debouncedActor || undefined,
+            limit: 200
+          },
+          controller.signal
+        );
+        if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
         setRows(data);
         setError(null);
       } catch (err) {
-        if (reqId !== loadReqIdRef.current) return;
+        if (
+          reqId !== loadReqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         setError(formatApiError(err));
       } finally {
         if (reqId === loadReqIdRef.current) {
           setLoading(false);
-          if (manual) setRefreshing(false);
+          setRefreshing(false);
         }
       }
     },
@@ -75,8 +88,45 @@ export function AuditLogs() {
   );
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+    void api
+      .listAuditLogs(
+        {
+          action: debouncedAction || undefined,
+          actor: debouncedActor || undefined,
+          limit: 200
+        },
+        controller.signal
+      )
+      .then((data) => {
+        if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
+        setRows(data);
+        setError(null);
+      })
+      .catch((err) => {
+        if (
+          reqId !== loadReqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError(formatApiError(err));
+      })
+      .finally(() => {
+        if (reqId === loadReqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      });
+    return () => {
+      controller.abort();
+      loadReqIdRef.current += 1;
+    };
+  }, [debouncedAction, debouncedActor]);
 
   async function handleExport(format: "csv" | "json") {
     setExporting(format);

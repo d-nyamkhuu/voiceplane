@@ -51,7 +51,7 @@ def upgrade() -> None:
             "UPDATE api_keys SET revoked_at = :now "
             "WHERE owner_user_id IS NULL AND revoked_at IS NULL "
             f"AND (created_by IS NULL OR lower(created_by) NOT IN ({static}))"
-        ),
+        ).bindparams(sa.bindparam("now", type_=sa.DateTime(timezone=True))),
         {"now": datetime.now(UTC)},
     )
 

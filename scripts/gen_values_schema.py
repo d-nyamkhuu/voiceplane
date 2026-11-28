@@ -3,7 +3,8 @@
 
 Types come from each default (null defaults accept anything, nodePorts an integer or null), plus
 the enums templates/validate.yaml also enforces. Subchart sections are left open: their own charts
-validate them. Run after changing values.yaml; tests/unit/test_chart_schema.py checks it is current.
+validate them. Run after changing values.yaml; tests/unit/test_chart_subcharts.py checks it stays
+current.
 
     python scripts/gen_values_schema.py [--check]
 """

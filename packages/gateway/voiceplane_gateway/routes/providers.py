@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from voiceplane_common.crd import EnvVarSpec, compute_revision
+from voiceplane_common.crd import EnvVarSpec, VoiceAgentSpec, compute_revision
 from voiceplane_common.models import (
     ProviderConfigField,
     ProviderConfigureRequest,
@@ -411,17 +411,23 @@ async def configure_provider(
     cleaned_env = {k.strip(): v.strip() for k, v in req.agentEnv.items() if k.strip() and v}
 
     merged_secret_data = {**cleaned_env, **cleaned_secrets}
-    secret_summary = None
-    if merged_secret_data:
-        secret_summary = await ctx.k8s.upsert_secret_set(
-            name=req.secretSetName, data=merged_secret_data, namespace=target_ns
-        )
-
-    attached_agent = None
+    # Check the target agent before any write, so a typo doesn't leave a half-applied change.
+    agent = None
     if req.attachToAgent:
         agent = await ctx.k8s.get_agent(req.attachToAgent, namespace=target_ns)
         if agent is None:
             raise HTTPException(status_code=404, detail=f"Agent '{req.attachToAgent}' not found")
+    secret_summary = None
+    if merged_secret_data:
+        try:
+            secret_summary = await ctx.k8s.upsert_secret_set(
+                name=req.secretSetName, data=merged_secret_data, namespace=target_ns
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    attached_agent = None
+    if agent is not None:
         spec = agent.spec.model_copy(deep=True)
         existing_secrets = (
             await ctx.k8s.list_secrets(namespace=target_ns, include_external=True)
@@ -447,7 +453,32 @@ async def configure_provider(
             spec.env = [EnvVarSpec(name=k, value=v) for k, v in sorted(env_map.items())]
 
         await enforce_agent_spec_write(ctx, scope.principal, agent.name, target_ns, spec)
-        attached_agent = await ctx.k8s.upsert_agent(name=agent.name, spec=spec, namespace=target_ns)
+        attach_ref = req.secretSetName
+        attach_digest = spec.secretDigests.get(attach_ref)
+        attach_refs = attach_ref in spec.secretRefs
+        attach_env = dict(cleaned_env)
+
+        def _attach(latest: VoiceAgentSpec) -> VoiceAgentSpec:
+            # Re-applied to the latest stored spec, so concurrent edits to other fields survive.
+            refs = list(latest.secretRefs)
+            if attach_refs and attach_ref not in refs:
+                refs.append(attach_ref)
+            digests = dict(latest.secretDigests)
+            if attach_digest is not None:
+                digests[attach_ref] = attach_digest
+            env = latest.env
+            if attach_env:
+                env_map = {e.name: e.value for e in latest.env}
+                env_map.update(attach_env)
+                env = [EnvVarSpec(name=k, value=v) for k, v in sorted(env_map.items())]
+            return latest.model_copy(
+                update={"secretRefs": refs, "secretDigests": digests, "env": env}
+            )
+
+        attached_agent = await ctx.k8s.upsert_agent(
+            name=agent.name, namespace=target_ns, mutate=_attach
+        )
+        spec = attached_agent.spec
         bot_code: str | None = None
         if spec.codeConfigMap:
             found_code = await ctx.k8s.get_agent_code(agent.name, namespace=target_ns)

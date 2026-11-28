@@ -160,7 +160,10 @@ export function Webhooks({ isSystemAdmin, canOperate, organizations, onSwitchOrg
       if (updated.success) {
         toast.success("Delivery retry succeeded", `HTTP ${updated.statusCode || 200}`);
       } else {
-        toast.error("Delivery retry failed", updated.error || `HTTP ${updated.statusCode || "ERR"}`);
+        toast.info(
+          "Delivery retry queued",
+          "Re-queued for background delivery; refresh logs shortly to check the result."
+        );
       }
       try {
         setDeliveries(await api.listWebhookDeliveries(webhookId));

@@ -8,17 +8,24 @@ import json
 import logging
 import re
 import secrets
+import time
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from voiceplane_common.constants import canary_code_configmap_name, code_configmap_name
+from pydantic import ValidationError
+from voiceplane_common.constants import (
+    canary_code_configmap_name,
+    code_configmap_name,
+    legacy_canary_code_configmap_name,
+)
 from voiceplane_common.crd import (
     CanarySpec,
     VoiceAgentSpec,
     build_canary_pod_spec,
+    compute_canary_revision,
     compute_revision,
 )
 from voiceplane_common.models import (
@@ -57,6 +64,7 @@ from voiceplane_gateway.auth_service import (
     resolve_target_namespace,
 )
 from voiceplane_gateway.context import GatewayContext
+from voiceplane_gateway.db import decode_cursor, encode_cursor
 from voiceplane_gateway.deps import (
     Ctx,
     ScopedAgent,
@@ -100,11 +108,18 @@ async def cluster_overview(
     ctx: Ctx, scope: TenantScope = Depends(resolved_namespace_or_all("viewer"))
 ) -> ClusterOverviewResponse:
     target_ns = scope.namespace
+    # Every open dashboard tab polls this; one computation per scope per few seconds per
+    # replica serves them all instead of full agent/pod LISTs and two COUNT(*)s each.
+    cache = ctx.response_cache
+    cached = cache.get(("overview", target_ns))
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < _OVERVIEW_CACHE_SECONDS:
+        return cached[1]
     agents = await ctx.k8s.list_agents(namespace=target_ns) if ctx.k8s.connected else []
     pods = await ctx.k8s.list_pods(namespace=target_ns) if ctx.k8s.connected else []
     active_sessions, total_sessions = await ctx.sessions.count_sessions(namespace=target_ns)
 
-    return ClusterOverviewResponse(
+    result = ClusterOverviewResponse(
         totalAgents=len(agents),
         totalPods=len(pods),
         warmPods=sum(1 for p in pods if p.state == "warm"),
@@ -117,6 +132,13 @@ async def cluster_overview(
         livekitUrl=ctx.settings.livekit_url if ctx.settings.livekit_enabled else None,
         defaultRunnerImage=ctx.settings.default_runner_image,
     )
+    if len(cache) > 5_000:
+        cache.clear()
+    cache[("overview", target_ns)] = (now, result)
+    return result
+
+
+_OVERVIEW_CACHE_SECONDS = 3.0
 
 
 # ---------- Agents ----------
@@ -148,11 +170,7 @@ def _sanitize_recording_filepath(
     if not requested:
         return f"{prefix}/{room_name}.{ext}"
     cleaned = requested.strip().lstrip("/")
-    if (
-        ".." in cleaned
-        or "\\" in cleaned
-        or not _SAFE_RECORDING_PATH_RE.match(cleaned)
-    ):
+    if ".." in cleaned or "\\" in cleaned or not _SAFE_RECORDING_PATH_RE.match(cleaned):
         raise HTTPException(status_code=400, detail="Invalid recording filepath")
     return f"{prefix}/{cleaned}"
 
@@ -190,7 +208,15 @@ async def upsert_agent(
 ) -> AgentResponse:
     target_ns = req.namespace or ctx.settings.agents_namespace
     await enforce_tenant_namespace(ctx, principal, target_ns, "deploy an agent")
-    spec = req.spec.model_copy(deep=True)
+    # H-11: substitute default_runner_image when inline botCode is provided without an image,
+    # then validate the materialized spec against strict VoiceAgentSpec.
+    spec_data = req.spec.model_dump()
+    if req.botCode is not None and not str(spec_data.get("image") or "").strip():
+        spec_data["image"] = ctx.settings.default_runner_image
+    try:
+        spec = VoiceAgentSpec.model_validate(spec_data)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     uploaded_code = False
 
     # B1: the shared deploy checks (service account, managed ConfigMaps, maxAgents, Secret
@@ -203,10 +229,11 @@ async def upsert_agent(
         prospective.codeConfigMap = None
     await enforce_agent_spec_write(ctx, principal, req.name, target_ns, prospective)
 
+    previous_code: str | None = None
+    if req.botCode is not None or req.clearBotCode:
+        previous_code = await _current_stable_code(ctx, req.name, target_ns)
     if req.botCode is not None:
         sha256 = _validate_bot_code(req.botCode)
-        if not spec.image or not spec.image.strip():
-            spec.image = ctx.settings.default_runner_image
         try:
             cm_name = await ctx.k8s.upsert_agent_code_configmap(
                 req.name, req.botCode, namespace=target_ns
@@ -220,7 +247,17 @@ async def upsert_agent(
         spec.codeConfigMap = None
         spec.codeSha256 = None
 
-    res = await ctx.k8s.upsert_agent(name=req.name, spec=spec, namespace=target_ns)
+    try:
+        res = await ctx.k8s.upsert_agent(
+            name=req.name,
+            spec=spec,
+            namespace=target_ns,
+            expected_generation=req.expectedGeneration,
+        )
+    except BaseException:
+        if uploaded_code:
+            await _restore_stable_code(ctx, req.name, target_ns, previous_code)
+        raise
 
     if uploaded_code:
         owner_uid = await ctx.k8s.get_agent_uid(req.name, namespace=target_ns)
@@ -283,9 +320,7 @@ async def _upsert_code_cm(
     *,
     canary: bool = False,
 ) -> str:
-    cm_name = (
-        canary_code_configmap_name(agent_name) if canary else code_configmap_name(agent_name)
-    )
+    cm_name = canary_code_configmap_name(agent_name) if canary else code_configmap_name(agent_name)
     override = cm_name if canary else None
     try:
         await ctx.k8s.upsert_agent_code_configmap(
@@ -304,11 +339,42 @@ async def _upsert_code_cm(
 async def _delete_code_cm(
     ctx: GatewayContext, agent_name: str, namespace: str, *, canary: bool = False
 ) -> None:
-    await ctx.k8s.delete_agent_code_configmap(
-        agent_name,
-        namespace=namespace,
-        cm_name_override=canary_code_configmap_name(agent_name) if canary else None,
-    )
+    if not canary:
+        await ctx.k8s.delete_agent_code_configmap(agent_name, namespace=namespace)
+        return
+    # Both canary names: a canary started before SPEC-3 uses the legacy one. The delete
+    # checks the ConfigMap's agent label, so another agent's code is never removed.
+    for cm_name in (
+        canary_code_configmap_name(agent_name),
+        legacy_canary_code_configmap_name(agent_name),
+    ):
+        await ctx.k8s.delete_agent_code_configmap(
+            agent_name, namespace=namespace, cm_name_override=cm_name
+        )
+
+
+async def _current_stable_code(ctx: GatewayContext, name: str, namespace: str) -> str | None:
+    if not ctx.k8s.connected:
+        return None
+    found = await ctx.k8s.get_agent_code(name, namespace=namespace)
+    return found[1] if found is not None else None
+
+
+async def _restore_stable_code(
+    ctx: GatewayContext, name: str, namespace: str, previous: str | None
+) -> None:
+    """Put the stable bot.py back after a failed CR write (SPEC-2).
+
+    The ConfigMap is written before the VoiceAgent; if the CR write then fails, pods of the old
+    revision would otherwise pick up the new code on their next restart.
+    """
+    try:
+        if previous is None:
+            await ctx.k8s.delete_agent_code_configmap(name, namespace=namespace)
+        else:
+            await ctx.k8s.upsert_agent_code_configmap(name, previous, namespace=namespace)
+    except Exception:
+        logger.warning("Restoring bot code of %s/%s failed", namespace, name, exc_info=True)
 
 
 async def _write_stable_code(
@@ -319,11 +385,12 @@ async def _write_stable_code(
     spec: VoiceAgentSpec,
     code: str | None,
 ) -> None:
-    """Make ``spec`` the stable track with ``code`` (or none) as its bot.py, before upsert.
+    """Prepare ``spec`` as the stable track with ``code`` (or none) before upsert.
 
-    B1: the spec is validated as it will be written, then the managed ConfigMap is written (or
-    removed when there is no code) and ``codeConfigMap``/``codeSha256`` set to match. Any canary
-    ConfigMap is removed: rollback and promotion both end the canary.
+    B1: the spec is validated as it will be written, then when ``code`` is present the managed
+    ConfigMap is written and ``codeConfigMap``/``codeSha256`` set to match. Obsolete ConfigMaps
+    (canary, or stable when clearing code) are deleted only *after* ``upsert_agent`` succeeds
+    so a conflict or failed CR write never breaks mounts for running pods (M-2).
     """
     spec.codeConfigMap = code_configmap_name(name) if code is not None else None
     await enforce_agent_spec_write(ctx, principal, name, namespace, spec)
@@ -334,8 +401,6 @@ async def _write_stable_code(
     else:
         spec.codeConfigMap = None
         spec.codeSha256 = None
-        await _delete_code_cm(ctx, name, namespace, canary=False)
-    await _delete_code_cm(ctx, name, namespace, canary=True)
 
 
 def _canary_from(
@@ -378,9 +443,7 @@ async def list_agent_revisions(
     rows = await ctx.sessions.list_agent_revisions(target_ns, name, limit=limit)
     current_rev = compute_revision(agent.spec)
     canary_rev = (
-        agent.spec.canary.revision
-        if agent.spec.canary and agent.spec.canary.weight > 0
-        else None
+        agent.spec.canary.revision if agent.spec.canary and agent.spec.canary.weight > 0 else None
     )
     revs = list({r.revision for r in rows})
     metrics_map = await ctx.sessions.compute_revision_metrics(target_ns, name, revisions=revs)
@@ -418,12 +481,28 @@ async def rollback_agent(
     restored_spec = VoiceAgentSpec.model_validate(rev_row.parsed_spec())
     restored_spec.canary = None
     # B1: a stored revision is re-validated against today's rules before it is replayed.
+    previous_code = (
+        await _current_stable_code(ctx, name, target_ns) if rev_row.bot_code is not None else None
+    )
     await _write_stable_code(ctx, principal, name, target_ns, restored_spec, rev_row.bot_code)
-    res = await ctx.k8s.upsert_agent(name=name, spec=restored_spec, namespace=target_ns)
+    try:
+        res = await ctx.k8s.upsert_agent(
+            name=name,
+            spec=restored_spec,
+            namespace=target_ns,
+            expected_generation=scoped.agent.generation,
+        )
+    except BaseException:
+        if rev_row.bot_code is not None:
+            await _restore_stable_code(ctx, name, target_ns, previous_code)
+        raise
+    # M-2: delete obsolete ConfigMaps only after the CR write has succeeded.
+    if rev_row.bot_code is None:
+        await _delete_code_cm(ctx, name, target_ns, canary=False)
+    await _delete_code_cm(ctx, name, target_ns, canary=True)
 
     rollback_note = (
-        req.note.strip()
-        or f"Rolled back to rev #{rev_row.revision_number} ({rev_row.revision})"
+        req.note.strip() or f"Rolled back to rev #{rev_row.revision_number} ({rev_row.revision})"
     )
     await ctx.sessions.record_agent_revision(
         namespace=target_ns,
@@ -464,6 +543,44 @@ async def rollback_agent(
     return res
 
 
+def _merge_revision_metrics(items: list[RevisionMetricsSummary]) -> RevisionMetricsSummary:
+    """Combine metrics across the declared and effective pod revisions of one canary (M-12)."""
+    if not items:
+        return RevisionMetricsSummary()
+    if len(items) == 1:
+        return items[0]
+    total = sum(m.totalSessions for m in items)
+    active = sum(m.activeSessions for m in items)
+    completed = sum(m.completedSessions for m in items)
+    errors = sum(m.errorSessions for m in items)
+    finished = completed + errors
+    err_rate = round((errors / finished) * 100.0, 2) if finished > 0 else 0.0
+    dur_weight_sum = 0
+    dur_weighted = 0.0
+    for m in items:
+        if m.avgDurationMs > 0 and m.totalSessions > 0:
+            w = max(m.totalSessions - m.activeSessions, 1)
+            dur_weight_sum += w
+            dur_weighted += m.avgDurationMs * w
+    avg_dur = round(dur_weighted / dur_weight_sum, 1) if dur_weight_sum > 0 else 0.0
+    ttfb_weight_sum = 0
+    ttfb_weighted = 0.0
+    for m in items:
+        if m.avgTtfbMs is not None and m.totalSessions > 0:
+            ttfb_weight_sum += m.totalSessions
+            ttfb_weighted += m.avgTtfbMs * m.totalSessions
+    avg_ttfb = round(ttfb_weighted / ttfb_weight_sum, 1) if ttfb_weight_sum > 0 else None
+    return RevisionMetricsSummary(
+        totalSessions=total,
+        activeSessions=active,
+        completedSessions=completed,
+        errorSessions=errors,
+        errorRate=err_rate,
+        avgDurationMs=avg_dur,
+        avgTtfbMs=avg_ttfb,
+    )
+
+
 @router.get("/agents/{name}/canary", response_model=CanaryStatusResponse)
 async def get_agent_canary(
     name: str,
@@ -473,8 +590,14 @@ async def get_agent_canary(
     target_ns, agent = scoped.namespace, scoped.agent
     stable_rev = compute_revision(agent.spec)
     canary = agent.spec.canary
-    active = canary is not None and canary.weight > 0 and canary.revision != stable_rev
-    revs = [stable_rev] + ([canary.revision] if canary else [])
+    effective_canary_rev = compute_canary_revision(agent.spec)
+    active = canary is not None and effective_canary_rev is not None
+    canary_revs = (
+        list(dict.fromkeys([canary.revision, effective_canary_rev]))
+        if active and canary is not None and effective_canary_rev is not None
+        else []
+    )
+    revs = list(dict.fromkeys([stable_rev, *canary_revs]))
     metrics_map = await ctx.sessions.compute_revision_metrics(target_ns, name, revisions=revs)
 
     return CanaryStatusResponse(
@@ -487,10 +610,8 @@ async def get_agent_canary(
         canaryImage=canary.image if active and canary else None,
         canaryNote=canary.note if active and canary else "",
         stableMetrics=metrics_map.get(stable_rev, RevisionMetricsSummary()),
-        canaryMetrics=(
-            metrics_map.get(canary.revision, RevisionMetricsSummary())
-            if active and canary
-            else RevisionMetricsSummary()
+        canaryMetrics=_merge_revision_metrics(
+            [metrics_map[r] for r in canary_revs if r in metrics_map]
         ),
     )
 
@@ -511,8 +632,14 @@ async def update_agent_canary(
     if req.weight == 0:
         spec.canary = None
         await enforce_agent_spec_write(ctx, principal, name, target_ns, spec)
+        # Field-scoped: only the canary is cleared, on top of the latest stored spec.
+        res = await ctx.k8s.upsert_agent(
+            name=name,
+            namespace=target_ns,
+            mutate=lambda latest: latest.model_copy(update={"canary": None}),
+        )
+        # M-2: delete obsolete canary ConfigMaps only after the CR write has succeeded.
         await _delete_code_cm(ctx, name, target_ns, canary=True)
-        res = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
         await record_audit(
             ctx,
             request,
@@ -525,9 +652,18 @@ async def update_agent_canary(
         return res
 
     canary_spec: CanarySpec
+    delete_canary_cm_after_upsert = False
     if req.spec is not None:
-        candidate = req.spec.model_copy(deep=True)
-        candidate.canary = None
+        # H-11: substitute default_runner_image when inline botCode is provided without an image,
+        # then validate against strict VoiceAgentSpec.
+        candidate_data = req.spec.model_dump()
+        candidate_data["canary"] = None
+        if req.botCode is not None and not str(candidate_data.get("image") or "").strip():
+            candidate_data["image"] = ctx.settings.default_runner_image
+        try:
+            candidate = VoiceAgentSpec.model_validate(candidate_data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if candidate.serviceAccountName and not principal.is_system_admin:
             raise HTTPException(
                 status_code=403,
@@ -535,8 +671,6 @@ async def update_agent_canary(
             )
         if req.botCode is not None:
             candidate.codeSha256 = _validate_bot_code(req.botCode)
-            if not candidate.image or not candidate.image.strip():
-                candidate.image = ctx.settings.default_runner_image
             candidate.codeConfigMap = canary_code_configmap_name(name)
         canary_rev = compute_revision(candidate)
         if canary_rev == stable_rev:
@@ -591,9 +725,7 @@ async def update_agent_canary(
             revision=rev_row.revision,
             weight=req.weight,
             code_configmap=canary_code_configmap_name(name) if has_code else None,
-            code_sha256=(
-                _validate_bot_code(rev_row.bot_code) if has_code else rev_spec.codeSha256
-            ),
+            code_sha256=(_validate_bot_code(rev_row.bot_code) if has_code else rev_spec.codeSha256),
             note=req.note or rev_row.note,
         )
         # B1: the stored revision is re-validated before it is replayed as the canary.
@@ -603,7 +735,7 @@ async def update_agent_canary(
         if rev_row.bot_code is not None:
             await _upsert_code_cm(ctx, name, rev_row.bot_code, target_ns, canary=True)
         else:
-            await _delete_code_cm(ctx, name, target_ns, canary=True)
+            delete_canary_cm_after_upsert = True
     elif spec.canary is not None:
         canary_spec = spec.canary.model_copy(
             update={"weight": req.weight, "note": req.note or spec.canary.note}
@@ -616,7 +748,14 @@ async def update_agent_canary(
 
     spec.canary = canary_spec
     await enforce_agent_spec_write(ctx, principal, name, target_ns, spec)
-    res = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
+    # Field-scoped: a concurrent scale or secret roll is kept, only the canary is replaced.
+    res = await ctx.k8s.upsert_agent(
+        name=name,
+        namespace=target_ns,
+        mutate=lambda latest: latest.model_copy(update={"canary": canary_spec}),
+    )
+    if delete_canary_cm_after_upsert:
+        await _delete_code_cm(ctx, name, target_ns, canary=True)
     await record_audit(
         ctx,
         request,
@@ -665,14 +804,32 @@ async def promote_agent_canary(
     if rev_row is not None and rev_row.bot_code is not None:
         promoted_code = rev_row.bot_code
     elif agent.spec.canary.codeConfigMap:
+        # The name the canary actually references (legacy or current).
         found = await ctx.k8s.get_agent_code(
-            name, namespace=target_ns, cm_name_override=canary_code_configmap_name(name)
+            name, namespace=target_ns, cm_name_override=agent.spec.canary.codeConfigMap
         )
         if found is not None:
             promoted_code = found[1]
 
+    previous_code = (
+        await _current_stable_code(ctx, name, target_ns) if promoted_code is not None else None
+    )
     await _write_stable_code(ctx, principal, name, target_ns, promoted_spec, promoted_code)
-    res = await ctx.k8s.upsert_agent(name=name, spec=promoted_spec, namespace=target_ns)
+    try:
+        res = await ctx.k8s.upsert_agent(
+            name=name,
+            spec=promoted_spec,
+            namespace=target_ns,
+            expected_generation=agent.generation,
+        )
+    except BaseException:
+        if promoted_code is not None:
+            await _restore_stable_code(ctx, name, target_ns, previous_code)
+        raise
+    # M-2: delete obsolete ConfigMaps only after the CR write has succeeded.
+    if promoted_code is None:
+        await _delete_code_cm(ctx, name, target_ns, canary=False)
+    await _delete_code_cm(ctx, name, target_ns, canary=True)
     new_rev = compute_revision(promoted_spec)
 
     await ctx.sessions.record_agent_revision(
@@ -770,9 +927,15 @@ async def restart_agent(
 ) -> AgentResponse:
     principal, target_ns = scoped.principal, scoped.namespace
     spec = scoped.agent.spec.model_copy(deep=True)
-    spec.rolloutNonce = secrets.token_hex(4)
+    nonce = secrets.token_hex(4)
+    spec.rolloutNonce = nonce
     await enforce_agent_spec_write(ctx, principal, name, target_ns, spec)
-    res = await ctx.k8s.upsert_agent(name=name, spec=spec, namespace=target_ns)
+    res = await ctx.k8s.upsert_agent(
+        name=name,
+        namespace=target_ns,
+        mutate=lambda latest: latest.model_copy(update={"rolloutNonce": nonce}),
+    )
+    spec = res.spec
     bot_code: str | None = None
     if spec.codeConfigMap:
         found = await ctx.k8s.get_agent_code(name, namespace=target_ns)
@@ -811,9 +974,7 @@ async def agent_dialout(
     ctx: Ctx,
     scoped: ScopedAgent = Depends(get_agent_or_404("operator", "initiate an outbound call")),
 ) -> OutboundDialResponse:
-    return await execute_outbound_dial(
-        ctx, request, scoped.principal, name, scoped.namespace, req
-    )
+    return await execute_outbound_dial(ctx, request, scoped.principal, name, scoped.namespace, req)
 
 
 @router.delete("/agents/{name}")
@@ -898,30 +1059,78 @@ async def stream_pod_logs(
 
 @router.get("/sessions", response_model=list[SessionRecordResponse])
 async def list_sessions(
+    response: Response,
     ctx: Ctx,
     agent: str | None = Query(default=None),
     status: str | None = Query(default=None),
     namespace: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
+    search: str | None = Query(default=None, max_length=128),
+    cursor: str | None = Query(
+        default=None,
+        max_length=256,
+        description="Opaque keyset cursor from X-Next-Cursor header of the previous page",
+    ),
+    before: str | None = Query(
+        default=None,
+        max_length=200,
+        description="Legacy '<startedAtMs>:<sessionId>' cursor of the last row already shown",
+    ),
     principal: Principal = Depends(require_role("viewer")),
 ) -> list[SessionRecordResponse]:
+    if cursor:
+        try:
+            page_before: tuple[datetime, str] | None = decode_cursor(cursor)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif before:
+        page_before = _parse_session_cursor(before)
+    else:
+        page_before = None
+
+    fetch_limit = limit + 1
+    query = {"search": (search or "").strip() or None, "before": page_before}
     if namespace:
         enforce_namespace_access(principal, namespace)
-        sessions = await ctx.sessions.list_sessions(
-            agent_name=agent, status=status, namespace=namespace, limit=limit
+        rows = await ctx.sessions.list_sessions(
+            agent_name=agent, status=status, namespace=namespace, limit=fetch_limit, **query
         )
     elif principal.is_system_admin or "*" in principal.allowed_namespaces:
-        sessions = await ctx.sessions.list_sessions(
-            agent_name=agent, status=status, namespace=None, limit=limit
+        rows = await ctx.sessions.list_sessions(
+            agent_name=agent, status=status, namespace=None, limit=fetch_limit, **query
         )
     else:
-        sessions = await ctx.sessions.list_sessions(
+        rows = await ctx.sessions.list_sessions(
             agent_name=agent,
             status=status,
             namespaces=principal.allowed_namespaces,
-            limit=limit,
+            limit=fetch_limit,
+            **query,
+        )
+    has_more = len(rows) > limit
+    sessions = rows[:limit]
+    if has_more and sessions:
+        response.headers["X-Next-Cursor"] = encode_cursor(
+            sessions[-1].startedAt, sessions[-1].sessionId
         )
     return sessions
+
+
+def _parse_session_cursor(raw: str) -> tuple[datetime, str]:
+    """Parse the legacy ``<startedAtMs>:<sessionId>`` cursor.
+
+    The cursor is at millisecond precision while rows carry microseconds, so it is widened to
+    the end of that millisecond: a sibling started in the same millisecond may be returned
+    again (the client de-duplicates) but is never skipped.
+    """
+    ms_raw, sep, session_id = raw.partition(":")
+    if not sep or not session_id or not ms_raw or not (ms_raw.isascii() and ms_raw.isdigit()):
+        raise HTTPException(status_code=400, detail="Invalid 'before' cursor")
+    try:
+        ts = datetime.fromtimestamp(int(ms_raw) / 1000, tz=UTC) + timedelta(microseconds=999)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid 'before' cursor") from exc
+    return ts, session_id
 
 
 @router.get("/sessions/{session_id}", response_model=SessionRecordResponse)
@@ -983,9 +1192,7 @@ async def transfer_session(
     ctx: Ctx,
     scoped: ScopedSession = Depends(get_session_scoped("operator")),
 ) -> SessionTransferResponse:
-    return await execute_session_transfer(
-        ctx, request, scoped.principal, scoped.session, req
-    )
+    return await execute_session_transfer(ctx, request, scoped.principal, scoped.session, req)
 
 
 @router.post("/sessions/{session_id}/dtmf")
@@ -1013,13 +1220,9 @@ async def send_session_dtmf(
             {"digits": req.digits},
         )
     except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=502, detail=f"Runner unreachable for DTMF: {exc}"
-        ) from exc
+        raise HTTPException(status_code=502, detail=f"Runner unreachable for DTMF: {exc}") from exc
     if resp.status_code >= 400:
-        raise HTTPException(
-            status_code=502, detail=f"Runner rejected DTMF ({resp.status_code})"
-        )
+        raise HTTPException(status_code=502, detail=f"Runner rejected DTMF ({resp.status_code})")
 
     started_utc = (
         session.startedAt
@@ -1064,9 +1267,7 @@ async def get_session_recording_info(
     raw_egress = (session.metadata or {}).get("egressIds") or []
     egress_ids = [str(e) for e in raw_egress if e] if isinstance(raw_egress, list) else []
     available = rec is not None and (rec.size_bytes > 0 or bool(rec.storage_uri))
-    dur_ms = (
-        rec.duration_ms if (rec and rec.duration_ms is not None) else session.durationMs
-    )
+    dur_ms = rec.duration_ms if (rec and rec.duration_ms is not None) else session.durationMs
     return SessionRecordingInfoResponse(
         sessionId=session_id,
         available=available,
@@ -1297,9 +1498,7 @@ async def upsert_secret(
         res = await ctx.k8s.upsert_secret_set(name=req.name, data=req.data, namespace=target_ns)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    await roll_agents_using_secret(
-        ctx, target_ns, req.name, created_by=scope.principal.email
-    )
+    await roll_agents_using_secret(ctx, target_ns, req.name, created_by=scope.principal.email)
     await record_audit(
         ctx,
         request,
@@ -1356,12 +1555,8 @@ async def delete_secret_key(
     target_ns = scope.namespace
     removed = await ctx.k8s.delete_secret_key(name, key, namespace=target_ns)
     if not removed:
-        raise HTTPException(
-            status_code=404, detail=f"Key '{key}' not found in secret '{name}'"
-        )
-    await roll_agents_using_secret(
-        ctx, target_ns, name, created_by=scope.principal.email
-    )
+        raise HTTPException(status_code=404, detail=f"Key '{key}' not found in secret '{name}'")
+    await roll_agents_using_secret(ctx, target_ns, name, created_by=scope.principal.email)
     await record_audit(
         ctx,
         request,
@@ -1689,8 +1884,7 @@ async def create_sip_dispatch_rule(
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    f"SIP inbound trunk(s) not owned by '{target_ns}': "
-                    f"{', '.join(unauthorized)}"
+                    f"SIP inbound trunk(s) not owned by '{target_ns}': {', '.join(unauthorized)}"
                 ),
             )
     try:

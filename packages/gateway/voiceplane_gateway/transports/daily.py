@@ -119,9 +119,16 @@ async def resolve_agent_daily_provisioner(
     if not ctx.k8s.connected:
         return ctx.daily
     try:
-        agent = await ctx.k8s.get_agent(agent_name, namespace=namespace)
-    except Exception:
-        return ctx.daily
+        agent = await ctx.k8s.get_agent_cached(agent_name, namespace=namespace)
+    except Exception as exc:
+        # Never fall back to the platform Daily account on K8s error: an agent with its own
+        # Daily API key would have room deletion sent to the wrong account (L-5 / SEC-4).
+        logger.warning(
+            "Could not load agent %s/%s for Daily resolution: %s", namespace, agent_name, exc
+        )
+        raise HTTPException(
+            status_code=503, detail="Could not resolve the agent's Daily server"
+        ) from exc
     if agent is None:
         return ctx.daily
     daily_spec = agent.spec.transports.daily

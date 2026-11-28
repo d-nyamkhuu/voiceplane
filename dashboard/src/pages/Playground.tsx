@@ -163,38 +163,51 @@ function isSafeExternalUrl(raw: string): boolean {
   }
 }
 
-const PCM_CAPTURE_WORKLET_CODE = `
-class VoiceplanePcmCaptureProcessor extends AudioWorkletProcessor {
-  process(inputs) {
-    const input = inputs[0] && inputs[0][0];
-    if (input && input.length > 0) {
-      const copy = new Float32Array(input.length);
-      copy.set(input);
-      this.port.postMessage(copy, [copy.buffer]);
-    }
-    return true;
-  }
-}
-registerProcessor("voiceplane-pcm-capture", VoiceplanePcmCaptureProcessor);
-`;
+const BASE_URL = import.meta.env.BASE_URL || "/";
+const PCM_CAPTURE_WORKLET_URL = `${BASE_URL.endsWith("/") ? BASE_URL : `${BASE_URL}/`}pcm-capture-worklet.js`;
 
 const loadedWorkletContexts = new WeakSet<AudioContext>();
 
 async function ensurePcmCaptureWorklet(ctx: AudioContext): Promise<boolean> {
   if (!ctx.audioWorklet) return false;
   if (loadedWorkletContexts.has(ctx)) return true;
-  const blob = new Blob([PCM_CAPTURE_WORKLET_CODE], { type: "application/javascript" });
-  const url = URL.createObjectURL(blob);
   try {
-    await ctx.audioWorklet.addModule(url);
+    await ctx.audioWorklet.addModule(PCM_CAPTURE_WORKLET_URL);
     loadedWorkletContexts.add(ctx);
     return true;
   } catch {
     return false;
-  } finally {
-    URL.revokeObjectURL(url);
   }
 }
+
+async function enumerateAudioDevices(): Promise<{
+  mics: MediaDeviceItem[];
+  speakers: MediaDeviceItem[];
+} | null> {
+  if (!navigator.mediaDevices?.enumerateDevices) return null;
+  try {
+    const list = await navigator.mediaDevices.enumerateDevices();
+    const mics = list
+      .filter((d) => d.kind === "audioinput" && d.deviceId)
+      .map((d, idx) => ({
+        deviceId: d.deviceId,
+        label: d.label || `Microphone ${idx + 1}`
+      }));
+    const speakers = list
+      .filter((d) => d.kind === "audiooutput" && d.deviceId)
+      .map((d, idx) => ({
+        deviceId: d.deviceId,
+        label: d.label || `Speaker ${idx + 1}`
+      }));
+    return { mics, speakers };
+  } catch {
+    // Browser may restrict enumeration prior to permission
+    return null;
+  }
+}
+
+/** How often the Playground checks whether its own session ended elsewhere. */
+const SESSION_END_CHECK_MS = 3000;
 
 function formatElapsed(seconds: number): string {
   const m = Math.floor(seconds / 60)
@@ -247,10 +260,16 @@ export function Playground({
   const activeNamespace = getActiveNamespace();
   const isAllOrgs = activeNamespace === "*";
 
-  const [selectedAgent, setSelectedAgent] = useState(initialAgent || agents[0]?.name || "");
+  const [chosenAgent, setChosenAgent] = useState(initialAgent || agents[0]?.name || "");
   const { copied: copiedLogs, copy: copyLogs } = useCopyFeedback(1500);
   const consoleRef = useRef<HTMLDivElement | null>(null);
-  const [transport, setTransport] = useState<PlaygroundMode>("livekit");
+  const [transport, setTransport] = useState<PlaygroundMode>(() => {
+    if (initialAgent) {
+      const found = agents.find((a) => a.name === initialAgent);
+      if (found) return found.spec.transports.default;
+    }
+    return "livekit";
+  });
   const [telephonyCarrier, setTelephonyCarrier] = useState<TelephonyProviderName>("twilio");
   const [sipDomain, setSipDomain] = useState("");
   const [sipUser, setSipUser] = useState("voiceplane");
@@ -284,8 +303,13 @@ export function Playground({
   const dcRef = useRef<RTCDataChannel | null>(null);
   const swTransceiverRef = useRef<RTCRtpTransceiver | null>(null);
   const swMicStreamRef = useRef<MediaStream | null>(null);
+  // Bumped by stopWsMic / stopSmallWebRtc: an enable still awaiting getUserMedia when the mic is
+  // stopped, muted, re-enabled or the call hangs up sees a newer generation and drops its stream.
+  const micGenRef = useRef(0);
+  const swMicPendingRef = useRef(false);
   const telephonyStreamIdRef = useRef<string>("");
   const telephonyChunkSeqRef = useRef<number>(0);
+  const genesysSeqRef = useRef<number>(0);
   const sessionRef = useRef<StartSessionResponse | null>(null);
   const stoppedIdsRef = useRef<Set<string>>(new Set());
   const audioContainerRef = useRef<HTMLDivElement | null>(null);
@@ -321,6 +345,23 @@ export function Playground({
     }
   }, [speakerMuted, speakerVolume]);
 
+  const [prevInitialAgent, setPrevInitialAgent] = useState<string | null | undefined>(initialAgent);
+  if (initialAgent !== prevInitialAgent) {
+    setPrevInitialAgent(initialAgent);
+    if (initialAgent) {
+      setChosenAgent(initialAgent);
+      const found = agents.find((a) => a.name === initialAgent);
+      if (found) setTransport(found.spec.transports.default);
+    }
+  }
+
+  const selectedAgent =
+    session || connecting
+      ? chosenAgent
+      : agents.some((a) => a.name === chosenAgent)
+        ? chosenAgent
+        : agents[0]?.name || "";
+
   useEffect(() => {
     onSelectedAgentChange?.(selectedAgent);
   }, [selectedAgent, onSelectedAgentChange]);
@@ -332,22 +373,12 @@ export function Playground({
   });
 
   useEffect(() => {
-    if (initialAgent) {
-      if ((connected || session !== null) && initialAgent !== selectedAgent) {
-        void handleDisconnectRef.current();
-      }
-      setSelectedAgent(initialAgent);
-      const found = agents.find((a) => a.name === initialAgent);
-      if (found) setTransport(found.spec.transports.default);
-      onConsumeInitialAgent?.();
-    } else if (!session && !connecting) {
-      if (agents.length === 0) {
-        if (selectedAgent) setSelectedAgent("");
-      } else if (!selectedAgent || !agents.some((a) => a.name === selectedAgent)) {
-        setSelectedAgent(agents[0].name);
-      }
+    if (!initialAgent) return;
+    if ((connected || session !== null) && initialAgent !== session?.agentName) {
+      void handleDisconnectRef.current();
     }
-  }, [agents, selectedAgent, initialAgent, onConsumeInitialAgent, session, connecting, connected]);
+    onConsumeInitialAgent?.();
+  }, [initialAgent, onConsumeInitialAgent, session, connected]);
 
   useEffect(() => {
     onActiveCallChange?.(connected || session !== null);
@@ -361,42 +392,47 @@ export function Playground({
   }, [logs]);
 
   const refreshDevices = useCallback(async () => {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
-    try {
-      const list = await navigator.mediaDevices.enumerateDevices();
-      const mics = list
-        .filter((d) => d.kind === "audioinput" && d.deviceId)
-        .map((d, idx) => ({
-          deviceId: d.deviceId,
-          label: d.label || `Microphone ${idx + 1}`
-        }));
-      const speakers = list
-        .filter((d) => d.kind === "audiooutput" && d.deviceId)
-        .map((d, idx) => ({
-          deviceId: d.deviceId,
-          label: d.label || `Speaker ${idx + 1}`
-        }));
-      setMicDevices(mics);
-      setSpeakerDevices(speakers);
-    } catch {
-      // Browser may restrict enumeration prior to permission
-    }
+    const res = await enumerateAudioDevices();
+    if (!res) return;
+    setMicDevices(res.mics);
+    setSpeakerDevices(res.speakers);
   }, []);
 
   useEffect(() => {
-    void refreshDevices();
+    let active = true;
+    const sync = () => {
+      void enumerateAudioDevices().then((res) => {
+        if (!active || !res) return;
+        setMicDevices(res.mics);
+        setSpeakerDevices(res.speakers);
+      });
+    };
+    sync();
     const md = navigator.mediaDevices;
-    if (!md?.addEventListener) return;
-    md.addEventListener("devicechange", refreshDevices);
-    return () => md.removeEventListener("devicechange", refreshDevices);
-  }, [refreshDevices]);
+    if (!md?.addEventListener) {
+      return () => {
+        active = false;
+      };
+    }
+    md.addEventListener("devicechange", sync);
+    return () => {
+      active = false;
+      md.removeEventListener("devicechange", sync);
+    };
+  }, []);
+
+  const [prevConnected, setPrevConnected] = useState(connected);
+  if (connected !== prevConnected) {
+    setPrevConnected(connected);
+    setElapsedSec(0);
+  }
 
   useEffect(() => {
-    if (!connected) {
-      setElapsedSec(0);
-      return;
-    }
-    const id = setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    if (!connected) return;
+    const startedAt = Date.now();
+    const id = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
     return () => clearInterval(id);
   }, [connected]);
 
@@ -487,30 +523,45 @@ export function Playground({
 
   // End the call here when the agent finishes or the session is stopped elsewhere (Sessions
   // page, API, max duration). Without this the page kept showing "Live" in an empty room.
+  // Reads this one session by id (not a scan of the agent's newest sessions, which misses it
+  // on a busy agent), on a chained timeout so a slow response never overlaps the next check.
   useEffect(() => {
     if (!connected || !session) return;
-    const { sessionId, agentName } = session;
+    const { sessionId } = session;
     let cancelled = false;
-    const timer = setInterval(async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+
+    const check = async () => {
+      timer = null;
+      if (cancelled) return;
+      controller = new AbortController();
       try {
-        const recent = await api.listSessions(agentName, { limit: 25 });
-        const rec = recent.find((s) => s.sessionId === sessionId);
-        if (cancelled || !rec || rec.status === "active") return;
-        // Already over on the server: hang up locally without a redundant stop call.
-        stoppedIdsRef.current.add(sessionId);
-        log(`Session ended by the agent or control plane (status: ${rec.status})`);
-        void handleDisconnectRef.current();
+        const rec = await api.getSession(sessionId, controller.signal);
+        if (cancelled) return;
+        if (rec.status !== "active") {
+          // Already over on the server: hang up locally without a redundant stop call.
+          stoppedIdsRef.current.add(sessionId);
+          log(`Session ended by the agent or control plane (status: ${rec.status})`);
+          void handleDisconnectRef.current();
+          return;
+        }
       } catch {
-        // Transient API errors: keep the call and try again on the next tick.
+        // Transient API errors (and a 404 during a gateway rollout): keep the call, retry.
       }
-    }, 3000);
+      if (!cancelled) timer = setTimeout(() => void check(), SESSION_END_CHECK_MS);
+    };
+
+    timer = setTimeout(() => void check(), SESSION_END_CHECK_MS);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
+      controller?.abort();
     };
   }, [connected, session, log]);
 
   const stopSmallWebRtc = useCallback(() => {
+    micGenRef.current += 1;
     if (dcRef.current) {
       dcRef.current.close();
       dcRef.current = null;
@@ -528,6 +579,7 @@ export function Playground({
   }, [attachMicMeter]);
 
   const stopWsMic = useCallback(() => {
+    micGenRef.current += 1;
     if (wsWorkletNodeRef.current) {
       wsWorkletNodeRef.current.port.onmessage = null;
       wsWorkletNodeRef.current.disconnect();
@@ -694,6 +746,7 @@ export function Playground({
           ...(selectedMicId ? { deviceId: selectedMicId } : {})
         };
         const pub = await room.localParticipant.setMicrophoneEnabled(enable, opts);
+        if (roomRef.current !== room) return;
         setMicEnabled(enable);
         if (enable) {
           void refreshDevices();
@@ -707,12 +760,25 @@ export function Playground({
           log("Microphone muted");
         }
       } catch (err) {
+        if (roomRef.current !== room) return;
         setMicEnabled(false);
         log(`Microphone error (check browser permission / HTTPS or localhost): ${String(err)}`);
       }
     },
     [attachMicMeter, log, refreshDevices, selectedMicId]
   );
+
+  // Never overwrite a live stream reference: stop whatever is there first.
+  const claimWsMicStream = useCallback((stream: MediaStream) => {
+    const prev = wsMicStreamRef.current;
+    if (prev && prev !== stream) prev.getTracks().forEach((t) => t.stop());
+    wsMicStreamRef.current = stream;
+  }, []);
+  const claimSwMicStream = useCallback((stream: MediaStream) => {
+    const prev = swMicStreamRef.current;
+    if (prev && prev !== stream) prev.getTracks().forEach((t) => t.stop());
+    swMicStreamRef.current = stream;
+  }, []);
 
   const attachPcmMicGraph = useCallback(
     async (
@@ -759,7 +825,7 @@ export function Playground({
   );
 
   const toggleWsMic = useCallback(
-    async (enable: boolean) => {
+    async (enable: boolean, deviceIdOverride?: string) => {
       if (!enable) {
         stopWsMic();
         setMicEnabled(false);
@@ -768,21 +834,27 @@ export function Playground({
       }
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       stopWsMic();
+      // Captured after our own stopWsMic(): any later stop/enable makes this call stale.
+      const gen = micGenRef.current;
+      const isStaleMic = () => gen !== micGenRef.current;
+      const effectiveMicId = deviceIdOverride !== undefined ? deviceIdOverride : selectedMicId;
+      let stream: MediaStream | null = null;
       try {
         const ctx = await ensureAudioContext();
-        const stream = await navigator.mediaDevices.getUserMedia({
+        if (isStaleMic()) return;
+        stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
-            ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
+            ...(effectiveMicId ? { deviceId: { exact: effectiveMicId } } : {})
           }
         });
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        if (isStaleMic() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-        wsMicStreamRef.current = stream;
+        claimWsMicStream(stream);
         void refreshDevices();
         const micTrack = stream.getAudioTracks()[0];
         if (micTrack) void attachMicMeter(micTrack);
@@ -793,19 +865,34 @@ export function Playground({
           const pcm16 = downsampleToInt16(input, ctx.sampleRate, 16000);
           ws.send(pcm16.buffer as ArrayBuffer);
         });
+        // A newer stop already tore down this stream (it was in wsMicStreamRef).
+        if (isStaleMic()) return;
         setMicEnabled(true);
         log("Microphone streaming 16kHz PCM audio over WebSocket");
       } catch (err) {
+        if (isStaleMic()) {
+          stream?.getTracks().forEach((t) => t.stop());
+          return;
+        }
         stopWsMic();
         setMicEnabled(false);
         log(`Microphone error: ${String(err)}`);
       }
     },
-    [attachMicMeter, attachPcmMicGraph, ensureAudioContext, log, refreshDevices, selectedMicId, stopWsMic]
+    [
+      attachMicMeter,
+      attachPcmMicGraph,
+      claimWsMicStream,
+      ensureAudioContext,
+      log,
+      refreshDevices,
+      selectedMicId,
+      stopWsMic
+    ]
   );
 
   const toggleTelephonyMic = useCallback(
-    async (enable: boolean, carrierOverride?: TelephonyProviderName) => {
+    async (enable: boolean, carrierOverride?: TelephonyProviderName, deviceIdOverride?: string) => {
       const carrier = carrierOverride ?? telephonyCarrier;
       if (!enable) {
         stopWsMic();
@@ -815,21 +902,27 @@ export function Playground({
       }
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       stopWsMic();
+      // Captured after our own stopWsMic(): any later stop/enable makes this call stale.
+      const gen = micGenRef.current;
+      const isStaleMic = () => gen !== micGenRef.current;
+      const effectiveMicId = deviceIdOverride !== undefined ? deviceIdOverride : selectedMicId;
+      let stream: MediaStream | null = null;
       try {
         const ctx = await ensureAudioContext();
-        const stream = await navigator.mediaDevices.getUserMedia({
+        if (isStaleMic()) return;
+        stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
-            ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
+            ...(effectiveMicId ? { deviceId: { exact: effectiveMicId } } : {})
           }
         });
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        if (isStaleMic() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-        wsMicStreamRef.current = stream;
+        claimWsMicStream(stream);
         void refreshDevices();
         const micTrack = stream.getAudioTracks()[0];
         if (micTrack) void attachMicMeter(micTrack);
@@ -896,6 +989,8 @@ export function Playground({
             );
           }
         });
+        // A newer stop already tore down this stream (it was in wsMicStreamRef).
+        if (isStaleMic()) return;
         setMicEnabled(true);
         log(
           carrier === "vonage"
@@ -905,6 +1000,10 @@ export function Playground({
               : `Microphone streaming 8kHz G.711 μ-law frames (${carrier})`
         );
       } catch (err) {
+        if (isStaleMic()) {
+          stream?.getTracks().forEach((t) => t.stop());
+          return;
+        }
         stopWsMic();
         setMicEnabled(false);
         log(`Microphone error: ${String(err)}`);
@@ -913,6 +1012,7 @@ export function Playground({
     [
       attachMicMeter,
       attachPcmMicGraph,
+      claimWsMicStream,
       ensureAudioContext,
       log,
       refreshDevices,
@@ -936,10 +1036,7 @@ export function Playground({
 
     // Unlock browser AudioContext immediately inside user click gesture
     await ensureAudioContext();
-    if (isStale()) {
-      setConnecting(false);
-      return;
-    }
+    if (isStale()) return;
 
     const t0 = performance.now();
 
@@ -965,10 +1062,18 @@ export function Playground({
         const streamId = `pg-${telephonyCarrier}-${Date.now().toString(36)}`;
         telephonyStreamIdRef.current = streamId;
         telephonyChunkSeqRef.current = 0;
+        genesysSeqRef.current = 0;
 
+        // Handlers ignore a socket that is no longer the current one, so a late event from an
+        // old call can't touch (or disconnect) the current call.
         ws.onopen = () => {
+          if (wsRef.current !== ws || isStale()) {
+            ws.close();
+            return;
+          }
           log(`Connected to /ws/${telephonyCarrier} as simulated carrier`);
           setConnected(true);
+          setConnecting(false);
           if (telephonyCarrier === "twilio") {
             ws.send(JSON.stringify({ event: "connected" }));
             ws.send(
@@ -1035,12 +1140,13 @@ export function Playground({
               })
             );
           } else if (telephonyCarrier === "genesys") {
+            genesysSeqRef.current = 1;
             ws.send(
               JSON.stringify({
                 version: "2",
                 type: "open",
                 id: streamId,
-                seq: 1,
+                seq: genesysSeqRef.current,
                 parameters: {
                   conversationId: `conv-${streamId}`,
                   customParameters: {
@@ -1062,6 +1168,7 @@ export function Playground({
         };
 
         ws.onmessage = (ev) => {
+          if (wsRef.current !== ws) return;
           if (ev.data instanceof ArrayBuffer) {
             if (telephonyCarrier === "genesys") {
               void playWsPcm16(mulawBytesToPcm16Buffer(new Uint8Array(ev.data)), 8000);
@@ -1091,16 +1198,21 @@ export function Playground({
         };
 
         ws.onclose = () => {
+          if (wsRef.current !== ws) return;
+          wsRef.current = null;
           log(`Telephony (${telephonyCarrier}) WebSocket closed`);
           stopWsMic();
           setConnected(false);
+          setConnecting(false);
           setMicEnabled(false);
           onRefresh();
         };
+        // `connecting` stays true until onopen/onclose: there is no session yet to show
+        // Hang Up, and a second Connect click would claim a second pod.
         onRefresh();
       } catch (err) {
+        if (isStale()) return;
         log(`Telephony error: ${String(err)}`);
-      } finally {
         setConnecting(false);
       }
       return;
@@ -1108,6 +1220,9 @@ export function Playground({
 
     log(`Calling POST /v1/public/${selectedAgent}/start (${transport}, ns:${targetNs})`);
     let started: StartSessionResponse | null = null;
+    let localRoom: Room | null = null;
+    let localPc: RTCPeerConnection | null = null;
+    let localWs: WebSocket | null = null;
     try {
       const extra: Record<string, unknown> = {};
       if (transport === "sip") {
@@ -1150,12 +1265,15 @@ export function Playground({
           adaptiveStream: true,
           dynacast: true
         });
+        localRoom = room;
         roomRef.current = room;
 
         room.on(RoomEvent.TrackSubscribed, (track) => {
+          if (roomRef.current !== room || isStale()) return;
           attachRemoteAudioTrack(track);
         });
         room.on(RoomEvent.TrackUnsubscribed, (track) => {
+          if (roomRef.current !== room || isStale()) return;
           const key = track.sid || track.mediaStreamTrack?.id || "remote-audio";
           const el = attachedElementsRef.current.get(key);
           if (el) {
@@ -1166,12 +1284,15 @@ export function Playground({
           track.detach();
         });
         room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+          if (roomRef.current !== room || isStale()) return;
           setAudioBlocked(!room.canPlaybackAudio);
         });
         room.on(RoomEvent.ParticipantConnected, (p) => {
+          if (roomRef.current !== room || isStale()) return;
           log(`Participant joined: ${p.identity}`);
         });
         room.on(RoomEvent.DataReceived, (payload) => {
+          if (roomRef.current !== room || isStale()) return;
           const decoded = new TextDecoder().decode(payload);
           try {
             const parsed = JSON.parse(decoded) as Record<string, unknown>;
@@ -1185,6 +1306,8 @@ export function Playground({
           }
         });
         room.on(RoomEvent.Disconnected, () => {
+          if (roomRef.current !== room || isStale()) return;
+          roomRef.current = null;
           log("Disconnected from LiveKit room");
           setConnected(false);
           setMicEnabled(false);
@@ -1199,7 +1322,7 @@ export function Playground({
         });
 
         await room.connect(startResp.livekitUrl, startResp.livekitToken);
-        if (isStale()) {
+        if (isStale() || roomRef.current !== room) {
           await room.disconnect().catch(() => {});
           if (roomRef.current === room) roomRef.current = null;
           void stopBackendSession(startResp.sessionId);
@@ -1210,8 +1333,15 @@ export function Playground({
         // Unlock browser audio playback immediately
         try {
           await room.startAudio();
+          if (isStale() || roomRef.current !== room) {
+            await room.disconnect().catch(() => {});
+            if (roomRef.current === room) roomRef.current = null;
+            void stopBackendSession(startResp.sessionId);
+            return;
+          }
           setAudioBlocked(!room.canPlaybackAudio);
         } catch {
+          if (isStale() || roomRef.current !== room) return;
           setAudioBlocked(true);
         }
 
@@ -1232,10 +1362,15 @@ export function Playground({
         const resolvedWsUrl = resolveGatewayWsUrl(startResp.wsUrl);
         const ws = new WebSocket(resolvedWsUrl);
         ws.binaryType = "arraybuffer";
+        localWs = ws;
         wsRef.current = ws;
         wsNextPlayTimeRef.current = 0;
 
         ws.onopen = () => {
+          if (wsRef.current !== ws || isStale()) {
+            ws.close();
+            return;
+          }
           log("WebSocket connected through Session Gateway proxy");
           setConnected(true);
           ws.send(JSON.stringify({ command: "ping_audio" }));
@@ -1244,6 +1379,7 @@ export function Playground({
           }
         };
         ws.onmessage = (ev) => {
+          if (wsRef.current !== ws || isStale()) return;
           if (ev.data instanceof ArrayBuffer) {
             void playWsPcm16(ev.data, 16000);
           } else {
@@ -1251,6 +1387,8 @@ export function Playground({
           }
         };
         ws.onclose = () => {
+          if (wsRef.current !== ws || isStale()) return;
+          wsRef.current = null;
           log("WebSocket closed");
           stopWsMic();
           setConnected(false);
@@ -1267,6 +1405,7 @@ export function Playground({
         const pc = new RTCPeerConnection({
           iceServers: startResp.iceServers || [{ urls: ["stun:stun.l.google.com:19302"] }]
         });
+        localPc = pc;
         pcRef.current = pc;
 
         let pcId = "";
@@ -1278,7 +1417,9 @@ export function Playground({
         let remoteSet = false;
 
         const flushCandidates = async () => {
-          if (!remoteSet || !pcId || pendingCandidates.length === 0) return;
+          if (isStale() || pcRef.current !== pc || !remoteSet || !pcId || pendingCandidates.length === 0) {
+            return;
+          }
           const batch = pendingCandidates.splice(0, pendingCandidates.length);
           try {
             await api.patchSmallWebRtcCandidates(
@@ -1287,12 +1428,14 @@ export function Playground({
               startResp.sessionToken
             );
           } catch (candErr) {
-            log(`ICE trickle note: ${String(candErr)}`);
+            if (!isStale() && pcRef.current === pc) {
+              log(`ICE trickle note: ${String(candErr)}`);
+            }
           }
         };
 
         pc.onicecandidate = (ev) => {
-          if (!ev.candidate) return;
+          if (isStale() || pcRef.current !== pc || !ev.candidate) return;
           pendingCandidates.push({
             candidate: ev.candidate.candidate,
             sdp_mid: ev.candidate.sdpMid ?? "0",
@@ -1302,6 +1445,7 @@ export function Playground({
         };
 
         pc.ontrack = (ev) => {
+          if (isStale() || pcRef.current !== pc) return;
           if (ev.track.kind !== "audio" || !audioContainerRef.current) return;
           const stream = ev.streams[0] || new MediaStream([ev.track]);
           const el = document.createElement("audio");
@@ -1328,6 +1472,7 @@ export function Playground({
         };
 
         pc.onconnectionstatechange = () => {
+          if (pcRef.current !== pc || isStale()) return;
           log(`SmallWebRTC state: ${pc.connectionState}`);
           if (pc.connectionState === "connected") {
             setConnected(true);
@@ -1350,8 +1495,12 @@ export function Playground({
         // Open DataChannel for Pipecat app messages & ping_audio
         const dc = pc.createDataChannel("chat", { ordered: true });
         dcRef.current = dc;
-        dc.onopen = () => log("SmallWebRTC DataChannel open");
+        dc.onopen = () => {
+          if (dcRef.current !== dc || isStale()) return;
+          log("SmallWebRTC DataChannel open");
+        };
         dc.onmessage = (ev) => {
+          if (dcRef.current !== dc || isStale()) return;
           const text = String(ev.data);
           try {
             const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -1363,6 +1512,7 @@ export function Playground({
 
         // Attach local microphone or bidirectional transceiver (so late mic enable works without renegotiation)
         if (autoEnableMic && navigator.mediaDevices?.getUserMedia) {
+          const micGen = micGenRef.current;
           try {
             const stream = await navigator.mediaDevices.getUserMedia({
               audio: {
@@ -1372,7 +1522,15 @@ export function Playground({
                 ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
               }
             });
-            swMicStreamRef.current = stream;
+            // Hung up (or unmounted) while the permission prompt was open.
+            if (isStale() || micGen !== micGenRef.current || pcRef.current !== pc) {
+              stream.getTracks().forEach((t) => t.stop());
+              pc.close();
+              if (pcRef.current === pc) pcRef.current = null;
+              void stopBackendSession(startResp.sessionId);
+              return;
+            }
+            claimSwMicStream(stream);
             const micTrack = stream.getAudioTracks()[0];
             if (micTrack) {
               swTransceiverRef.current = pc.addTransceiver(micTrack, {
@@ -1386,6 +1544,12 @@ export function Playground({
               swTransceiverRef.current = pc.addTransceiver("audio", { direction: "sendrecv" });
             }
           } catch (micErr) {
+            if (isStale() || pcRef.current !== pc) {
+              pc.close();
+              if (pcRef.current === pc) pcRef.current = null;
+              void stopBackendSession(startResp.sessionId);
+              return;
+            }
             log(`Mic unavailable (${String(micErr)}); connecting with muted uplink`);
             swTransceiverRef.current = pc.addTransceiver("audio", { direction: "sendrecv" });
           }
@@ -1394,7 +1558,19 @@ export function Playground({
         }
 
         const offer = await pc.createOffer();
+        if (isStale() || pcRef.current !== pc) {
+          pc.close();
+          if (pcRef.current === pc) pcRef.current = null;
+          void stopBackendSession(startResp.sessionId);
+          return;
+        }
         await pc.setLocalDescription(offer);
+        if (isStale() || pcRef.current !== pc) {
+          pc.close();
+          if (pcRef.current === pc) pcRef.current = null;
+          void stopBackendSession(startResp.sessionId);
+          return;
+        }
         log(`Sending SmallWebRTC SDP offer to ${offerUrl}`);
         const answer = await api.sendSmallWebRtcOffer(
           offerUrl,
@@ -1404,7 +1580,7 @@ export function Playground({
           },
           startResp.sessionToken
         );
-        if (isStale()) {
+        if (isStale() || pcRef.current !== pc) {
           pc.close();
           if (pcRef.current === pc) pcRef.current = null;
           void stopBackendSession(startResp.sessionId);
@@ -1412,8 +1588,20 @@ export function Playground({
         }
         pcId = answer.pc_id || "";
         await pc.setRemoteDescription({ type: answer.type || "answer", sdp: answer.sdp });
+        if (isStale() || pcRef.current !== pc) {
+          pc.close();
+          if (pcRef.current === pc) pcRef.current = null;
+          void stopBackendSession(startResp.sessionId);
+          return;
+        }
         remoteSet = true;
         await flushCandidates();
+        if (isStale() || pcRef.current !== pc) {
+          pc.close();
+          if (pcRef.current === pc) pcRef.current = null;
+          void stopBackendSession(startResp.sessionId);
+          return;
+        }
         log(`SmallWebRTC SDP answer accepted (pc_id=${pcId || "ok"})`);
         setConnected(true);
       } else if (transport === "daily" && startResp.dailyRoom) {
@@ -1430,8 +1618,29 @@ export function Playground({
         );
         setConnected(true);
       }
-      onRefresh();
+      if (!isStale()) {
+        onRefresh();
+      }
     } catch (err) {
+      if (isStale()) {
+        // Call was superseded by a newer call or Hang Up — clean up only this call's own handles.
+        if (localRoom) {
+          await localRoom.disconnect().catch(() => {});
+          if (roomRef.current === localRoom) roomRef.current = null;
+        }
+        if (localPc) {
+          localPc.close();
+          if (pcRef.current === localPc) pcRef.current = null;
+        }
+        if (localWs) {
+          localWs.close();
+          if (wsRef.current === localWs) wsRef.current = null;
+        }
+        if (started) {
+          void stopBackendSession(started.sessionId);
+        }
+        return;
+      }
       log(`Error: ${String(err)}`);
       stopWsMic();
       stopSmallWebRtc();
@@ -1445,13 +1654,17 @@ export function Playground({
         wsRef.current = null;
       }
       if (started) {
-        sessionRef.current = null;
-        setSession(null);
+        if (sessionRef.current?.sessionId === started.sessionId) {
+          sessionRef.current = null;
+          setSession(null);
+        }
         await stopBackendSession(started.sessionId);
         onRefresh();
       }
     } finally {
-      setConnecting(false);
+      if (!isStale()) {
+        setConnecting(false);
+      }
     }
   }
 
@@ -1477,8 +1690,16 @@ export function Playground({
         }
         log(next ? "SmallWebRTC microphone unmuted" : "SmallWebRTC microphone muted");
       } else if (!micEnabled && navigator.mediaDevices?.getUserMedia) {
+        // `micEnabled` stays false until getUserMedia resolves, so a second click would pass the
+        // check above and open a second stream.
+        if (swMicPendingRef.current) return;
+        swMicPendingRef.current = true;
+        const pc = pcRef.current;
+        const gen = micGenRef.current;
+        const isStaleMic = () => gen !== micGenRef.current || pcRef.current !== pc;
+        let stream: MediaStream | null = null;
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({
+          stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
@@ -1486,21 +1707,32 @@ export function Playground({
               ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
             }
           });
-          swMicStreamRef.current = stream;
+          if (isStaleMic()) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          claimSwMicStream(stream);
           const micTrack = stream.getAudioTracks()[0];
           if (micTrack) {
             if (swTransceiverRef.current?.sender) {
               await swTransceiverRef.current.sender.replaceTrack(micTrack);
             } else {
-              pcRef.current.addTrack(micTrack, stream);
+              pc.addTrack(micTrack, stream);
             }
+            if (isStaleMic()) return;
             void attachMicMeter(micTrack);
             setMicEnabled(true);
             void refreshDevices();
             log("SmallWebRTC microphone enabled and attached");
           }
         } catch (err) {
+          if (isStaleMic()) {
+            stream?.getTracks().forEach((t) => t.stop());
+            return;
+          }
           log(`SmallWebRTC microphone error: ${String(err)}`);
+        } finally {
+          swMicPendingRef.current = false;
         }
       }
     }
@@ -1535,8 +1767,66 @@ export function Playground({
 
   async function handleSwitchMicDevice(deviceId: string) {
     setSelectedMicId(deviceId);
-    if (connected && transport === "livekit" && roomRef.current && deviceId) {
-      await roomRef.current.switchActiveDevice("audioinput", deviceId).catch(() => {});
+    if (!connected) return;
+    if (transport === "livekit" && roomRef.current) {
+      await roomRef.current
+        .switchActiveDevice("audioinput", deviceId || "default")
+        .catch(() => {});
+      log("Switched microphone device");
+    } else if (
+      transport === "smallwebrtc" &&
+      micEnabled &&
+      pcRef.current &&
+      navigator.mediaDevices?.getUserMedia
+    ) {
+      const pc = pcRef.current;
+      const gen = ++micGenRef.current;
+      const isStaleMic = () => gen !== micGenRef.current || pcRef.current !== pc;
+      let stream: MediaStream | null = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            ...(deviceId ? { deviceId: { exact: deviceId } } : {})
+          }
+        });
+        if (isStaleMic()) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const micTrack = stream.getAudioTracks()[0];
+        if (!micTrack) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const sender =
+          swTransceiverRef.current?.sender ??
+          pc.getSenders().find((s) => s.track?.kind === "audio");
+        if (sender) {
+          await sender.replaceTrack(micTrack);
+        } else {
+          pc.addTrack(micTrack, stream);
+        }
+        if (isStaleMic()) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        claimSwMicStream(stream);
+        void attachMicMeter(micTrack);
+        log("Switched microphone device");
+      } catch (err) {
+        stream?.getTracks().forEach((t) => t.stop());
+        if (!isStaleMic()) {
+          log(`Microphone switch error: ${String(err)}`);
+        }
+      }
+    } else if (transport === "websocket" && micEnabled && wsRef.current?.readyState === WebSocket.OPEN) {
+      await toggleWsMic(true, deviceId);
+      log("Switched microphone device");
+    } else if (transport === "telephony" && micEnabled && wsRef.current?.readyState === WebSocket.OPEN) {
+      await toggleTelephonyMic(true, telephonyCarrier, deviceId);
       log("Switched microphone device");
     }
   }
@@ -1577,7 +1867,12 @@ export function Playground({
           wsRef.current.send(
             JSON.stringify(
               telephonyCarrier === "genesys"
-                ? { version: "2", type: "close", id: "pg-genesys", seq: 99 }
+                ? {
+                    version: "2",
+                    type: "close",
+                    id: telephonyStreamIdRef.current || "pg-genesys",
+                    seq: ++genesysSeqRef.current
+                  }
                 : { event: "stop" }
             )
           );
@@ -1591,6 +1886,7 @@ export function Playground({
     if (active) {
       await stopBackendSession(active.sessionId);
     }
+    setConnecting(false);
     setConnected(false);
     setMicEnabled(false);
     setAudioBlocked(false);
@@ -1616,8 +1912,8 @@ export function Playground({
         JSON.stringify({
           version: "2",
           type: "dtmf",
-          id: "pg-genesys",
-          seq: 2,
+          id: telephonyStreamIdRef.current || "pg-genesys",
+          seq: ++genesysSeqRef.current,
           parameters: { digit }
         })
       );
@@ -1706,7 +2002,7 @@ export function Playground({
               <select
                 id="pg-agent-select"
                 value={selectedAgent}
-                onChange={(e) => setSelectedAgent(e.target.value)}
+                onChange={(e) => setChosenAgent(e.target.value)}
                 disabled={hasActiveSession || isAllOrgs}
                 className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-500"
               >
@@ -2149,14 +2445,16 @@ export function Playground({
                     </p>
                     {session?.dailyRoom && (
                       <div className="flex flex-wrap items-center gap-2 pt-1">
-                        <a
-                          href={session.dailyRoom}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
-                        >
-                          Open Daily Room ↗
-                        </a>
+                        {isSafeExternalUrl(session.dailyRoom) && (
+                          <a
+                            href={session.dailyRoom}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                          >
+                            Open Daily Room ↗
+                          </a>
+                        )}
                         <CopyChip value={session.dailyRoom} display="Copy Room URL" />
                         {session.dailyToken && (
                           <CopyChip value={session.dailyToken} display="Copy Daily Token" />

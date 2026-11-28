@@ -65,6 +65,9 @@ class InMemoryK8s(K8sControlPlane):
         self.pods: dict[str, PodSummary] = {}
         self.pod_logs: dict[Key, list[str]] = {}
         self.patched_pods: list[tuple[str, str, PodState, str | None]] = []
+        self.gone_pods: set[str] = set()
+        self.agent_cache_ttl = 0.0  # tests mutate self.agents directly
+        self._agent_cache = {}
         self.secrets: dict[Key, dict[str, str]] = {}
         self.secret_types: dict[Key, str] = {}
         self.namespaces: set[str] = {default_namespace}
@@ -93,9 +96,27 @@ class InMemoryK8s(K8sControlPlane):
         return self.agents.get(self._key(name, namespace))
 
     async def upsert_agent(
-        self, name: str, spec: VoiceAgentSpec, namespace: str | None = None
+        self,
+        name: str,
+        spec: VoiceAgentSpec | None = None,
+        namespace: str | None = None,
+        *,
+        mutate: Any = None,
+        expected_generation: int | None = None,
     ) -> AgentResponse:
+        from voiceplane_gateway.k8s_client import AgentNotFoundError, AgentSpecConflictError
+
         key = self._key(name, namespace)
+        existing = self.agents.get(key)
+        if existing is not None:
+            if expected_generation is not None and existing.generation != expected_generation:
+                raise AgentSpecConflictError(f"VoiceAgent {key[0]}/{name} changed since read")
+            if mutate is not None:
+                spec = mutate(existing.spec.model_copy(deep=True))
+        elif spec is None:
+            raise AgentNotFoundError(f"VoiceAgent {key[0]}/{name} not found")
+        assert spec is not None
+        generation = (existing.generation or 0) + 1 if existing is not None else 1
         resp = AgentResponse(
             name=name,
             namespace=key[0],
@@ -103,6 +124,7 @@ class InMemoryK8s(K8sControlPlane):
             phase="Ready",
             spec=spec,
             counts=PoolCounts(),
+            generation=generation,
         )
         self.agents[key] = resp
         return resp
@@ -190,17 +212,20 @@ class InMemoryK8s(K8sControlPlane):
         namespace: str | None = None,
         session_id: str | None = None,
         cooldown_until: float | None = None,
-    ) -> None:
+    ) -> bool:
         ns = namespace or self.default_namespace
         self.patched_pods.append((ns, pod_name, state, session_id))
+        if pod_name in self.gone_pods:
+            return False  # the API server's 404
         pod = self.pods.get(pod_name)
         if pod is None or pod.namespace != ns:
-            return
+            return True
         pod.state = state.value
         if state == PodState.ACTIVE and session_id:
             pod.sessionId = session_id
         elif state in (PodState.WARM, PodState.TERMINATED):
             pod.sessionId = None
+        return True
 
     async def stream_pod_logs(
         self,

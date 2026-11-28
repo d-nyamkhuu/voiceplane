@@ -170,12 +170,12 @@ class FakeCluster:
         self._rv = 0
 
     # CoreV1Api
-    async def list_node(self) -> Any:
+    async def list_node(self, **_kw: Any) -> Any:
         if self.fail_nodes:
             raise _api_error(500)
         return {"items": copy.deepcopy(self.nodes)}
 
-    async def list_namespace(self, label_selector: str) -> Any:
+    async def list_namespace(self, label_selector: str, **_kw: Any) -> Any:
         assert label_selector == "voiceplane.io/tenant=true"
         return SimpleNamespace(
             items=[
@@ -185,13 +185,15 @@ class FakeCluster:
         )
 
     # CustomObjectsApi
-    async def list_cluster_custom_object(self, group: str, version: str, plural: str) -> Any:
+    async def list_cluster_custom_object(
+        self, group: str, version: str, plural: str, **_kw: Any
+    ) -> Any:
         if self.cilium_nodes is None:
             raise _api_error(404)
         return {"items": self.cilium_nodes}
 
     # AppsV1Api
-    async def read_namespaced_deployment(self, name: str, namespace: str) -> Any:
+    async def read_namespaced_deployment(self, name: str, namespace: str, **_kw: Any) -> Any:
         if self.fail_deployment:
             raise _api_error(503)
         return SimpleNamespace(metadata=SimpleNamespace(name=name, uid="dep-uid"))
@@ -213,7 +215,7 @@ class FakeCluster:
             )
         )
 
-    async def list_network_policy_for_all_namespaces(self, label_selector: str) -> Any:
+    async def list_network_policy_for_all_namespaces(self, label_selector: str, **_kw: Any) -> Any:
         want = dict(kv.split("=") for kv in label_selector.split(","))
         items = [
             self._obj(b)
@@ -222,12 +224,14 @@ class FakeCluster:
         ]
         return SimpleNamespace(items=items)
 
-    async def read_namespaced_network_policy(self, name: str, namespace: str) -> Any:
+    async def read_namespaced_network_policy(self, name: str, namespace: str, **_kw: Any) -> Any:
         if (namespace, name) not in self.policies:
             raise _api_error(404)
         return self._obj(self.policies[(namespace, name)])
 
-    async def create_namespaced_network_policy(self, namespace: str, body: dict[str, Any]) -> None:
+    async def create_namespaced_network_policy(
+        self, namespace: str, body: dict[str, Any], **_kw: Any
+    ) -> None:
         key = (namespace, body["metadata"]["name"])
         if key in self.policies:
             raise _api_error(409)
@@ -238,7 +242,7 @@ class FakeCluster:
         self.policies[key] = stored
 
     async def replace_namespaced_network_policy(
-        self, name: str, namespace: str, body: dict[str, Any]
+        self, name: str, namespace: str, body: dict[str, Any], **_kw: Any
     ) -> None:
         assert body["metadata"]["resourceVersion"] == self.policies[(namespace, name)][
             "metadata"
@@ -249,7 +253,7 @@ class FakeCluster:
         stored["metadata"]["resourceVersion"] = str(self._rv)
         self.policies[(namespace, name)] = stored
 
-    async def delete_namespaced_network_policy(self, name: str, namespace: str) -> None:
+    async def delete_namespaced_network_policy(self, name: str, namespace: str, **_kw: Any) -> None:
         self.calls.append(f"delete {namespace}/{name}")
         if self.policies.pop((namespace, name), None) is None:
             raise _api_error(404)
@@ -292,9 +296,10 @@ async def test_sync_creates_policies_in_release_and_every_tenant_namespace() -> 
     assert gw["metadata"]["labels"][LABEL_OWNER_NAMESPACE] == RELEASE_NS
     # Release-namespace policies go with the operator Deployment on uninstall.
     assert gw["metadata"]["ownerReferences"][0]["uid"] == "dep-uid"
-    assert "ownerReferences" not in cluster.policies[("tenant-a", HOST_NETWORK_TENANT_POLICY)][
-        "metadata"
-    ]
+    assert (
+        "ownerReferences"
+        not in cluster.policies[("tenant-a", HOST_NETWORK_TENANT_POLICY)]["metadata"]
+    )
 
 
 async def test_sync_follows_nodes_joining_and_leaving() -> None:

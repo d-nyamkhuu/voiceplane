@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import logging
+from collections.abc import Iterator
 from html import escape
 from typing import Any
 
@@ -329,6 +330,10 @@ def build_telephony_webhook_response(
     return json.dumps(out), "application/json"
 
 
+class TelephonyHandshakeDisconnected(Exception):
+    """The carrier hung up before the handshake finished: there's no call to start."""
+
+
 async def read_telephony_handshake(
     client_ws: WebSocket,
     provider: str,
@@ -354,15 +359,16 @@ async def read_telephony_handshake(
         remaining = max(0.05, deadline - loop.time())
         try:
             msg = await asyncio.wait_for(client_ws.receive(), timeout=remaining)
-        except WebSocketDisconnect:
-            return query_agent, default_call_data, buffered
+        except WebSocketDisconnect as exc:
+            raise TelephonyHandshakeDisconnected() from exc
         except TimeoutError:
             if query_agent:
                 return query_agent, default_call_data, buffered
             raise
 
         if msg.get("type") == "websocket.disconnect":
-            return query_agent, default_call_data, buffered
+            # Claiming and activating a pod now would bill a call that is already gone.
+            raise TelephonyHandshakeDisconnected()
 
         raw_bytes = msg.get("bytes")
         if raw_bytes is not None:
@@ -398,13 +404,43 @@ async def read_telephony_handshake(
     return query_agent, default_call_data, buffered
 
 
+# Proxied calls open on this process; the preStop drain waits for this to reach zero.
+ACTIVE_PROXIED_WEBSOCKETS = 0
+
+
+@contextlib.contextmanager
+def track_proxied_websocket() -> Iterator[None]:
+    """Count an accepted client WebSocket for graceful preStop drain (OPS-1 / L-2)."""
+    global ACTIVE_PROXIED_WEBSOCKETS
+    ACTIVE_PROXIED_WEBSOCKETS += 1
+    try:
+        yield
+    finally:
+        ACTIVE_PROXIED_WEBSOCKETS -= 1
+
+
 async def proxy_websocket_to_pod(
     client_ws: WebSocket,
     pod_ws_url: str,
     initial_frames: list[str | bytes] | None = None,
     pod_headers: dict[str, str] | None = None,
+    *,
+    count_active: bool = True,
 ) -> None:
     """Bidirectionally proxy text & binary WebSocket frames between client and agent pod."""
+    if count_active:
+        with track_proxied_websocket():
+            await _proxy_websocket_to_pod(client_ws, pod_ws_url, initial_frames, pod_headers)
+    else:
+        await _proxy_websocket_to_pod(client_ws, pod_ws_url, initial_frames, pod_headers)
+
+
+async def _proxy_websocket_to_pod(
+    client_ws: WebSocket,
+    pod_ws_url: str,
+    initial_frames: list[str | bytes] | None,
+    pod_headers: dict[str, str] | None,
+) -> None:
     async with websockets.connect(
         pod_ws_url, max_size=16 * 1024 * 1024, additional_headers=pod_headers or None
     ) as pod_ws:

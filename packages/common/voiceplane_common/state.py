@@ -124,8 +124,9 @@ return 1
 """
 
 # Atomically releases an active pod and clears session ownership, but only if the
-# releasing session still owns the pod (compare-and-delete). A stale or duplicate release
-# for a pod that has since been claimed by another session is a no-op returning 0.
+# releasing session still owns the pod (compare-and-delete), or the pod is still in the
+# active set with an expired owner key. A stale or duplicate release for a pod that has
+# already been released or claimed by another session is a no-op returning 0.
 # KEYS[1] = active_session_key(session_id)
 # KEYS[2] = agent_active_set_key(ns, agent)
 # KEYS[3] = pod_owner_key(ns, pod_name)
@@ -134,7 +135,12 @@ return 1
 # ARGV[3] = namespace (optional, clears pod_claimed_at_key)
 RELEASE_POD_LUA = """
 local owner = redis.call('GET', KEYS[3])
-if owner and owner ~= ARGV[2] then
+if owner then
+  if owner ~= ARGV[2] then
+    redis.call('DEL', KEYS[1])
+    return 0
+  end
+elseif redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 0 then
   redis.call('DEL', KEYS[1])
   return 0
 end

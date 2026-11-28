@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   formatApiError,
@@ -8,149 +8,307 @@ import {
   type SecretSetSummary,
   type SessionRecord
 } from "../api/client";
-
-const POLL_INTERVAL_MS = 4000;
+import { basePollIntervalMs, usePoll } from "../hooks/usePoll";
+import {
+  OVERVIEW_SESSIONS_LIMIT,
+  clusterResourcesFor,
+  planKey,
+  type ClusterResource
+} from "./clusterResources";
 
 /**
- * The dashboard-wide live data (overview, agents, pods, sessions, secrets),
- * polled every 4s while signed in, the tab is visible and polling isn't paused.
+ * - "poll": a background tick. Live resources plus any `once` resource not yet
+ *   loaded; skipped while another request is in flight (it never aborts one).
+ * - "switch": the view's needs changed (tab, palette, drawer). Same set as a
+ *   poll, but it replaces an in-flight request.
+ * - "page": a page asked for fresh data after a mutation. Everything the view reads.
+ * - "manual": the header Refresh / Retry button. Like "page", with the spinner.
+ */
+export type RefreshMode = "poll" | "switch" | "page" | "manual";
+
+const EMPTY_AGENTS: AgentResponse[] = [];
+const EMPTY_PODS: PodSummary[] = [];
+const EMPTY_SESSIONS: SessionRecord[] = [];
+const EMPTY_SECRETS: SecretSetSummary[] = [];
+
+interface ClusterDataSnapshot {
+  ns: string;
+  overview: ClusterOverview | null;
+  agents: AgentResponse[];
+  pods: PodSummary[];
+  sessions: SessionRecord[];
+  secrets: SecretSetSummary[];
+}
+
+function emptyClusterData(ns: string): ClusterDataSnapshot {
+  return {
+    ns,
+    overview: null,
+    agents: EMPTY_AGENTS,
+    pods: EMPTY_PODS,
+    sessions: EMPTY_SESSIONS,
+    secrets: EMPTY_SECRETS
+  };
+}
+
+function fetchClusterPlan(
+  wanted: ClusterResource[],
+  signal: AbortSignal
+): Promise<PromiseSettledResult<unknown>[]> {
+  return Promise.allSettled(
+    wanted.map((r): Promise<unknown> => {
+      switch (r) {
+        case "overview":
+          return api.getOverview(signal);
+        case "agents":
+          return api.listAgents(signal);
+        case "pods":
+          return api.listPods(undefined, undefined, signal);
+        case "sessions":
+          return api.listSessions(undefined, { limit: OVERVIEW_SESSIONS_LIMIT, signal });
+        case "secrets":
+          return api.listSecrets(undefined, false, signal);
+      }
+    })
+  );
+}
+
+/**
+ * Dashboard-wide live data (overview, agents, pods, sessions, secrets), loaded
+ * per page: only what the current tab reads is fetched and polled
+ * (`clusterResourcesFor`). Polling is chained (no overlap), skipped while the
+ * tab is hidden, backs off while the user is idle, and runs every 30s instead
+ * of 4s on the "All Organizations" view.
  *
- * `activeNs` is only an effect dependency: switching org restarts the poll,
- * and the request-id guard drops the previous org's in-flight response.
+ * Cached data is tagged with the namespace it was fetched for (`clusterData.ns`)
+ * so switching orgs immediately returns empty collections for the new org and
+ * never leaks previous-org resources into cross-tenant actions.
  */
 export function useClusterData({
   authChecked,
   showLogin,
   canOperate,
   activeNs,
+  tab,
+  paletteOpen = false,
+  logDrawerOpen = false,
   onUnauthorized
 }: {
   authChecked: boolean;
   showLogin: boolean;
   canOperate: boolean;
   activeNs: string;
+  tab: string;
+  paletteOpen?: boolean;
+  logDrawerOpen?: boolean;
   onUnauthorized: () => void;
 }) {
-  const [overview, setOverview] = useState<ClusterOverview | null>(null);
-  const [agents, setAgents] = useState<AgentResponse[]>([]);
-  const [pods, setPods] = useState<PodSummary[]>([]);
-  const [sessions, setSessions] = useState<SessionRecord[]>([]);
-  const [secrets, setSecrets] = useState<SecretSetSummary[]>([]);
+  const [clusterData, setClusterData] = useState<ClusterDataSnapshot>(() =>
+    emptyClusterData(activeNs)
+  );
+  // For `settled.ns`: `done` = settled (loaded or failed; drives initialLoading),
+  // `ok` = loaded successfully (a `once` resource is skipped by polls only once it is ok).
+  const [settled, setSettled] = useState<{
+    ns: string;
+    done: ReadonlySet<ClusterResource>;
+    ok: ReadonlySet<ClusterResource>;
+  }>(() => ({ ns: activeNs, done: new Set(), ok: new Set() }));
   const refreshReqIdRef = useRef(0);
+  const manualReqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const [initialLoading, setInitialLoading] = useState(true);
+  const inFlightRef = useRef(false);
   const [syncing, setSyncing] = useState(false);
   const [liveSyncPaused, setLiveSyncPaused] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ ns: string; message: string } | null>(null);
+  // Bumped by every manual refresh so pages that own their data can follow the header button.
+  const [manualRefreshSeq, setManualRefreshSeq] = useState(0);
 
-  // Held in a ref so an inline callback doesn't change `refresh`'s identity
-  // (which would restart the poll effect on every render).
-  const onUnauthorizedRef = useRef(onUnauthorized);
-  onUnauthorizedRef.current = onUnauthorized;
+  const plan = useMemo(
+    () => clusterResourcesFor(tab, { canOperate, paletteOpen, logDrawerOpen }),
+    [tab, canOperate, paletteOpen, logDrawerOpen]
+  );
+  const currentPlanKey = planKey(plan);
+
+  // Read by `refresh` and effects so identities stay stable across renders.
+  const latestRef = useRef({ plan, activeNs, settled, onUnauthorized });
+  useEffect(() => {
+    latestRef.current = { plan, activeNs, settled, onUnauthorized };
+  });
+
+  const applySettledResults = useCallback(
+    (ns: string, wanted: ClusterResource[], results: PromiseSettledResult<unknown>[]) => {
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult =>
+          r.status === "rejected" &&
+          !(r.reason instanceof DOMException && r.reason.name === "AbortError")
+      );
+      const unauthorized = rejected.find((r) => {
+        const raw = r.reason instanceof Error ? r.reason.message : String(r.reason);
+        return raw.startsWith("401:");
+      });
+      if (unauthorized) {
+        latestRef.current.onUnauthorized();
+        return;
+      }
+
+      // Within the same org, preserve previous data for any endpoint that transiently failed
+      // rather than wiping UI to []; across orgs, start from a clean snapshot for `ns`.
+      setClusterData((prev) => {
+        const base = prev.ns === ns ? prev : emptyClusterData(ns);
+        const next: ClusterDataSnapshot = { ...base };
+        wanted.forEach((r, i) => {
+          const res = results[i];
+          if (res.status !== "fulfilled") return;
+          switch (r) {
+            case "overview":
+              next.overview = res.value as ClusterOverview;
+              break;
+            case "agents":
+              next.agents = res.value as AgentResponse[];
+              break;
+            case "pods":
+              next.pods = res.value as PodSummary[];
+              break;
+            case "sessions":
+              next.sessions = res.value as SessionRecord[];
+              break;
+            case "secrets":
+              next.secrets = res.value as SecretSetSummary[];
+              break;
+          }
+        });
+        return next;
+      });
+
+      setSettled((prev) => {
+        const same = prev.ns === ns;
+        const done = new Set(same ? prev.done : []);
+        const okNext = new Set(same ? prev.ok : []);
+        wanted.forEach((r, i) => {
+          done.add(r);
+          if (results[i].status === "fulfilled") okNext.add(r);
+        });
+        return { ns, done, ok: okNext };
+      });
+
+      if (rejected.length > 0) {
+        setErrorState({ ns, message: formatApiError(rejected[0].reason) });
+      } else {
+        setErrorState(null);
+        setLastSyncedAt(new Date());
+      }
+    },
+    []
+  );
 
   const refresh = useCallback(
-    async (manual = false) => {
+    async (mode: RefreshMode | boolean = "page") => {
+      const m: RefreshMode = mode === true ? "manual" : mode === false ? "page" : mode;
       if (!authChecked || showLogin) return;
+      if (m === "poll" && inFlightRef.current) return;
+      const { plan: p, activeNs: ns, settled: s } = latestRef.current;
+      const ok = s.ns === ns ? s.ok : new Set<ClusterResource>();
+      const wanted: ClusterResource[] =
+        m === "poll" || m === "switch"
+          ? [...p.live, ...p.once.filter((r) => !ok.has(r))]
+          : [...p.live, ...p.once];
+
+      if (m === "manual") setManualRefreshSeq((n) => n + 1);
+      if (wanted.length === 0) {
+        if (m === "switch") setErrorState(null);
+        return;
+      }
+
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       const reqId = ++refreshReqIdRef.current;
-      if (manual) setSyncing(true);
+      inFlightRef.current = true;
+      if (m === "manual") {
+        manualReqIdRef.current = reqId;
+        setSyncing(true);
+      }
       try {
-        const [ovRes, agRes, pdRes, seRes, scRes] = await Promise.allSettled([
-          api.getOverview(controller.signal),
-          api.listAgents(controller.signal),
-          api.listPods(undefined, undefined, controller.signal),
-          api.listSessions(undefined, { signal: controller.signal }),
-          canOperate ? api.listSecrets(undefined, false, controller.signal) : Promise.resolve([])
-        ]);
-        if (reqId !== refreshReqIdRef.current || controller.signal.aborted) return;
-
-        const results = [ovRes, agRes, pdRes, seRes, scRes];
-        const rejected = results.filter(
-          (r): r is PromiseRejectedResult =>
-            r.status === "rejected" &&
-            !(r.reason instanceof DOMException && r.reason.name === "AbortError")
-        );
-        const unauthorized = rejected.find((r) => {
-          const raw = r.reason instanceof Error ? r.reason.message : String(r.reason);
-          return raw.startsWith("401:");
-        });
-        if (unauthorized) {
-          onUnauthorizedRef.current();
-          return;
-        }
-
-        // Preserve previous data for any endpoint that transiently failed rather than wiping UI to []
-        if (ovRes.status === "fulfilled") setOverview(ovRes.value);
-        if (agRes.status === "fulfilled") setAgents(agRes.value);
-        if (pdRes.status === "fulfilled") setPods(pdRes.value);
-        if (seRes.status === "fulfilled") setSessions(seRes.value);
-        if (scRes.status === "fulfilled") setSecrets(scRes.value);
-
-        if (rejected.length > 0) {
-          setError(formatApiError(rejected[0].reason));
-        } else {
-          setError(null);
-          setLastSyncedAt(new Date());
-        }
+        const signal = controller.signal;
+        const results = await fetchClusterPlan(wanted, signal);
+        if (reqId !== refreshReqIdRef.current || signal.aborted) return;
+        applySettledResults(ns, wanted, results);
       } finally {
-        if (reqId === refreshReqIdRef.current) {
-          setInitialLoading(false);
-          if (manual) setSyncing(false);
-        }
+        if (reqId === refreshReqIdRef.current) inFlightRef.current = false;
+        // Cleared by the manual request itself even when a poll or org switch superseded it.
+        if (m === "manual" && reqId === manualReqIdRef.current) setSyncing(false);
       }
     },
-    [authChecked, showLogin, canOperate]
+    [authChecked, showLogin, applySettledResults]
   );
 
-  // Initial / org-switch fetch (separate from polling so toggling Pause never triggers a fetch)
+  // Initial / org-switch / view-plan fetch (separate from polling so toggling Pause never triggers a fetch)
   useEffect(() => {
     if (!authChecked || showLogin) return;
-    void refresh();
+    const { plan: p, settled: s } = latestRef.current;
+    const ok = s.ns === activeNs ? s.ok : new Set<ClusterResource>();
+    const wanted: ClusterResource[] = [
+      ...p.live,
+      ...p.once.filter((r) => !ok.has(r))
+    ];
+    if (wanted.length === 0) return;
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++refreshReqIdRef.current;
+    inFlightRef.current = true;
+    const signal = controller.signal;
+
+    void fetchClusterPlan(wanted, signal)
+      .then((results) => {
+        if (reqId !== refreshReqIdRef.current || signal.aborted) return;
+        applySettledResults(activeNs, wanted, results);
+      })
+      .finally(() => {
+        if (reqId === refreshReqIdRef.current) inFlightRef.current = false;
+      });
+
     return () => {
-      abortRef.current?.abort();
+      controller.abort();
       refreshReqIdRef.current += 1;
+      inFlightRef.current = false;
     };
-  }, [refresh, authChecked, showLogin, activeNs]);
+  }, [authChecked, showLogin, activeNs, currentPlanKey, applySettledResults]);
 
-  // Non-overlapping chained timeout polling when active and visible
-  useEffect(() => {
-    if (!authChecked || showLogin || liveSyncPaused) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+  const pollIntervalMs = basePollIntervalMs(activeNs);
+  const pollTask = useCallback(() => refresh("poll"), [refresh]);
+  usePoll(pollTask, {
+    baseMs: pollIntervalMs,
+    enabled: authChecked && !showLogin && !liveSyncPaused && plan.live.length > 0
+  });
 
-    const schedule = () => {
-      if (cancelled) return;
-      timer = setTimeout(async () => {
-        if (cancelled) return;
-        if (document.visibilityState === "visible") {
-          await refresh();
-        }
-        schedule();
-      }, POLL_INTERVAL_MS);
-    };
+  // Never surface data or errors belonging to another namespace (or while signed out).
+  const scopedData =
+    !showLogin && clusterData.ns === activeNs ? clusterData : emptyClusterData(activeNs);
+  const error =
+    !showLogin && errorState && errorState.ns === activeNs ? errorState.message : null;
 
-    schedule();
-    return () => {
-      cancelled = true;
-      if (timer !== null) clearTimeout(timer);
-    };
-  }, [refresh, authChecked, showLogin, activeNs, liveSyncPaused]);
+  // True until every resource the current view reads has settled for this org.
+  const needed = [...plan.live, ...plan.once];
+  const initialLoading =
+    settled.ns !== activeNs ? needed.length > 0 : needed.some((r) => !settled.done.has(r));
 
   return {
-    overview,
-    agents,
-    pods,
-    sessions,
-    secrets,
+    overview: scopedData.overview,
+    agents: scopedData.agents,
+    pods: scopedData.pods,
+    sessions: scopedData.sessions,
+    secrets: scopedData.secrets,
     initialLoading,
     syncing,
     lastSyncedAt,
     error,
     refresh,
     liveSyncPaused,
-    setLiveSyncPaused
+    setLiveSyncPaused,
+    pollIntervalMs,
+    manualRefreshSeq
   };
 }

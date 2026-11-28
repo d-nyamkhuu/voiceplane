@@ -624,4 +624,3 @@ def test_cli_remaining_agent_session_key_webhook_and_analytics_commands(
     assert runner.invoke(cli.app, ["-o", "json", "webhooks", "test", "wh-1"]).exit_code == 0
     r_ana = runner.invoke(cli.app, ["-o", "json", "analytics"])
     assert r_ana.exit_code == 0 and json.loads(r_ana.output)["totalSessions"] == 12
-

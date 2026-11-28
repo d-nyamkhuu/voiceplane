@@ -317,6 +317,10 @@ def test_kind_enterprise_values_store_recordings_in_rustfs() -> None:
     docs = render(
         "gateway.auth.saml.idpX509Cert=MIIBfake",
         f"gateway.auth.oauth2.clientSecret={strong_secret()}",
+        # The kind scripts install with cluster access (the subchart keeps its generated
+        # passwords); this offline render must pin them (OPS-2).
+        f"postgresql.auth.password={strong_secret()}",
+        f"postgresql.auth.postgresPassword={strong_secret()}",
         values_files=[KIND_VALUES, enterprise],
         # redis.password / livekit.apiSecret come from the overlay's subchart literals.
         base=("platform.clientSideRender=true", *API_CIDR, "gateway.existingSecret=voiceplane-app"),

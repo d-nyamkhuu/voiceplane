@@ -100,9 +100,7 @@ async def test_safe_client_refuses_private_targets_at_connect_time() -> None:
 
 
 # Combined security review 2026-11-24, finding M7.
-async def test_xff_requires_proxy_secret(
-    tmp_path: Path, gateway_app, asgi_client, store
-) -> None:
+async def test_xff_requires_proxy_secret(tmp_path: Path, gateway_app, asgi_client, store) -> None:
     proxy_secret = "nginx-proxy-shared-secret-0123456789abcdef"
     app = gateway_app(
         # E5: without the nginx header, X-Forwarded-For is honoured only from peers listed in

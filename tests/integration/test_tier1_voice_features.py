@@ -144,9 +144,7 @@ async def test_session_recording_upload_playback_range_and_viewer_rbac(
             headers=admin_hdrs,
         )
         viewer_hdrs = await login(client, "viewer@voiceplane.local", "ViewerPassword123!")
-        denied = await client.get(
-            f"/v1/sessions/{session_id}/recording/audio", headers=viewer_hdrs
-        )
+        denied = await client.get(f"/v1/sessions/{session_id}/recording/audio", headers=viewer_hdrs)
         assert denied.status_code == 403
 
 
@@ -387,16 +385,25 @@ async def test_twilio_http_webhook_signature_dialout_and_webhook_retry(
         async def fake_post(*_args: Any, **_kwargs: Any) -> tuple[bool, int, str | None, bool]:
             return True, 200, None, False
 
-        monkeypatch.setattr(
-            "voiceplane_gateway.routes.projects_webhooks.attempt_webhook_post",
-            fake_post,
-        )
+        monkeypatch.setattr("voiceplane_gateway.webhooks.attempt_webhook_post", fake_post)
+        # ERR-7: manual retry re-queues the row for the worker instead of POSTing itself.
         retried = await client.post(
             f"/v1/webhooks/{wh_id}/deliveries/{delivery_id}/retry", headers=admin_hdrs
         )
         assert retried.status_code == 200
-        assert retried.json()["success"] is True
-        assert retried.json()["attempts"] == 4
+        assert retried.json()["success"] is False
+        assert retried.json()["attempts"] == 3
+        from voiceplane_gateway.webhooks import process_due_webhook_deliveries
+
+        await process_due_webhook_deliveries(ctx)
+        after = await client.get(f"/v1/webhooks/{wh_id}/deliveries", headers=admin_hdrs)
+        row = next(d for d in after.json() if d["id"] == delivery_id)
+        assert row["success"] is True
+        assert row["attempts"] == 4
+        again = await client.post(
+            f"/v1/webhooks/{wh_id}/deliveries/{delivery_id}/retry", headers=admin_hdrs
+        )
+        assert again.status_code == 409
 
 
 async def test_runner_connect_timeout_dtmf_and_local_dev_server(monkeypatch) -> None:
@@ -472,14 +479,18 @@ async def test_runner_connect_timeout_dtmf_and_local_dev_server(monkeypatch) -> 
             transport=httpx.ASGITransport(app=prod_app), base_url="http://10.0.0.2:8080"
         ) as r_client,
     ):
-        act_body = ActivatePodRequest(
-            sessionId="dtmf-sess-1",
-            agentName="ivr-bot",
-            transport=TransportType.LIVEKIT,
-            livekitUrl="ws://localhost:7880",
-            livekitToken="tok",
-            roomName="rm-1",
-        ).model_dump_json().encode()
+        act_body = (
+            ActivatePodRequest(
+                sessionId="dtmf-sess-1",
+                agentName="ivr-bot",
+                transport=TransportType.LIVEKIT,
+                livekitUrl="ws://localhost:7880",
+                livekitToken="tok",
+                roomName="rm-1",
+            )
+            .model_dump_json()
+            .encode()
+        )
         await r_client.post(
             "/activate",
             content=act_body,

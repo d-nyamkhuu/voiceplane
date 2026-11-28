@@ -1,4 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePoll } from "../hooks/usePoll";
+import { useSessionList } from "./useSessionList";
 import {
   Activity,
   ChevronDown,
@@ -31,14 +33,19 @@ import {
 } from "../components/ui";
 
 interface Props {
-  sessions: SessionRecord[];
   canOperate: boolean;
-  initialLoading: boolean;
+  /** The header's Live/Paused toggle. */
+  liveSyncPaused: boolean;
+  pollIntervalMs: number;
+  /** Bumped by the header Refresh button. */
+  refreshSeq: number;
   initialStatusFilter?: string | null;
   onConsumeStatusFilter?: () => void;
   onInspectPodLogs: (podName: string, podNamespace: string) => void;
-  onRefresh: () => void;
+  onUnauthorized?: () => void;
 }
+
+const SEARCH_DEBOUNCE_MS = 300;
 
 function formatLiveDuration(startedAt: string, nowMs: number): string {
   const start = new Date(startedAt).getTime();
@@ -50,70 +57,104 @@ function formatLiveDuration(startedAt: string, nowMs: number): string {
 }
 
 export function Sessions({
-  sessions,
   canOperate,
-  initialLoading,
+  liveSyncPaused,
+  pollIntervalMs,
+  refreshSeq,
   initialStatusFilter,
   onConsumeStatusFilter,
   onInspectPodLogs,
-  onRefresh
+  onUnauthorized
 }: Props) {
   const toast = useToast();
   const activeNs = getActiveNamespace();
   const [analytics, setAnalytics] = useState<SessionAnalytics | null>(null);
+  const [analyticsRefreshSeq, setAnalyticsRefreshSeq] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [recordings, setRecordings] = useState<Record<string, string>>({});
-  const [stoppedRecordingIds, setStoppedRecordingIds] = useState<Record<string, boolean>>({});
+  const [recordingOverrides, setRecordingOverrides] = useState<Record<string, string | null>>({});
   const [statusFilter, setStatusFilter] = useState<string>(initialStatusFilter || "all");
+  const [prevInitialStatusFilter, setPrevInitialStatusFilter] = useState<string | null | undefined>(
+    initialStatusFilter
+  );
+  if (initialStatusFilter !== prevInitialStatusFilter) {
+    setPrevInitialStatusFilter(initialStatusFilter);
+    if (initialStatusFilter) {
+      setStatusFilter(initialStatusFilter);
+    }
+  }
   const [query, setQuery] = useState("");
   const [stopTarget, setStopTarget] = useState<SessionRecord | null>(null);
   const [timelineSession, setTimelineSession] = useState<SessionRecord | null>(null);
   const [stopping, setStopping] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const analyticsAbortRef = useRef<AbortController | null>(null);
+  const analyticsReqIdRef = useRef(0);
+
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedQuery(query.trim()), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(id);
+  }, [query]);
+
+  // Status and search are applied by the gateway; the newest page is polled and
+  // older rows load on demand (keyset `cursor` / `before` cursor).
+  const {
+    rows: sessions,
+    visibleRows: filtered,
+    loading: initialLoading,
+    loadingMore,
+    hasMore,
+    error: listError,
+    pagingFallback,
+    reload,
+    loadMore
+  } = useSessionList({
+    activeNs,
+    status: statusFilter,
+    search: debouncedQuery,
+    paused: liveSyncPaused,
+    pollIntervalMs,
+    refreshSeq,
+    onUnauthorized
+  });
+  const onRefresh = useCallback(() => {
+    void reload();
+    setAnalyticsRefreshSeq((n) => n + 1);
+  }, [reload]);
 
   useEffect(() => {
     if (initialStatusFilter) {
-      setStatusFilter(initialStatusFilter);
       onConsumeStatusFilter?.();
     }
   }, [initialStatusFilter, onConsumeStatusFilter]);
 
-  // Initialize/persist active recording state from session metadata (`egressIds` / `activeEgressId`).
-  useEffect(() => {
-    setRecordings((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const s of sessions) {
-        if (s.status !== "active") {
-          if (next[s.sessionId]) {
-            delete next[s.sessionId];
-            changed = true;
-          }
-          continue;
-        }
-        if (stoppedRecordingIds[s.sessionId] || next[s.sessionId]) continue;
-        const meta = s.metadata || {};
-        const egressIds = Array.isArray(meta.egressIds) ? (meta.egressIds as unknown[]) : [];
-        const activeEgress =
-          typeof meta.activeEgressId === "string" && meta.activeEgressId
-            ? meta.activeEgressId
-            : egressIds.length > 0
-              ? String(egressIds[egressIds.length - 1] || "")
-              : "";
-        if (activeEgress) {
-          next[s.sessionId] = activeEgress;
-          changed = true;
-        }
+  // Derive active recording state from session metadata (`egressIds` / `activeEgressId`)
+  // merged with local start/stop overrides so UI updates immediately without syncing via effect.
+  const recordings = useMemo(() => {
+    const next: Record<string, string> = {};
+    for (const s of sessions) {
+      if (s.status !== "active") continue;
+      if (Object.prototype.hasOwnProperty.call(recordingOverrides, s.sessionId)) {
+        const override = recordingOverrides[s.sessionId];
+        if (override) next[s.sessionId] = override;
+        continue;
       }
-      return changed ? next : prev;
-    });
-  }, [sessions, stoppedRecordingIds]);
+      const meta = s.metadata || {};
+      const egressIds = Array.isArray(meta.egressIds) ? (meta.egressIds as unknown[]) : [];
+      const activeEgress =
+        typeof meta.activeEgressId === "string" && meta.activeEgressId
+          ? meta.activeEgressId
+          : egressIds.length > 0
+            ? String(egressIds[egressIds.length - 1] || "")
+            : "";
+      if (activeEgress) {
+        next[s.sessionId] = activeEgress;
+      }
+    }
+    return next;
+  }, [sessions, recordingOverrides]);
 
   const hasActiveSessions = sessions.some((s) => s.status === "active");
-  const sessionsFingerprint = sessions
-    .slice(0, 20)
-    .map((s) => `${s.sessionId}:${s.status}`)
-    .join("|");
 
   useEffect(() => {
     if (!hasActiveSessions) return;
@@ -121,15 +162,43 @@ export function Sessions({
     return () => clearInterval(id);
   }, [hasActiveSessions]);
 
-  useEffect(() => {
+  const pollAnalytics = useCallback(async () => {
+    analyticsAbortRef.current?.abort();
     const controller = new AbortController();
-    api
+    analyticsAbortRef.current = controller;
+    const reqId = ++analyticsReqIdRef.current;
+    try {
+      const res = await api.getSessionAnalytics(controller.signal);
+      if (reqId === analyticsReqIdRef.current && !controller.signal.aborted) {
+        setAnalytics(res);
+      }
+    } catch (err) {
+      if (
+        reqId !== analyticsReqIdRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      setAnalytics(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    analyticsAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyticsAbortRef.current = controller;
+    const reqId = ++analyticsReqIdRef.current;
+    void api
       .getSessionAnalytics(controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) setAnalytics(res);
+        if (reqId === analyticsReqIdRef.current && !controller.signal.aborted) {
+          setAnalytics(res);
+        }
       })
       .catch((err) => {
         if (
+          reqId !== analyticsReqIdRef.current ||
           controller.signal.aborted ||
           (err instanceof DOMException && err.name === "AbortError")
         ) {
@@ -139,8 +208,14 @@ export function Sessions({
       });
     return () => {
       controller.abort();
+      analyticsReqIdRef.current += 1;
     };
-  }, [activeNs, sessionsFingerprint]);
+  }, [activeNs, refreshSeq, analyticsRefreshSeq]);
+
+  usePoll(pollAnalytics, {
+    baseMs: Math.max(pollIntervalMs, 15_000),
+    enabled: !liveSyncPaused
+  });
 
   async function confirmStop() {
     if (!stopTarget) return;
@@ -165,23 +240,13 @@ export function Sessions({
     try {
       if (activeEgress) {
         await api.stopSessionRecording(s.sessionId, activeEgress);
-        setStoppedRecordingIds((prev) => ({ ...prev, [s.sessionId]: true }));
-        setRecordings((prev) => {
-          const copy = { ...prev };
-          delete copy[s.sessionId];
-          return copy;
-        });
+        setRecordingOverrides((prev) => ({ ...prev, [s.sessionId]: null }));
         toast.info("Recording stopped", `Egress ${activeEgress} saved.`);
         onRefresh();
       } else {
         const res = await api.startSessionRecording(s.sessionId, true);
         const egressId = String(res.egress_id || res.egressId || "active");
-        setStoppedRecordingIds((prev) => {
-          const copy = { ...prev };
-          delete copy[s.sessionId];
-          return copy;
-        });
-        setRecordings((prev) => ({ ...prev, [s.sessionId]: egressId }));
+        setRecordingOverrides((prev) => ({ ...prev, [s.sessionId]: egressId }));
         toast.success("Recording started", `Call recording (${egressId}) active.`);
         onRefresh();
       }
@@ -192,18 +257,6 @@ export function Sessions({
       );
     }
   }
-
-  const filtered = sessions.filter((s) => {
-    if (statusFilter !== "all" && s.status !== statusFilter) return false;
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      s.sessionId.toLowerCase().includes(q) ||
-      s.agentName.toLowerCase().includes(q) ||
-      s.podName.toLowerCase().includes(q) ||
-      s.namespace.toLowerCase().includes(q)
-    );
-  });
 
   const finishedCount = (analytics?.completedSessions ?? 0) + (analytics?.errorSessions ?? 0);
   const successRate =
@@ -305,7 +358,7 @@ export function Sessions({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search session ID, agent, pod, or namespace..."
+            placeholder="Search session ID, agent, or pod..."
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-900 shadow-2xs placeholder:text-slate-400"
           />
         </div>
@@ -326,6 +379,19 @@ export function Sessions({
           ))}
         </div>
       </div>
+
+      {listError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+          <span>Could not load sessions: {listError}</span>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="shrink-0 font-semibold text-amber-800 underline hover:text-amber-950"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Sessions Table */}
       {initialLoading ? (
@@ -564,6 +630,25 @@ export function Sessions({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {!initialLoading && (hasMore || sessions.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+          <span className="tabular-nums">
+            Showing {filtered.length.toLocaleString()} session{filtered.length === 1 ? "" : "s"}
+            {pagingFallback ? " (this gateway does not support paging cursors)" : ""}
+          </span>
+          {hasMore && (
+            <button
+              type="button"
+              onClick={() => void loadMore()}
+              disabled={loadingMore}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 font-medium text-slate-700 shadow-2xs hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-50"
+            >
+              {loadingMore ? "Loading…" : "Load older sessions"}
+            </button>
+          )}
         </div>
       )}
 

@@ -1,0 +1,166 @@
+{{- /*
+GW-4: database migrations in a pre-upgrade hook, so a slow migration no longer runs inside the new
+gateway pods' startup budget (where it crash-looped every replica) and the new schema is in place
+before any new pod starts. Helm runs hooks before it applies this release's manifests, so
+chart-managed DB credentials are carried in a lower-weight hook Secret below (so rotated DB URLs
+and passwords take effect during the hook rather than reading the previous release's Secret), and
+NetworkPolicies are lower-weight hooks too. External DB Secrets (gateway.databaseFromSecret or
+postgresql.auth.existingSecret) are read directly. See gateway.migrationsJob and
+voiceplane.gatewayMigrationsJob for when it is rendered.
+*/ -}}
+{{- if include "voiceplane.gatewayMigrationsJob" . }}
+{{- $name := include "voiceplane.name" (list . "gateway-migrations") }}
+{{- $job := .Values.gateway.migrationsJob }}
+{{- $hookSecretName := include "voiceplane.name" (list . "migrations-db") }}
+{{- $hookSecretData := include "voiceplane.gatewayMigrationsHookSecretData" . | fromJson }}
+{{- if $hookSecretData }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $hookSecretName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "gateway-migrations") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
+type: Opaque
+data:
+  {{ $hookSecretData.key }}: {{ $hookSecretData.value | toString | b64enc | quote }}
+---
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+# The release namespace denies all traffic by default and the PostgreSQL policy of the previous
+# release only admits gateway pods: allow the Job's pod (NetworkPolicies add up).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "gateway-migrations") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voiceplane.selectorLabels" (list . "gateway-migrations") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
+    {{- if .Values.postgresql.enabled }}
+    - to:
+        - podSelector:
+            {{- include "voiceplane.pgPodSelector" . | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ dig "containerPorts" "postgresql" 5432 .Values.postgresql }}
+    {{- else }}
+    # External database: the same destinations the gateway may reach.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- include "voiceplane.deniedCidrs" . | nindent 14 }}
+    {{- range .Values.networkPolicy.gatewayAllowedEgressCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+    {{- end }}
+    {{- end }}
+{{- if .Values.postgresql.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-db" ($name | trunc 60 | trimSuffix "-") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "gateway-migrations") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    {{- include "voiceplane.pgPodSelector" . | nindent 4 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "gateway-migrations") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ dig "containerPorts" "postgresql" 5432 .Values.postgresql }}
+{{- end }}
+---
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "gateway-migrations") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "0"
+    # A failed Job stays for `kubectl logs job/...` until the next upgrade replaces it.
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: {{ $job.activeDeadlineSeconds }}
+  backoffLimit: {{ $job.backoffLimit }}
+  template:
+    metadata:
+      # Not the gateway's component label: the gateway Service, PDB and policies must not select it.
+      labels:
+        {{- include "voiceplane.selectorLabels" (list . "gateway-migrations") | nindent 8 }}
+        app.kubernetes.io/part-of: voiceplane
+      annotations:
+        # A mesh sidecar would keep the Job from completing.
+        sidecar.istio.io/inject: "false"
+        linkerd.io/inject: disabled
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "voiceplane.gatewaySaName" . }}
+      # Migrations only talk to the database.
+      automountServiceAccountToken: false
+      {{- include "voiceplane.podScheduling" (dict "ctx" . "values" (pick .Values.gateway "nodeSelector" "tolerations" "affinity" "priorityClassName") "component" "gateway-migrations") | nindent 6 }}
+      {{- include "voiceplane.imagePullSecrets" . | nindent 6 }}
+      {{- include "voiceplane.podSecurityContext" (dict "user" 10001 "group" 10001) | nindent 6 }}
+      containers:
+        - name: migrations
+          image: {{ include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.gateway.image) | quote }}
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          command: ["python", "-m", "voiceplane_gateway.migrations_runner"]
+          env:
+            {{- include "voiceplane.gatewayDatabaseEnv" (dict "ctx" . "secretName" (ternary $hookSecretName "" (not (empty $hookSecretData)))) | nindent 12 }}
+            - name: TMPDIR
+              value: /tmp
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "voiceplane.containerSecurityContext" (dict "readOnlyRootFilesystem" true) | nindent 10 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.gateway.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        {{- with .Values.gateway.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

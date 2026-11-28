@@ -46,6 +46,12 @@ fail with the exact value to set.
 {{- if ne (trimSuffix "/" (toString (dig "image" "registry" "" $vk))) $mirror }}
 {{- fail (printf "platform.mirrorRegistry is set: also set valkey.image.registry=%q (subchart images are not rewritten by this chart)" $mirror) }}
 {{- end }}
+{{- if and (dig "haproxy" "enabled" false $vk) (ne (trimSuffix "/" (toString (dig "haproxy" "image" "registry" "" $vk))) $mirror) }}
+{{- fail (printf "platform.mirrorRegistry is set: also set valkey.haproxy.image.registry=%q (subchart images are not rewritten by this chart)" $mirror) }}
+{{- end }}
+{{- if and (dig "metrics" "enabled" false $vk) (ne (trimSuffix "/" (toString (dig "metrics" "exporter" "image" "registry" "" $vk))) $mirror) }}
+{{- fail (printf "platform.mirrorRegistry is set: also set valkey.metrics.exporter.image.registry=%q (subchart images are not rewritten by this chart)" $mirror) }}
+{{- end }}
 {{- end }}
 {{- end }}
 

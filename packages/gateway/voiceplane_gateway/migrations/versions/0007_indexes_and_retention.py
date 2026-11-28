@@ -18,9 +18,7 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
-def _ensure_index(
-    inspector: sa.Inspector, table: str, name: str, columns: list[str]
-) -> None:
+def _ensure_index(inspector: sa.Inspector, table: str, name: str, columns: list[str]) -> None:
     existing = {idx["name"] for idx in inspector.get_indexes(table)}
     if name not in existing:
         op.create_index(name, table, columns)

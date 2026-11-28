@@ -36,15 +36,11 @@ def upgrade() -> None:
             sa.Column("audio_blob", sa.LargeBinary(), nullable=True),
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         )
-        op.create_index(
-            "ix_session_recordings_namespace", "session_recordings", ["namespace"]
-        )
+        op.create_index("ix_session_recordings_namespace", "session_recordings", ["namespace"])
 
     session_indexes = {idx["name"] for idx in inspector.get_indexes("sessions")}
     if "ix_sessions_ns_started_at" not in session_indexes:
-        op.create_index(
-            "ix_sessions_ns_started_at", "sessions", ["namespace", "started_at"]
-        )
+        op.create_index("ix_sessions_ns_started_at", "sessions", ["namespace", "started_at"])
     if "ix_sessions_ns_status" not in session_indexes:
         op.create_index("ix_sessions_ns_status", "sessions", ["namespace", "status"])
 
@@ -54,9 +50,7 @@ def upgrade() -> None:
         with op.batch_alter_table("webhook_deliveries") as batch:
             if "attempts" in missing_wd:
                 batch.add_column(
-                    sa.Column(
-                        "attempts", sa.Integer(), nullable=False, server_default="1"
-                    )
+                    sa.Column("attempts", sa.Integer(), nullable=False, server_default="1")
                 )
             if "payload_json" in missing_wd:
                 batch.add_column(sa.Column("payload_json", sa.Text(), nullable=True))

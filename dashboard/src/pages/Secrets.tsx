@@ -138,9 +138,19 @@ export function Secrets({
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadProviders(controller.signal);
+    void api
+      .listProviders(controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setProviders(list);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setError(`Failed to load AI provider catalog: ${formatApiError(err)}`);
+      });
     return () => controller.abort();
-  }, [loadProviders, secretsSignature]);
+  }, [secretsSignature]);
 
   function openProvider(p: ProviderPreset) {
     if (isAllOrgs) return;
@@ -254,8 +264,9 @@ export function Secrets({
         targetNs
       );
       let attachedName = res.attachedAgent;
-      // Ensure existing secret set is bound even when all secret/config inputs were left blank.
-      if (attachAgent && secretSetMode === "existing") {
+      // Fallback only for older gateways that did not bind an existing secret set server-side;
+      // never run after configureProvider already attached the agent, or it would clobber agentEnv/secretDigests.
+      if (!res.attachedAgent && attachAgent && secretSetMode === "existing") {
         const targetAgent = scopedAgents.find((a) => a.name === attachAgent);
         if (targetAgent && !(targetAgent.spec.secretRefs || []).includes(chosenSet)) {
           await api.upsertAgent(
@@ -265,7 +276,12 @@ export function Secrets({
               secretRefs: [...(targetAgent.spec.secretRefs || []), chosenSet]
             },
             targetNs,
-            { note: `Attached secret set '${chosenSet}'` }
+            {
+              note: `Attached secret set '${chosenSet}'`,
+              ...(targetAgent.generation != null
+                ? { expectedGeneration: targetAgent.generation }
+                : {})
+            }
           );
           attachedName = targetAgent.name;
         }

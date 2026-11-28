@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from voiceplane_common.constants import TransportType
 from voiceplane_common.crd import PoolCounts, VoiceAgentSpec
@@ -250,10 +250,33 @@ class SessionTimelineResponse(BaseModel):
     events: list[SessionEventResponse] = Field(default_factory=list)
 
 
+class VoiceAgentSpecInput(VoiceAgentSpec):
+    """Request-side VoiceAgentSpec allowing an empty image when inline botCode is provided."""
+
+    image: str = Field(
+        default="",
+        description="Container image for the Pipecat bot (may be empty when botCode is provided)",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_voice_agent_spec(cls, value: Any) -> Any:
+        if isinstance(value, VoiceAgentSpec) and not isinstance(value, cls):
+            return value.model_dump()
+        return value
+
+
 class AgentUpsertRequest(BaseModel):
     name: DnsLabel
     namespace: str | None = None
-    spec: VoiceAgentSpec
+    spec: VoiceAgentSpecInput
+    expectedGeneration: int | None = Field(
+        default=None,
+        description=(
+            "The agent's `generation` from when this spec was read. When set, the deploy fails "
+            "with 409 if someone changed the spec since, instead of overwriting their change."
+        ),
+    )
     botCode: str | None = Field(
         default=None,
         description="Optional Python bot.py source code mounted via managed ConfigMap (<= 256 KiB)",
@@ -267,6 +290,12 @@ class AgentUpsertRequest(BaseModel):
         max_length=512,
         description="Optional deployment note recorded in revision history",
     )
+
+    @model_validator(mode="after")
+    def _require_image_or_bot_code(self) -> AgentUpsertRequest:
+        if not self.spec.image.strip() and not (self.botCode or "").strip():
+            raise ValueError("spec.image must be non-empty when botCode is not provided")
+        return self
 
 
 class RevisionMetricsSummary(BaseModel):
@@ -311,7 +340,7 @@ class AgentCanaryRequest(BaseModel):
         max_length=64,
         description="Existing revision hash or ID to target for canary traffic",
     )
-    spec: VoiceAgentSpec | None = Field(
+    spec: VoiceAgentSpecInput | None = Field(
         default=None,
         description="Optional new spec to deploy directly as a canary revision",
     )
@@ -320,6 +349,16 @@ class AgentCanaryRequest(BaseModel):
         description="Optional inline bot.py source code for a new canary revision",
     )
     note: str = Field(default="", max_length=512)
+
+    @model_validator(mode="after")
+    def _require_image_or_bot_code(self) -> AgentCanaryRequest:
+        if (
+            self.spec is not None
+            and not self.spec.image.strip()
+            and not (self.botCode or "").strip()
+        ):
+            raise ValueError("spec.image must be non-empty when botCode is not provided")
+        return self
 
 
 class CanaryStatusResponse(BaseModel):
@@ -377,6 +416,9 @@ class AgentResponse(BaseModel):
     spec: VoiceAgentSpec
     counts: PoolCounts
     createdAt: str | None = None
+    # metadata.generation: send it back as ``expectedGeneration`` on a whole-spec deploy to
+    # get a 409 instead of silently overwriting a concurrent spec change.
+    generation: int | None = None
 
 
 class SessionRecordResponse(BaseModel):
@@ -633,7 +675,9 @@ class SipOutboundTrunkCreateRequest(BaseModel):
 
 class SipDispatchRuleCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
-    roomPrefix: str = Field(default="sip-")
+    # No "_": gateway rooms are named "<namespace>_<room>", so a prefix containing the separator
+    # could be shaped to match another tenant's rooms.
+    roomPrefix: str = Field(default="sip-", min_length=1, max_length=48, pattern=r"^[A-Za-z0-9-]+$")
     trunkIds: list[str] = Field(default_factory=list)
     agentName: str | None = None
     namespace: str | None = None

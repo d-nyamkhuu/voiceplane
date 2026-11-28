@@ -55,6 +55,16 @@ spec:
             severity: warning
           annotations:
             summary: "Voiceplane agent {{`{{ $labels.agent }}`}} has 0 warm pods standing by under active load"
+        # Cold starts wait for a new agent pod (scheduler, CNI, image check, quota admission,
+        # operator reconcile): slow ones mean the cluster's pod churn is the call-rate ceiling.
+        - alert: VoiceplaneSlowColdStart
+          expr: histogram_quantile(0.95, sum by (agent, le) (rate(voiceplane_gateway_pod_claim_seconds_bucket{claim_type="cold"}[10m]))) > 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Voiceplane agent {{`{{ $labels.agent }}`}} p95 cold-start pod claim exceeds 10 s"
+            description: "Calls wait for new agent pods. Raise spec.scaling.minAgents (warm pool), use scaling.reusePolicy Cooldown for trusted single-tenant agents, or check scheduler / registry / quota latency."
         - alert: VoiceplaneHighSessionErrorRate
           expr: (sum by (agent) (increase(voiceplane_gateway_sessions_completed_total{status="error"}[5m])) / sum by (agent) (increase(voiceplane_gateway_sessions_completed_total[5m])) > 0.1) and (sum by (agent) (increase(voiceplane_gateway_sessions_completed_total[5m])) >= 5)
           for: 5m

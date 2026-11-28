@@ -197,8 +197,7 @@ spec:
             cidr: {{ . | quote }}
         {{- end }}
       ports:
-        - protocol: TCP
-          port: {{ include "voiceplane.valkeyPodPort" . }}
+        {{- include "voiceplane.valkeyPodPortList" . | nindent 8 }}
     {{- end }}
     {{- if dig "metrics" "enabled" false .Values.valkey }}
     # Prometheus exporter sidecar.
@@ -242,7 +241,7 @@ spec:
           port: {{ dig "containerPorts" "postgresql" 5432 .Values.postgresql }}
 {{- end }}
 ---
-# 5. Gateway Ingress Isolation: restrict :8000 to authorized peers and :9090 to metrics scrapers.
+# 5. Gateway Ingress Isolation: restrict :8000 to authorized peers and metrics port to scrapers.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -260,6 +259,8 @@ spec:
     # Control-plane components (Dashboard, Gateway replicas, LiveKit webhooks) in release namespace
     - from:
         - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
@@ -283,16 +284,16 @@ spec:
       ports:
         - protocol: TCP
           port: 8000
-    # Prometheus metrics scraping on :9090
+    # Prometheus metrics scraping on gateway.metricsPort
     - {{- with .Values.networkPolicy.metricsIngressPeers }}
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       ports:
         - protocol: TCP
-          port: 9090
+          port: {{ .Values.gateway.metricsPort }}
 ---
-# 6. Operator Ingress Isolation: only metrics port :9090 is exposed.
+# 6. Operator Ingress Isolation: only operator.metricsPort is exposed.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -313,5 +314,5 @@ spec:
       {{- end }}
       ports:
         - protocol: TCP
-          port: 9090
+          port: {{ .Values.operator.metricsPort }}
 {{- end }}

@@ -152,13 +152,16 @@ export function Agents({
   const isAllOrgs = activeNs === "*";
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const codeReqIdRef = useRef(0);
+  const codeAbortRef = useRef<AbortController | null>(null);
+
+  const shouldAutoOpenNew = Boolean(initialOpenDeploy && !isAllOrgs && canOperate);
 
   const [query, setQuery] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [scalingAgentKey, setScalingAgentKey] = useState<string | null>(null);
   const [restartingAgentKey, setRestartingAgentKey] = useState<string | null>(null);
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(shouldAutoOpenNew);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("general");
   const [dirty, setDirty] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -168,8 +171,11 @@ export function Agents({
   const [editingAgent, setEditingAgent] = useState<AgentResponse | null>(null);
   const [hadCodeBefore, setHadCodeBefore] = useState(false);
   const [deployMode, setDeployMode] = useState<"code" | "image">("code");
-  const [botCode, setBotCode] = useState(BOT_TEMPLATES[0].code);
+  const [botCode, setBotCode] = useState(
+    shouldAutoOpenNew ? BOT_TEMPLATES[1].code : BOT_TEMPLATES[0].code
+  );
   const [codeLoading, setCodeLoading] = useState(false);
+  const [codeLoadError, setCodeLoadError] = useState<string | null>(null);
   const [targetNs, setTargetNs] = useState(activeNs);
   const [name, setName] = useState("my-voice-bot");
   const [image, setImage] = useState(defaultRunnerImage);
@@ -228,6 +234,57 @@ export function Agents({
   const secretsReqIdRef = useRef(0);
   const secretsAbortRef = useRef<AbortController | null>(null);
 
+  function cancelPendingCodeLoad() {
+    codeAbortRef.current?.abort();
+    codeAbortRef.current = null;
+    codeReqIdRef.current += 1;
+    setCodeLoading(false);
+    setCodeLoadError(null);
+  }
+
+  function loadEditingAgentCode(agentName: string, agentNamespace: string) {
+    codeAbortRef.current?.abort();
+    const controller = new AbortController();
+    codeAbortRef.current = controller;
+    const codeReqId = ++codeReqIdRef.current;
+    setCodeLoading(true);
+    setCodeLoadError(null);
+    setBotCode("");
+    api
+      .getAgentCode(agentName, agentNamespace, controller.signal)
+      .then((res) => {
+        if (codeReqId === codeReqIdRef.current && !controller.signal.aborted) {
+          setBotCode(res.code);
+          setCodeLoadError(null);
+        }
+      })
+      .catch((err) => {
+        if (
+          codeReqId !== codeReqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setBotCode("");
+        setCodeLoadError(`Failed to load bot.py: ${formatApiError(err)}`);
+      })
+      .finally(() => {
+        if (codeReqId === codeReqIdRef.current) {
+          setCodeLoading(false);
+        }
+      });
+  }
+
+  useEffect(() => {
+    return () => {
+      codeAbortRef.current?.abort();
+      codeReqIdRef.current += 1;
+      secretsAbortRef.current?.abort();
+      secretsReqIdRef.current += 1;
+    };
+  }, []);
+
   async function fetchClusterSecrets(ns: string) {
     secretsAbortRef.current?.abort();
     const reqId = ++secretsReqIdRef.current;
@@ -257,18 +314,21 @@ export function Agents({
     }
   }
 
+  function closeDrawerNow() {
+    cancelPendingCodeLoad();
+    setDrawerOpen(false);
+    setDirty(false);
+  }
+
   function requestCloseDrawer() {
     if (dirty && !busy) {
       setConfirmDiscard(true);
       return;
     }
-    setDrawerOpen(false);
-    setDirty(false);
+    closeDrawerNow();
   }
 
-  function openNewDrawer() {
-    if (isAllOrgs || !canOperate) return;
-    codeReqIdRef.current++;
+  function resetNewDrawerState() {
     setEditing(false);
     setEditingAgent(null);
     setHadCodeBefore(false);
@@ -277,6 +337,7 @@ export function Agents({
     setDeployMode("code");
     setBotCode(BOT_TEMPLATES[1].code);
     setCodeLoading(false);
+    setCodeLoadError(null);
     setTargetNs(activeNs);
     setName("my-voice-bot");
     setImage(defaultRunnerImage);
@@ -322,16 +383,47 @@ export function Agents({
     setEnvRows([]);
     setError(null);
     setDrawerOpen(true);
+  }
+
+  function openNewDrawer() {
+    if (isAllOrgs || !canOperate) return;
+    cancelPendingCodeLoad();
+    resetNewDrawerState();
     void fetchClusterSecrets(activeNs);
   }
 
-  useEffect(() => {
-    if (initialOpenDeploy && !isAllOrgs && canOperate) {
-      openNewDrawer();
-      onConsumeOpenDeploy?.();
+  const [prevAutoOpenNew, setPrevAutoOpenNew] = useState(shouldAutoOpenNew);
+  if (shouldAutoOpenNew !== prevAutoOpenNew) {
+    setPrevAutoOpenNew(shouldAutoOpenNew);
+    if (shouldAutoOpenNew) {
+      resetNewDrawerState();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialOpenDeploy, isAllOrgs, canOperate]);
+  }
+
+  useEffect(() => {
+    if (!shouldAutoOpenNew) return;
+    codeAbortRef.current?.abort();
+    codeAbortRef.current = null;
+    codeReqIdRef.current += 1;
+    onConsumeOpenDeploy?.();
+    const controller = new AbortController();
+    secretsAbortRef.current?.abort();
+    secretsAbortRef.current = controller;
+    const reqId = ++secretsReqIdRef.current;
+    void api
+      .listSecrets(activeNs, true, controller.signal)
+      .then((items) => {
+        if (reqId === secretsReqIdRef.current && !controller.signal.aborted) {
+          setClusterSecrets(items);
+        }
+      })
+      .catch(() => {
+        // fallback to props secrets via effectiveSecrets
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [shouldAutoOpenNew, activeNs, onConsumeOpenDeploy]);
 
   function openEditDrawer(agent: AgentResponse) {
     if (!canOperate) return;
@@ -401,26 +493,11 @@ export function Agents({
     setDrawerOpen(true);
     void fetchClusterSecrets(agent.namespace);
 
-    const codeReqId = ++codeReqIdRef.current;
     if (isCodeAgent) {
-      setCodeLoading(true);
-      setBotCode("# Loading bot.py from Kubernetes ConfigMap...");
-      api
-        .getAgentCode(agent.name, agent.namespace)
-        .then((res) => {
-          if (codeReqId === codeReqIdRef.current) setBotCode(res.code);
-        })
-        .catch((err) => {
-          if (codeReqId === codeReqIdRef.current) {
-            setError(`Failed to load bot.py: ${formatApiError(err)}`);
-          }
-        })
-        .finally(() => {
-          if (codeReqId === codeReqIdRef.current) setCodeLoading(false);
-        });
+      loadEditingAgentCode(agent.name, agent.namespace);
     } else {
+      cancelPendingCodeLoad();
       setBotCode(BOT_TEMPLATES[0].code);
-      setCodeLoading(false);
     }
   }
 
@@ -430,6 +507,7 @@ export function Agents({
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
+        cancelPendingCodeLoad();
         setBotCode(reader.result);
         setDirty(true);
         setError(null);
@@ -443,14 +521,21 @@ export function Agents({
   function applyTemplate(tplId: string) {
     const tpl = BOT_TEMPLATES.find((t) => t.id === tplId);
     if (!tpl) return;
+    cancelPendingCodeLoad();
     setBotCode(tpl.code);
     setDirty(true);
+    setError(null);
     toast.info(`Applied template: ${tpl.label}`);
   }
 
+  const codeSaveBlocked = deployMode === "code" && Boolean(codeLoadError);
+
   async function handleDeploy(e: React.FormEvent) {
     e.preventDefault();
-    if (codeLoading) return;
+    if (codeLoading || codeSaveBlocked) {
+      setDrawerTab("general");
+      return;
+    }
     if (!name.trim()) {
       setDrawerTab("general");
       setError("Agent Name is required.");
@@ -593,12 +678,20 @@ export function Agents({
           }
         },
         targetNs,
-        deployMode === "code"
-          ? { botCode }
-          : hadCodeBefore
-            ? { clearBotCode: true }
-            : undefined
+        {
+          ...(deployMode === "code"
+            ? { botCode }
+            : hadCodeBefore
+              ? { clearBotCode: true }
+              : {}),
+          // The spec was captured when the drawer opened: a concurrent change since then
+          // gets a 409 instead of being silently overwritten.
+          ...(editing && editingAgent?.generation != null
+            ? { expectedGeneration: editingAgent.generation }
+            : {})
+        }
       );
+      cancelPendingCodeLoad();
       setDirty(false);
       setDrawerOpen(false);
       toast.success(
@@ -1092,16 +1185,46 @@ export function Agents({
               <button
                 type="submit"
                 form="deploy-agent-form"
-                disabled={busy || codeLoading}
+                disabled={busy || codeLoading || codeSaveBlocked}
                 className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-700 disabled:opacity-50"
               >
-                {busy ? "Deploying..." : codeLoading ? "Loading code..." : editing ? "Save & Roll Out" : "Deploy Agent"}
+                {busy
+                  ? "Deploying..."
+                  : codeLoading
+                    ? "Loading code..."
+                    : codeSaveBlocked
+                      ? "Reload bot.py to Save"
+                      : editing
+                        ? "Save & Roll Out"
+                        : "Deploy Agent"}
               </button>
             </div>
           </div>
         }
       >
         <form id="deploy-agent-form" onSubmit={handleDeploy} className="space-y-5">
+          {codeSaveBlocked && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+              <div className="min-w-0 flex-1">
+                <div className="font-semibold">Unable to load existing bot.py</div>
+                <div className="mt-0.5 text-rose-700">
+                  {codeLoadError} Saving is disabled to avoid overwriting live code. Retry loading,
+                  edit/upload new code, or switch to Custom Image mode.
+                </div>
+              </div>
+              {editingAgent && (
+                <button
+                  type="button"
+                  onClick={() => loadEditingAgentCode(editingAgent.name, editingAgent.namespace)}
+                  disabled={codeLoading}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-rose-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${codeLoading ? "animate-spin" : ""}`} />
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
           {error && (
             <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
               {error}
@@ -1239,8 +1362,12 @@ export function Agents({
                   <CodeEditor
                     rows={14}
                     value={botCode}
+                    placeholder={
+                      codeLoading ? "Loading bot.py from Kubernetes ConfigMap..." : undefined
+                    }
                     onChange={(val) => {
                       setBotCode(val);
+                      if (codeLoadError) setCodeLoadError(null);
                       setDirty(true);
                     }}
                     disabled={codeLoading}
@@ -2181,8 +2308,7 @@ export function Agents({
         confirmLabel="Discard Changes"
         onConfirm={() => {
           setConfirmDiscard(false);
-          setDirty(false);
-          setDrawerOpen(false);
+          closeDrawerNow();
         }}
         onCancel={() => setConfirmDiscard(false)}
       />

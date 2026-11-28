@@ -8,7 +8,8 @@ import logging
 import os
 import socket
 import time
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from kubernetes_asyncio import client
 from kubernetes_asyncio.client.exceptions import ApiException
@@ -28,6 +29,7 @@ class LeaseLeaderElector:
         identity: str | None = None,
         lease_duration_seconds: int = 15,
         renew_interval_seconds: float = 5.0,
+        on_change: Callable[[bool], None] | None = None,
     ) -> None:
         self.namespace = namespace
         self.lease_name = lease_name
@@ -41,6 +43,10 @@ class LeaseLeaderElector:
         self._observed_at_monotonic: float = 0.0
         self._coord_api: client.CoordinationV1Api | None = None
         self._task: asyncio.Task[None] | None = None
+        # Called with the new state whenever leadership is gained or lost (as seen by the
+        # renew loop); must not block.
+        self._on_change = on_change
+        self._reported_leader = False
 
     @property
     def is_leader(self) -> bool:
@@ -62,6 +68,7 @@ class LeaseLeaderElector:
             logger.warning("Initial leader election attempt failed", exc_info=True)
             self._is_leader = False
             self._lease_expires_monotonic = 0.0
+        self._notify()
         self._task = asyncio.create_task(self._loop(), name="lease-leader-election")
 
     async def stop(self) -> None:
@@ -90,9 +97,20 @@ class LeaseLeaderElector:
                     )
         self._is_leader = False
         self._lease_expires_monotonic = 0.0
+        self._reported_leader = False
         if self._coord_api is not None and hasattr(self._coord_api, "api_client"):
             with contextlib.suppress(Exception):
                 await self._coord_api.api_client.close()
+
+    def _notify(self) -> None:
+        current = self.is_leader
+        if current != self._reported_leader:
+            self._reported_leader = current
+            if self._on_change is not None:
+                try:
+                    self._on_change(current)
+                except Exception:
+                    logger.exception("Leadership change callback failed")
 
     async def _loop(self) -> None:
         while True:
@@ -106,6 +124,7 @@ class LeaseLeaderElector:
                     self._is_leader = False
                     self._lease_expires_monotonic = 0.0
                 logger.warning("Leader election renew cycle failed", exc_info=True)
+            self._notify()
 
     async def try_acquire_or_renew(self) -> bool:
         assert self._coord_api is not None
@@ -121,6 +140,7 @@ class LeaseLeaderElector:
         except ApiException as exc:
             if exc.status != 404:
                 raise
+            was_leader = self.is_leader
             body = client.V1Lease(
                 metadata=client.V1ObjectMeta(name=self.lease_name, namespace=self.namespace),
                 spec=client.V1LeaseSpec(
@@ -132,13 +152,14 @@ class LeaseLeaderElector:
             )
             try:
                 await asyncio.wait_for(
-                    self._coord_api.create_namespaced_lease(
-                        namespace=self.namespace, body=body
-                    ),
+                    self._coord_api.create_namespaced_lease(namespace=self.namespace, body=body),
                     timeout=_LEASE_API_TIMEOUT_SECONDS,
                 )
                 self._is_leader = True
                 self._lease_expires_monotonic = t_before_rpc + self.lease_duration_seconds
+                if not was_leader:
+                    # L-10: ensure _notify() fires on_change(True) after a local lease lapse.
+                    self._reported_leader = False
                 logger.info("Acquired operator Lease %s/%s", self.namespace, self.lease_name)
                 return True
             except ApiException as create_exc:
@@ -148,21 +169,23 @@ class LeaseLeaderElector:
                     return False
                 raise
 
+        t_after_read = time.monotonic()
         spec = lease.spec or client.V1LeaseSpec()
         holder = spec.holder_identity
         renew_time = spec.renew_time
         duration = spec.lease_duration_seconds or self.lease_duration_seconds
 
-        # Track peer lease progress with local monotonic time in addition to renew_time so
-        # cross-node clock skew cannot cause split-brain or indefinite lockouts.
+        # RES-6 / L-11: expiry is judged only by local monotonic time since this replica last saw
+        # the lease change (like client-go). Record the observation timestamp AFTER the read
+        # returns so slow RPC latency cannot shave time off the standby wait, and compare against
+        # t_before_rpc (the earliest instant the latest read could reflect).
         lease_key = (holder, renew_time)
         if lease_key != self._observed_lease_key:
             self._observed_lease_key = lease_key
-            self._observed_at_monotonic = t_before_rpc
+            self._observed_at_monotonic = t_after_read
 
         monotonic_expired = (t_before_rpc - self._observed_at_monotonic) > duration
-        wall_expired = renew_time is None or (now - renew_time) > timedelta(seconds=duration)
-        expired = not holder or monotonic_expired or wall_expired
+        expired = not holder or monotonic_expired
 
         if holder == self.identity or expired:
             was_leader = self.is_leader
@@ -182,8 +205,11 @@ class LeaseLeaderElector:
                 self._is_leader = True
                 self._lease_expires_monotonic = t_before_rpc + self.lease_duration_seconds
                 self._observed_lease_key = (self.identity, now)
-                self._observed_at_monotonic = t_before_rpc
+                self._observed_at_monotonic = time.monotonic()
                 if not was_leader:
+                    # L-10: if leadership lapsed locally while _reported_leader stayed True,
+                    # reset _reported_leader so _notify() triggers the catch-up reconcile pass.
+                    self._reported_leader = False
                     logger.info("Became operator leader (%s)", self.identity)
                 return True
             except ApiException as replace_exc:

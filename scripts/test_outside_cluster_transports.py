@@ -272,9 +272,7 @@ async def test_telephony_all_seven(base_url: str, token: str) -> str:
                 echo = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
                 assert echo["media"]["payload"] == ulaw_probe
                 await ws.send(
-                    json.dumps(
-                        {"event": "dtmf", "streamSid": "MZ-ext-1", "dtmf": {"digit": "5"}}
-                    )
+                    json.dumps({"event": "dtmf", "streamSid": "MZ-ext-1", "dtmf": {"digit": "5"}})
                 )
                 mark = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
                 assert mark["event"] == "mark" and mark["mark"]["name"] == "dtmf-5"
@@ -862,9 +860,9 @@ asyncio.run(main())
                 break
             time.sleep(0.5)
 
-        assert (
-            "MOQ_PEER_CONNECTED_TO_POD" in peer_logs or "MOQ client connected" in pod_logs
-        ), f"MOQ peer did not connect.\nPEER:\n{peer_logs}\nPOD:\n{pod_logs}"
+        assert "MOQ_PEER_CONNECTED_TO_POD" in peer_logs or "MOQ client connected" in pod_logs, (
+            f"MOQ peer did not connect.\nPEER:\n{peer_logs}\nPOD:\n{pod_logs}"
+        )
         return f"PASS (pod={data['podName']}, quic_peer=https://{moq_ip}:4443/moq, connected=True)"
     finally:
         if session_id:

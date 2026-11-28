@@ -103,8 +103,10 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
                 await client.post(
                     path,
                     content=body,
-                    headers={"X-Voiceplane-Callback-Token": good_tok,
-                             "Content-Type": "application/json"},
+                    headers={
+                        "X-Voiceplane-Callback-Token": good_tok,
+                        "Content-Type": "application/json",
+                    },
                 )
             ).status_code == 401
             # Token minted with a runner-visible/session key is rejected
@@ -193,7 +195,10 @@ async def test_completion_is_single_shot_and_isolated(store, redis, k8s) -> None
 
 
 # Combined security review 2026-11-24, finding M3.
-async def test_runner_requires_session_token_and_command_key(asgi_client) -> None:
+async def test_runner_requires_session_token_and_command_key(asgi_client, monkeypatch) -> None:
+    # configure_dev_runner() (used by CLI dev tests) sets this process-wide; it must not leak in.
+    monkeypatch.delenv("VOICEPLANE_RUNNER_INSECURE_DEV", raising=False)
+
     async def bot(args: Any) -> None:
         await args.cancel_event.wait()
 
@@ -207,7 +212,9 @@ async def test_runner_requires_session_token_and_command_key(asgi_client) -> Non
         assert (await c.get("/docs")).status_code in (401, 404)
         assert (await c.delete("/api/whip")).status_code == 401
         runner._active_request = ActivatePodRequest(
-            sessionId="s", agentName="a", transport=TransportType.SMALLWEBRTC,
+            sessionId="s",
+            agentName="a",
+            transport=TransportType.SMALLWEBRTC,
             sessionAccessToken="right-token",
         )
         assert (

@@ -18,7 +18,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from pipecat.frames import frames as _pf
+from pipecat.metrics import metrics as _pm
 from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.transports.base_output import BaseOutputTransport
+from pydantic import ValidationError
 from voiceplane_common.auth import sign_internal_request
 from voiceplane_common.models import SessionEventInput, SessionEventsBatchRequest
 
@@ -29,24 +34,141 @@ logger = logging.getLogger("voiceplane_runner.timeline")
 MAX_BUFFERED_EVENTS = 2000
 
 
-def _safe_json_value(value: Any, *, max_str: int = 2048) -> Any:
+def _frame_classes(*names: str, module: Any = _pf) -> tuple[type, ...]:
+    """Resolve pipecat classes by name, skipping any the installed version doesn't define.
+
+    Frames are matched with ``isinstance`` so transport-specific subclasses count too: LiveKit
+    and Daily emit ``UserAudioRawFrame`` (an ``InputAudioRawFrame``), speech-to-speech services
+    emit ``SpeechOutputAudioRawFrame`` (an ``OutputAudioRawFrame``).
+    """
+    return tuple(cls for name in names if isinstance(cls := getattr(module, name, None), type))
+
+
+_INPUT_AUDIO = _frame_classes("InputAudioRawFrame")
+_OUTPUT_AUDIO = _frame_classes("OutputAudioRawFrame")
+_USER_STARTED = _frame_classes("UserStartedSpeakingFrame")
+_USER_STOPPED = _frame_classes("UserStoppedSpeakingFrame")
+_TRANSCRIPTION = _frame_classes("TranscriptionFrame")
+_INPUT_DTMF = _frame_classes("InputDTMFFrame")
+_OUTPUT_DTMF = _frame_classes("OutputDTMFFrame", "OutputDTMFUrgentFrame")
+_LLM_START = _frame_classes("LLMFullResponseStartFrame")
+_LLM_TEXT = _frame_classes("LLMTextFrame")
+_LLM_END = _frame_classes("LLMFullResponseEndFrame")
+_BOT_STARTED = _frame_classes("BotStartedSpeakingFrame")
+_BOT_STOPPED = _frame_classes("BotStoppedSpeakingFrame")
+_INTERRUPTION = _frame_classes("InterruptionFrame", "StartInterruptionFrame")
+_FN_IN_PROGRESS = _frame_classes("FunctionCallInProgressFrame")
+_FN_RESULT = _frame_classes("FunctionCallResultFrame")
+_FN_CANCEL = _frame_classes("FunctionCallCancelFrame")
+_METRICS = _frame_classes("MetricsFrame")
+_ERROR = _frame_classes("ErrorFrame")
+_TTFB_METRIC = _frame_classes("TTFBMetricsData", module=_pm)
+_LLM_USAGE_METRIC = _frame_classes("LLMUsageMetricsData", module=_pm)
+_TTS_USAGE_METRIC = _frame_classes("TTSUsageMetricsData", module=_pm)
+
+
+_MAX_EVENT_PAYLOAD_BYTES = 16000
+_MAX_EVENT_PAYLOAD_KEYS = 64
+
+
+def _safe_json_value(
+    value: Any,
+    *,
+    max_str: int = 2048,
+    max_items: int = 32,
+    max_depth: int = 6,
+) -> Any:
     """Convert arbitrary tool arguments/results into bounded JSON-serializable values."""
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
         return value if len(value) <= max_str else value[:max_str] + "…[truncated]"
+    if max_depth <= 0:
+        try:
+            rendered = json.dumps(value, default=str)
+        except Exception:
+            rendered = repr(value)
+        return rendered if len(rendered) <= max_str else rendered[:max_str] + "…[truncated]"
     if isinstance(value, dict):
         return {
-            str(k): _safe_json_value(v, max_str=max_str)
-            for _, (k, v) in zip(range(32), value.items(), strict=False)
+            str(k): _safe_json_value(
+                v, max_str=max_str, max_items=max_items, max_depth=max_depth - 1
+            )
+            for _, (k, v) in zip(range(max_items), value.items(), strict=False)
         }
     if isinstance(value, (list, tuple)):
-        return [_safe_json_value(v, max_str=max_str) for v in value[:32]]
+        return [
+            _safe_json_value(v, max_str=max_str, max_items=max_items, max_depth=max_depth - 1)
+            for v in value[:max_items]
+        ]
     try:
         rendered = json.dumps(value, default=str)
         return rendered if len(rendered) <= max_str else rendered[:max_str] + "…[truncated]"
     except Exception:
         return repr(value)[:max_str]
+
+
+def _payload_size(value: Any) -> int:
+    return len(json.dumps(value, default=str))
+
+
+def _bound_event_payload(
+    raw_payload: dict[str, Any] | None,
+    *,
+    max_bytes: int = _MAX_EVENT_PAYLOAD_BYTES,
+) -> dict[str, Any]:
+    """Bound an event payload to SessionEventInput's <=16 KiB / <=64-key contract (L-12)."""
+    if not raw_payload:
+        return {}
+    sanitized = _safe_json_value(raw_payload)
+    if not isinstance(sanitized, dict):
+        return {}
+    if len(sanitized) <= _MAX_EVENT_PAYLOAD_KEYS and _payload_size(sanitized) <= max_bytes:
+        return sanitized
+
+    # Step 1: progressively tighten string/item/depth limits so metadata keys stay intact.
+    for max_str, max_items, max_depth in ((512, 16, 4), (128, 8, 3), (64, 4, 2)):
+        compact = _safe_json_value(
+            raw_payload, max_str=max_str, max_items=max_items, max_depth=max_depth
+        )
+        if not isinstance(compact, dict):
+            return {"_truncated": True}
+        if len(compact) > _MAX_EVENT_PAYLOAD_KEYS - 1:
+            compact = dict(list(compact.items())[: _MAX_EVENT_PAYLOAD_KEYS - 1])
+        compact["_truncated"] = True
+        if _payload_size(compact) <= max_bytes:
+            return compact
+
+    # Step 2: shrink the largest top-level values until within max_bytes.
+    out: dict[str, Any] = {}
+    for k, v in list(sanitized.items())[: _MAX_EVENT_PAYLOAD_KEYS - 1]:
+        out[k[:128]] = v
+    out["_truncated"] = True
+    by_size = sorted(
+        (k for k in out if k != "_truncated"),
+        key=lambda k: _payload_size(out[k]),
+        reverse=True,
+    )
+    for k in by_size:
+        if _payload_size(out) <= max_bytes:
+            return out
+        try:
+            rendered = json.dumps(out[k], default=str)
+        except Exception:
+            rendered = repr(out[k])
+        out[k] = rendered[:256] + "...[truncated]"
+    if _payload_size(out) <= max_bytes:
+        return out
+
+    # Step 3: hard backstop — keep smallest keys that fit alongside _truncated=True.
+    minimal: dict[str, Any] = {"_truncated": True}
+    for k, v in sorted(out.items(), key=lambda kv: _payload_size(kv[1])):
+        if k == "_truncated" or len(minimal) >= _MAX_EVENT_PAYLOAD_KEYS:
+            continue
+        candidate = {**minimal, k: v}
+        if _payload_size(candidate) <= max_bytes:
+            minimal = candidate
+    return minimal
 
 
 def _classify_stage(processor_name: str) -> str:
@@ -206,20 +328,48 @@ class SessionTimelineCollector:
         payload: dict[str, Any] | None = None,
     ) -> SessionEventInput:
         self._seq += 1
-        ev = SessionEventInput(
-            seq=self._seq,
-            timestamp=datetime.now(UTC),
-            offsetMs=self.offset_ms() if offset_ms is None else max(0, offset_ms),
-            durationMs=duration_ms,
-            turnIndex=turn_index,
-            category=category,  # type: ignore[arg-type]
-            eventType=event_type,
-            actor=actor,  # type: ignore[arg-type]
-            title=title[:256],
-            text=(text[:8192] if isinstance(text, str) else None),
-            status=status,  # type: ignore[arg-type]
-            payload=_safe_json_value(payload or {}),
-        )
+        bounded_payload = _bound_event_payload(payload)
+        safe_offset = self.offset_ms() if offset_ms is None else max(0, offset_ms)
+        safe_duration = max(0, min(duration_ms, 86_400_000)) if duration_ms is not None else None
+        safe_turn = max(0, min(turn_index, 100_000)) if turn_index is not None else None
+        safe_title = (title or event_type or "event")[:256]
+        safe_text = text[:8192] if isinstance(text, str) else None
+        try:
+            ev = SessionEventInput(
+                seq=self._seq,
+                timestamp=datetime.now(UTC),
+                offsetMs=min(safe_offset, 86_400_000),
+                durationMs=safe_duration,
+                turnIndex=safe_turn,
+                category=category,  # type: ignore[arg-type]
+                eventType=event_type[:64],
+                actor=actor,  # type: ignore[arg-type]
+                title=safe_title,
+                text=safe_text,
+                status=status,  # type: ignore[arg-type]
+                payload=bounded_payload,
+            )
+        except ValidationError:
+            logger.warning(
+                "Timeline event %s failed validation for session %s; recording minimal fallback",
+                event_type,
+                self.session_id,
+                exc_info=True,
+            )
+            ev = SessionEventInput(
+                seq=self._seq,
+                timestamp=datetime.now(UTC),
+                offsetMs=min(safe_offset, 86_400_000),
+                durationMs=safe_duration,
+                turnIndex=safe_turn,
+                category="lifecycle",
+                eventType=(event_type or "event")[:64],
+                actor="system",
+                title=safe_title,
+                text=safe_text,
+                status="error" if status == "error" else "ok",
+                payload={"_truncated": True},
+            )
         self._buffer.append(ev)
         if len(self._buffer) > MAX_BUFFERED_EVENTS:
             del self._buffer[: len(self._buffer) - MAX_BUFFERED_EVENTS]
@@ -251,9 +401,7 @@ class SessionTimelineCollector:
             return
         last_seq = batch[-1].seq
         if last_seq is not None:
-            self._buffer = [
-                ev for ev in self._buffer if ev.seq is None or ev.seq > last_seq
-            ]
+            self._buffer = [ev for ev in self._buffer if ev.seq is None or ev.seq > last_seq]
         else:
             del self._buffer[: len(batch)]
 
@@ -363,26 +511,47 @@ class SessionTimelineObserver(BaseObserver):
         frame = data.frame
         if getattr(data, "first_push", True) is False:
             return
+        # H-9: Pipecat 1.17 broadcasts speaking, interruption, and function-call frames as two
+        # distinct instances (DOWNSTREAM + UPSTREAM) linked by broadcast_sibling_id. Skip the
+        # non-downstream copy and record sibling IDs so synthetic mocks omitting direction are
+        # deduplicated too.
+        sibling_id = getattr(frame, "broadcast_sibling_id", None)
+        direction = getattr(data, "direction", None)
+        if (
+            sibling_id is not None
+            and direction is not None
+            and direction != FrameDirection.DOWNSTREAM
+        ):
+            return
         frame_id = getattr(frame, "id", None)
         if isinstance(frame_id, int):
             if frame_id in self._seen_frame_ids:
                 return
             self._seen_frame_ids[frame_id] = None
-            if len(self._seen_frame_ids) > 10000:
+            if isinstance(sibling_id, int):
+                self._seen_frame_ids[sibling_id] = None
+            while len(self._seen_frame_ids) > 10000:
                 self._seen_frame_ids.pop(next(iter(self._seen_frame_ids)))
 
-        cls_name = type(frame).__name__
         now_ms = self.collector.offset_ms()
 
-        # 0. Opt-in transport-agnostic raw PCM audio capture (16kHz 16-bit mono WAV)
-        if cls_name in ("InputAudioRawFrame", "OutputAudioRawFrame", "TTSAudioRawFrame"):
+        # 0. Opt-in transport-agnostic raw PCM audio capture (16kHz 16-bit mono WAV).
+        # Input audio (incl. UserAudioRawFrame) is the user track. Output audio (TTS, speech-to-
+        # speech, mixed/silence) is the bot track, but only as pushed by the output transport:
+        # it re-chunks every TTS frame into new frames after playing them, so counting the
+        # producer's frame as well would record the bot twice (and include audio that an
+        # interruption discarded before it was heard).
+        is_input_audio = isinstance(frame, _INPUT_AUDIO)
+        if is_input_audio or isinstance(frame, _OUTPUT_AUDIO):
+            if not is_input_audio and not isinstance(data.source, BaseOutputTransport):
+                return
             recorder = self.collector.audio_recorder
             if self.collector.record_audio and recorder is not None:
                 raw_audio = getattr(frame, "audio", None)
                 if isinstance(raw_audio, (bytes, bytearray)) and raw_audio:
                     sr = int(getattr(frame, "sample_rate", 16000) or 16000)
                     ch = int(getattr(frame, "num_channels", 1) or 1)
-                    track = "user" if cls_name == "InputAudioRawFrame" else "bot"
+                    track = "user" if is_input_audio else "bot"
                     raw_bytes = bytes(raw_audio)
                     if sr != recorder.sample_rate or ch != 1:
                         await asyncio.to_thread(
@@ -406,12 +575,12 @@ class SessionTimelineObserver(BaseObserver):
         source_name = getattr(data.source, "name", None) or type(data.source).__name__
 
         # 1. User speech boundaries (starts a new turn)
-        if cls_name == "UserStartedSpeakingFrame":
+        if isinstance(frame, _USER_STARTED):
             self._turn_index += 1
             self._user_speaking_start_ms = now_ms
             return
 
-        if cls_name == "UserStoppedSpeakingFrame":
+        if isinstance(frame, _USER_STOPPED):
             start = self._user_speaking_start_ms
             self._user_speaking_start_ms = None
             dur = max(0, now_ms - start) if start is not None else None
@@ -427,7 +596,7 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 2. Final STT transcript
-        if cls_name == "TranscriptionFrame":
+        if isinstance(frame, _TRANSCRIPTION):
             text = (getattr(frame, "text", "") or "").strip()
             if not text:
                 return
@@ -446,10 +615,11 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 3. DTMF keypad input/output
-        if cls_name in ("InputDTMFFrame", "OutputDTMFFrame"):
+        is_user_dtmf = isinstance(frame, _INPUT_DTMF)
+        if is_user_dtmf or isinstance(frame, _OUTPUT_DTMF):
             if getattr(frame, "_voiceplane_dtmf_recorded", False):
                 return
-            is_user = cls_name == "InputDTMFFrame"
+            is_user = is_user_dtmf
             for digit in _extract_dtmf_digits(frame):
                 self.collector.record(
                     category="dtmf",
@@ -463,13 +633,13 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 4. LLM streaming response buffering -> single clean response span
-        if cls_name == "LLMFullResponseStartFrame":
+        if isinstance(frame, _LLM_START):
             self._llm_response_start_ms = now_ms
             self._llm_chunks = []
             self._llm_chars = 0
             return
 
-        if cls_name == "LLMTextFrame":
+        if isinstance(frame, _LLM_TEXT):
             chunk = getattr(frame, "text", "") or ""
             if chunk and self._llm_chars < 65536:
                 remaining = 65536 - self._llm_chars
@@ -478,7 +648,7 @@ class SessionTimelineObserver(BaseObserver):
                 self._llm_chars += len(piece)
             return
 
-        if cls_name == "LLMFullResponseEndFrame":
+        if isinstance(frame, _LLM_END):
             full_text = "".join(self._llm_chunks).strip()
             start = self._llm_response_start_ms
             self._llm_response_start_ms = None
@@ -500,11 +670,11 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 5. Bot audio output boundaries
-        if cls_name == "BotStartedSpeakingFrame":
+        if isinstance(frame, _BOT_STARTED):
             self._bot_speaking_start_ms = now_ms
             return
 
-        if cls_name == "BotStoppedSpeakingFrame":
+        if isinstance(frame, _BOT_STOPPED):
             start = self._bot_speaking_start_ms
             self._bot_speaking_start_ms = None
             dur = max(0, now_ms - start) if start is not None else None
@@ -520,7 +690,7 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 6. Barge-in / interruption
-        if cls_name in ("InterruptionFrame", "StartInterruptionFrame"):
+        if isinstance(frame, _INTERRUPTION):
             self.collector.record(
                 category="interruption",
                 event_type="user.interruption",
@@ -532,7 +702,7 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 7. Tool / Function Calls (Start -> Result / Error / Cancel)
-        if cls_name == "FunctionCallInProgressFrame":
+        if isinstance(frame, _FN_IN_PROGRESS):
             fn_name = str(getattr(frame, "function_name", "unknown_tool"))
             call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
             raw_args = getattr(frame, "arguments", None)
@@ -556,7 +726,7 @@ class SessionTimelineObserver(BaseObserver):
             )
             return
 
-        if cls_name == "FunctionCallResultFrame":
+        if isinstance(frame, _FN_RESULT):
             fn_name = str(getattr(frame, "function_name", "unknown_tool"))
             call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
             started_info = self._active_tools.pop(call_id, None)
@@ -592,7 +762,7 @@ class SessionTimelineObserver(BaseObserver):
             )
             return
 
-        if cls_name == "FunctionCallCancelFrame":
+        if isinstance(frame, _FN_CANCEL):
             fn_name = str(getattr(frame, "function_name", "unknown_tool"))
             call_id = str(getattr(frame, "tool_call_id", f"call-{now_ms}"))
             started_info = self._active_tools.pop(call_id, None)
@@ -611,12 +781,11 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 8. Latency & Token/Character Metrics
-        if cls_name == "MetricsFrame":
+        if isinstance(frame, _METRICS):
             for item in getattr(frame, "data", None) or []:
-                item_cls = type(item).__name__
                 proc = str(getattr(item, "processor", None) or source_name)
                 stage = _classify_stage(proc)
-                if item_cls == "TTFBMetricsData":
+                if isinstance(item, _TTFB_METRIC):
                     val_ms = round(float(getattr(item, "value", 0.0)) * 1000.0, 1)
                     if stage == "llm":
                         self.collector._llm_ttfbs.append(val_ms)
@@ -632,7 +801,7 @@ class SessionTimelineObserver(BaseObserver):
                         turn_index=self._turn_index or 1,
                         payload={"processor": proc, "stage": stage, "ttfbMs": val_ms},
                     )
-                elif item_cls == "LLMUsageMetricsData":
+                elif isinstance(item, _LLM_USAGE_METRIC):
                     val = getattr(item, "value", None)
                     prompt_toks = int(getattr(val, "prompt_tokens", 0) or 0)
                     comp_toks = int(getattr(val, "completion_tokens", 0) or 0)
@@ -651,7 +820,7 @@ class SessionTimelineObserver(BaseObserver):
                             "completionTokens": comp_toks,
                         },
                     )
-                elif item_cls == "TTSUsageMetricsData":
+                elif isinstance(item, _TTS_USAGE_METRIC):
                     chars = int(getattr(item, "value", 0) or 0)
                     self.collector.total_tts_chars += chars
                     self.collector.record(
@@ -666,7 +835,7 @@ class SessionTimelineObserver(BaseObserver):
             return
 
         # 9. Pipeline Errors
-        if cls_name == "ErrorFrame":
+        if isinstance(frame, _ERROR):
             err_msg = str(getattr(frame, "error", "Pipeline error"))
             fatal = bool(getattr(frame, "fatal", False))
             proc_obj = getattr(frame, "processor", None)

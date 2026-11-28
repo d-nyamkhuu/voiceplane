@@ -19,6 +19,7 @@ from voiceplane_common.constants import (
     PodState,
     canary_code_configmap_name,
     code_configmap_name,
+    legacy_canary_code_configmap_name,
 )
 from voiceplane_common.crd import VoiceAgentSpec
 from voiceplane_common.profiles import resolve_resources
@@ -51,6 +52,7 @@ def _build_pod_name(agent_name: str, revision: str, suffix: str) -> str:
     digest = hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:6]
     trimmed = agent_name[: max(1, max_prefix - 7)].rstrip("-")
     return f"{trimmed}-{digest}{tail}"
+
 
 _DEFAULT_CACHE_ENV: tuple[tuple[str, str], ...] = (
     ("HOME", "/tmp"),
@@ -88,7 +90,12 @@ def validate_tenant_pod_spec(
         key = str(tol.get("key") or "")
         if not key or key not in allowed_toleration_keys:
             raise PodSpecRejected(f"toleration '{key or '<any>'}' is not allowed")
-    allowed_cms = {code_configmap_name(agent_name), canary_code_configmap_name(agent_name)}
+    # The legacy canary name is still accepted: canaries deployed before SPEC-3 reference it.
+    allowed_cms = {
+        code_configmap_name(agent_name),
+        canary_code_configmap_name(agent_name),
+        legacy_canary_code_configmap_name(agent_name),
+    }
     if spec.codeConfigMap and spec.codeConfigMap not in allowed_cms:
         raise PodSpecRejected(
             f"codeConfigMap must be the managed '{code_configmap_name(agent_name)}' "
@@ -187,9 +194,7 @@ def build_agent_pod_manifest(
             env_list.append({"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": otlp})
             env_list.append({"name": "OTEL_SERVICE_NAME", "value": f"voiceplane-{agent_name}"})
 
-    user_env_names = {
-        env_var.name for env_var in spec.env if not _is_reserved_env(env_var.name)
-    }
+    user_env_names = {env_var.name for env_var in spec.env if not _is_reserved_env(env_var.name)}
     for cache_key, cache_val in _DEFAULT_CACHE_ENV:
         if cache_key not in user_env_names:
             env_list.append({"name": cache_key, "value": cache_val})
@@ -208,8 +213,7 @@ def build_agent_pod_manifest(
     ]
     deduped_secrets = list(dict.fromkeys(s.strip() for s in raw_secret_refs if s and s.strip()))
     env_from: list[dict[str, Any]] = [
-        {"secretRef": {"name": secret_name, "optional": False}}
-        for secret_name in deduped_secrets
+        {"secretRef": {"name": secret_name, "optional": False}} for secret_name in deduped_secrets
     ]
 
     container: dict[str, Any] = {

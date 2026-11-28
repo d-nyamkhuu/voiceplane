@@ -309,6 +309,105 @@
         "terminationGracePeriodSeconds": {
           "type": "integer"
         },
+        "deploymentStrategy": {
+          "type": "object"
+        },
+        "autoscaling": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "minReplicas": {
+              "type": "integer"
+            },
+            "maxReplicas": {
+              "type": "integer"
+            },
+            "targetCPUUtilizationPercentage": {
+              "type": "integer"
+            },
+            "behavior": {
+              "type": "object"
+            }
+          }
+        },
+        "readinessProbe": {
+          "type": "object",
+          "properties": {
+            "initialDelaySeconds": {
+              "type": "integer"
+            },
+            "periodSeconds": {
+              "type": "integer"
+            },
+            "timeoutSeconds": {
+              "type": "integer"
+            },
+            "failureThreshold": {
+              "type": "integer"
+            }
+          }
+        },
+        "livenessProbe": {
+          "type": "object",
+          "properties": {
+            "initialDelaySeconds": {
+              "type": "integer"
+            },
+            "periodSeconds": {
+              "type": "integer"
+            },
+            "timeoutSeconds": {
+              "type": "integer"
+            },
+            "failureThreshold": {
+              "type": "integer"
+            }
+          }
+        },
+        "startupProbe": {
+          "type": "object",
+          "properties": {
+            "periodSeconds": {
+              "type": "integer"
+            },
+            "timeoutSeconds": {
+              "type": "integer"
+            },
+            "failureThreshold": {
+              "type": "integer"
+            }
+          }
+        },
+        "migrationsJob": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "activeDeadlineSeconds": {
+              "type": "integer"
+            },
+            "backoffLimit": {
+              "type": "integer"
+            }
+          }
+        },
+        "dbPool": {
+          "type": "object",
+          "properties": {
+            "size": {
+              "type": "integer"
+            },
+            "maxOverflow": {
+              "type": "integer"
+            }
+          }
+        },
+        "redisMaxConnections": {
+          "type": "integer"
+        },
         "image": {
           "type": "object",
           "properties": {
@@ -1672,9 +1771,8 @@
         "enabled": {
           "type": "boolean"
         },
-        "gatewayMinAvailable": {
-          "type": "integer"
-        },
+        "gatewayMaxUnavailable": {},
+        "gatewayMinAvailable": {},
         "activeAgents": {
           "type": "object",
           "properties": {

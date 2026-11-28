@@ -229,7 +229,6 @@ def introspect_pipecat_services(
     return discovered
 
 
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(

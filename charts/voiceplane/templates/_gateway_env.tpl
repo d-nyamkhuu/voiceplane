@@ -32,28 +32,17 @@ The gateway's environment, as a YAML list. templates/gateway.yaml moves every pl
             - name: {{ index $e 0 }}
               value: {{ index $e 1 | quote }}
             {{- end }}
-            - name: VOICEPLANE_DATABASE_URL
-              {{- if .Values.postgresql.enabled }}
-              # Bundled PostgreSQL (postgresql subchart); the password comes separately below.
-              value: {{ printf "postgresql+asyncpg://%s@%s.%s.svc.cluster.local:%v/%s" (include "voiceplane.pgUser" .) (include "voiceplane.pgService" .) .Release.Namespace (include "voiceplane.pgPort" .) (include "voiceplane.pgDatabase" .) | quote }}
-            - name: VOICEPLANE_DATABASE_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "voiceplane.pgSecretName" . }}
-                  key: {{ include "voiceplane.pgPasswordKey" . }}
-              {{- else if .Values.gateway.databaseFromSecret }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $appSecret }}
-                  key: databaseUrl
-              {{- else if .Values.gateway.databaseUrl }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $chartSecret }}
-                  key: databaseUrl
-              {{- else }}
-              value: "sqlite+aiosqlite:////data/voiceplane.db"
-              {{- end }}
+            {{- include "voiceplane.gatewayDatabaseEnv" . | nindent 12 }}
+            {{- range $e := list
+                (list "VOICEPLANE_DB_POOL_SIZE" .Values.gateway.dbPool.size)
+                (list "VOICEPLANE_DB_MAX_OVERFLOW" .Values.gateway.dbPool.maxOverflow)
+                (list "VOICEPLANE_REDIS_MAX_CONNECTIONS" .Values.gateway.redisMaxConnections)
+                (list "VOICEPLANE_SHUTDOWN_DRAIN_SECONDS" (include "voiceplane.gatewayDrainSeconds" .))
+                (list "VOICEPLANE_TENANT_ACTIVE_CALLS_PDB_ENABLED" .Values.pdb.activeAgents.enabled)
+            }}
+            - name: {{ index $e 0 }}
+              value: {{ index $e 1 | quote }}
+            {{- end }}
             - name: VOICEPLANE_GATEWAY_PUBLIC_URL
               value: {{ .Values.gateway.publicUrl | quote }}
             - name: VOICEPLANE_CORS_ORIGINS

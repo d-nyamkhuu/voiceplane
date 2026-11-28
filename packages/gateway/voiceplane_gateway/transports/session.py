@@ -59,9 +59,7 @@ async def collect_agent_secret_config(
                 explicit_secret_ref
             ]
         for sec_name in secret_names:
-            data = await ctx.k8s.get_secret_data(
-                sec_name, namespace=namespace, allow_external=True
-            )
+            data = await ctx.k8s.get_secret_data(sec_name, namespace=namespace, allow_external=True)
             if isinstance(data, dict):
                 merged.update({str(k): str(v) for k, v in data.items() if v is not None})
     return merged

@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from voiceplane_common.auth import hash_password, verify_password
 from voiceplane_common.models import (
@@ -43,6 +43,7 @@ from voiceplane_gateway.auth_service import (
     session_cookie_name,
 )
 from voiceplane_gateway.context import GatewayContext
+from voiceplane_gateway.db import decode_cursor, encode_cursor
 from voiceplane_gateway.deps import get_ctx
 from voiceplane_gateway.rate_limit import client_ip, enforce_rate_limit
 from voiceplane_gateway.routes.audit import record_audit
@@ -541,20 +542,50 @@ async def revoke_scim_token(
 # ---------- User Management (Admin RBAC) ----------
 
 
+# DB-8: the users and API-key lists are bounded and keyset-paged. The body keeps its list
+# shape; the next page's opaque cursor comes back in X-Next-Cursor, passed back as ?cursor=.
+_NEXT_CURSOR_HEADER = "X-Next-Cursor"
+_LIST_MAX = 1000
+
+
+def _page_cursor(cursor: str | None) -> Any:
+    if not cursor:
+        return None
+    try:
+        return decode_cursor(cursor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/v1/admin/users", response_model=list[UserResponse])
 async def list_users(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    response: Response,
+    limit: int = Query(default=_LIST_MAX, ge=1, le=_LIST_MAX),
+    cursor: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> list[UserResponse]:
     ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="admin")
-    users = await ctx.sessions.list_users()
+    after = _page_cursor(cursor)
+    if principal.is_system_admin:
+        users = await ctx.sessions.list_users(limit=limit, after=after)
+    else:
+        # The can_manage_scoped_resource rules, evaluated in SQL so paging stays exact.
+        wildcard = "*" in principal.allowed_namespaces
+        users = await ctx.sessions.list_users(
+            max_role=principal.role,
+            within_namespaces=None if wildcard else principal.allowed_namespaces,
+            exclude_wildcard=True,
+            limit=limit,
+            after=after,
+        )
+    # The cursor follows the last row scanned, before the defensive re-check below.
+    if len(users) >= limit:
+        response.headers[_NEXT_CURSOR_HEADER] = encode_cursor(users[-1].createdAt, users[-1].id)
     if principal.is_system_admin:
         return users
-    return [
-        u
-        for u in users
-        if can_manage_scoped_resource(principal, u.role, u.allowedNamespaces)
-    ]
+    return [u for u in users if can_manage_scoped_resource(principal, u.role, u.allowedNamespaces)]
 
 
 @router.post("/v1/admin/users", response_model=UserResponse)
@@ -698,25 +729,31 @@ async def delete_user(
 
 @router.get("/v1/api-keys", response_model=list[ApiKeyResponse])
 async def list_api_keys(
-    request: Request, authorization: str | None = Header(default=None)
+    request: Request,
+    response: Response,
+    limit: int = Query(default=_LIST_MAX, ge=1, le=_LIST_MAX),
+    cursor: str | None = Query(default=None),
+    include_revoked: bool = Query(default=True, alias="includeRevoked"),
+    authorization: str | None = Header(default=None),
 ) -> list[ApiKeyResponse]:
     ctx = get_ctx(request)
     principal = await authenticate_private(ctx, request, authorization, min_role="viewer")
-    keys = await ctx.sessions.list_api_keys()
+    before = _page_cursor(cursor)
     if principal.is_system_admin:
-        return keys
-    return [
-        k
-        for k in keys
-        if k.role != "system_admin"
-        and (
-            "*" in principal.allowed_namespaces
-            or (
-                "*" not in k.allowedNamespaces
-                and all(ns in principal.allowed_namespaces for ns in k.allowedNamespaces)
-            )
+        keys = await ctx.sessions.list_api_keys(include_revoked, limit=limit, before=before)
+    else:
+        wildcard = "*" in principal.allowed_namespaces
+        keys = await ctx.sessions.list_api_keys(
+            include_revoked,
+            exclude_roles=("system_admin",),
+            within_namespaces=None if wildcard else principal.allowed_namespaces,
+            exclude_empty=not (wildcard and principal.role == "admin"),
+            limit=limit,
+            before=before,
         )
-    ]
+    if len(keys) >= limit:
+        response.headers[_NEXT_CURSOR_HEADER] = encode_cursor(keys[-1].createdAt, keys[-1].id)
+    return keys
 
 
 @router.post("/v1/api-keys", response_model=ApiKeyCreatedResponse)

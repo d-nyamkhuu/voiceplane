@@ -96,6 +96,8 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
           podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In

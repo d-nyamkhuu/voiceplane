@@ -74,14 +74,16 @@ async def test_gateway_readyz_reports_healthy_and_degraded(
         assert ok.json() == {
             "status": "ready",
             "checks": {"redis": "ok", "database": "ok"},
+            "activeWebsockets": 0,
         }
 
-        # Simulate Redis outage -> 503 not_ready
+        # A shared-dependency outage is reported but keeps the replica in the Service (RES-2):
+        # failing readiness here would take every replica out at the same moment.
         app.state.ctx.redis.ping = AsyncMock(side_effect=ConnectionError("redis down"))
         degraded = await client.get("/readyz")
-        assert degraded.status_code == 503
+        assert degraded.status_code == 200
         body = degraded.json()
-        assert body["status"] == "not_ready"
+        assert body["status"] == "degraded"
         assert body["checks"]["redis"].startswith("error:")
         assert body["checks"]["database"] == "ok"
 
@@ -108,7 +110,7 @@ async def test_alembic_fresh_db_migrates_to_head(tmp_path: Path) -> None:
             "alembic_version",
         } <= tables
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0009_scim_token_namespaces"
+        assert rev == "0011_scaling_indexes_concurrent"
     await store.close()
 
 

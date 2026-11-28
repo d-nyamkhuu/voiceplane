@@ -15,7 +15,16 @@ from voiceplane_common.constants import (
     LABEL_STATE,
     PodState,
 )
-from voiceplane_common.crd import PoolCounts, VoiceAgentSpec, compute_revision
+from voiceplane_common.crd import (
+    PoolCounts,
+    VoiceAgentSpec,
+    compute_canary_revision,
+    compute_revision,
+)
+
+# Short K8s delete grace period used when the operator deletes a pod whose drain grace or
+# maxDuration has already elapsed (M-13), avoiding a second full drainGracePeriodSeconds wait.
+_EXPIRED_DELETE_GRACE_SECONDS = 15
 
 _WAITING_ERROR_REASONS: frozenset[str] = frozenset(
     {
@@ -47,6 +56,11 @@ class PodSnapshot:
     deleting: bool = False
     waiting_reason: str | None = None
     waiting_message: str | None = None
+    # Why the bot container terminated, e.g. "Error (exit code 1)"; None if it did not.
+    exit_reason: str | None = None
+    # Pod-level status.reason (e.g. "Evicted", "Shutdown", "NodeLost"): the pod was removed
+    # by the node, not ended by its own container.
+    pod_reason: str | None = None
 
     @classmethod
     def from_k8s_pod(cls, pod: dict) -> PodSnapshot:
@@ -56,17 +70,20 @@ class PodSnapshot:
         status = pod.get("status") or {}
 
         conditions = status.get("conditions") or []
-        ready = any(
-            c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
-        )
+        ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
 
         waiting_reason: str | None = None
         waiting_message: str | None = None
         container_statuses = (
             status.get("containerStatuses") or status.get("container_statuses") or []
         )
+        exit_reason: str | None = None
         for cs in container_statuses:
             cs_state = cs.get("state") or {}
+            terminated = cs_state.get("terminated")
+            if isinstance(terminated, dict) and exit_reason is None:
+                code = terminated.get("exitCode", terminated.get("exit_code"))
+                exit_reason = f"{terminated.get('reason') or 'Terminated'} (exit code {code})"
             waiting = cs_state.get("waiting")
             if isinstance(waiting, dict):
                 reason = waiting.get("reason")
@@ -112,6 +129,8 @@ class PodSnapshot:
             deleting=bool(meta.get("deletionTimestamp") or meta.get("deletion_timestamp")),
             waiting_reason=waiting_reason,
             waiting_message=waiting_message,
+            exit_reason=exit_reason,
+            pod_reason=status.get("reason") or None,
         )
 
 
@@ -125,6 +144,7 @@ class ReconcilePlan:
     canary_pods_to_create: int = 0
     pods_to_delete: list[str] = field(default_factory=list)
     pods_to_delete_unconditional: set[str] = field(default_factory=set)
+    pods_to_delete_grace_seconds: dict[str, int] = field(default_factory=dict)
     pods_to_mark_warm: list[PodSnapshot] = field(default_factory=list)
     pods_to_mark_draining: list[str] = field(default_factory=list)
     pods_to_sync_warm_redis: list[PodSnapshot] = field(default_factory=list)
@@ -168,11 +188,8 @@ def plan_reconciliation(
     - Runaway active/draining pods exceeding maxDuration/drainGrace are terminated.
     """
     current_rev = compute_revision(spec)
-    canary_rev: str | None = None
-    canary_weight = 0
-    if spec.canary is not None and spec.canary.weight > 0 and spec.canary.revision != current_rev:
-        canary_rev = spec.canary.revision
-        canary_weight = spec.canary.weight
+    canary_rev = compute_canary_revision(spec)
+    canary_weight = spec.canary.weight if canary_rev and spec.canary is not None else 0
 
     valid_revs = {current_rev}
     if canary_rev:
@@ -186,10 +203,21 @@ def plan_reconciliation(
     canary_warm: list[PodSnapshot] = []
     active_count = 0
     draining_count = 0
+    expired_delete_grace = min(
+        _EXPIRED_DELETE_GRACE_SECONDS,
+        max(1, spec.session.drainGracePeriodSeconds // 2),
+    )
 
     for pod in pods:
         if pod.deleting:
             plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
+            # M-13: keep counting deleting ACTIVE/DRAINING pods that have not exited yet so
+            # maxAgents is never overshot while a terminating pod still carries a live call.
+            if pod.phase not in ("Succeeded", "Failed") and pod.state in (
+                PodState.ACTIVE,
+                PodState.DRAINING,
+            ):
+                draining_count += 1
             continue
 
         # 1. Completed, failed, or explicitly terminated pods -> delete
@@ -207,6 +235,9 @@ def plan_reconciliation(
             ):
                 plan.pods_to_delete.append(pod.name)
                 plan.pods_to_delete_unconditional.add(pod.name)
+                plan.pods_to_delete_grace_seconds[pod.name] = expired_delete_grace
+                # Still running until kubelet stops it; reserve its maxAgents slot (M-13).
+                draining_count += 1
                 continue
 
             if pod.revision not in valid_revs:
@@ -229,8 +260,9 @@ def plan_reconciliation(
             if exceeded_drain or exceeded_session:
                 plan.pods_to_delete.append(pod.name)
                 plan.pods_to_delete_unconditional.add(pod.name)
-            else:
-                draining_count += 1
+                plan.pods_to_delete_grace_seconds[pod.name] = expired_delete_grace
+            # Still running until kubelet stops it; keep counting against maxAgents (M-13).
+            draining_count += 1
             continue
 
         # 3. Old revision non-active pods (pending or warm) -> recycle immediately
@@ -319,6 +351,10 @@ def plan_reconciliation(
             for pod in candidates[:excess]:
                 plan.pods_to_delete.append(pod.name)
                 plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
+                # POD-4: never re-register a pod in the warm set in the same pass that deletes it
+                # (the entry would outlive the pod and claims would hit a dead pod).
+                if pod in plan.pods_to_sync_warm_redis:
+                    plan.pods_to_sync_warm_redis.remove(pod)
                 warm_list.remove(pod)
         return 0
 

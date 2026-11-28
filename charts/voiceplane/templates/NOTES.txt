@@ -51,11 +51,13 @@ NetworkPolicy: the gateway and operator may reach the Kubernetes API at
 {{- end }}
 {{- else }} (none: set networkPolicy.apiServerCidrs).
 {{- end }}
+{{- end }}
 {{- $hostNet := list }}
-{{- if (index .Values "livekit-server").podHostNetwork }}{{ $hostNet = append $hostNet "livekit-server" }}{{ end }}
+{{- if and (include "voiceplane.livekitBundled" .) (index .Values "livekit-server").podHostNetwork }}{{ $hostNet = append $hostNet "livekit-server" }}{{ end }}
 {{- if and .Values.sip.enabled .Values.sip.podHostNetwork }}{{ $hostNet = append $hostNet "livekit-sip" }}{{ end }}
 {{- if and .Values.coturn.enabled .Values.coturn.hostNetwork }}{{ $hostNet = append $hostNet "coturn" }}{{ end }}
 {{- if $hostNet }}
+
 WARNING: hostNetwork is on for {{ join ", " $hostNet }}. Most CNIs do not apply NetworkPolicy to
    host-network pods: their policies here are not enforced, so restrict those nodes with
    cloud firewall / security-group rules instead.
@@ -81,11 +83,10 @@ WARNING: hostNetwork is on for {{ join ", " $hostNet }}. Most CNIs do not apply 
    as {{ $hnc }}, on that traffic's own ports (Redis, LiveKit, SIP, webhooks).
 {{- else }}
 WARNING: host-network components ({{ $hnc }}) use the node address, which the label-based
-   policies do not match: {{ if .Values.networkPolicy.enabled }}they cannot reach Valkey{{ if (index .Values "livekit-server").podHostNetwork }}, and the gateway, agents and egress cannot reach
+   policies do not match: {{ if .Values.networkPolicy.enabled }}they cannot reach Valkey{{ if and (include "voiceplane.livekitBundled" .) (index .Values "livekit-server").podHostNetwork }}, and the gateway, agents and egress cannot reach
    LiveKit{{ end }}{{ else }}agents (isolated by the gateway) cannot reach them{{ end }}.
    Turn networkPolicy.hostNetworkDiscovery back on, or set networkPolicy.hostNetworkCidrs to the node subnet plus each node's tunnel address on Calico
    or CiliumInternalIP on Cilium (see the chart README).
-{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -96,6 +97,15 @@ Note: the SIP Service ({{ .Values.sip.service.type }}) only carries SIP signalin
    seconds (its ACK goes to the pod IP) or, with sip.sip.nat_1_to_1_ip set to the Service address,
    have one-way audio. For external carriers set sip.podHostNetwork=true (see the host-network
    caveat about NetworkPolicy).
+{{- end }}
+{{- with include "voiceplane.rotatedServers" . }}
+{{- $valkey := contains "valkey" . }}
+{{- $livekit := contains "livekit" . }}
+
+Note: the {{ if $valkey }}Redis password{{ end }}{{ if and $valkey $livekit }} and the {{ end }}{{ if $livekit }}LiveKit API key/secret{{ end }} changed in this upgrade. This upgrade
+   restarted {{ if $valkey }}Valkey{{ end }}{{ if and $valkey $livekit }} and {{ end }}{{ if $livekit }}livekit-server{{ end }} with the new value, which is read only at start-up (the
+   pods carry a digest of it).{{ if and $valkey (not (dig "replica" "enabled" false $.Values.valkey)) }} Redis was briefly unavailable while the standalone
+   Valkey restarted; clients reconnect on their own.{{ end }}
 {{- end }}
 {{- if not .Values.platform.productionGuard }}
 
