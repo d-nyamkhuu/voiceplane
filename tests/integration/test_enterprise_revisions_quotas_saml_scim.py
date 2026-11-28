@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from lxml import etree as LET
 from signxml import XMLSigner, methods
+from voiceplane_common.constants import canary_code_configmap_name
 from voiceplane_common.state import agent_revision_key
 from voiceplane_gateway.saml import NS_SAML, NS_SAMLP
 
@@ -230,7 +231,8 @@ async def test_revisions_rollback_canary_and_org_quotas(
         assert can_res.json()["spec"]["canary"]["weight"] == 50
         # Canary bot.py lives in dedicated canary ConfigMap without clobbering stable!
         assert k8s.configmaps[("voiceplane-agents", "voiceplane-code-voice-bot")] == bot_v2
-        assert k8s.configmaps[("voiceplane-agents", "voiceplane-code-voice-bot-canary")] == bot_v1
+        canary_key = ("voiceplane-agents", canary_code_configmap_name("voice-bot"))
+        assert k8s.configmaps[canary_key] == bot_v1
 
         # Register one warm pod per track and test deterministic routing via X-Voiceplane-Canary
         await redis.set(agent_revision_key("voiceplane-agents", "voice-bot"), rev_v2)
@@ -269,7 +271,7 @@ async def test_revisions_rollback_canary_and_org_quotas(
         assert promo.json()["spec"].get("canary") is None
         assert promo.json()["spec"]["image"] == "repo/voice-bot:v1"
         assert k8s.configmaps[("voiceplane-agents", "voiceplane-code-voice-bot")] == bot_v1
-        assert ("voiceplane-agents", "voiceplane-code-voice-bot-canary") not in k8s.configmaps
+        assert ("voiceplane-agents", canary_code_configmap_name("voice-bot")) not in k8s.configmaps
 
         # 5. 1-Click Rollback back to rev_v2
         rb = await client.post(

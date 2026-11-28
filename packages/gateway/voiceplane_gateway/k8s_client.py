@@ -45,6 +45,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger("voiceplane_gateway.k8s")
 
 _CONFLICT_ATTEMPTS = 5
+_NAMESPACE_FANOUT_LIMIT = 16
+
+
+class AgentSpecConflictError(Exception):
+    """A whole-spec write lost to a concurrent spec change (HTTP 409 for the caller)."""
+
+
+class SecretRollError(Exception):
+    """Some agents could not be rolled after a secret change; the secret itself was written."""
+
+    def __init__(self, rolled: list[str], failed: dict[str, str]) -> None:
+        self.rolled = rolled
+        self.failed = failed
+        names = ", ".join(sorted(failed))
+        super().__init__(f"Secret updated, but rolling {len(failed)} agent(s) failed: {names}")
+
+
+class _TimeoutApiClient(client.ApiClient):
+    """ApiClient that applies a default ``_request_timeout`` to every call.
+
+    kubernetes_asyncio sends no timeout at all by default, so a half-open connection to the
+    API server would hang session start, the reaper and every background loop.
+    """
+
+    def __init__(self, *args: Any, default_timeout: float = 30.0, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._default_timeout = default_timeout
+
+    def call_api(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        # Generated API methods pass _request_timeout by keyword (None when unset).
+        if kwargs.get("_request_timeout") is None:
+            kwargs["_request_timeout"] = self._default_timeout
+        return super().call_api(*args, **kwargs)
+
+
+class AgentNotFoundError(LookupError):
+    """A field-scoped VoiceAgent update targeted an agent that doesn't exist."""
 
 
 async def _retry_on_conflict(what: str, write: Callable[[], Awaitable[Any]]) -> Any:
@@ -109,14 +146,21 @@ class NamespaceTerminatingError(Exception):
 class K8sControlPlane:
     """Async Kubernetes control-plane client for VoiceAgent CRDs, Pods, and Secrets."""
 
-    def __init__(self, default_namespace: str = DEFAULT_AGENTS_NAMESPACE) -> None:
+    def __init__(
+        self,
+        default_namespace: str = DEFAULT_AGENTS_NAMESPACE,
+        request_timeout: float = 30.0,
+    ) -> None:
         self.default_namespace = default_namespace
+        self.request_timeout = request_timeout
         self._core: client.CoreV1Api | None = None
         self._custom: client.CustomObjectsApi | None = None
         self._networking: client.NetworkingV1Api | None = None
         self._policy: client.PolicyV1Api | None = None
         self._rbac: client.RbacAuthorizationV1Api | None = None
         self._api_client: client.ApiClient | None = None
+        self.agent_cache_ttl = 2.0
+        self._agent_cache: dict[tuple[str, str], tuple[float, AgentResponse]] = {}
         self.connected: bool = False
 
     async def connect(self) -> None:
@@ -128,7 +172,7 @@ class K8sControlPlane:
             except Exception:
                 logger.warning("No Kubernetes config found; K8s API operations disabled")
                 return
-        self._api_client = client.ApiClient()
+        self._api_client = _TimeoutApiClient(default_timeout=self.request_timeout)
         self._core = client.CoreV1Api(self._api_client)
         self._custom = client.CustomObjectsApi(self._api_client)
         self._networking = client.NetworkingV1Api(self._api_client)
@@ -162,6 +206,7 @@ class K8sControlPlane:
             spec=spec,
             counts=counts,
             createdAt=meta.get("creationTimestamp"),
+            generation=meta.get("generation"),
         )
 
     async def list_agents(self, namespace: str | None = None) -> list[AgentResponse]:
@@ -182,6 +227,35 @@ class K8sControlPlane:
                 logger.warning("Skipping malformed VoiceAgent CRD '%s': %s", bad_name, exc)
         return agents
 
+    async def get_agent_cached(
+        self, name: str, namespace: str | None = None
+    ) -> AgentResponse | None:
+        """``get_agent`` through a short per-replica cache, for call-setup hot paths.
+
+        Every call start used to GET the VoiceAgent from the API server. Specs change rarely
+        and this replica's own writes invalidate the entry; another replica's write is seen
+        within ``agent_cache_ttl`` seconds. Misses (None) are not cached.
+        """
+        ns = namespace or self.default_namespace
+        if self.agent_cache_ttl <= 0:
+            return await self.get_agent(name, namespace=ns)
+        key = (ns, name)
+        hit = self._agent_cache.get(key)
+        now = time.monotonic()
+        if hit is not None and now - hit[0] < self.agent_cache_ttl:
+            return hit[1]
+        agent = await self.get_agent(name, namespace=ns)
+        if agent is not None:
+            if len(self._agent_cache) > 10_000:
+                self._agent_cache.clear()
+            self._agent_cache[key] = (now, agent)
+        else:
+            self._agent_cache.pop(key, None)
+        return agent
+
+    def invalidate_agent_cache(self, name: str, namespace: str | None = None) -> None:
+        self._agent_cache.pop((namespace or self.default_namespace, name), None)
+
     async def get_agent(self, name: str, namespace: str | None = None) -> AgentResponse | None:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
@@ -191,32 +265,88 @@ class K8sControlPlane:
         return None
 
     async def upsert_agent(
-        self, name: str, spec: VoiceAgentSpec, namespace: str | None = None
+        self,
+        name: str,
+        spec: VoiceAgentSpec | None = None,
+        namespace: str | None = None,
+        *,
+        mutate: Callable[[VoiceAgentSpec], VoiceAgentSpec] | None = None,
+        expected_generation: int | None = None,
     ) -> AgentResponse:
+        """Create or replace a VoiceAgent's spec.
+
+        - ``mutate``: a change applied to the *latest* stored spec on every attempt, so a
+          concurrent write to other fields (scaling, canary, secret digests) is kept instead of
+          being overwritten by the caller's stale copy. Use it for field-scoped updates.
+        - ``expected_generation``: for whole-spec writes built from an earlier read. If the
+          spec changed since (``metadata.generation`` moved), :class:`AgentSpecConflictError`
+          is raised instead of silently reverting the other change. Status writes don't bump
+          ``generation``, so they never cause this.
+
+        The object's labels, annotations, finalizers and owner references are carried over.
+        """
+        if spec is None and mutate is None:
+            raise ValueError("upsert_agent needs spec or mutate")
         ns = namespace or self.default_namespace
+        self.invalidate_agent_cache(name, ns)
         return await _retry_on_conflict(
             f"VoiceAgent {ns}/{name} update",
-            lambda: self._upsert_agent_once(name, spec, ns),
+            lambda: self._upsert_agent_once(
+                name, spec, ns, mutate=mutate, expected_generation=expected_generation
+            ),
         )
 
     async def _upsert_agent_once(
-        self, name: str, spec: VoiceAgentSpec, namespace: str | None
+        self,
+        name: str,
+        spec: VoiceAgentSpec | None,
+        namespace: str | None,
+        *,
+        mutate: Callable[[VoiceAgentSpec], VoiceAgentSpec] | None = None,
+        expected_generation: int | None = None,
     ) -> AgentResponse:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
+        with ignore_404():
+            existing = await custom.get_namespaced_custom_object(**_crd(ns, name=name))
+            meta = existing.get("metadata") or {}
+            if expected_generation is not None and meta.get("generation") != expected_generation:
+                raise AgentSpecConflictError(
+                    f"VoiceAgent {ns}/{name} changed since it was read "
+                    f"(generation {meta.get('generation')} != {expected_generation}); "
+                    "re-read it and retry"
+                )
+            if mutate is not None:
+                new_spec = mutate(VoiceAgentSpec.model_validate(existing.get("spec") or {}))
+            else:
+                assert spec is not None
+                new_spec = spec
+            body_meta: dict[str, Any] = {
+                "name": name,
+                "namespace": ns,
+                "resourceVersion": meta["resourceVersion"],
+            }
+            for key in ("labels", "annotations", "finalizers", "ownerReferences"):
+                if meta.get(key):
+                    body_meta[key] = meta[key]
+            body = {
+                "apiVersion": CRD_API_VERSION,
+                "kind": CRD_KIND,
+                "metadata": body_meta,
+                "spec": new_spec.model_dump(mode="json", exclude_none=True),
+            }
+            updated = await custom.replace_namespaced_custom_object(
+                **_crd(ns, name=name, body=body)
+            )
+            return self._crd_to_agent_response(updated)
+        if spec is None:
+            raise AgentNotFoundError(f"VoiceAgent {ns}/{name} not found")
         body = {
             "apiVersion": CRD_API_VERSION,
             "kind": CRD_KIND,
             "metadata": {"name": name, "namespace": ns},
             "spec": spec.model_dump(mode="json", exclude_none=True),
         }
-        with ignore_404():
-            existing = await custom.get_namespaced_custom_object(**_crd(ns, name=name))
-            body["metadata"]["resourceVersion"] = existing["metadata"]["resourceVersion"]
-            updated = await custom.replace_namespaced_custom_object(
-                **_crd(ns, name=name, body=body)
-            )
-            return self._crd_to_agent_response(updated)
         created = await custom.create_namespaced_custom_object(**_crd(ns, body=body))
         return self._crd_to_agent_response(created)
 
@@ -294,6 +424,13 @@ class K8sControlPlane:
                 if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
                     raise PermissionError(
                         f"Refusing to overwrite unmanaged ConfigMap '{cm_name}' in '{ns}'"
+                    )
+                owner_agent = labels.get(LABEL_AGENT)
+                if owner_agent and owner_agent != agent_name:
+                    # SPEC-3: the pre-fix canary name of "foo" equals the stable name of
+                    # "foo-canary"; never let one agent overwrite another agent's code.
+                    raise PermissionError(
+                        f"ConfigMap '{cm_name}' in '{ns}' holds code of agent '{owner_agent}'"
                     )
                 merged_labels = {**labels, **(body.metadata.labels or {})}
                 merged_annotations = (
@@ -373,6 +510,9 @@ class K8sControlPlane:
             labels = (existing.metadata.labels or {}) if existing.metadata else {}
             if labels.get(LABEL_MANAGED_BY) != MANAGED_BY_VALUE:
                 return False
+            owner_agent = labels.get(LABEL_AGENT)
+            if owner_agent and owner_agent != agent_name:
+                return False  # another agent's code (legacy canary name collision, SPEC-3)
             await core.delete_namespaced_config_map(name=cm_name, namespace=ns)
             return True
         return False
@@ -380,13 +520,18 @@ class K8sControlPlane:
     async def delete_agent(self, name: str, namespace: str | None = None) -> bool:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
+        self.invalidate_agent_cache(name, ns)
         with ignore_404():
             await custom.delete_namespaced_custom_object(**_crd(ns, name=name))
             # Explicitly clean up managed bot.py & canary ConfigMaps in addition to K8s GC
             await self.delete_agent_code_configmap(name, namespace=ns)
-            await self.delete_agent_code_configmap(
-                name, namespace=ns, cm_name_override=self.canary_code_configmap_name(name)
-            )
+            for canary_cm in (
+                self.canary_code_configmap_name(name),
+                constants.legacy_canary_code_configmap_name(name),
+            ):
+                await self.delete_agent_code_configmap(
+                    name, namespace=ns, cm_name_override=canary_cm
+                )
             return True
         return False
 
@@ -474,9 +619,14 @@ class K8sControlPlane:
         namespace: str | None = None,
         session_id: str | None = None,
         cooldown_until: float | None = None,
-    ) -> None:
+    ) -> bool:
+        """Patch a pod's state label. Returns ``False`` if the pod no longer exists.
+
+        Any other API error is raised: callers decide whether a failed state change is fatal
+        (the claim path rolls back) or best-effort, instead of having it silently ignored.
+        """
         if not self.connected or self._core is None:
-            return
+            return True
         ns = namespace or self.default_namespace
         labels: dict[str, str | None] = {LABEL_STATE: state.value}
         annotations: dict[str, str | None] = {}
@@ -498,8 +648,10 @@ class K8sControlPlane:
         try:
             await self._core.patch_namespaced_pod(name=pod_name, namespace=ns, body=body)
         except ApiException as exc:
-            if exc.status != 404:
-                logger.warning("Failed to patch pod %s/%s state: %s", ns, pod_name, exc)
+            if exc.status == 404:
+                return False
+            raise
+        return True
 
     async def stream_pod_logs(
         self,
@@ -534,6 +686,9 @@ class K8sControlPlane:
             tail_lines=tail_lines,
             follow=True,
             _preload_content=False,
+            # (connect, per-read) instead of the default total timeout: a followed log stream
+            # stays open for as long as the viewer watches.
+            _request_timeout=(10, 3600),
         )
         try:
             async for raw in resp.content:
@@ -802,8 +957,16 @@ class K8sControlPlane:
         error, and every error for a single namespace, still propagates.
         """
         targets = await self._expand_namespaces(namespace)
+        # Bounded fan-out: an all-organizations view over 1,000 tenants must not queue the
+        # call-setup requests behind 1,000 parallel LISTs on the shared connection pool.
+        limit = asyncio.Semaphore(_NAMESPACE_FANOUT_LIMIT)
+
+        async def _bounded(target: str) -> Any:
+            async with limit:
+                return await list_call(target)
+
         results = await asyncio.gather(
-            *(list_call(target) for target in targets), return_exceptions=namespace == "*"
+            *(_bounded(target) for target in targets), return_exceptions=namespace == "*"
         )
         items: list[Any] = []
         for target, res in zip(targets, results, strict=True):
@@ -973,7 +1136,8 @@ class K8sControlPlane:
             gateway_namespace=settings.control_plane_namespace,
             spec=settings.parsed_agent_network_policy_spec(),
         )
-        await self.ensure_active_calls_pdb(namespace)
+        if getattr(settings, "tenant_active_calls_pdb_enabled", True):
+            await self.ensure_active_calls_pdb(namespace)
         quota = settings.parsed_tenant_resource_quota()
         if quota:
             await self._apply_core_object(
@@ -1313,7 +1477,11 @@ async def roll_agents_using_secret(
     *,
     created_by: str | None = None,
 ) -> list[str]:
-    """Update secretDigests on any VoiceAgent in ``namespace`` referencing ``secret_name``."""
+    """Update secretDigests on any VoiceAgent in ``namespace`` referencing ``secret_name``.
+
+    Each agent is rolled on its own: one failing agent is logged and the rest still roll.
+    Raises :class:`SecretRollError` listing the failures after trying them all.
+    """
     if not ctx.k8s.connected:
         return []
     secret_data = await ctx.k8s.get_secret_data(
@@ -1323,27 +1491,48 @@ async def roll_agents_using_secret(
         return []
     digest = compute_secret_digest(secret_data)
     rolled: list[str] = []
+    failed: dict[str, str] = {}
+
+    def _with_digest(latest: VoiceAgentSpec) -> VoiceAgentSpec:
+        digests = dict(latest.secretDigests)
+        digests[secret_name] = digest
+        return latest.model_copy(update={"secretDigests": digests})
+
     for agent in await ctx.k8s.list_agents(namespace=namespace):
         if not _agent_references_secret(agent.spec, secret_name):
             continue
-        spec = agent.spec.model_copy(deep=True)
-        if spec.secretDigests.get(secret_name) == digest:
+        if agent.spec.secretDigests.get(secret_name) == digest:
             continue
-        spec.secretDigests[secret_name] = digest
-        await ctx.k8s.upsert_agent(name=agent.name, spec=spec, namespace=namespace)
-        bot_code: str | None = None
-        if spec.codeConfigMap:
-            found = await ctx.k8s.get_agent_code(agent.name, namespace=namespace)
-            if found is not None:
-                bot_code = found[1]
-        await ctx.sessions.record_agent_revision(
-            namespace=namespace,
-            agent_name=agent.name,
-            revision=compute_revision(spec),
-            spec_dict=spec.model_dump(mode="json", exclude_none=True),
-            bot_code=bot_code,
-            created_by=created_by,
-            note=f"Secret '{secret_name}' updated",
-        )
+        try:
+            res = await ctx.k8s.upsert_agent(
+                name=agent.name, namespace=namespace, mutate=_with_digest
+            )
+            spec = res.spec
+            bot_code: str | None = None
+            if spec.codeConfigMap:
+                found = await ctx.k8s.get_agent_code(agent.name, namespace=namespace)
+                if found is not None:
+                    bot_code = found[1]
+            await ctx.sessions.record_agent_revision(
+                namespace=namespace,
+                agent_name=agent.name,
+                revision=compute_revision(spec),
+                spec_dict=spec.model_dump(mode="json", exclude_none=True),
+                bot_code=bot_code,
+                created_by=created_by,
+                note=f"Secret '{secret_name}' updated",
+            )
+        except Exception as exc:
+            logger.warning(
+                "Rolling agent %s/%s for secret %s failed: %s",
+                namespace,
+                agent.name,
+                secret_name,
+                exc,
+            )
+            failed[agent.name] = str(exc)
+            continue
         rolled.append(agent.name)
+    if failed:
+        raise SecretRollError(rolled, failed)
     return rolled

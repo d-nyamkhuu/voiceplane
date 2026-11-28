@@ -18,6 +18,7 @@ from voiceplane_gateway.auth_service import (
     revoke_user_sessions,
 )
 from voiceplane_gateway.context import GatewayContext
+from voiceplane_gateway.db import decode_cursor, encode_cursor
 from voiceplane_gateway.deps import get_ctx
 from voiceplane_gateway.routes.audit import record_audit
 
@@ -538,8 +539,17 @@ async def scim_list_users(
     filter: str | None = Query(default=None),
     startIndex: int = Query(default=1),
     count: int = Query(default=100),
+    cursor: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
+    """List IdP-managed users visible to this token.
+
+    DB-6: the tenant scope (every namespace of the user inside the token's namespaces) is
+    evaluated in SQL, so a scoped token pages through all of its users with an exact
+    ``totalResults`` instead of filtering the first 10,000 in Python. Paging is by
+    ``startIndex``/``count`` (RFC 7644) or, with ``cursor`` (RFC 9865; send an empty value
+    to start), by keyset with ``nextCursor`` in the response.
+    """
     ctx = get_ctx(request)
     principal, err = await _authenticate_scim(ctx, authorization)
     if err is not None or principal is None:
@@ -547,6 +557,12 @@ async def scim_list_users(
     # RFC 7644 §3.4.2.4: out-of-range values are clamped, not rejected.
     startIndex = max(1, startIndex)
     count = min(max(0, count), 200)
+    after = None
+    if cursor:
+        try:
+            after = decode_cursor(cursor)
+        except ValueError:
+            return _scim_error(400, "Invalid pagination cursor", scim_type="invalidCursor")
 
     email_filter: str | None = None
     ext_filter: str | None = None
@@ -569,41 +585,40 @@ async def scim_list_users(
             )
 
     # Only IdP-managed accounts inside this token's tenants are visible (S9).
-    if "*" in principal.allowed_namespaces:
-        page, total = await ctx.sessions.list_users_paginated(
-            email=email_filter,
-            external_id=ext_filter,
-            auth_providers=_SCIM_MANAGED_PROVIDERS,
-            offset=startIndex - 1,
-            limit=max(1, count),
-        )
-    else:
-        everyone, _ = await ctx.sessions.list_users_paginated(
-            email=email_filter,
-            external_id=ext_filter,
-            auth_providers=_SCIM_MANAGED_PROVIDERS,
-            offset=0,
-            limit=10_000,
-        )
-        visible = [
+    wildcard = "*" in principal.allowed_namespaces
+    page, total = await ctx.sessions.list_users_paginated(
+        email=email_filter,
+        external_id=ext_filter,
+        auth_providers=_SCIM_MANAGED_PROVIDERS,
+        offset=startIndex - 1,
+        limit=max(1, count),
+        scope=None if wildcard else principal.allowed_namespaces,
+        exclude_roles=None if wildcard else ("system_admin",),
+        after=after,
+    )
+    scanned = page
+    if not wildcard:
+        # Defence in depth: the SQL scope predicate already applied exactly this rule.
+        page = [
             u
-            for u in everyone
+            for u in page
             if u.role != "system_admin" and _in_scope(principal, u.allowedNamespaces)
         ]
-        total = len(visible)
-        page = visible[startIndex - 1 : startIndex - 1 + count]
     if count == 0:
-        page = []
+        page = scanned = []
     base_url = ctx.settings.resolved_scim_base_url()
-    return _scim_response(
-        {
-            "schemas": [SCHEMA_LIST],
-            "totalResults": total,
-            "itemsPerPage": len(page),
-            "startIndex": startIndex,
-            "Resources": [_user_to_scim(u, base_url) for u in page],
-        }
-    )
+    body: dict[str, Any] = {
+        "schemas": [SCHEMA_LIST],
+        "totalResults": total,
+        "itemsPerPage": len(page),
+        "startIndex": startIndex,
+        "Resources": [_user_to_scim(u, base_url) for u in page],
+    }
+    if cursor is not None:
+        body.pop("startIndex")
+        if scanned and len(scanned) >= count:
+            body["nextCursor"] = encode_cursor(scanned[-1].createdAt, scanned[-1].id)
+    return _scim_response(body)
 
 
 @router.get("/Users/{user_id}")

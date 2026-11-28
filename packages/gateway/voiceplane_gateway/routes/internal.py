@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -191,6 +192,31 @@ async def upload_session_recording(
     if ctx.recordings is None:
         raise HTTPException(status_code=503, detail="Recording storage backend is not configured")
 
+    # GW-3: at most N recordings are buffered in this process at once. Waiting uploads stay
+    # unread in the socket, so a shift-end burst costs latency instead of an OOMKill that
+    # would drop every live call proxied by this pod.
+    async with _recording_upload_slots():
+        return await _store_recording(ctx, session_id, request, content_type, duration_ms)
+
+
+_RECORDING_UPLOAD_SLOTS: asyncio.Semaphore | None = None
+MAX_CONCURRENT_RECORDING_UPLOADS = 8
+
+
+def _recording_upload_slots() -> asyncio.Semaphore:
+    global _RECORDING_UPLOAD_SLOTS
+    if _RECORDING_UPLOAD_SLOTS is None:
+        _RECORDING_UPLOAD_SLOTS = asyncio.Semaphore(MAX_CONCURRENT_RECORDING_UPLOADS)
+    return _RECORDING_UPLOAD_SLOTS
+
+
+async def _store_recording(
+    ctx: Any,
+    session_id: str,
+    request: Request,
+    content_type: str,
+    duration_ms: int | None,
+) -> dict[str, Any]:
     session, raw_body = await _authenticate_internal_session_callback(
         ctx, session_id, request, max_body_bytes=MAX_RECORDING_BYTES
     )

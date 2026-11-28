@@ -347,13 +347,14 @@ async def test_pool_manager_cooldown_patches_k8s_before_redis_registration(redis
     )
     await pool.claim_pod("voiceplane-agents", "bot", spec, "sess-cool-1", target_revision="rev1")
 
-    async def record_patch(**kwargs: Any) -> None:
+    async def record_patch(**kwargs: Any) -> bool:
         # At the moment K8s is patched to WARM, the pod must NOT yet be in Redis warm pool.
         in_warm = await redis.sismember(
             warm_pool_key("voiceplane-agents", "bot", "rev1"), "bot-rev1-cool"
         )
         assert not in_warm
         order.append(f"k8s:{kwargs['state'].value}")
+        return True
 
     k8s.patch_pod_state = AsyncMock(side_effect=record_patch)
     released = await pool.release_pod(

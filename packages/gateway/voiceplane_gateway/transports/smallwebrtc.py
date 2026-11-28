@@ -272,10 +272,21 @@ async def fetch_dynamic_ice_servers(
         else safe_async_client(allow_internal_hosts, timeout=5.0)
     )
     async with client_cm as client:
-        resp = await client.request(
-            method, url, headers=headers, json=json_body, auth=auth
-        )
-        resp.raise_for_status()
+        try:
+            resp = await client.request(
+                method, url, headers=headers, json=json_body, auth=auth
+            )
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            # httpx puts the full URL in the message, and Metered's carries ?apiKey=. Re-raise
+            # without the URL (and without chaining) so the key never reaches logs.
+            raise ValueError(
+                f"ICE credential provider '{resolved}' returned HTTP {exc.response.status_code}"
+            ) from None
+        except httpx.HTTPError as exc:
+            raise ValueError(
+                f"ICE credential provider '{resolved}' request failed ({type(exc).__name__})"
+            ) from None
         payload = resp.json()
 
     return normalize_ice_servers(payload)

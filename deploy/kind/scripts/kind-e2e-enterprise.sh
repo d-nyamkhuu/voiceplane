@@ -15,6 +15,8 @@ HELM_TIMEOUT="${HELM_TIMEOUT:-240s}"
 ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-180s}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 PYTEST="${ROOT_DIR}/.venv/bin/pytest"
+# shellcheck source=deploy/kind/scripts/lib.sh
+source "${ROOT_DIR}/deploy/kind/scripts/lib.sh"
 
 PF_PIDS=()
 cleanup() {
@@ -48,7 +50,9 @@ else
   echo "==> [2/8] SKIP_BUILD=1: reusing existing Voiceplane images in kind."
 fi
 
-echo "==> [3/8] Loading enterprise dependency images into kind '${CLUSTER_NAME}'..."
+# Public dependency images: preloading only saves the nodes a pull, so it is best-effort (our own
+# voiceplane/* images above are single-platform and must load).
+echo "==> [3/8] Preloading enterprise dependency images into kind '${CLUSTER_NAME}' (best-effort)..."
 ENTERPRISE_IMAGES=(
   "postgres:17.12-alpine"
   "ghcr.io/dexidp/dex:v2.41.1"
@@ -59,10 +63,7 @@ ENTERPRISE_IMAGES=(
   "rustfs/rustfs:latest"
 )
 for img in "${ENTERPRISE_IMAGES[@]}"; do
-  if ! docker image inspect "${img}" >/dev/null 2>&1; then
-    docker pull "${img}"
-  fi
-  kind load docker-image "${img}" --name "${CLUSTER_NAME}"
+  preload_public_image "${img}" "${CLUSTER_NAME}"
 done
 
 echo "==> [4/8] Deploying declarative test dependencies in namespace 'voiceplane-test-deps'..."
@@ -115,11 +116,13 @@ PY
 )
 [ -n "${KC_CERT}" ] || { echo "Failed to read Keycloak SAML signing certificate" >&2; exit 1; }
 
+api_server_cidr_args
 helm upgrade --install voiceplane "${ROOT_DIR}/charts/voiceplane" \
   --namespace voiceplane-system \
   --create-namespace \
   -f "${ROOT_DIR}/deploy/kind/values-kind.yaml" \
   -f "${ROOT_DIR}/deploy/kind/values-kind-enterprise.yaml" \
+  "${API_SERVER_ARGS[@]}" \
   --set "operator.image.tag=${IMAGE_TAG}" \
   --set "gateway.image.tag=${IMAGE_TAG}" \
   --set "dashboard.image.tag=${IMAGE_TAG}" \

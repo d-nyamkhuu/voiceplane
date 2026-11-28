@@ -16,3 +16,5 @@ dashboard/e2e/.auth/
 dashboard/e2e/.results/
 dashboard/e2e/.report/
 dashboard/e2e/.screenshots/
+# Local agent instructions (may name private hosts)
+AGENTS.md

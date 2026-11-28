@@ -548,10 +548,16 @@ async def resolve_agent_livekit_provisioner(
     """Resolve the custom per-agent LiveKitProvisioner if configured, else platform LiveKit."""
     if ctx.k8s.connected:
         try:
-            agent = await ctx.k8s.get_agent(agent_name, namespace=namespace)
-        except Exception:
-            logger.debug("Could not load agent %s/%s for LiveKit resolution", namespace, agent_name)
-            return ctx.livekit
+            agent = await ctx.k8s.get_agent_cached(agent_name, namespace=namespace)
+        except Exception as exc:
+            # Never fall back to the platform server here: an agent with its own LiveKit
+            # would have its room deletion, transfer or recording sent to the wrong server.
+            logger.warning(
+                "Could not load agent %s/%s for LiveKit resolution: %s", namespace, agent_name, exc
+            )
+            raise HTTPException(
+                status_code=503, detail="Could not resolve the agent's LiveKit server"
+            ) from exc
         if agent is not None:
             # Propagate HTTPException (SSRF / missing custom credentials) instead of silently
             # falling back to the shared platform LiveKit server.

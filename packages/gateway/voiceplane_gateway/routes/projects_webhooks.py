@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from voiceplane_common.models import (
     OrgQuotaResponse,
     OrgQuotaUpdateRequest,
@@ -30,12 +29,12 @@ from voiceplane_gateway.auth_service import (
     enforce_workload_namespace,
 )
 from voiceplane_gateway.context import GatewayContext
-from voiceplane_gateway.db import WebhookRow
+from voiceplane_gateway.db import Cursor, WebhookRow, decode_cursor, encode_cursor
 from voiceplane_gateway.deps import Ctx, enforce_tenant_namespace, get_ctx, require_role
 from voiceplane_gateway.k8s_client import NamespaceTerminatingError
 from voiceplane_gateway.routes.audit import record_audit
 from voiceplane_gateway.ssrf import SSRFBlockedError, validate_outbound_url
-from voiceplane_gateway.webhooks import attempt_webhook_post, deliver_single_webhook
+from voiceplane_gateway.webhooks import deliver_single_webhook
 
 logger = logging.getLogger("voiceplane_gateway.routes.projects")
 
@@ -74,18 +73,51 @@ def _scoped_webhook(
 _viewer_webhook = _scoped_webhook(_viewer)
 _operator_webhook = _scoped_webhook(_operator)
 
+# DB-8: list endpoints are bounded. The response body keeps its list shape; when more rows
+# exist, the opaque keyset cursor for the next page is returned in this header and is passed
+# back as ``?cursor=``.
+NEXT_CURSOR_HEADER = "X-Next-Cursor"
+_LIST_MAX = 1000
+
+
+def _parse_cursor(cursor: str | None) -> Cursor | None:
+    if not cursor:
+        return None
+    try:
+        return decode_cursor(cursor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _set_next_cursor(response: Response, rows: list[Any], limit: int, ts_attr: str) -> None:
+    if len(rows) >= limit and rows:
+        last = rows[-1]
+        response.headers[NEXT_CURSOR_HEADER] = encode_cursor(getattr(last, ts_attr), last.id)
+
+
+def _scoped_namespaces(principal: Principal) -> list[str] | None:
+    """None for cluster-wide principals, else the principal's namespaces."""
+    if principal.is_system_admin or "*" in principal.allowed_namespaces:
+        return None
+    return list(principal.allowed_namespaces)
+
 
 # ---------- Multi-Tenant Projects (Namespaces) ----------
 
 
 @router.get("/projects", response_model=list[ProjectResponse])
 async def list_projects(
-    ctx: Ctx, principal: Principal = Depends(_viewer)
+    ctx: Ctx,
+    response: Response,
+    limit: int = Query(default=_LIST_MAX, ge=1, le=_LIST_MAX),
+    cursor: str | None = Query(default=None),
+    principal: Principal = Depends(_viewer),
 ) -> list[ProjectResponse]:
-    projects = await ctx.sessions.list_projects()
-    if principal.is_system_admin or "*" in principal.allowed_namespaces:
-        return projects
-    return [p for p in projects if p.namespace in principal.allowed_namespaces]
+    projects = await ctx.sessions.list_projects(
+        namespaces=_scoped_namespaces(principal), limit=limit, after=_parse_cursor(cursor)
+    )
+    _set_next_cursor(response, projects, limit, "createdAt")
+    return projects
 
 
 @router.post("/projects", response_model=ProjectResponse)
@@ -155,6 +187,7 @@ async def create_project(
         resource_type="organization",
         resource_id=created.namespace,
         details={"name": created.name},
+        namespace=created.namespace,
     )
     return created
 
@@ -234,6 +267,7 @@ async def delete_project(
         resource_type="organization",
         resource_id=project_id,
         details={"namespace": proj.namespace, "namespaceDeleted": namespace_deleted},
+        namespace="",  # cluster-level: the tenant's tags were just removed (DB-5)
     )
     return {"deleted": True, "namespaceDeleted": namespace_deleted}
 
@@ -244,17 +278,22 @@ async def delete_project(
 @router.get("/webhooks", response_model=list[WebhookResponse])
 async def list_webhooks(
     ctx: Ctx,
+    response: Response,
     namespace: str | None = Query(default=None),
+    limit: int = Query(default=_LIST_MAX, ge=1, le=_LIST_MAX),
+    cursor: str | None = Query(default=None),
     principal: Principal = Depends(_viewer),
 ) -> list[WebhookResponse]:
     if namespace:
         enforce_namespace_access(principal, namespace)
-    hooks = await ctx.sessions.list_webhooks()
+    scope = _scoped_namespaces(principal)
     if namespace and namespace != "*":
-        hooks = [h for h in hooks if h.namespace == namespace]
-    if principal.is_system_admin or "*" in principal.allowed_namespaces:
-        return hooks
-    return [h for h in hooks if h.namespace in principal.allowed_namespaces]
+        scope = [namespace] if scope is None or namespace in scope else []
+    hooks = await ctx.sessions.list_webhooks(
+        namespaces=scope, limit=limit, before=_parse_cursor(cursor)
+    )
+    _set_next_cursor(response, hooks, limit, "createdAt")
+    return hooks
 
 
 @router.post("/webhooks", response_model=WebhookCreatedResponse)
@@ -311,6 +350,7 @@ async def delete_webhook(
         action="webhook.delete",
         resource_type="webhook",
         resource_id=webhook_id,
+        namespace=scoped.hook.namespace,
     )
     return {"deleted": True}
 
@@ -336,10 +376,16 @@ async def test_webhook(
 async def list_webhook_deliveries(
     webhook_id: str,
     ctx: Ctx,
+    response: Response,
     limit: int = Query(default=50, ge=1, le=500),
+    cursor: str | None = Query(default=None),
     _scoped: _ScopedWebhook = Depends(_viewer_webhook),
 ) -> list[WebhookDeliveryResponse]:
-    return await ctx.sessions.list_webhook_deliveries(webhook_id, limit=limit)
+    rows = await ctx.sessions.list_webhook_deliveries(
+        webhook_id, limit=limit, before=_parse_cursor(cursor)
+    )
+    _set_next_cursor(response, rows, limit, "createdAt")
+    return rows
 
 
 @router.post(
@@ -353,37 +399,24 @@ async def retry_webhook_delivery(
     ctx: Ctx,
     scoped: _ScopedWebhook = Depends(_operator_webhook),
 ) -> WebhookDeliveryResponse:
-    hook = scoped.hook
-    delivery = await ctx.sessions.get_webhook_delivery(delivery_id)
-    if delivery is None or delivery.webhook_id != webhook_id:
-        raise HTTPException(status_code=404, detail="Webhook delivery not found")
+    """Re-queue a failed delivery (ERR-7).
 
-    payload: dict[str, Any] = {}
-    if delivery.payload_json:
-        try:
-            parsed = json.loads(delivery.payload_json)
-            if isinstance(parsed, dict):
-                payload = parsed
-        except Exception:
-            payload = {}
-
-    ok, code, err, _ = await attempt_webhook_post(
-        ctx=ctx,
-        url=hook.url,
-        secret=hook.secret,
-        event_type=delivery.event_type,
-        payload=payload,
+    The row goes back on the durable queue (due now, with at least one attempt left) and the
+    worker delivers it under the normal lease, instead of this request POSTing directly and
+    racing a worker that may hold the same row. The response is the queued delivery
+    (``success`` stays false until the worker reports). A delivery that already succeeded, or
+    one a worker is sending right now, is refused with 409.
+    """
+    status, updated = await ctx.sessions.requeue_webhook_delivery(
+        delivery_id, webhook_id, max_attempts=ctx.settings.webhook_max_attempts
     )
-    updated = await ctx.sessions.update_webhook_delivery(
-        delivery.id,
-        status_code=code,
-        success=ok,
-        error=err,
-        attempts=(delivery.attempts or 1) + 1,
-        next_retry_at=None,
-    )
-    if updated is None:
+    if status == "not_found" or updated is None:
         raise HTTPException(status_code=404, detail="Webhook delivery not found")
+    if status == "delivered":
+        raise HTTPException(status_code=409, detail="Webhook delivery already succeeded")
+    if status == "in_flight":
+        raise HTTPException(status_code=409, detail="Webhook delivery is being sent right now")
+    ctx.webhook_wakeup.set()
     await record_audit(
         ctx,
         request,
@@ -391,7 +424,8 @@ async def retry_webhook_delivery(
         action="webhook.delivery_retry",
         resource_type="webhook",
         resource_id=webhook_id,
-        details={"deliveryId": delivery_id, "success": ok, "attempts": updated.attempts},
+        details={"deliveryId": delivery_id, "queued": True, "attempts": updated.attempts},
+        namespace=scoped.hook.namespace,
     )
     return updated
 
@@ -416,17 +450,26 @@ async def session_analytics(
 # ---------- Organization Usage Quotas ----------
 
 
-async def _build_org_quota_response(
-    ctx: GatewayContext, namespace: str, project_name: str | None = None
+_QUOTA_LIST_MAX = 500
+# Concurrent Kubernetes agent listings while building a quota page.
+_QUOTA_K8S_CONCURRENCY = 8
+
+
+async def _agent_count(ctx: GatewayContext, namespace: str) -> int:
+    if not ctx.k8s.connected:
+        return 0
+    try:
+        return len(await ctx.k8s.list_agents(namespace=namespace))
+    except Exception:
+        return 0
+
+
+def _quota_response(
+    namespace: str,
+    project_name: str | None,
+    quota: Any,
+    usage: Any,
 ) -> OrgQuotaResponse:
-    quota = await ctx.sessions.get_org_quota(namespace)
-    agent_count = 0
-    if ctx.k8s.connected:
-        try:
-            agent_count = len(await ctx.k8s.list_agents(namespace=namespace))
-        except Exception:
-            agent_count = 0
-    usage = await ctx.sessions.compute_org_usage(namespace, agent_count=agent_count)
     return OrgQuotaResponse(
         namespace=namespace,
         projectName=project_name,
@@ -439,25 +482,61 @@ async def _build_org_quota_response(
     )
 
 
+async def _build_org_quota_response(
+    ctx: GatewayContext, namespace: str, project_name: str | None = None
+) -> OrgQuotaResponse:
+    quota = await ctx.sessions.get_org_quota(namespace)
+    agent_count = await _agent_count(ctx, namespace)
+    usage = await ctx.sessions.compute_org_usage(namespace, agent_count=agent_count)
+    return _quota_response(namespace, project_name, quota, usage)
+
+
 @router.get("/quotas", response_model=list[OrgQuotaResponse])
 async def list_org_quotas(
-    ctx: Ctx, principal: Principal = Depends(_viewer)
+    ctx: Ctx,
+    response: Response,
+    limit: int = Query(default=_QUOTA_LIST_MAX, ge=1, le=_QUOTA_LIST_MAX),
+    cursor: str | None = Query(default=None),
+    principal: Principal = Depends(_viewer),
 ) -> list[OrgQuotaResponse]:
-    projects = await ctx.sessions.list_projects()
-    ns_to_name: dict[str, str | None] = {ctx.settings.agents_namespace: "default"}
+    """Quotas and usage per organization, paged by project (DB-8).
+
+    Usage for the whole page comes from one grouped query set (not 4 queries per org at
+    once), and the per-org Kubernetes agent listings run with bounded concurrency. The
+    gateway's default namespace is listed first, on the first page.
+    """
+    scope = _scoped_namespaces(principal)
+    after = _parse_cursor(cursor)
+    projects = await ctx.sessions.list_projects(namespaces=scope, limit=limit, after=after)
+    _set_next_cursor(response, projects, limit, "createdAt")
+    ns_to_name: dict[str, str | None] = {}
+    default_ns = ctx.settings.agents_namespace
+    if after is None and (scope is None or default_ns in scope):
+        ns_to_name[default_ns] = "default"
     for p in projects:
         ns_to_name[p.namespace] = p.name
+    if not ns_to_name:
+        return []
 
-    allowed = (
-        list(ns_to_name.keys())
-        if (principal.is_system_admin or "*" in principal.allowed_namespaces)
-        else [ns for ns in ns_to_name if ns in principal.allowed_namespaces]
-    )
-    return list(
-        await asyncio.gather(
-            *(_build_org_quota_response(ctx, ns, ns_to_name.get(ns)) for ns in allowed)
+    namespaces = list(ns_to_name)
+    quotas = await ctx.sessions.get_org_quotas(namespaces)
+    usage = await ctx.sessions.compute_org_usage_many(namespaces)
+    sem = asyncio.Semaphore(_QUOTA_K8S_CONCURRENCY)
+
+    async def count(ns: str) -> int:
+        async with sem:
+            return await _agent_count(ctx, ns)
+
+    counts = await asyncio.gather(*(count(ns) for ns in namespaces))
+    return [
+        _quota_response(
+            ns,
+            ns_to_name[ns],
+            quotas.get(ns),
+            usage[ns].model_copy(update={"agentCount": n}),
         )
-    )
+        for ns, n in zip(namespaces, counts, strict=True)
+    ]
 
 
 @router.get("/quotas/{namespace}", response_model=OrgQuotaResponse)
@@ -501,6 +580,7 @@ async def upsert_org_quota(
         resource_type="org_quota",
         resource_id=namespace,
         details=req.model_dump(mode="json"),
+        namespace=namespace,
     )
     proj = await ctx.sessions.get_project_by_org(namespace)
     proj_name = (

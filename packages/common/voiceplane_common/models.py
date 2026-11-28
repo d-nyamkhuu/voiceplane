@@ -254,6 +254,13 @@ class AgentUpsertRequest(BaseModel):
     name: DnsLabel
     namespace: str | None = None
     spec: VoiceAgentSpec
+    expectedGeneration: int | None = Field(
+        default=None,
+        description=(
+            "The agent's `generation` from when this spec was read. When set, the deploy fails "
+            "with 409 if someone changed the spec since, instead of overwriting their change."
+        ),
+    )
     botCode: str | None = Field(
         default=None,
         description="Optional Python bot.py source code mounted via managed ConfigMap (<= 256 KiB)",
@@ -377,6 +384,9 @@ class AgentResponse(BaseModel):
     spec: VoiceAgentSpec
     counts: PoolCounts
     createdAt: str | None = None
+    # metadata.generation: send it back as ``expectedGeneration`` on a whole-spec deploy to
+    # get a 409 instead of silently overwriting a concurrent spec change.
+    generation: int | None = None
 
 
 class SessionRecordResponse(BaseModel):
@@ -633,7 +643,9 @@ class SipOutboundTrunkCreateRequest(BaseModel):
 
 class SipDispatchRuleCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
-    roomPrefix: str = Field(default="sip-")
+    # No "_": gateway rooms are named "<namespace>_<room>", so a prefix containing the separator
+    # could be shaped to match another tenant's rooms.
+    roomPrefix: str = Field(default="sip-", min_length=1, max_length=48, pattern=r"^[A-Za-z0-9-]+$")
     trunkIds: list[str] = Field(default_factory=list)
     agentName: str | None = None
     namespace: str | None = None

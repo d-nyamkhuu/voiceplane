@@ -100,14 +100,20 @@ export default function App() {
     error,
     refresh,
     liveSyncPaused,
-    setLiveSyncPaused
+    setLiveSyncPaused,
+    pollIntervalMs,
+    manualRefreshSeq
   } = useClusterData({
     authChecked,
     showLogin,
     canOperate,
     activeNs,
+    tab,
+    paletteOpen: cmdOpen,
+    logDrawerOpen: logTarget !== null,
     onUnauthorized: handleUnauthorized
   });
+  const pollIntervalLabel = `${Math.round(pollIntervalMs / 1000)}s`;
 
   const handleRefresh = useCallback(() => {
     void refresh();
@@ -434,8 +440,8 @@ export default function App() {
               onClick={() => setLiveSyncPaused((p) => !p)}
               title={
                 liveSyncPaused
-                  ? "Resume 4s live polling"
-                  : `Live polling every 4s${lastSyncedAt ? ` (last: ${lastSyncedAt.toLocaleTimeString()})` : ""} — click to pause`
+                  ? `Resume ${pollIntervalLabel} live polling`
+                  : `Live polling every ${pollIntervalLabel} (slower while idle)${lastSyncedAt ? ` (last: ${lastSyncedAt.toLocaleTimeString()})` : ""} — click to pause`
               }
               className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition ${
                 liveSyncPaused
@@ -517,13 +523,14 @@ export default function App() {
               )}
               {tab === "sessions" && (
                 <Sessions
-                  sessions={sessions}
                   canOperate={canOperate}
-                  initialLoading={initialLoading}
+                  liveSyncPaused={liveSyncPaused}
+                  pollIntervalMs={pollIntervalMs}
+                  refreshSeq={manualRefreshSeq}
                   initialStatusFilter={sessionsStatusFilter}
                   onConsumeStatusFilter={handleConsumeStatusFilter}
                   onInspectPodLogs={handleInspectPodLogs}
-                  onRefresh={handleRefresh}
+                  onUnauthorized={handleUnauthorized}
                 />
               )}
               {tab === "secrets" && canOperate && (

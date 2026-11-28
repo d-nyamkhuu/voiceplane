@@ -47,6 +47,11 @@ class PodSnapshot:
     deleting: bool = False
     waiting_reason: str | None = None
     waiting_message: str | None = None
+    # Why the bot container terminated, e.g. "Error (exit code 1)"; None if it did not.
+    exit_reason: str | None = None
+    # Pod-level status.reason (e.g. "Evicted", "Shutdown", "NodeLost"): the pod was removed
+    # by the node, not ended by its own container.
+    pod_reason: str | None = None
 
     @classmethod
     def from_k8s_pod(cls, pod: dict) -> PodSnapshot:
@@ -65,8 +70,13 @@ class PodSnapshot:
         container_statuses = (
             status.get("containerStatuses") or status.get("container_statuses") or []
         )
+        exit_reason: str | None = None
         for cs in container_statuses:
             cs_state = cs.get("state") or {}
+            terminated = cs_state.get("terminated")
+            if isinstance(terminated, dict) and exit_reason is None:
+                code = terminated.get("exitCode", terminated.get("exit_code"))
+                exit_reason = f"{terminated.get('reason') or 'Terminated'} (exit code {code})"
             waiting = cs_state.get("waiting")
             if isinstance(waiting, dict):
                 reason = waiting.get("reason")
@@ -112,6 +122,8 @@ class PodSnapshot:
             deleting=bool(meta.get("deletionTimestamp") or meta.get("deletion_timestamp")),
             waiting_reason=waiting_reason,
             waiting_message=waiting_message,
+            exit_reason=exit_reason,
+            pod_reason=status.get("reason") or None,
         )
 
 
@@ -319,6 +331,10 @@ def plan_reconciliation(
             for pod in candidates[:excess]:
                 plan.pods_to_delete.append(pod.name)
                 plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
+                # POD-4: never re-register a pod in the warm set in the same pass that deletes it
+                # (the entry would outlive the pod and claims would hit a dead pod).
+                if pod in plan.pods_to_sync_warm_redis:
+                    plan.pods_to_sync_warm_redis.remove(pod)
                 warm_list.remove(pod)
         return 0
 

@@ -33,8 +33,32 @@ def code_configmap_name(agent_name: str) -> str:
     return f"{prefix}-{digest}"
 
 
+# "voiceplane-code-" plus a hyphen: an agent name (a DNS name) never starts with "-", so no
+# code_configmap_name() result can begin with this prefix (SPEC-3).
+_CANARY_CODE_PREFIX = "voiceplane-code--"
+
+
 def canary_code_configmap_name(agent_name: str) -> str:
-    """Managed ConfigMap name for an agent's canary bot.py (collision-safe 63-char DNS label)."""
+    """Managed ConfigMap name for an agent's canary bot.py (collision-safe 63-char DNS label).
+
+    ``voiceplane-code--<agent>-canary``: the double hyphen means the canary of ``foo`` can
+    never be the stable ConfigMap of an agent called ``foo-canary`` (SPEC-3). Agents deployed
+    before this change may still reference :func:`legacy_canary_code_configmap_name`.
+    """
+    full = f"{_CANARY_CODE_PREFIX}{agent_name}".rstrip("-")
+    if len(full) + len("-canary") <= 63:
+        return f"{full}-canary"
+    digest = hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:8]
+    return f"{full[:46].rstrip('-')}-{digest}-canary"
+
+
+def legacy_canary_code_configmap_name(agent_name: str) -> str:
+    """The canary ConfigMap name used before SPEC-3 (``voiceplane-code-<agent>-canary``).
+
+    It can equal ``code_configmap_name(f"{agent_name}-canary")``, i.e. another agent's stable
+    code. Only read it for canaries that already reference it, and only delete it after
+    checking the ConfigMap's ``voiceplane.io/agent`` label names this agent.
+    """
     if len(agent_name) <= 40:
         base = f"voiceplane-code-{agent_name}".rstrip("-")
         return f"{base}-canary"

@@ -26,6 +26,15 @@ from voiceplane_common.state import (
 logger = logging.getLogger("voiceplane_operator.redis")
 
 
+def hydrated_marker_key(namespace: str, agent: str) -> str:
+    """Operator-private marker: this Redis already holds the agent's active-set state (POD-12).
+
+    It has no TTL, so it is only missing on first sight of the agent or after Redis lost its
+    data; only then is the active set rebuilt from the (possibly stale) pod LIST.
+    """
+    return f"voiceplane:operator:hydrated:{namespace}:{agent}"
+
+
 class OperatorRedisSync:
     """Keeps Redis warm-pool indices synchronized with Kubernetes pod state."""
 
@@ -59,6 +68,50 @@ class OperatorRedisSync:
             return max(0, int(val)) if val is not None else 0
         except ValueError:
             return 0
+
+    async def get_demands(
+        self, namespace: str, agent: str, revision: str, canary_revision: str | None
+    ) -> tuple[int, int, int]:
+        """(agent demand, stable-revision demand, canary-revision demand) in one round trip."""
+        pipe = self.redis.pipeline()
+        pipe.get(demand_counter_key(namespace, agent))
+        pipe.get(revision_demand_counter_key(namespace, agent, revision) if revision else "")
+        if canary_revision:
+            pipe.get(revision_demand_counter_key(namespace, agent, canary_revision))
+        raw = await pipe.execute()
+
+        def _num(val: Any) -> int:
+            try:
+                return max(0, int(val)) if val is not None else 0
+            except ValueError:
+                return 0
+
+        demand = _num(raw[0])
+        stable = _num(raw[1]) if revision else 0
+        canary = _num(raw[2]) if canary_revision else 0
+        return demand, stable, canary
+
+    async def warm_pool_members(
+        self, namespace: str, agent: str, revisions: set[str]
+    ) -> dict[str, set[str]]:
+        """Current warm-set members per revision (one SMEMBERS per revision, OPR-2)."""
+        ordered = sorted(r for r in revisions if r)
+        if not ordered:
+            return {}
+        pipe = self.redis.pipeline()
+        for rev in ordered:
+            pipe.smembers(warm_pool_key(namespace, agent, rev))
+        results = await pipe.execute()
+        return {
+            rev: {m.decode() if isinstance(m, bytes) else str(m) for m in members or ()}
+            for rev, members in zip(ordered, results, strict=True)
+        }
+
+    async def needs_active_rehydrate(self, namespace: str, agent: str) -> bool:
+        return not await self.redis.exists(hydrated_marker_key(namespace, agent))
+
+    async def mark_active_hydrated(self, namespace: str, agent: str) -> None:
+        await self.redis.set(hydrated_marker_key(namespace, agent), "1")
 
     async def is_pod_claimed(self, namespace: str, agent: str, pod_name: str) -> bool:
         pipe = self.redis.pipeline()
@@ -213,6 +266,7 @@ class OperatorRedisSync:
                 pod_names.add(m.decode() if isinstance(m, bytes) else str(m))
 
         keys: list[Any] = [
+            hydrated_marker_key(namespace, agent),
             agent_revision_key(namespace, agent),
             agent_canary_revision_key(namespace, agent),
             agent_active_set_key(namespace, agent),

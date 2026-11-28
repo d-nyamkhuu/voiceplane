@@ -133,6 +133,12 @@ class GatewaySettings(BaseSettings):
     webhook_batch_size: int = Field(default=10, ge=1, le=200)
     webhook_max_attempts: int = Field(default=5, ge=1, le=20)
     webhook_lease_seconds: int = Field(default=60, ge=5, le=600)
+    # GW-6: deliveries in flight at once per replica, and per webhook endpoint (so one slow
+    # tenant endpoint cannot occupy the whole pool).
+    webhook_concurrency: int = Field(default=32, ge=1, le=1000)
+    webhook_per_endpoint_concurrency: int = Field(default=4, ge=1, le=100)
+    # DB-4: retention deletes run in batches of this many rows, committing in between.
+    retention_delete_batch_size: int = Field(default=10_000, ge=100, le=100_000)
 
     # Local admin bootstrap (enabled by default for immediate kind/self-hosted setup)
     local_auth_enabled: bool = True
@@ -196,10 +202,31 @@ class GatewaySettings(BaseSettings):
     # credentials embedded in redis_url take precedence when both are given.
     redis_username: str = ""
     redis_password: str = ""
+    # Bounded, blocking Redis pool (a full pool waits up to redis_pool_timeout instead of
+    # failing every call on the replica) and socket timeouts so a stalled Valkey can't hang
+    # session start or the background loops.
+    redis_max_connections: int = Field(default=200, ge=10)
+    redis_pool_timeout_seconds: float = Field(default=5.0, gt=0)
+    redis_socket_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Timeout for every Kubernetes API call the gateway makes (kubernetes_asyncio has none).
+    k8s_request_timeout_seconds: float = Field(default=30.0, gt=0)
+    # Cold-start waiters allowed at once on this replica; beyond it /start gets 503 + Retry-After.
+    max_cold_start_waiters: int = Field(default=500, ge=1)
+    # How long the preStop drain waits for proxied WebSocket calls to end (0 = don't wait).
+    shutdown_drain_seconds: int = Field(default=0, ge=0)
+    # Create the maxUnavailable-0 active-calls PDB in tenant namespaces (chart:
+    # pdb.activeAgents.enabled). Off lets node drains proceed without waiting for calls.
+    tenant_active_calls_pdb_enabled: bool = True
     database_url: str = "sqlite+aiosqlite:///./voiceplane_sessions.db"
     # Database password kept out of database_url (the chart passes it from a Secret, so any
     # character works without URL-encoding); a password embedded in database_url takes precedence.
     database_password: str = ""
+    # RES-5: SQLAlchemy pool per gateway replica (PostgreSQL only). Size it so
+    # replicas x (pool + overflow) stays below max_connections, or put PgBouncer in front.
+    db_pool_size: int = Field(default=5, ge=1, le=200)
+    db_max_overflow: int = Field(default=10, ge=0, le=200)
+    # DB-7: dashboard totals and analytics are cached per scope for this long (0 disables).
+    db_stats_cache_seconds: float = Field(default=10.0, ge=0, le=600)
     agents_namespace: str = DEFAULT_AGENTS_NAMESPACE
 
     # Per-tenant Kubernetes provisioning (H2, H7, M2). The gateway binds these ClusterRoles in

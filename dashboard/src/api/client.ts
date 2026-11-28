@@ -219,6 +219,7 @@ export interface AgentResponse {
   spec: AgentSpec;
   counts: PoolCounts;
   createdAt?: string | null;
+  generation?: number | null;
 }
 
 export interface PodSummary {
@@ -968,7 +969,12 @@ export const api = {
     name: string,
     spec: Partial<AgentSpec> & { image: string },
     namespace?: string,
-    opts?: { botCode?: string; clearBotCode?: boolean; note?: string }
+    opts?: {
+      botCode?: string;
+      clearBotCode?: boolean;
+      note?: string;
+      expectedGeneration?: number;
+    }
   ) =>
     req<AgentResponse>("/v1/agents", {
       method: "POST",
@@ -978,7 +984,10 @@ export const api = {
         spec,
         ...(opts?.botCode !== undefined ? { botCode: opts.botCode } : {}),
         ...(opts?.clearBotCode ? { clearBotCode: true } : {}),
-        ...(opts?.note ? { note: opts.note } : {})
+        ...(opts?.note ? { note: opts.note } : {}),
+        ...(opts?.expectedGeneration != null
+          ? { expectedGeneration: opts.expectedGeneration }
+          : {})
       })
     }),
   getAgentCode: (name: string, namespace?: string, signal?: AbortSignal) =>
@@ -1065,10 +1074,26 @@ export const api = {
     if (!res.ok) throw new Error(parseErrorText(res, txt));
     return txt;
   },
-  listSessions: (agent?: string, opts?: { status?: string; limit?: number; signal?: AbortSignal }) => {
+  /**
+   * `search` (substring of session id / agent / pod) and `before` (keyset
+   * cursor `<startedAtMs>:<sessionId>`, see `sessionCursor`) are newer
+   * gateway params; older gateways ignore them, so callers must cope.
+   */
+  listSessions: (
+    agent?: string,
+    opts?: {
+      status?: string;
+      search?: string;
+      before?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    }
+  ) => {
     const q = new URLSearchParams();
     if (agent) q.set("agent", agent);
     if (opts?.status) q.set("status", opts.status);
+    if (opts?.search) q.set("search", opts.search);
+    if (opts?.before) q.set("before", opts.before);
     if (opts?.limit) q.set("limit", String(opts.limit));
     const qs = q.toString();
     return req<SessionRecord[]>(
@@ -1076,6 +1101,11 @@ export const api = {
       opts?.signal ? { signal: opts.signal } : undefined
     );
   },
+  getSession: (sessionId: string, signal?: AbortSignal) =>
+    req<SessionRecord>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}`,
+      signal ? { signal } : undefined
+    ),
   getSessionTimeline: (sessionId: string, signal?: AbortSignal) =>
     req<SessionTimelineResponse>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/timeline`,

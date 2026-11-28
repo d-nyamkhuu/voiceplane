@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
 import posixpath
+import re
 import secrets
 import time
 import uuid
@@ -17,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qsl, quote
 
 import httpx
+import websockets.exceptions as websockets_exceptions
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, WebSocket
 from voiceplane_common.auth import (
     constant_time_compare,
@@ -26,7 +29,7 @@ from voiceplane_common.auth import (
     verify_session_token,
 )
 from voiceplane_common.constants import TELEPHONY_PROVIDERS as _TELEPHONY_PROVIDER_TUPLE
-from voiceplane_common.constants import TransportType
+from voiceplane_common.constants import ReusePolicy, TransportType
 from voiceplane_common.crd import compute_revision
 from voiceplane_common.models import (
     ActivatePodRequest,
@@ -50,9 +53,14 @@ from voiceplane_gateway.auth_service import (
     enforce_workload_namespace,
     resolve_target_namespace,
 )
-from voiceplane_gateway.context import GatewayContext
+from voiceplane_gateway.context import GatewayContext, runner_client
 from voiceplane_gateway.deps import Ctx, get_ctx
 from voiceplane_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_STARTED
+from voiceplane_gateway.org_quota import (
+    ensure_seeded,
+    release_org_session,
+    reserve_org_session,
+)
 from voiceplane_gateway.pool_manager import (
     ClaimedPod,
     ColdStartTimeoutError,
@@ -76,17 +84,19 @@ from voiceplane_gateway.timeline_privacy import (
 )
 from voiceplane_gateway.transports import daily, livekit, moq, sip, smallwebrtc, websocket
 from voiceplane_gateway.transports.livekit import (
-    livekit_room_for as livekit_room_for,
-)
-from voiceplane_gateway.transports.livekit import (
+    LIVEKIT_ROOM_NS_SEPARATOR,
     livekit_room_lock_key,
     livekit_sip_dispatched_key,
     mint_livekit_token,
     resolve_agent_livekit_provisioner,
     verify_livekit_webhook_jwt,
 )
+from voiceplane_gateway.transports.livekit import (
+    livekit_room_for as livekit_room_for,
+)
 from voiceplane_gateway.transports.session import SessionStart, collect_agent_secret_config
 from voiceplane_gateway.transports.websocket import (
+    TelephonyHandshakeDisconnected,
     build_telephony_webhook_response,
     http_to_ws,
     proxy_websocket_to_pod,
@@ -95,6 +105,9 @@ from voiceplane_gateway.transports.websocket import (
 from voiceplane_gateway.webhooks import emit_event
 
 logger = logging.getLogger("voiceplane_gateway.routes.public")
+
+# A Kubernetes namespace name (RFC 1123 label).
+_DNS_LABEL_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
 router = APIRouter()
 
@@ -310,35 +323,114 @@ async def _activate_claimed_pod(
         runner_command_headers(ctx, claimed.namespace, claimed.pod_name, raw, "/activate")
     )
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        async with runner_client(ctx) as client:
             resp = await client.post(
                 f"{claimed.base_url}/activate",
                 content=raw,
                 headers=headers,
+                timeout=15.0,
             )
+    except httpx.ConnectError as exc:
+        # Never reached the runner: safe to try another pod.
+        raise RunnerActivationError(
+            f"Agent pod unreachable during activation: {type(exc).__name__}",
+            retryable=True,
+        ) from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Agent pod unreachable during activation: {type(exc).__name__}",
+        # A timeout may mean /activate landed: retrying on another pod could run the same
+        # session twice, so don't.
+        raise RunnerActivationError(
+            f"Agent pod did not answer activation: {type(exc).__name__}", retryable=False
         ) from exc
     if resp.status_code >= 400:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Agent pod failed activation ({resp.status_code})",
+        # 409 ("pod is not warm") and 503 are the pod's state, not the request: another pod
+        # may take it. A 4xx validation error would fail the same way everywhere.
+        raise RunnerActivationError(
+            f"Agent pod failed activation ({resp.status_code})",
+            runner_status=resp.status_code,
+            retryable=resp.status_code in (409, 503),
         )
 
 
-async def _enforce_org_session_quotas(ctx: GatewayContext, namespace: str) -> None:
-    """Enforce per-organization concurrent session and monthly usage quotas (HTTP 429)."""
+class RunnerActivationError(HTTPException):
+    """``/activate`` failed. Keeps the runner's status and whether another pod may be tried."""
+
+    def __init__(
+        self, detail: str, *, runner_status: int | None = None, retryable: bool = False
+    ) -> None:
+        super().__init__(status_code=502, detail=detail)
+        self.runner_status = runner_status
+        self.retryable = retryable
+
+
+async def _best_effort_event(
+    ctx: GatewayContext, event: str, data: dict[str, Any], *, namespace: str
+) -> None:
+    """Emit a webhook event without letting a webhook/DB failure change the HTTP outcome."""
+    try:
+        await emit_event(ctx, event, data, namespace=namespace)
+    except Exception as exc:
+        logger.warning("Emitting %s event failed: %s", event, exc)
+
+
+async def _best_effort_audit(
+    ctx: GatewayContext, request: Request, *args: Any, **kwargs: Any
+) -> None:
+    """Audit an action that already happened (a call placed, a transfer done): a failed audit
+    write is logged, never turned into an error the client would retry."""
+    try:
+        await record_audit(ctx, request, *args, **kwargs)
+    except Exception as exc:
+        logger.warning("Audit write for %s failed: %s", kwargs.get("action"), exc)
+
+
+async def _enforce_org_session_quotas(
+    ctx: GatewayContext,
+    namespace: str,
+    *,
+    session_id: str | None = None,
+    reservation_ttl: int = 0,
+) -> None:
+    """Enforce per-organization concurrent session and monthly usage quotas (HTTP 429).
+
+    With ``session_id`` the concurrent-session slot is reserved atomically (released by
+    :func:`release_org_session` in finish_session or on rollback), so concurrent starts can't
+    all pass on the same stale count.
+    """
     quota = await ctx.sessions.get_org_quota(namespace)
     if quota is None:
         return
     usage = await ctx.sessions.compute_org_usage(namespace)
-    if (
-        quota.max_concurrent_sessions is not None
-        and usage.activeSessions >= quota.max_concurrent_sessions
-    ):
-        await emit_event(
+    over_concurrent = False
+    used_concurrent = usage.activeSessions
+    if quota.max_concurrent_sessions is not None:
+        if session_id is not None:
+            if usage.activeSessions:
+                active = await ctx.sessions.list_sessions(
+                    status="active",
+                    namespace=namespace,
+                    limit=quota.max_concurrent_sessions + 50,
+                )
+                await ensure_seeded(
+                    ctx.redis,
+                    namespace,
+                    [s.sessionId for s in active],
+                    ttl_seconds=reservation_ttl,
+                )
+            granted, used_concurrent = await reserve_org_session(
+                ctx.redis,
+                namespace,
+                session_id,
+                limit=quota.max_concurrent_sessions,
+                db_active=usage.activeSessions,
+                ttl_seconds=reservation_ttl,
+            )
+            over_concurrent = not granted
+        else:
+            over_concurrent = usage.activeSessions >= quota.max_concurrent_sessions
+    if over_concurrent:
+        usage.activeSessions = used_concurrent
+        await _best_effort_event(
             ctx,
             "quota.exceeded",
             {
@@ -361,11 +453,17 @@ async def _enforce_org_session_quotas(ctx: GatewayContext, namespace: str) -> No
                 "X-Quota-Used": str(usage.activeSessions),
             },
         )
-    if (
+    monthly_sessions_over = (
         quota.max_monthly_sessions is not None
         and usage.monthlySessions >= quota.max_monthly_sessions
-    ):
-        await emit_event(
+    )
+    monthly_minutes_over = quota.max_monthly_minutes is not None and usage.monthlyMinutes >= float(
+        quota.max_monthly_minutes
+    )
+    if session_id is not None and (monthly_sessions_over or monthly_minutes_over):
+        await release_org_session(ctx.redis, namespace, session_id)
+    if monthly_sessions_over:
+        await _best_effort_event(
             ctx,
             "quota.exceeded",
             {
@@ -388,11 +486,8 @@ async def _enforce_org_session_quotas(ctx: GatewayContext, namespace: str) -> No
                 "X-Quota-Used": str(usage.monthlySessions),
             },
         )
-    if (
-        quota.max_monthly_minutes is not None
-        and usage.monthlyMinutes >= float(quota.max_monthly_minutes)
-    ):
-        await emit_event(
+    if monthly_minutes_over:
+        await _best_effort_event(
             ctx,
             "quota.exceeded",
             {
@@ -450,8 +545,7 @@ async def _start_agent_session(
     ns = namespace or ctx.settings.agents_namespace
     enforce_workload_namespace(ns)
     await enforce_registered_namespace(ctx, ns)
-    await _enforce_org_session_quotas(ctx, ns)
-    agent = await ctx.k8s.get_agent(agent_name, namespace=ns)
+    agent = await ctx.k8s.get_agent_cached(agent_name, namespace=ns)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_name}' not found")
 
@@ -497,6 +591,10 @@ async def _start_agent_session(
 
     target_revision, release_track = _select_release_track(spec, canary_header=canary_header)
     session_id = str(uuid.uuid4())
+    token_ttl = spec.session.maxDurationSeconds + 600
+    # SPEC-4: reserves the concurrent-session slot atomically; released on any failure below
+    # and by finish_session when the call ends.
+    await _enforce_org_session_quotas(ctx, ns, session_id=session_id, reservation_ttl=token_ttl)
     try:
         claimed = await ctx.pool.claim_pod(
             namespace=ns,
@@ -505,32 +603,93 @@ async def _start_agent_session(
             session_id=session_id,
             target_revision=target_revision,
         )
-    except PoolSaturatedError as exc:
-        await emit_event(
-            ctx,
-            "pool.saturated_429",
-            {"agentName": agent_name, "namespace": ns, "maxAgents": spec.scaling.maxAgents},
-            namespace=ns,
-        )
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except ColdStartTimeoutError as exc:
-        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            await release_org_session(ctx.redis, ns, session_id)
+        if isinstance(exc, PoolSaturatedError):
+            await _best_effort_event(
+                ctx,
+                "pool.saturated_429",
+                {"agentName": agent_name, "namespace": ns, "maxAgents": spec.scaling.maxAgents},
+                namespace=ns,
+            )
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        if isinstance(exc, ColdStartTimeoutError):
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        raise
 
-    internal_base = ctx.settings.gateway_internal_url.rstrip("/")
-    callback_url = f"{internal_base}/internal/sessions/{session_id}/complete"
-    token_ttl = spec.session.maxDurationSeconds + 600
-    callback_token = mint_callback_token(
-        secret=callback_token_secret(ctx),
-        session_id=session_id,
-        pod_name=claimed.pod_name,
-        ttl_seconds=token_ttl,
-    )
-    # Two independent per-session secrets: one the gateway presents to the runner on every
-    # proxied request (M3), one the client presents to the session proxy (C3).
-    runner_token = new_session_secret()
-    client_token = new_session_secret()
-    await ctx.redis.set(runner_access_token_key(session_id), runner_token, ex=token_ttl)
-    await ctx.redis.set(client_session_token_key(session_id), client_token, ex=token_ttl)
+    session_created = False
+    claimed_held = True
+    # POD-6: until /activate has been sent the runner is still warm, so a failure before
+    # that hands the pod back to the warm pool instead of destroying it.
+    activation_sent = False
+
+    async def _rollback() -> None:
+        # Roll back session row, pod claim, and provisioned rooms independently so a single
+        # cleanup error cannot leak the remaining resources.
+        if session_created:
+            try:
+                await ctx.sessions.delete_session(session_id)
+            except Exception:
+                logger.warning("Rollback delete_session failed for %s", session_id, exc_info=True)
+        if start is not None and start.locked_livekit_room:
+            try:
+                await ctx.redis.delete(livekit_room_lock_key(start.locked_livekit_room))
+            except Exception:
+                logger.warning("Rollback LiveKit room lock delete failed for %s", session_id)
+        if start is not None and start.daily_room_name:
+            try:
+                daily_prov = await daily.resolve_agent_daily_provisioner(ctx, agent_name, ns)
+                await daily_prov.delete_room_best_effort(start.daily_room_name)
+            except Exception:
+                logger.warning("Rollback Daily room cleanup failed for %s", start.daily_room_name)
+        try:
+            await ctx.redis.delete(
+                runner_access_token_key(session_id), client_session_token_key(session_id)
+            )
+        except Exception:
+            logger.warning("Rollback token key cleanup failed for %s", session_id)
+        try:
+            await release_org_session(ctx.redis, ns, session_id)
+        except Exception:
+            logger.warning("Rollback quota release failed for %s", session_id)
+        if claimed_held:
+            try:
+                await ctx.pool.release_pod(
+                    session_id=session_id,
+                    namespace=ns,
+                    agent=agent_name,
+                    pod_name=claimed.pod_name,
+                    revision=claimed.revision,
+                    reuse_policy=(
+                        ReusePolicy.NEVER if activation_sent else ReusePolicy.COOLDOWN
+                    ),
+                    cooldown_seconds=spec.scaling.cooldownSeconds,
+                )
+            except Exception:
+                logger.warning(
+                    "Rollback pod release failed for %s", claimed.pod_name, exc_info=True
+                )
+
+    start: SessionStart | None = None
+    try:
+        internal_base = ctx.settings.gateway_internal_url.rstrip("/")
+        callback_url = f"{internal_base}/internal/sessions/{session_id}/complete"
+        callback_token = mint_callback_token(
+            secret=callback_token_secret(ctx),
+            session_id=session_id,
+            pod_name=claimed.pod_name,
+            ttl_seconds=token_ttl,
+        )
+        # Two independent per-session secrets: one the gateway presents to the runner on every
+        # proxied request (M3), one the client presents to the session proxy (C3).
+        runner_token = new_session_secret()
+        client_token = new_session_secret()
+        await ctx.redis.set(runner_access_token_key(session_id), runner_token, ex=token_ttl)
+        await ctx.redis.set(client_session_token_key(session_id), client_token, ex=token_ttl)
+    except BaseException:
+        await _rollback()
+        raise
     record_audio = bool(
         req.recordSession if req.recordSession is not None else spec.observability.autoRecord
     )
@@ -571,8 +730,6 @@ async def _start_agent_session(
         call_data=call_data,
         trusted_dialout_uri=trusted_dialout_uri,
     )
-    session_created = False
-    claimed_held = True
     try:
         await _PREPARE_TRANSPORT[transport](start)
         session_meta: dict[str, Any] = {
@@ -601,10 +758,11 @@ async def _start_agent_session(
         )
         session_created = True
 
+        activation_sent = True
         try:
             await _activate_claimed_pod(ctx, claimed, activate_req)
-        except HTTPException as first_exc:
-            if claimed.claim_type != "warm" or first_exc.status_code not in (409, 502):
+        except RunnerActivationError as first_exc:
+            if claimed.claim_type != "warm" or not first_exc.retryable:
                 raise
             logger.warning(
                 "Warm pod %s/%s failed activation (%s); releasing and attempting fresh claim",
@@ -646,44 +804,9 @@ async def _start_agent_session(
                 claim_type=claimed.claim_type,
             )
             await _activate_claimed_pod(ctx, claimed, activate_req)
-    except Exception:
-        # Roll back session row, pod claim, and provisioned rooms independently so a single
-        # cleanup error cannot leak the remaining resources.
-        if session_created:
-            try:
-                await ctx.sessions.delete_session(session_id)
-            except Exception:
-                logger.warning("Rollback delete_session failed for %s", session_id, exc_info=True)
-        if start.locked_livekit_room:
-            try:
-                await ctx.redis.delete(livekit_room_lock_key(start.locked_livekit_room))
-            except Exception:
-                logger.warning("Rollback LiveKit room lock delete failed for %s", session_id)
-        if start.daily_room_name:
-            try:
-                daily_prov = await daily.resolve_agent_daily_provisioner(ctx, agent_name, ns)
-                await daily_prov.delete_room_best_effort(start.daily_room_name)
-            except Exception:
-                logger.warning("Rollback Daily room cleanup failed for %s", start.daily_room_name)
-        try:
-            await ctx.redis.delete(
-                runner_access_token_key(session_id), client_session_token_key(session_id)
-            )
-        except Exception:
-            logger.warning("Rollback token key cleanup failed for %s", session_id)
-        if claimed_held:
-            try:
-                await ctx.pool.release_pod(
-                    session_id=session_id,
-                    namespace=ns,
-                    agent=agent_name,
-                    pod_name=claimed.pod_name,
-                    revision=claimed.revision,
-                )
-            except Exception:
-                logger.warning(
-                    "Rollback pod release failed for %s", claimed.pod_name, exc_info=True
-                )
+    except BaseException:
+        # BaseException: a cancelled request must not leak the claimed pod or the rooms.
+        await _rollback()
         raise
 
     if (
@@ -714,7 +837,8 @@ async def _start_agent_session(
         agent=agent_name, transport=transport.value, claim_type=claimed.claim_type
     ).inc()
     SESSIONS_ACTIVE.labels(agent=agent_name).inc()
-    await emit_event(
+    # ERR-2: the session is live now; a webhook failure must not turn that into a 500.
+    await _best_effort_event(
         ctx,
         "session.started",
         {
@@ -820,6 +944,54 @@ async def _read_webhook_body_limited(request: Request, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
+def _match_sip_dispatch_rule(
+    rules: list[Any], *, room_name: str, rule_id: str
+) -> tuple[str, str] | None:
+    """Find the dispatch rule that created ``room_name`` and return ``(agent, namespace)``.
+
+    An exact ``sip.ruleID`` match wins. Without one, a ``room_prefix`` match is accepted only
+    when the rule carries both an agent and a namespace, and the room isn't named like another
+    tenant's gateway room (``<namespace>_...``): otherwise a tenant could pick a prefix that
+    matches someone else's rooms and get its bot minted into their calls.
+    """
+    prefix_match: tuple[str, str] | None = None
+    for item in rules:
+        if not isinstance(item, dict):
+            continue
+        rm = _parse_json_metadata(item.get("metadata"))
+        agent = str(rm.get("agentName") or rm.get("agent") or "").strip()
+        ns = str(rm.get("namespace") or "").strip()
+        if not agent or not ns:
+            continue
+        item_id = str(item.get("sip_dispatch_rule_id") or "")
+        if rule_id:
+            if item_id == rule_id:
+                return agent, ns
+            continue
+        rule_obj = item.get("rule") if isinstance(item.get("rule"), dict) else {}
+        indiv = (
+            rule_obj.get("dispatch_rule_individual")
+            if isinstance(rule_obj.get("dispatch_rule_individual"), dict)
+            else {}
+        )
+        prefix = str(indiv.get("room_prefix") or "")
+        if not prefix or not room_name.startswith(prefix):
+            continue
+        head, sep, _ = room_name.partition(LIVEKIT_ROOM_NS_SEPARATOR)
+        if sep and _DNS_LABEL_RE.fullmatch(head) and head != ns:
+            continue
+        if prefix_match is None:
+            prefix_match = (agent, ns)
+        elif prefix_match != (agent, ns):
+            # Several tenants' rules share this prefix: without sip.ruleID there's no safe pick.
+            logger.warning(
+                "SIP room %s matches dispatch rules of more than one agent; not dispatching",
+                room_name,
+            )
+            return None
+    return prefix_match
+
+
 async def handle_livekit_webhook_request(
     ctx: GatewayContext, request: Request
 ) -> dict[str, Any]:
@@ -864,10 +1036,10 @@ async def handle_livekit_webhook_request(
         participant.get("attributes") if isinstance(participant.get("attributes"), dict) else {}
     )
     part_kind = participant.get("kind")
-    is_sip = (
-        room_name.startswith("sip-")
-        or part_kind in ("SIP", "sip", 3, "PARTICIPANT_KIND_SIP")
-        or bool(part_attrs.get("sip.callID") or part_attrs.get("sip.trunkID"))
+    # Only a real SIP participant can be bridged. The room name alone proves nothing: tenants
+    # choose their own dispatch-rule prefixes, and gateway web rooms are named by the gateway.
+    is_sip = part_kind in ("SIP", "sip", 3, "PARTICIPANT_KIND_SIP") or bool(
+        part_attrs.get("sip.callID") or part_attrs.get("sip.trunkID")
     )
 
     room_meta = _parse_json_metadata(room.get("metadata"))
@@ -887,35 +1059,25 @@ async def handle_livekit_webhook_request(
         or ""
     ).strip()
 
-    if not agent_name and ctx.livekit is not None:
+    if is_sip and not agent_name and ctx.livekit is not None:
         try:
             rules = await ctx.livekit.list_sip_dispatch_rules()
-        except Exception:
-            rules = []
-        rule_id_attr = str(
-            part_attrs.get("sip.ruleID") or part_attrs.get("sip.dispatchRuleID") or ""
+        except Exception as exc:
+            # A 5xx makes LiveKit retry the webhook instead of silently dropping the call.
+            logger.warning("Listing LiveKit SIP dispatch rules failed: %s", exc)
+            raise HTTPException(
+                status_code=503, detail="Could not list LiveKit SIP dispatch rules"
+            ) from exc
+        matched = _match_sip_dispatch_rule(
+            rules,
+            room_name=room_name,
+            rule_id=str(
+                part_attrs.get("sip.ruleID") or part_attrs.get("sip.dispatchRuleID") or ""
+            ),
         )
-        for item in rules:
-            if not isinstance(item, dict):
-                continue
-            item_id = str(item.get("sip_dispatch_rule_id") or "")
-            rule_obj = item.get("rule") if isinstance(item.get("rule"), dict) else {}
-            indiv = (
-                rule_obj.get("dispatch_rule_individual")
-                if isinstance(rule_obj.get("dispatch_rule_individual"), dict)
-                else {}
-            )
-            prefix = str(indiv.get("room_prefix") or "")
-            if (rule_id_attr and item_id == rule_id_attr) or (
-                prefix and room_name.startswith(prefix)
-            ):
-                is_sip = True
-                rm = _parse_json_metadata(item.get("metadata"))
-                agent_name = str(rm.get("agentName") or rm.get("agent") or "").strip()
-                if not meta_ns:
-                    meta_ns = str(rm.get("namespace") or "").strip()
-                if agent_name:
-                    break
+        if matched is not None:
+            # Agent and namespace always come from the same rule.
+            agent_name, meta_ns = matched
 
     if not is_sip or not agent_name:
         return {"received": True, "dispatched": False, "reason": "not_sip_or_no_agent"}
@@ -924,18 +1086,18 @@ async def handle_livekit_webhook_request(
     enforce_workload_namespace(target_ns)
     await enforce_registered_namespace(ctx, target_ns)
 
-    agent = await ctx.k8s.get_agent(agent_name, namespace=target_ns)
+    agent = await ctx.k8s.get_agent_cached(agent_name, namespace=target_ns)
     if agent is None:
         return {"received": True, "dispatched": False, "reason": "agent_not_found"}
     spec = agent.spec
     if not spec.transports.livekit.enabled:
         return {"received": True, "dispatched": False, "reason": "livekit_disabled"}
 
-    await _enforce_org_session_quotas(ctx, target_ns)
-
     session_id = str(uuid.uuid4())
     lock_ttl = spec.session.maxDurationSeconds + 300
     lock_key = livekit_sip_dispatched_key(room_name)
+    # Take the idempotency lock before the quota check, so the bot's own join (and LiveKit
+    # webhook retries) can't produce spurious 429s and quota.exceeded events.
     acquired = await ctx.redis.set(lock_key, session_id, nx=True, ex=lock_ttl)
     if not acquired:
         return {
@@ -944,6 +1106,14 @@ async def handle_livekit_webhook_request(
             "reason": "already_dispatched",
             "roomName": room_name,
         }
+    token_ttl = spec.session.maxDurationSeconds + 600
+    try:
+        await _enforce_org_session_quotas(
+            ctx, target_ns, session_id=session_id, reservation_ttl=token_ttl
+        )
+    except BaseException:
+        await ctx.redis.delete(lock_key)
+        raise
 
     target_revision, release_track = _select_release_track(spec)
     try:
@@ -954,44 +1124,87 @@ async def handle_livekit_webhook_request(
             session_id=session_id,
             target_revision=target_revision,
         )
-    except PoolSaturatedError as exc:
-        await ctx.redis.delete(lock_key)
-        await emit_event(
-            ctx,
-            "pool.saturated_429",
-            {"agentName": agent_name, "namespace": target_ns, "maxAgents": spec.scaling.maxAgents},
-            namespace=target_ns,
-        )
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except ColdStartTimeoutError as exc:
-        await ctx.redis.delete(lock_key)
-        raise HTTPException(status_code=504, detail=str(exc)) from exc
-    except Exception:
-        await ctx.redis.delete(lock_key)
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            await ctx.redis.delete(lock_key)
+        with contextlib.suppress(Exception):
+            await release_org_session(ctx.redis, target_ns, session_id)
+        if isinstance(exc, PoolSaturatedError):
+            await _best_effort_event(
+                ctx,
+                "pool.saturated_429",
+                {
+                    "agentName": agent_name,
+                    "namespace": target_ns,
+                    "maxAgents": spec.scaling.maxAgents,
+                },
+                namespace=target_ns,
+            )
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        if isinstance(exc, ColdStartTimeoutError):
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
         raise
 
-    token_ttl = spec.session.maxDurationSeconds + 600
-    bot_token = mint_livekit_token(
-        api_key=cfg.livekit_api_key,
-        api_secret=cfg.livekit_api_secret,
-        identity=f"agent-{agent_name}-{session_id[:8]}",
-        name=f"{agent_name} (AI)",
-        room_name=room_name,
-        ttl_seconds=lock_ttl,
-        room_create=True,
-    )
-    internal_base = cfg.gateway_internal_url.rstrip("/")
-    callback_url = f"{internal_base}/internal/sessions/{session_id}/complete"
-    callback_token = mint_callback_token(
-        secret=callback_token_secret(ctx),
-        session_id=session_id,
-        pod_name=claimed.pod_name,
-        ttl_seconds=token_ttl,
-    )
-    runner_token = new_session_secret()
-    client_token = new_session_secret()
-    await ctx.redis.set(runner_access_token_key(session_id), runner_token, ex=token_ttl)
-    await ctx.redis.set(client_session_token_key(session_id), client_token, ex=token_ttl)
+    session_created = False
+    activation_sent = False
+
+    async def _rollback_sip() -> None:
+        # ERR-1: each step on its own, so a failing delete_session can't skip the pod release.
+        if session_created:
+            try:
+                await ctx.sessions.delete_session(session_id)
+            except Exception:
+                logger.warning("SIP rollback delete_session failed for %s", session_id)
+        try:
+            await ctx.redis.delete(
+                lock_key,
+                runner_access_token_key(session_id),
+                client_session_token_key(session_id),
+            )
+        except Exception:
+            logger.warning("SIP rollback key cleanup failed for %s", session_id)
+        try:
+            await release_org_session(ctx.redis, target_ns, session_id)
+        except Exception:
+            logger.warning("SIP rollback quota release failed for %s", session_id)
+        try:
+            await ctx.pool.release_pod(
+                session_id=session_id,
+                namespace=target_ns,
+                agent=agent_name,
+                pod_name=claimed.pod_name,
+                revision=claimed.revision,
+                reuse_policy=ReusePolicy.NEVER if activation_sent else ReusePolicy.COOLDOWN,
+                cooldown_seconds=spec.scaling.cooldownSeconds,
+            )
+        except Exception:
+            logger.warning("SIP rollback pod release failed for %s", claimed.pod_name)
+
+    try:
+        bot_token = mint_livekit_token(
+            api_key=cfg.livekit_api_key,
+            api_secret=cfg.livekit_api_secret,
+            identity=f"agent-{agent_name}-{session_id[:8]}",
+            name=f"{agent_name} (AI)",
+            room_name=room_name,
+            ttl_seconds=lock_ttl,
+            room_create=True,
+        )
+        internal_base = cfg.gateway_internal_url.rstrip("/")
+        callback_url = f"{internal_base}/internal/sessions/{session_id}/complete"
+        callback_token = mint_callback_token(
+            secret=callback_token_secret(ctx),
+            session_id=session_id,
+            pod_name=claimed.pod_name,
+            ttl_seconds=token_ttl,
+        )
+        runner_token = new_session_secret()
+        client_token = new_session_secret()
+        await ctx.redis.set(runner_access_token_key(session_id), runner_token, ex=token_ttl)
+        await ctx.redis.set(client_session_token_key(session_id), client_token, ex=token_ttl)
+    except BaseException:
+        await _rollback_sip()
+        raise
 
     sip_identity = str(participant.get("identity") or "") or None
     call_data = {
@@ -1045,22 +1258,10 @@ async def handle_livekit_webhook_request(
             },
         )
         session_created = True
+        activation_sent = True
         await _activate_claimed_pod(ctx, claimed, activate_req)
-    except Exception:
-        if session_created:
-            await ctx.sessions.delete_session(session_id)
-        await ctx.redis.delete(
-            lock_key,
-            runner_access_token_key(session_id),
-            client_session_token_key(session_id),
-        )
-        await ctx.pool.release_pod(
-            session_id=session_id,
-            namespace=target_ns,
-            agent=agent_name,
-            pod_name=claimed.pod_name,
-            revision=claimed.revision,
-        )
+    except BaseException:
+        await _rollback_sip()
         raise
 
     SESSIONS_STARTED.labels(
@@ -1069,7 +1270,8 @@ async def handle_livekit_webhook_request(
         claim_type=claimed.claim_type,
     ).inc()
     SESSIONS_ACTIVE.labels(agent=agent_name).inc()
-    await emit_event(
+    # ERR-2: the session is live now; a webhook failure must not turn that into a 500.
+    await _best_effort_event(
         ctx,
         "session.started",
         {
@@ -1254,18 +1456,25 @@ async def execute_outbound_dial(
             sip_part.get("sip_call_id") or sip_part.get("participant_id") or ""
         ) or None
         resolved_identity = str(sip_part.get("participant_identity") or part_identity)
-        await ctx.sessions.update_session_metadata(
-            start_resp.sessionId,
-            {
-                "sipParticipantIdentity": resolved_identity,
-                "sipTrunkId": trunk_id,
-                "sipCallId": call_id,
-                "toNumber": req.toNumber,
-                "fromNumber": req.fromNumber,
-                "outbound": True,
-                "telephonyProvider": "livekit_sip",
-            },
-        )
+        # ERR-2: the callee's phone is already ringing; a metadata write failure must not turn
+        # that into a 500 the client retries (placing a second call).
+        try:
+            await ctx.sessions.update_session_metadata(
+                start_resp.sessionId,
+                {
+                    "sipParticipantIdentity": resolved_identity,
+                    "sipTrunkId": trunk_id,
+                    "sipCallId": call_id,
+                    "toNumber": req.toNumber,
+                    "fromNumber": req.fromNumber,
+                    "outbound": True,
+                    "telephonyProvider": "livekit_sip",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Recording dial-out metadata for %s failed: %s", start_resp.sessionId, exc
+            )
         out = OutboundDialResponse(
             sessionId=start_resp.sessionId,
             agentName=agent_name,
@@ -1498,7 +1707,7 @@ async def execute_outbound_dial(
             status="dialing",
         )
 
-    await record_audit(
+    await _best_effort_audit(
         ctx,
         request,
         principal,
@@ -1696,7 +1905,7 @@ async def execute_session_transfer(
             )
         ],
     )
-    await record_audit(
+    await _best_effort_audit(
         ctx,
         request,
         principal,
@@ -1884,12 +2093,13 @@ async def proxy_session_http(
     forward_headers.update(await _runner_headers(ctx, session_id))
 
     try:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
+        async with runner_client(ctx) as client:
             upstream = await client.request(
                 method=request.method,
                 url=target_url,
                 content=body,
                 headers=forward_headers,
+                timeout=30.0,
             )
     except httpx.HTTPError as exc:
         logger.warning(
@@ -2009,6 +2219,9 @@ async def websocket_telephony_proxy(
             query_agent=agent,
             query_namespace=requested_org,
         )
+    except TelephonyHandshakeDisconnected:
+        logger.info("Telephony %s call hung up during the handshake; not starting it", provider)
+        return
     except TimeoutError:
         await websocket.close(code=1008, reason="Timed out waiting for telephony start event")
         return
@@ -2071,12 +2284,48 @@ async def websocket_telephony_proxy(
         await websocket.close(code=1013 if exc.status_code == 429 else 1011, reason=str(exc.detail))
         return
 
-    await proxy_websocket_to_pod(
+    await _proxy_and_finish_on_connect_failure(
+        ctx,
         websocket,
+        start_resp.sessionId,
         f"{claimed.ws_base_url}/ws/{start_resp.sessionId}",
         initial_frames=buffered,
-        pod_headers=await _runner_headers(ctx, start_resp.sessionId),
     )
+
+
+async def _proxy_and_finish_on_connect_failure(
+    ctx: GatewayContext,
+    websocket: WebSocket,
+    session_id: str,
+    pod_ws_url: str,
+    *,
+    initial_frames: list[str | bytes] | None = None,
+) -> None:
+    """Proxy a call to its pod; if the pod side can't be reached, end the session now.
+
+    Without this, a failed pod-side connect left the session ``active`` (counting against
+    quota) until the runner's own timeout.
+    """
+    try:
+        await proxy_websocket_to_pod(
+            websocket,
+            pod_ws_url,
+            initial_frames=initial_frames,
+            pod_headers=await _runner_headers(ctx, session_id),
+        )
+    except (OSError, websockets_exceptions.WebSocketException) as exc:
+        logger.warning("Pod WebSocket for session %s failed: %s", session_id, exc)
+        session = await ctx.sessions.get_session(session_id)
+        if session is not None and session.status == "active":
+            await finish_session(
+                ctx,
+                session,
+                status="error",
+                exit_reason=f"pod_websocket_failed: {type(exc).__name__}",
+                stop_runner=True,
+            )
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1011, reason="Agent pod connection failed")
 
 
 def _pop_handshake_token(call_data: dict[str, Any]) -> str | None:

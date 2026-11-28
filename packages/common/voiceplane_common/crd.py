@@ -286,12 +286,19 @@ class PoolCounts(BaseModel):
     total: int = 0
 
 
+_DEFAULT_DRAIN_GRACE_SECONDS = SessionSpec.model_fields["drainGracePeriodSeconds"].default
+
+
 def compute_revision(spec: VoiceAgentSpec) -> str:
     """Compute a deterministic 10-char pod-template revision hash.
 
     Only fields that require cycling pods (image, env, secrets, resources, command/args,
-    transports, node placement, observability) are included so scaling min/maxAgents
-    does NOT trigger a rolling replacement of warm/active pods.
+    transports, reuse policy, drain grace, node placement, observability) are included so
+    scaling min/maxAgents does NOT trigger a rolling replacement of warm/active pods.
+
+    Fields added to the fingerprint later (``transports``, ``scaling.reusePolicy``,
+    ``session.drainGracePeriodSeconds``) only enter it when they differ from their defaults,
+    so agents that never set them keep their revision and are not rolled on upgrade.
     """
     template_fingerprint = {
         "image": spec.image,
@@ -324,5 +331,14 @@ def compute_revision(spec: VoiceAgentSpec) -> str:
         template_fingerprint["secretDigests"] = sorted(spec.secretDigests.items())
     if spec.rolloutNonce:
         template_fingerprint["rolloutNonce"] = spec.rolloutNonce
+    # The pod mounts the transport secretRefs and gets the reuse policy and drain grace as env,
+    # so changing them must roll pods (POD-9). Values equal to the defaults are left out.
+    transports = spec.transports.model_dump(mode="json", exclude_defaults=True)
+    if transports:
+        template_fingerprint["transports"] = transports
+    if spec.scaling.reusePolicy != ReusePolicy.NEVER:
+        template_fingerprint["reusePolicy"] = spec.scaling.reusePolicy.value
+    if spec.session.drainGracePeriodSeconds != _DEFAULT_DRAIN_GRACE_SECONDS:
+        template_fingerprint["drainGracePeriodSeconds"] = spec.session.drainGracePeriodSeconds
     raw = json.dumps(template_fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:10]

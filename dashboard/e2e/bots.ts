@@ -78,3 +78,39 @@ from typing import Any
 async def bot(runner_args: Any) -> None:
     await asyncio.sleep(1.0)
 `;
+
+// Inline bot.py for the WebSocket and simulated-carrier (PSTN) transports: accepts the socket the
+// runner hands it, drains whatever the browser sends (PCM frames, carrier JSON events) and stays
+// until the session is cancelled, the socket closes, or 120 s pass. No AI provider keys needed.
+export const WS_SINK_BOT = `
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from typing import Any
+
+from voiceplane_runner.types import WebSocketRunnerArguments
+
+
+async def bot(runner_args: Any) -> None:
+    assert isinstance(runner_args, WebSocketRunnerArguments)
+    ws = runner_args.websocket
+
+    async def drain() -> None:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                return
+
+    tasks = {
+        asyncio.create_task(drain()),
+        asyncio.create_task(runner_args.cancel_event.wait()),
+    }
+    try:
+        await asyncio.wait(tasks, timeout=120, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
+        with contextlib.suppress(Exception):
+            await ws.close()
+`;

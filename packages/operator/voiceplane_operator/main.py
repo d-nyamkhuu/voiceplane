@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
+import math
 import secrets
 import time
+from collections.abc import Awaitable
+from dataclasses import dataclass
 from typing import Annotated, Any
 
+import aiohttp
 import kopf
 from kubernetes_asyncio import client, config
 from kubernetes_asyncio.client.exceptions import ApiException
 from prometheus_client import Gauge, start_http_server
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, ValidationError
 from pydantic_settings import BaseSettings, NoDecode
 from redis.asyncio import Redis
 from voiceplane_common.constants import (
@@ -33,16 +38,23 @@ from voiceplane_common.constants import (
     PodState,
 )
 from voiceplane_common.crd import VoiceAgentSpec, build_canary_pod_spec, compute_revision
-from voiceplane_common.k8s import ignore_404
 from voiceplane_common.state import DEMAND_CHANNEL
 
-from voiceplane_operator.host_network import HostNetworkPolicySync, parse_skeletons
+from voiceplane_operator.host_network import (
+    API_CALL_ERRORS,
+    HostNetworkPolicySync,
+    parse_skeletons,
+)
 from voiceplane_operator.leader import LeaseLeaderElector
 from voiceplane_operator.pod_builder import PodSpecRejected, build_agent_pod_manifest
 from voiceplane_operator.reconciler import PodSnapshot, plan_reconciliation
 from voiceplane_operator.redis_sync import OperatorRedisSync
 
 logger = logging.getLogger("voiceplane_operator")
+
+_API_CALL_ERRORS = API_CALL_ERRORS
+_REDIS_HEALTH_CHECK_SECONDS = 30
+_DEMAND_PING_SECONDS = 15.0
 
 POOL_GAUGE = Gauge(
     "voiceplane_operator_pool_pods",
@@ -167,6 +179,37 @@ class OperatorConfig(BaseSettings):
     host_network_resync_seconds: float = Field(
         15.0, validation_alias="VOICEPLANE_HOST_NETWORK_RESYNC_SECONDS"
     )
+    # RES-1: every Kubernetes call carries this timeout; every Redis command its own.
+    k8s_request_timeout_seconds: float = Field(
+        15.0, gt=0, validation_alias="VOICEPLANE_K8S_REQUEST_TIMEOUT_SECONDS"
+    )
+    redis_socket_timeout_seconds: float = Field(
+        5.0, gt=0, validation_alias="VOICEPLANE_REDIS_SOCKET_TIMEOUT_SECONDS"
+    )
+    # Upper bound for one reconcile pass; a pass that hangs is abandoned and retried.
+    reconcile_timeout_seconds: float = Field(
+        120.0, gt=0, validation_alias="VOICEPLANE_RECONCILE_TIMEOUT_SECONDS"
+    )
+    # Periodic safety-net pass per agent. Pod events, spec changes and cold-start demand
+    # drive the normal reconciles (OPR-2).
+    reconcile_interval_seconds: float = Field(
+        60.0, ge=5, validation_alias="VOICEPLANE_RECONCILE_INTERVAL_SECONDS"
+    )
+    reconcile_workers: int = Field(16, ge=1, validation_alias="VOICEPLANE_RECONCILE_WORKERS")
+    max_pod_creates_per_pass: int = Field(
+        50, ge=1, validation_alias="VOICEPLANE_MAX_POD_CREATES_PER_PASS"
+    )
+    pod_create_concurrency: int = Field(
+        10, ge=1, validation_alias="VOICEPLANE_POD_CREATE_CONCURRENCY"
+    )
+    # OPR-5: per-revision backoff after pods crash before ever becoming ready.
+    crash_backoff_base_seconds: float = Field(
+        10.0, ge=0, validation_alias="VOICEPLANE_CRASH_BACKOFF_BASE_SECONDS"
+    )
+    crash_backoff_max_seconds: float = Field(
+        300.0, ge=0, validation_alias="VOICEPLANE_CRASH_BACKOFF_MAX_SECONDS"
+    )
+    watch_list_chunk_size: int = Field(500, ge=1, validation_alias="VOICEPLANE_WATCH_CHUNK_SIZE")
     operator_deployment: str | None = Field(None, validation_alias="VOICEPLANE_OPERATOR_DEPLOYMENT")
 
 
@@ -238,13 +281,23 @@ async def _init_clients() -> None:
     _custom_api = client.CustomObjectsApi()
     _networking_v1 = client.NetworkingV1Api()
 
+    # RES-1: a stalled Valkey failover or half-open connection must fail a call, not hang the
+    # per-agent lock forever. (Pub/sub reads block without socket_timeout by design; the demand
+    # listener has its own liveness check.)
     _redis = Redis.from_url(
         operator_config.redis_url,
         decode_responses=True,
         username=operator_config.redis_username or None,
         password=operator_config.redis_password or None,
+        socket_timeout=operator_config.redis_socket_timeout_seconds,
+        socket_connect_timeout=operator_config.redis_socket_timeout_seconds,
+        health_check_interval=_REDIS_HEALTH_CHECK_SECONDS,
     )
     _redis_sync = OperatorRedisSync(_redis)
+
+
+def _k8s_timeout() -> float:
+    return operator_config.k8s_request_timeout_seconds
 
 
 def _format_api_error(exc: ApiException) -> str:
@@ -258,22 +311,200 @@ def _format_api_error(exc: ApiException) -> str:
     return f"{exc.status} {exc.reason}".strip() if exc.status else str(exc)
 
 
-async def _mark_pod_draining(namespace: str, pod_name: str, now: float) -> None:
+def _describe_error(exc: BaseException) -> str:
+    if isinstance(exc, ApiException):
+        return _format_api_error(exc)
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+class _NotLeader(Exception):  # noqa: N818 - control-flow signal, not an error
+    """Leadership was lost during a pass: stop mutating (RES-6)."""
+
+
+def _ensure_leader() -> None:
+    if not _is_active_leader():
+        raise _NotLeader
+
+
+# ------------------------------------------------------------------ pod state transitions
+
+
+def _json_pointer(key: str) -> str:
+    return key.replace("~", "~0").replace("/", "~1")
+
+
+_STATE_LABEL_PATH = f"/metadata/labels/{_json_pointer(LABEL_STATE)}"
+
+
+async def transition_pod_state(
+    namespace: str,
+    pod_name: str,
+    expected: PodState,
+    new: PodState,
+    *,
+    annotations: dict[str, str] | None = None,
+) -> bool:
+    """Move a pod's state label from ``expected`` to ``new``, only if it is still ``expected``.
+
+    A JSON patch whose first op ``test``s the current label makes the write conditional
+    (POD-2): if the gateway moved the pod meanwhile (e.g. WARM -> ACTIVE on a claim, or back
+    to WARM on a Cooldown release), the API server rejects the whole patch. False means the
+    pod is gone or someone else moved it; the caller leaves that pod alone this pass.
+    """
     assert _core_v1 is not None
-    with ignore_404():
+    ops: list[dict[str, Any]] = [
+        {"op": "test", "path": _STATE_LABEL_PATH, "value": expected.value},
+        {"op": "replace", "path": _STATE_LABEL_PATH, "value": new.value},
+    ]
+    for key, value in (annotations or {}).items():
+        path = f"/metadata/annotations/{_json_pointer(key)}"
+        ops.append({"op": "add", "path": path, "value": value})
+    try:
         await _core_v1.patch_namespaced_pod(
             name=pod_name,
             namespace=namespace,
-            body={
-                "metadata": {
-                    "labels": {LABEL_STATE: PodState.DRAINING.value},
-                    "annotations": {
-                        ANNOTATION_DRAIN_STARTED_AT: str(now),
-                        "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
-                    },
-                }
-            },
+            body=ops,
+            _content_type="application/json-patch+json",
+            _request_timeout=_k8s_timeout(),
         )
+    except ApiException as exc:
+        if exc.status in (404, 409, 422):
+            logger.info(
+                "Pod %s/%s is no longer %s (HTTP %s); not moving it to %s",
+                namespace,
+                pod_name,
+                expected.value,
+                exc.status,
+                new.value,
+            )
+            return False
+        raise
+    return True
+
+
+async def _mark_pod_draining(namespace: str, pod_name: str, now: float) -> bool:
+    """ACTIVE -> DRAINING, conditional on the pod still being ACTIVE (POD-2, POD-13)."""
+    return await transition_pod_state(
+        namespace,
+        pod_name,
+        PodState.ACTIVE,
+        PodState.DRAINING,
+        annotations={
+            ANNOTATION_DRAIN_STARTED_AT: str(now),
+            "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+        },
+    )
+
+
+async def _delete_pod(namespace: str, pod_name: str, resource_version: str | None) -> bool:
+    """Delete a pod; with ``resource_version`` only if it has not changed since the LIST."""
+    assert _core_v1 is not None
+    body = None
+    if resource_version:
+        body = client.V1DeleteOptions(
+            preconditions=client.V1Preconditions(resource_version=resource_version)
+        )
+    try:
+        await _core_v1.delete_namespaced_pod(
+            name=pod_name, namespace=namespace, body=body, _request_timeout=_k8s_timeout()
+        )
+    except ApiException as exc:
+        if exc.status == 404:
+            return True
+        if exc.status == 409:
+            logger.info(
+                "Pod %s/%s changed since it was listed; not deleting it", namespace, pod_name
+            )
+            return False
+        raise
+    return True
+
+
+async def _per_pod[T](what: str, namespace: str, pod_name: str, step: Awaitable[T]) -> T | None:
+    """ERR-4: one pod's API error (403, 409, 422, 5xx, timeout) skips that pod, not the pass.
+
+    Redis errors are not caught: without Redis the claim checks cannot be trusted, so the
+    pass stops and is retried.
+    """
+    try:
+        return await step
+    except _API_CALL_ERRORS as exc:
+        logger.warning(
+            "Could not %s pod %s/%s: %s", what, namespace, pod_name, _describe_error(exc)
+        )
+        return None
+
+
+# ------------------------------------------------------------------- crash-loop backoff
+
+
+@dataclass
+class _CrashBackoff:
+    failures: int
+    until_monotonic: float
+    reason: str
+
+
+# (namespace, agent) -> revision -> backoff. In memory only: an operator restart (or a
+# leadership change) starts the backoff over.
+_crash_backoff: dict[tuple[str, str], dict[str, _CrashBackoff]] = {}
+
+
+def _update_crash_backoff(
+    key: tuple[str, str],
+    snapshots: list[PodSnapshot],
+    promoted_revisions: set[str],
+    valid_revs: set[str],
+) -> None:
+    """OPR-5: a pod whose bot container exited before the pod ever became ready means the
+    bot crashes on start. With ``restartPolicy: Never`` there is no CrashLoopBackOff, so the
+    operator backs off pod creation per revision itself (exponential, capped).
+
+    Only PENDING pods whose own container terminated count: a warm pod lost to an eviction,
+    node shutdown or spot reclaim (pod-level ``status.reason``) is replaced at once.
+    """
+    per_rev = _crash_backoff.setdefault(key, {})
+    for rev in list(per_rev):
+        if rev not in valid_revs or rev in promoted_revisions:
+            per_rev.pop(rev, None)  # a new revision, or a pod came up: start over
+    crashed: dict[str, PodSnapshot] = {}
+    for snap in snapshots:
+        if (
+            snap.phase == "Failed"
+            and not snap.deleting
+            and snap.state == PodState.PENDING
+            and snap.exit_reason is not None
+            and snap.pod_reason is None
+            and snap.revision in valid_revs
+            and snap.revision not in promoted_revisions
+        ):
+            crashed.setdefault(snap.revision, snap)
+    now_mono = time.monotonic()
+    for rev, snap in crashed.items():
+        prev = per_rev.get(rev)
+        failures = (prev.failures if prev else 0) + 1
+        delay = min(
+            operator_config.crash_backoff_max_seconds,
+            operator_config.crash_backoff_base_seconds * (2 ** (failures - 1)),
+        )
+        per_rev[rev] = _CrashBackoff(
+            failures=failures,
+            until_monotonic=now_mono + delay,
+            reason=f"Pod {snap.name} failed: {snap.exit_reason}",
+        )
+    if not per_rev:
+        _crash_backoff.pop(key, None)
+
+
+def _crash_backoff_remaining(key: tuple[str, str], revision: str) -> tuple[float, str] | None:
+    entry = (_crash_backoff.get(key) or {}).get(revision)
+    if entry is None:
+        return None
+    remaining = entry.until_monotonic - time.monotonic()
+    return (remaining, entry.reason) if remaining > 0 else None
+
+
+# ------------------------------------------------------------------------ reconcile pass
 
 
 async def reconcile_agent(
@@ -283,7 +514,7 @@ async def reconcile_agent(
     uid: str | None = None,
 ) -> dict[str, Any] | None:
     """Execute one full reconciliation cycle for a VoiceAgent."""
-    if _leader_elector is not None and not _leader_elector.is_leader:
+    if not _is_active_leader():
         return None
     if namespace in RESERVED_SYSTEM_NAMESPACES or namespace == operator_config.operator_namespace:
         logger.error(
@@ -296,17 +527,34 @@ async def reconcile_agent(
             "message": f"Reserved system namespace '{namespace}' is not permitted for agent pods",
         }
     assert _core_v1 is not None and _redis_sync is not None
+    key = (namespace, name)
 
-    spec = VoiceAgentSpec.model_validate(spec_dict)
+    try:
+        spec = VoiceAgentSpec.model_validate(spec_dict)
+    except ValidationError as exc:
+        # ERR-8: an invalid spec is a permanent condition; report it instead of retrying.
+        first = exc.errors()[0] if exc.errors() else {}
+        where = ".".join(str(p) for p in first.get("loc", ()))
+        detail = f"{where}: {first.get('msg', 'invalid')}" if where else str(first.get("msg"))
+        logger.error("VoiceAgent %s/%s has an invalid spec: %s", namespace, name, detail)
+        return {"phase": "Rejected", "message": f"Invalid VoiceAgent spec ({detail})"}
+
+    # The LIST stays a fresh read from the API server (not the watch cache): a lagging cache
+    # would not yet show the pods this operator just created and could overshoot maxAgents.
+    # Reconciles are coalesced per agent instead (OPR-2).
     pod_list = await _core_v1.list_namespaced_pod(
         namespace=namespace,
         label_selector=f"{LABEL_AGENT}={name},{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}",
+        _request_timeout=_k8s_timeout(),
     )
     # L4: labels are not ownership. Only pods whose ownerReference points at THIS
     # VoiceAgent (by uid) are managed; a look-alike labelled pod is ignored entirely.
     owned = [p for p in pod_list.items if _is_owned_by(p, uid)]
     snapshots = [PodSnapshot.from_k8s_pod(p.to_dict()) for p in owned]
     snapshot_by_name = {s.name: s for s in snapshots}
+    resource_versions = {
+        p.metadata.name: getattr(p.metadata, "resource_version", None) for p in owned
+    }
 
     current_rev = compute_revision(spec)
     canary_rev = (
@@ -316,10 +564,8 @@ async def reconcile_agent(
         and spec.canary.revision != current_rev
         else None
     )
-    demand = await _redis_sync.get_demand(namespace, name)
-    stable_demand = await _redis_sync.get_revision_demand(namespace, name, current_rev)
-    canary_demand = (
-        await _redis_sync.get_revision_demand(namespace, name, canary_rev) if canary_rev else 0
+    demand, stable_demand, canary_demand = await _redis_sync.get_demands(
+        namespace, name, current_rev, canary_rev
     )
 
     now = time.time()
@@ -332,6 +578,7 @@ async def reconcile_agent(
         canary_demand=canary_demand,
     )
 
+    _ensure_leader()
     await _redis_sync.set_current_revision(namespace, name, plan.current_revision)
     await _redis_sync.set_canary_revision(namespace, name, plan.canary_revision)
 
@@ -345,43 +592,60 @@ async def reconcile_agent(
 
     # Mark old-revision active pods as DRAINING (never kill active calls!)
     for pod_name in plan.pods_to_mark_draining:
-        await _mark_pod_draining(namespace, pod_name, now)
-        logger.info("Marked old-revision active pod %s/%s as DRAINING", namespace, pod_name)
+        _ensure_leader()
+        drained = await _per_pod(
+            "mark DRAINING", namespace, pod_name, _mark_pod_draining(namespace, pod_name, now)
+        )
+        if drained:
+            logger.info("Marked old-revision active pod %s/%s as DRAINING", namespace, pod_name)
 
-    # Promote newly ready pending pods to WARM and publish cold-start wakeup
+    # Promote newly ready pending pods to WARM, then publish the cold-start wakeup. The label
+    # is patched first (POD-2): once a pod is in the Redis warm set a gateway may claim it and
+    # patch ACTIVE, and a later operator WARM write would overwrite that on a live call.
+    promoted_revisions: set[str] = set()
     for pod in plan.pods_to_mark_warm:
-        if pod.pod_ip:
-            registered = await _redis_sync.register_warm_pod(
-                namespace=namespace,
-                agent=name,
-                revision=pod.revision,
-                pod_name=pod.name,
-                pod_ip=pod.pod_ip,
-                runner_port=pod.runner_port,
-                publish_ready=True,
-            )
-            if not registered:
-                continue
-        with ignore_404():
-            await _core_v1.patch_namespaced_pod(
-                name=pod.name,
-                namespace=namespace,
-                body={"metadata": {"labels": {LABEL_STATE: PodState.WARM.value}}},
-            )
-            logger.info("Promoted pod %s/%s to WARM (ip=%s)", namespace, pod.name, pod.pod_ip)
+        if not pod.pod_ip:
+            continue
+        _ensure_leader()
+        moved = await _per_pod(
+            "promote to WARM",
+            namespace,
+            pod.name,
+            transition_pod_state(namespace, pod.name, PodState.PENDING, PodState.WARM),
+        )
+        if not moved:
+            continue
+        promoted_revisions.add(pod.revision)
+        await _redis_sync.register_warm_pod(
+            namespace=namespace,
+            agent=name,
+            revision=pod.revision,
+            pod_name=pod.name,
+            pod_ip=pod.pod_ip,
+            runner_port=pod.runner_port,
+            publish_ready=True,
+        )
+        logger.info("Promoted pod %s/%s to WARM (ip=%s)", namespace, pod.name, pod.pod_ip)
 
-    # Keep existing warm pods synchronized in Redis (self-healing)
-    for pod in plan.pods_to_sync_warm_redis:
-        if pod.pod_ip:
-            await _redis_sync.register_warm_pod(
-                namespace=namespace,
-                agent=name,
-                revision=pod.revision,
-                pod_name=pod.name,
-                pod_ip=pod.pod_ip,
-                runner_port=pod.runner_port,
-                publish_ready=False,
-            )
+    # Keep existing warm pods synchronized in Redis (self-healing after a Redis wipe or a crash
+    # between the WARM patch and the registration). One SMEMBERS per revision, and the claim-
+    # guarded registration only for pods missing from their set (OPR-2).
+    if plan.pods_to_sync_warm_redis:
+        _ensure_leader()
+        members = await _redis_sync.warm_pool_members(
+            namespace, name, {p.revision for p in plan.pods_to_sync_warm_redis}
+        )
+        for pod in plan.pods_to_sync_warm_redis:
+            if pod.pod_ip and pod.name not in members.get(pod.revision, set()):
+                await _redis_sync.register_warm_pod(
+                    namespace=namespace,
+                    agent=name,
+                    revision=pod.revision,
+                    pod_name=pod.name,
+                    pod_ip=pod.pod_ip,
+                    runner_port=pod.runner_port,
+                    publish_ready=False,
+                )
 
     live_active_or_draining: set[str] = {
         s.name
@@ -395,18 +659,26 @@ async def reconcile_agent(
 
     # Delete terminated / failed / old-warm / excess pods (checking Redis claims first!)
     for pod_name in plan.pods_to_delete:
-        if pod_name not in plan.pods_to_delete_unconditional and await _redis_sync.is_pod_claimed(
-            namespace, name, pod_name
-        ):
+        _ensure_leader()
+        unconditional = pod_name in plan.pods_to_delete_unconditional
+        if not unconditional and await _redis_sync.is_pod_claimed(namespace, name, pod_name):
             live_active_or_draining.add(pod_name)
             snap = snapshot_by_name.get(pod_name)
             if snap is not None and snap.revision not in valid_revs:
-                await _mark_pod_draining(namespace, pod_name, now)
-                logger.info(
-                    "Pod %s/%s was claimed concurrently; marked DRAINING instead of deleting",
+                # Claimed after the LIST. Drain it only once the gateway has moved it to ACTIVE:
+                # while it is still WARM a DRAINING label would make the gateway's WARM -> ACTIVE
+                # transition fail. If it is not ACTIVE yet, the next pass drains it.
+                if await _per_pod(
+                    "mark DRAINING",
                     namespace,
                     pod_name,
-                )
+                    _mark_pod_draining(namespace, pod_name, now),
+                ):
+                    logger.info(
+                        "Pod %s/%s was claimed concurrently; marked DRAINING instead of deleting",
+                        namespace,
+                        pod_name,
+                    )
             else:
                 logger.info(
                     "Skipping scale-down delete of %s/%s: concurrently claimed by Gateway",
@@ -415,32 +687,69 @@ async def reconcile_agent(
                 )
             continue
 
-        with ignore_404():
-            await _core_v1.delete_namespaced_pod(name=pod_name, namespace=namespace)
+        # Scale-down / recycle deletes carry a resourceVersion precondition: a pod the
+        # gateway touched since the LIST (claim label patch) is left for the next pass.
+        rv = None if unconditional else resource_versions.get(pod_name)
+        if await _per_pod("delete", namespace, pod_name, _delete_pod(namespace, pod_name, rv)):
             deleted_pods.add(pod_name)
             logger.info("Deleted pod %s/%s", namespace, pod_name)
 
+    _ensure_leader()
+    # POD-12: only rebuild Redis' active set from the LIST when Redis lost its data; on a
+    # healthy Redis a stale LIST could re-add a just-released pod with an old owner key.
+    rehydrate = await _redis_sync.needs_active_rehydrate(namespace, name)
     evicted_active = await _redis_sync.reconcile_active_set(
         namespace=namespace,
         agent=name,
         live_active_or_draining_pods=live_active_or_draining,
         now=now,
-        live_pod_snapshots=snapshots,
+        live_pod_snapshots=snapshots if rehydrate else None,
         session_ttl_seconds=spec.session.maxDurationSeconds + 120,
     )
+    if rehydrate:
+        await _redis_sync.mark_active_hydrated(namespace, name)
     if evicted_active:
         logger.info(
             "Evicted stale active_set entries for %s/%s: %s", namespace, name, evicted_active
         )
 
+    _update_crash_backoff(key, snapshots, promoted_revisions, valid_revs)
+    backoff_message: str | None = None
+    held_back = 0
+    for attr, rev in (
+        ("pods_to_create", plan.current_revision),
+        ("canary_pods_to_create", plan.canary_revision),
+    ):
+        wanted = getattr(plan, attr)
+        if not wanted or not rev:
+            continue
+        backoff = _crash_backoff_remaining(key, rev)
+        if backoff is None:
+            continue
+        remaining, reason = backoff
+        setattr(plan, attr, 0)
+        held_back += wanted
+        backoff_message = f"{reason}; pod creation backs off for {math.ceil(remaining)}s"
+        _schedule_reconcile(namespace, name, remaining + 0.5)
+    if held_back:
+        plan.counts.pending = max(0, plan.counts.pending - held_back)
+        plan.counts.total = max(0, plan.counts.total - held_back)
+
     # Spawn new pre-warmed pods to satisfy minAgents + demand (stable + canary tracks)
     if (plan.pods_to_create or plan.canary_pods_to_create) and _host_network is not None:
         # A new tenant namespace gets its node-address policy before its first agent pod, not
         # one resync later (the agent could not reach a host-network LiveKit/SIP until then).
+        # Per-namespace and time-bounded: it never waits behind a full resync (HN-1).
         try:
-            await _host_network.ensure_tenant_namespace(namespace)
+            await _host_network.ensure_tenant_namespace(
+                namespace, timeout=operator_config.k8s_request_timeout_seconds
+            )
         except Exception as exc:
-            logger.warning("Could not apply host-network NetworkPolicy in %s: %s", namespace, exc)
+            logger.warning(
+                "Could not apply host-network NetworkPolicy in %s: %s",
+                namespace,
+                _describe_error(exc),
+            )
     if (plan.pods_to_create or plan.canary_pods_to_create) and not await _namespace_isolated(
         namespace
     ):
@@ -459,6 +768,7 @@ async def reconcile_agent(
                 f"Namespace '{namespace}' has no '{AGENT_NETWORK_POLICY_NAME}' NetworkPolicy; "
                 "agent pods are not started without network isolation"
             ),
+            "conditions": [],
         }
 
     create_batches: list[tuple[int, str, VoiceAgentSpec]] = [
@@ -469,62 +779,75 @@ async def reconcile_agent(
             (plan.canary_pods_to_create, plan.canary_revision, build_canary_pod_spec(spec))
         )
 
-    create_error: str | None = None
-    created_count = 0
-    total_planned_creates = plan.pods_to_create + plan.canary_pods_to_create
-    for count, rev, pod_spec in create_batches:
-        if create_error is not None:
-            break
-        for _ in range(count):
-            if not uid:
-                break
-            try:
-                manifest = build_agent_pod_manifest(
-                    agent_name=name,
-                    namespace=namespace,
-                    revision=rev,
-                    spec=pod_spec,
-                    owner_uid=uid,
-                    default_otlp_endpoint=operator_config.default_otlp_endpoint,
-                    internal_auth_secret=operator_config.internal_auth_secret,
-                    default_image_registry=operator_config.default_image_registry,
-                    default_image_pull_secrets=operator_config.default_image_pull_secrets,
-                    allowed_service_accounts=operator_config.allowed_service_accounts,
-                    allowed_toleration_keys=operator_config.allowed_toleration_keys,
-                    allowed_node_selector_keys=operator_config.allowed_node_selector_keys,
-                    force_image_pull_always=operator_config.force_image_pull_always,
-                )
-            except PodSpecRejected as exc:
-                logger.error("Rejected VoiceAgent %s/%s: %s", namespace, name, exc)
-                return {
-                    "currentRevision": plan.current_revision,
-                    "canaryRevision": plan.canary_revision,
-                    "phase": "Rejected",
-                    "counts": plan.counts.model_dump(),
-                    "message": str(exc),
-                }
-            try:
-                await _core_v1.create_namespaced_pod(namespace=namespace, body=manifest)
-                created_count += 1
-                logger.info(
-                    "Created pre-warm pod %s/%s (rev=%s)",
-                    namespace,
-                    manifest["metadata"]["name"],
-                    rev,
-                )
-            except ApiException as exc:
-                err_detail = _format_api_error(exc)
-                create_error = f"Failed to create pod: {err_detail}"
-                logger.warning(
-                    "Failed to create pod for %s/%s (rev=%s): %s",
-                    namespace,
-                    name,
-                    rev,
-                    err_detail,
-                )
-                break
+    # Build (and validate) every manifest first, then create them concurrently (OPR-4).
+    manifests: list[tuple[str, dict[str, Any]]] = []
+    if uid:
+        for count, rev, pod_spec in create_batches:
+            for _ in range(count):
+                try:
+                    manifest = build_agent_pod_manifest(
+                        agent_name=name,
+                        namespace=namespace,
+                        revision=rev,
+                        spec=pod_spec,
+                        owner_uid=uid,
+                        default_otlp_endpoint=operator_config.default_otlp_endpoint,
+                        internal_auth_secret=operator_config.internal_auth_secret,
+                        default_image_registry=operator_config.default_image_registry,
+                        default_image_pull_secrets=operator_config.default_image_pull_secrets,
+                        allowed_service_accounts=operator_config.allowed_service_accounts,
+                        allowed_toleration_keys=operator_config.allowed_toleration_keys,
+                        allowed_node_selector_keys=operator_config.allowed_node_selector_keys,
+                        force_image_pull_always=operator_config.force_image_pull_always,
+                    )
+                except PodSpecRejected as exc:
+                    logger.error("Rejected VoiceAgent %s/%s: %s", namespace, name, exc)
+                    return {
+                        "currentRevision": plan.current_revision,
+                        "canaryRevision": plan.canary_revision,
+                        "phase": "Rejected",
+                        "counts": plan.counts.model_dump(),
+                        "message": str(exc),
+                        "conditions": [],
+                    }
+                manifests.append((rev, manifest))
 
-    if create_error is not None and uid:
+    total_planned_creates = len(manifests)
+    cap = max(1, operator_config.max_pod_creates_per_pass)
+    if len(manifests) > cap:
+        # The rest is created by an immediate follow-up pass (the agent is marked dirty), so
+        # one burst never holds the agent for the whole scale-up.
+        manifests = manifests[:cap]
+        _request_reconcile(namespace, name)
+
+    create_errors: list[str] = []
+    sem = asyncio.Semaphore(max(1, operator_config.pod_create_concurrency))
+
+    async def _create(rev: str, manifest: dict[str, Any]) -> bool:
+        async with sem:
+            if create_errors or not _is_active_leader():
+                return False  # stop after the first failure, or once leadership is lost
+            try:
+                await _core_v1.create_namespaced_pod(
+                    namespace=namespace, body=manifest, _request_timeout=_k8s_timeout()
+                )
+            except _API_CALL_ERRORS as exc:
+                err_detail = _describe_error(exc)
+                create_errors.append(f"Failed to create pod: {err_detail}")
+                logger.warning(
+                    "Failed to create pod for %s/%s (rev=%s): %s", namespace, name, rev, err_detail
+                )
+                return False
+            logger.info(
+                "Created pre-warm pod %s/%s (rev=%s)", namespace, manifest["metadata"]["name"], rev
+            )
+            return True
+
+    results = await asyncio.gather(*(_create(rev, m) for rev, m in manifests))
+    created_count = sum(1 for r in results if r)
+    create_error = create_errors[0] if create_errors else None
+
+    if create_error is not None or created_count < len(manifests):
         uncreated = max(0, total_planned_creates - created_count)
         plan.counts.pending = max(0, plan.counts.pending - uncreated)
         plan.counts.total = max(0, plan.counts.total - uncreated)
@@ -546,8 +869,19 @@ async def reconcile_agent(
             waiting_error = f"Pod {snap.name}: {snap.waiting_reason} ({snap.waiting_message})"
             break
 
-    status_message = create_error or waiting_error
+    status_message = create_error or backoff_message or waiting_error
     status_phase = "Degraded" if status_message else plan.phase
+
+    conditions: list[dict[str, Any]] = []
+    if backoff_message:
+        conditions.append(
+            {
+                "type": "Degraded",
+                "status": "True",
+                "reason": "PodCrashLoop",
+                "message": backoff_message,
+            }
+        )
 
     status_out: dict[str, Any] = {
         "currentRevision": plan.current_revision,
@@ -555,6 +889,7 @@ async def reconcile_agent(
         "phase": status_phase,
         "counts": plan.counts.model_dump(),
         "message": status_message,
+        "conditions": conditions,
     }
     return status_out
 
@@ -576,7 +911,7 @@ async def _namespace_isolated(namespace: str) -> bool:
         return False
     try:
         policy = await _networking_v1.read_namespaced_network_policy(
-            name=AGENT_NETWORK_POLICY_NAME, namespace=namespace
+            name=AGENT_NETWORK_POLICY_NAME, namespace=namespace, _request_timeout=_k8s_timeout()
         )
         if operator_config.expected_policy_spec is _INVALID_POLICY_JSON:
             logger.error(
@@ -598,28 +933,214 @@ async def _namespace_isolated(namespace: str) -> bool:
         if exc.status != 404:
             logger.warning("Could not verify NetworkPolicy in %s: %s", namespace, exc)
         return False
+    except (TimeoutError, aiohttp.ClientError) as exc:
+        logger.warning("Could not verify NetworkPolicy in %s: %s", namespace, _describe_error(exc))
+        return False
+
+
+# ------------------------------------------------------------- coalescing work scheduler
+#
+# OPR-2/OPR-3/OPR-6: every trigger (VoiceAgent watch event, pod event, cold-start demand
+# message, timer, leadership gain) only marks the agent dirty and queues it once. A bounded
+# pool of workers drains the queue. A worker that finds the agent already being reconciled
+# leaves it to that run, which loops while the agent is dirty, so any number of events that
+# arrive during a pass collapse into exactly one follow-up pass.
+
+
+@dataclass
+class _AgentRef:
+    spec: dict[str, Any]
+    uid: str | None
+    generation: int | None
+    deleting: bool = False
+
+
+# Latest VoiceAgent spec per agent, fed by the VoiceAgent watch (no GET per pod event).
+_agents: dict[tuple[str, str], _AgentRef] = {}
+# Agents whose DELETED event was seen; their late pod events are ignored without a GET.
+_deleted_agents: set[tuple[str, str]] = set()
+_dirty: set[tuple[str, str]] = set()
+_queued: set[tuple[str, str]] = set()
+_queue: asyncio.Queue[tuple[str, str]] | None = None
+_workers: list[asyncio.Task[Any]] = []
+_retry_delays: dict[tuple[str, str], float] = {}
+_RETRY_BASE_SECONDS = 2.0
+_RETRY_MAX_SECONDS = 60.0
+
+
+def _request_reconcile(namespace: str, name: str) -> None:
+    """Mark an agent dirty and queue it once (non-blocking; safe from any trigger)."""
+    key = (namespace, name)
+    _dirty.add(key)
+    if _queue is None or key in _queued:
+        return
+    _queued.add(key)
+    _queue.put_nowait(key)
+
+
+def _schedule_reconcile(namespace: str, name: str, delay: float) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.call_later(max(0.0, delay), _request_reconcile, namespace, name)
+
+
+def _request_all_reconciles() -> None:
+    for namespace, name in list(_agents):
+        _request_reconcile(namespace, name)
+
+
+def _remember_agent(raw: dict[str, Any]) -> tuple[tuple[str, str], _AgentRef, _AgentRef | None]:
+    meta = raw.get("metadata") or {}
+    key = (meta.get("namespace") or "", meta.get("name") or "")
+    ref = _AgentRef(
+        spec=copy.deepcopy(dict(raw.get("spec") or {})),
+        uid=meta.get("uid"),
+        generation=meta.get("generation"),
+        deleting=bool(meta.get("deletionTimestamp")),
+    )
+    prev = _agents.get(key)
+    _agents[key] = ref
+    _deleted_agents.discard(key)
+    return key, ref, prev
+
+
+async def _agent_ref(namespace: str, name: str) -> _AgentRef | None:
+    key = (namespace, name)
+    ref = _agents.get(key)
+    if ref is not None:
+        return ref
+    if key in _deleted_agents or _custom_api is None:
+        return None
+    try:
+        crd = await _custom_api.get_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=namespace,
+            plural=CRD_PLURAL,
+            name=name,
+            _request_timeout=_k8s_timeout(),
+        )
+    except ApiException as exc:
+        if exc.status == 404:
+            return None
+        raise
+    return _remember_agent(crd)[1]
+
+
+async def _run_reconcile(namespace: str, name: str) -> None:
+    """Reconcile a dirty agent until it is no longer dirty.
+
+    Returns at once if the agent is not dirty (a running pass already consumed the mark) or
+    if another run holds its lock: that run checks the dirty mark again before it releases
+    the lock, with no await in between, so no mark is lost.
+    """
+    key = (namespace, name)
+    lock = _agent_lock(namespace, name)
+    if key not in _dirty or lock.locked():
+        return
+    async with lock:
+        while key in _dirty:
+            _dirty.discard(key)
+            if not _is_active_leader():
+                return
+            ref = await _agent_ref(namespace, name)
+            if ref is None or ref.deleting:
+                return
+            try:
+                async with asyncio.timeout(operator_config.reconcile_timeout_seconds):
+                    await _reconcile_and_patch_locked(name, namespace, ref.spec, ref.uid)
+            except _NotLeader:
+                logger.info("Lost leadership while reconciling %s/%s; stopped", namespace, name)
+                return
+
+
+async def _reconcile_worker() -> None:
+    assert _queue is not None
+    while True:
+        key = await _queue.get()
+        _queued.discard(key)
+        try:
+            await _run_reconcile(*key)
+            _retry_delays.pop(key, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            delay = min(_RETRY_MAX_SECONDS, _retry_delays.get(key, _RETRY_BASE_SECONDS / 2) * 2)
+            _retry_delays[key] = delay
+            logger.warning(
+                "Reconcile of %s/%s failed (%s); retrying in %.0fs",
+                key[0],
+                key[1],
+                _describe_error(exc),
+                delay,
+                exc_info=not isinstance(exc, ApiException | TimeoutError),
+            )
+            _schedule_reconcile(key[0], key[1], delay)
+        finally:
+            _queue.task_done()
+
+
+def _start_workers() -> None:
+    global _queue
+    if _queue is None:
+        _queue = asyncio.Queue()
+    for i in range(max(1, operator_config.reconcile_workers)):
+        _workers.append(asyncio.create_task(_reconcile_worker(), name=f"reconcile-worker-{i}"))
+    # Anything marked dirty before the pool existed.
+    for namespace, name in list(_dirty):
+        _request_reconcile(namespace, name)
+
+
+def _on_leadership_change(is_leader: bool) -> None:
+    # ERR-8: a cached status from an earlier term may be wrong (the other leader wrote since).
+    _last_patched_status.clear()
+    if is_leader:
+        logger.info("Leadership gained; reconciling all %d known agents", len(_agents))
+        _request_all_reconciles()
+    else:
+        _dirty.clear()
 
 
 async def _demand_listener_loop() -> None:
-    """Listen to Redis cold-start demand notifications with reconnect backoff on disconnects."""
-    assert _redis is not None and _custom_api is not None
+    """Listen to Redis cold-start demand notifications with reconnect backoff on disconnects.
+
+    OPR-3: a message only marks its agent dirty; the worker pool reconciles. The loop never
+    awaits a reconcile, so one slow agent cannot delay wake-ups for others and the
+    subscriber does not fall behind.
+    """
+    assert _redis is not None
     backoff = 0.5
+    loop = asyncio.get_running_loop()
     while True:
         pubsub = _redis.pubsub()
         try:
             await pubsub.subscribe(DEMAND_CHANNEL)
             logger.info("Subscribed to Redis cold-start demand channel")
             backoff = 0.5
-            async for message in pubsub.listen():
-                if message.get("type") != "message":
+            # Wake-ups published while unsubscribed are lost: catch up on every agent.
+            if _is_active_leader():
+                _request_all_reconciles()
+            last_seen = last_ping = loop.time()
+            while True:
+                message = await pubsub.get_message(timeout=1.0)
+                now = loop.time()
+                if message is not None:
+                    last_seen = now
+                    if message.get("type") == "message" and _is_active_leader():
+                        try:
+                            payload = json.loads(message["data"])
+                            _request_reconcile(payload["namespace"], payload["agent"])
+                        except (ValueError, KeyError, TypeError):
+                            logger.warning("Ignoring malformed cold-start demand message")
                     continue
-                if not _is_active_leader():
-                    continue
-                try:
-                    payload = json.loads(message["data"])
-                    await _reconcile_by_name(payload["agent"], payload["namespace"])
-                except Exception:
-                    logger.exception("Error processing cold-start demand wakeup")
+                # Liveness: a half-open connection delivers nothing, so ping and expect a pong.
+                if now - last_ping >= _DEMAND_PING_SECONDS:
+                    await pubsub.ping()
+                    last_ping = now
+                if now - last_seen > 3 * _DEMAND_PING_SECONDS:
+                    raise ConnectionError("cold-start demand subscription went silent")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -638,32 +1159,37 @@ async def _demand_listener_loop() -> None:
                 await pubsub.aclose()
 
 
+async def _reconcile_and_patch_locked(
+    name: str, namespace: str, spec: dict[str, Any], uid: str | None
+) -> None:
+    status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
+    if status is None:
+        return
+    key = (namespace, name)
+    if _last_patched_status.get(key) != status:
+        _ensure_leader()
+        if await _patch_crd_status(namespace, name, status):
+            _last_patched_status[key] = status
+        else:
+            # ERR-8: never keep a cached status the API server did not accept.
+            _last_patched_status.pop(key, None)
+
+
 async def _reconcile_and_patch(
     name: str, namespace: str, spec: dict[str, Any], uid: str | None
 ) -> None:
+    """Reconcile one agent now with the given spec (serialized with every other run)."""
     if not _is_active_leader():
         return
     async with _agent_lock(namespace, name):
-        status = await reconcile_agent(name=name, namespace=namespace, spec_dict=spec, uid=uid)
-        if status is not None:
-            key = (namespace, name)
-            if _last_patched_status.get(key) != status:
-                await _patch_crd_status(namespace, name, status)
-                _last_patched_status[key] = status
+        try:
+            async with asyncio.timeout(operator_config.reconcile_timeout_seconds):
+                await _reconcile_and_patch_locked(name, namespace, spec, uid)
+        except _NotLeader:
+            logger.info("Lost leadership while reconciling %s/%s; stopped", namespace, name)
 
 
-async def _reconcile_by_name(name: str, namespace: str) -> None:
-    """Fetch the VoiceAgent and reconcile it (for triggers that only carry its name)."""
-    if not _is_active_leader():
-        return
-    assert _custom_api is not None
-    crd = await _custom_api.get_namespaced_custom_object(
-        group=CRD_GROUP, version=CRD_VERSION, namespace=namespace, plural=CRD_PLURAL, name=name
-    )
-    await _reconcile_and_patch(name, namespace, crd["spec"], crd["metadata"].get("uid"))
-
-
-async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -> None:
+async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -> bool:
     assert _custom_api is not None
     try:
         await _custom_api.patch_namespaced_custom_object_status(
@@ -674,10 +1200,18 @@ async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -
             name=name,
             body={"status": status},
             _content_type="application/merge-patch+json",
+            _request_timeout=_k8s_timeout(),
         )
     except ApiException as exc:
         if exc.status != 404:
             logger.warning("Failed to patch CRD status for %s/%s: %s", namespace, name, exc)
+        return False
+    except (TimeoutError, aiohttp.ClientError) as exc:
+        logger.warning(
+            "Failed to patch CRD status for %s/%s: %s", namespace, name, _describe_error(exc)
+        )
+        return False
+    return True
 
 
 @kopf.on.startup()
@@ -686,6 +1220,15 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
     settings.posting.level = logging.WARNING
     settings.watching.connect_timeout = 30
     settings.watching.server_timeout = 60
+    # OPR-1: filter pods server-side. Handler ``labels=`` filters run client-side, so without
+    # this every replica would watch (and hold in memory) every pod in the cluster.
+    settings.watching.label_selectors["v1", "pods"] = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+    # The initial LIST of every watched resource is fetched in pages, not in one response.
+    settings.watching.chunk_size = operator_config.watch_list_chunk_size
+    # RES-6: HA is the Lease election above, not kopf peering. Without this, kopf auto-joins
+    # the cluster's "default" KopfPeering when that CRD exists, and another kopf operator with
+    # a higher priority would pause this one. (Same as ``kopf run --standalone``.)
+    settings.peering.standalone = True
 
     if not operator_config.internal_auth_secret:
         # M3/C1: without the master secret pods would get no command keys and every runner
@@ -698,10 +1241,12 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
     logger.info("Operator Prometheus metrics listening on :%d", operator_config.metrics_port)
 
     await _init_clients()
+    _start_workers()
     if operator_config.leader_election:
         _leader_elector = LeaseLeaderElector(
             namespace=operator_config.operator_namespace,
             lease_name=operator_config.leader_lease_name,
+            on_change=_on_leadership_change,
         )
         await _leader_elector.start()
     _demand_task = asyncio.create_task(_demand_listener_loop(), name="redis-demand-listener")
@@ -712,6 +1257,7 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
             operator_deployment=operator_config.operator_deployment,
             is_leader=_is_active_leader,
             resync_seconds=operator_config.host_network_resync_seconds,
+            request_timeout=operator_config.k8s_request_timeout_seconds,
         )
         _host_network_task = asyncio.create_task(
             _host_network.run(), name="host-network-policies"
@@ -720,11 +1266,15 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
 
 @kopf.on.cleanup()
 async def on_cleanup(**_kwargs: Any) -> None:
-    for task in (_demand_task, _host_network_task):
+    global _queue
+    for task in (_demand_task, _host_network_task, *_workers):
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+    _workers.clear()
+    _queue = None
+    _queued.clear()
     if _host_network is not None:
         await _host_network.close()
     if _leader_elector is not None:
@@ -737,56 +1287,93 @@ async def on_cleanup(**_kwargs: Any) -> None:
                 await api_obj.api_client.close()
 
 
-@kopf.on.create(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
-@kopf.on.update(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
-@kopf.on.resume(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
-async def on_agent_change(
-    name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
-) -> None:
-    await _reconcile_and_patch(name, namespace, spec, uid)
-
-
-@kopf.timer(CRD_GROUP, CRD_VERSION, CRD_PLURAL, interval=15.0)
-async def on_agent_timer(
-    name: str, namespace: str, spec: dict[str, Any], uid: str, **_kwargs: Any
-) -> None:
-    await _reconcile_and_patch(name, namespace, spec, uid)
-
-
-@kopf.on.delete(CRD_GROUP, CRD_VERSION, CRD_PLURAL, optional=True)
-async def on_agent_delete(
-    name: str, namespace: str, status: dict[str, Any], **_kwargs: Any
-) -> None:
+def _forget_agent(namespace: str, name: str) -> None:
     key = (namespace, name)
+    _agents.pop(key, None)
+    _deleted_agents.add(key)
+    _dirty.discard(key)
     _last_patched_status.pop(key, None)
-    _reconcile_locks.pop(key, None)
+    _crash_backoff.pop(key, None)
+    _retry_delays.pop(key, None)
+    lock = _reconcile_locks.get(key)
+    if lock is not None and not lock.locked():
+        # A running reconcile keeps its lock; popping it would let a second run start.
+        _reconcile_locks.pop(key, None)
     for state_name in ("pending", "warm", "active", "draining"):
         with contextlib.suppress(KeyError):
             POOL_GAUGE.remove(namespace, name, state_name)
+
+
+# VoiceAgents are observed through the raw watch (``on.event``) rather than kopf's
+# create/update/resume handlers (RES-6, OPR-6): those persist "handled" state on the object,
+# so a standby replica that no-ops would mark a change handled before the leader saw it.
+# The watch feeds the spec cache on every replica; only the leader acts. The initial listing
+# (kopf's resume) only queues agents, so the bounded worker pool staggers the start-up work.
+@kopf.on.event(CRD_GROUP, CRD_VERSION, CRD_PLURAL)
+async def on_agent_event(event: dict[str, Any], **_kwargs: Any) -> None:
+    raw = event.get("object") or {}
+    meta = raw.get("metadata") or {}
+    namespace, name = meta.get("namespace") or "", meta.get("name") or ""
+    if not namespace or not name:
+        return
+    if event.get("type") == "DELETED":
+        cached = _agents.get((namespace, name))
+        if cached is not None and cached.uid and meta.get("uid") and cached.uid != meta["uid"]:
+            # A late DELETED of an earlier object with the same name: the agent was already
+            # re-created, so keep its cache entry and its Redis state.
+            return
+        await on_agent_deleted(namespace, name, raw.get("status") or {})
+        return
+    key, ref, prev = _remember_agent(raw)
+    if ref.deleting:
+        return
+    # New (or first seen at start-up), spec changed (generation), or re-created. Status
+    # patches do not bump the generation, so our own writes do not trigger a pass.
+    changed = prev is None or prev.generation != ref.generation or prev.uid != ref.uid
+    if changed and _is_active_leader():
+        _request_reconcile(*key)
+
+
+async def on_agent_deleted(namespace: str, name: str, status: dict[str, Any]) -> None:
+    _forget_agent(namespace, name)
     if not _is_active_leader():
         return
     if _redis_sync is not None:
-        st = status or {}
         await _redis_sync.cleanup_agent(
             namespace,
             name,
-            st.get("currentRevision", ""),
-            st.get("canaryRevision"),
+            status.get("currentRevision", ""),
+            status.get("canaryRevision"),
         )
 
 
+def _timer_initial_delay(**_kwargs: Any) -> float:
+    # Spread the periodic passes of all agents over the interval instead of a burst.
+    return secrets.SystemRandom().uniform(0.0, operator_config.reconcile_interval_seconds)
+
+
+@kopf.timer(
+    CRD_GROUP,
+    CRD_VERSION,
+    CRD_PLURAL,
+    interval=operator_config.reconcile_interval_seconds,
+    initial_delay=_timer_initial_delay,
+)
+async def on_agent_timer(body: dict[str, Any], **_kwargs: Any) -> None:
+    """Periodic safety net (watchdogs, cooldown expiry, Redis self-heal). Events drive the
+    normal reconciles, so this runs every ``VOICEPLANE_RECONCILE_INTERVAL_SECONDS`` (60 s)."""
+    raw = {"metadata": dict(body.get("metadata") or {}), "spec": body.get("spec") or {}}
+    key, ref, _prev = _remember_agent(raw)
+    if not ref.deleting and _is_active_leader():
+        _request_reconcile(*key)
+
+
 @kopf.on.event("", "v1", "pods", labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE})
-async def on_pod_event(
-    meta: dict[str, Any], namespace: str, **_kwargs: Any
-) -> None:
-    """Immediately reconcile the owning VoiceAgent whenever a managed pod changes state."""
+async def on_pod_event(meta: dict[str, Any], namespace: str, **_kwargs: Any) -> None:
+    """Queue a reconcile of the owning VoiceAgent whenever a managed pod changes state."""
     if not _is_active_leader():
         return
     agent_name = (meta.get("labels") or {}).get(LABEL_AGENT)
-    if not agent_name or _custom_api is None:
+    if not agent_name:
         return
-    try:
-        await _reconcile_by_name(agent_name, namespace)
-    except ApiException as exc:
-        if exc.status != 404:
-            logger.warning("Pod event reconcile failed for %s/%s: %s", namespace, agent_name, exc)
+    _request_reconcile(namespace, agent_name)

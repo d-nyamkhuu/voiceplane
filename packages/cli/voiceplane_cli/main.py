@@ -490,13 +490,26 @@ def _try_fetch_existing_agent_spec(name: str, namespace: str | None) -> dict[str
         raise typer.Exit(1)
     try:
         payload = resp.json()
-    except ValueError:
-        return None
+    except ValueError as exc:
+        # A 200 that isn't JSON (a proxy page, a truncated body) is not "no agent": deploying
+        # a spec built from the TOML alone would silently drop the agent's other settings.
+        err_console.print(
+            f"[red]Unexpected non-JSON response checking existing agent '{_safe(name)}'[/red]"
+        )
+        raise typer.Exit(1) from exc
     if isinstance(payload, dict):
+        generation = payload.get("generation")
+        if isinstance(generation, int):
+            _FETCHED_GENERATIONS[name] = generation
         spec = payload.get("spec")
         if isinstance(spec, dict) and spec:
             return spec
     return None
+
+
+# metadata.generation of agents read by _try_fetch_existing_agent_spec, sent back on deploy so
+# the gateway returns 409 instead of overwriting a spec someone changed in the meantime.
+_FETCHED_GENERATIONS: dict[str, int] = {}
 
 
 def _build_spec_allowing_empty_image(
@@ -1057,6 +1070,8 @@ def deploy(
     effective_note = note.strip() or ("Forced deploy via CLI" if force else "")
     if effective_note:
         body["note"] = effective_note
+    if name in _FETCHED_GENERATIONS:
+        body["expectedGeneration"] = _FETCHED_GENERATIONS[name]
     data = _api("post", "/v1/agents", json=body, timeout=15.0).json()
     _emit_message(
         f"Deployed agent '{data['name']}' (ns={data['namespace']}, revision={data['revision']}, "

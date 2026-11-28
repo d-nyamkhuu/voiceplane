@@ -8,7 +8,8 @@ import logging
 import os
 import socket
 import time
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from kubernetes_asyncio import client
 from kubernetes_asyncio.client.exceptions import ApiException
@@ -28,6 +29,7 @@ class LeaseLeaderElector:
         identity: str | None = None,
         lease_duration_seconds: int = 15,
         renew_interval_seconds: float = 5.0,
+        on_change: Callable[[bool], None] | None = None,
     ) -> None:
         self.namespace = namespace
         self.lease_name = lease_name
@@ -41,6 +43,10 @@ class LeaseLeaderElector:
         self._observed_at_monotonic: float = 0.0
         self._coord_api: client.CoordinationV1Api | None = None
         self._task: asyncio.Task[None] | None = None
+        # Called with the new state whenever leadership is gained or lost (as seen by the
+        # renew loop); must not block.
+        self._on_change = on_change
+        self._reported_leader = False
 
     @property
     def is_leader(self) -> bool:
@@ -62,6 +68,7 @@ class LeaseLeaderElector:
             logger.warning("Initial leader election attempt failed", exc_info=True)
             self._is_leader = False
             self._lease_expires_monotonic = 0.0
+        self._notify()
         self._task = asyncio.create_task(self._loop(), name="lease-leader-election")
 
     async def stop(self) -> None:
@@ -94,6 +101,16 @@ class LeaseLeaderElector:
             with contextlib.suppress(Exception):
                 await self._coord_api.api_client.close()
 
+    def _notify(self) -> None:
+        current = self.is_leader
+        if current != self._reported_leader:
+            self._reported_leader = current
+            if self._on_change is not None:
+                try:
+                    self._on_change(current)
+                except Exception:
+                    logger.exception("Leadership change callback failed")
+
     async def _loop(self) -> None:
         while True:
             await asyncio.sleep(self.renew_interval)
@@ -106,6 +123,7 @@ class LeaseLeaderElector:
                     self._is_leader = False
                     self._lease_expires_monotonic = 0.0
                 logger.warning("Leader election renew cycle failed", exc_info=True)
+            self._notify()
 
     async def try_acquire_or_renew(self) -> bool:
         assert self._coord_api is not None
@@ -153,16 +171,17 @@ class LeaseLeaderElector:
         renew_time = spec.renew_time
         duration = spec.lease_duration_seconds or self.lease_duration_seconds
 
-        # Track peer lease progress with local monotonic time in addition to renew_time so
-        # cross-node clock skew cannot cause split-brain or indefinite lockouts.
+        # RES-6: expiry is judged only by local monotonic time since this replica last saw the
+        # lease change (like client-go). The holder's renew_time is a value from another node's
+        # clock; comparing it with ours would let a standby whose clock runs ahead take over a
+        # live lease. A fresh standby therefore waits one full lease duration before taking over.
         lease_key = (holder, renew_time)
         if lease_key != self._observed_lease_key:
             self._observed_lease_key = lease_key
             self._observed_at_monotonic = t_before_rpc
 
         monotonic_expired = (t_before_rpc - self._observed_at_monotonic) > duration
-        wall_expired = renew_time is None or (now - renew_time) > timedelta(seconds=duration)
-        expired = not holder or monotonic_expired or wall_expired
+        expired = not holder or monotonic_expired
 
         if holder == self.identity or expired:
             was_leader = self.is_leader

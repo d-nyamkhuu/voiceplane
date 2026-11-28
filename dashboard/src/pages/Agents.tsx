@@ -593,11 +593,18 @@ export function Agents({
           }
         },
         targetNs,
-        deployMode === "code"
-          ? { botCode }
-          : hadCodeBefore
-            ? { clearBotCode: true }
-            : undefined
+        {
+          ...(deployMode === "code"
+            ? { botCode }
+            : hadCodeBefore
+              ? { clearBotCode: true }
+              : {}),
+          // The spec was captured when the drawer opened: a concurrent change since then
+          // gets a 409 instead of being silently overwritten.
+          ...(editing && editingAgent?.generation != null
+            ? { expectedGeneration: editingAgent.generation }
+            : {})
+        }
       );
       setDirty(false);
       setDrawerOpen(false);

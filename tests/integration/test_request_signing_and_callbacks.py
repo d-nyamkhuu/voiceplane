@@ -193,7 +193,10 @@ async def test_completion_is_single_shot_and_isolated(store, redis, k8s) -> None
 
 
 # Combined security review 2026-11-24, finding M3.
-async def test_runner_requires_session_token_and_command_key(asgi_client) -> None:
+async def test_runner_requires_session_token_and_command_key(asgi_client, monkeypatch) -> None:
+    # configure_dev_runner() (used by CLI dev tests) sets this process-wide; it must not leak in.
+    monkeypatch.delenv("VOICEPLANE_RUNNER_INSECURE_DEV", raising=False)
+
     async def bot(args: Any) -> None:
         await args.cancel_event.wait()
 

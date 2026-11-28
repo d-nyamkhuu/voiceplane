@@ -57,9 +57,16 @@ operator:
 
 gateway:
   replicas: 2
+  # Or an HPA (needs PostgreSQL): autoscaling: {enabled: true, minReplicas: 2, maxReplicas: 10}
+  # How long live proxied WebSocket / telephony calls survive a rollout or drain (minus 15 s).
+  terminationGracePeriodSeconds: 1800
   publicUrl: "https://voiceplane.example.com"
   existingSecret: voiceplane-app-secrets
   databaseFromSecret: true
+  # Per pod: replicas x (size + maxOverflow) must stay below the database's max_connections.
+  dbPool:
+    size: 5
+    maxOverflow: 10
   persistence:
     enabled: false
   auth:
@@ -101,7 +108,19 @@ observability:
   grafanaDashboard:
     enabled: true
 
+valkey:
+  resources: # maxmemory = 75% of the limit, maxmemory-policy noeviction
+    requests: {cpu: "1", memory: 4Gi}
+    limits: {cpu: "2", memory: 4Gi}
+  persistence:
+    size: 10Gi # >= 2x the memory limit (AOF and its rewrite)
+
 networkPolicy:
+  # Required with productionGuard: the Kubernetes API endpoints (stable ranges) + the
+  # default/kubernetes Service IP. Discovered addresses would be frozen into the policies.
+  apiServerCidrs:
+    - "10.0.0.0/28"
+    - "172.20.0.1/32"
   # Permit Gateway pods to reach external managed PostgreSQL (RDS) and Valkey/Redis (ElastiCache) CIDRs
   gatewayAllowedEgressCidrs:
     - "10.20.30.0/24"
@@ -118,7 +137,7 @@ networkPolicy:
 
 pdb:
   enabled: true
-  gatewayMinAvailable: 1
+  gatewayMaxUnavailable: 10% # the default; or gatewayMinAvailable: 1
 ```
 
 ### 3. Install / Upgrade
@@ -135,7 +154,11 @@ helm upgrade --install voiceplane charts/voiceplane \
   --wait
 ```
 
-> **Note:** On startup, the Gateway automatically runs Alembic database migrations (`packages/gateway/voiceplane_gateway/migrations/`) against PostgreSQL or SQLite.
+> **Migrations:** on `helm upgrade` with PostgreSQL, the `<release>-gateway-migrations` pre-upgrade hook Job runs the Alembic migrations (`python -m voiceplane_gateway.migrations_runner`, new gateway image) before any new gateway pod starts. It has its own deadline (`gateway.migrationsJob.activeDeadlineSeconds`, 600 s): keep `helm upgrade --timeout` above it. On a fresh install, with SQLite, on the upgrade that first enables the bundled PostgreSQL or a `databaseUrl`, and in renders without cluster access (Argo CD / Flux), the gateway runs them at startup instead, within `gateway.startupProbe` (180 s by default). Write migrations expand/contract (add, backfill, then drop in a later release) and build indexes `CONCURRENTLY`: old gateway pods keep running against the new schema during the rollout.
+>
+> **Rollouts and live calls:** with more than one gateway replica, a terminating pod first fails readiness and then waits for its proxied WebSocket and telephony calls to end. It waits up to `gateway.terminationGracePeriodSeconds - 15` s (600 s by default, so 585 s), then closes the calls that are left. Rolling updates use `maxUnavailable: 0`. LiveKit and Daily media do not pass through the gateway and are not affected. Raise the grace period towards your longest calls. Rollouts, scale-downs and node drains then take that long per pod.
+>
+> **Node maintenance:** the active-calls PDB (`pdb.activeAgents`, and the same PDB in every gateway-provisioned tenant namespace) keeps agent pods in a call from being evicted. A node drain therefore waits until the calls on that node end, which can take up to `maxDurationSeconds` (4 h at most). Upgrade node pools in low-traffic windows, cordon nodes ahead of time so no new calls land on them, or set `pdb.activeAgents.enabled: false` where drains must not wait.
 
 > **Upgrading without your values file:** pass `--reset-then-reuse-values`, not `--reuse-values`. `--reuse-values` re-applies the *previous chart's* values too: new settings are missing and removed keys come back, and the chart refuses them.
 >
@@ -232,7 +255,9 @@ Private destinations must be listed explicitly:
 - `networkPolicy.livekitAllowedEgressCidrs`: private WebRTC clients.
 - `coturn.allowedPeerCidrs`: TURN relay peers, used when `coturn.allowClusterPeers` is true.
 
-Any pod you add to the release namespace yourself needs its own NetworkPolicy, or set `networkPolicy.defaultDeny: false`. `helm test` pods get their own policy.
+Any pod you add to the release namespace yourself needs its own NetworkPolicy, or set `networkPolicy.defaultDeny: false`. `helm test` pods get their own policy, and so does the pre-upgrade migrations Job (a hook NetworkPolicy created just before it).
+
+`networkPolicy.apiServerCidrs` is required with `productionGuard`. The chart does not freeze render-time discovered API-server IPs into the gateway and operator policies, because a control-plane IP rotation (EKS, GKE, AKS) would then cut both off until the next upgrade. List the stable ranges: the control-plane endpoint subnet, or the private endpoint's CIDR, plus the `default/kubernetes` Service IP. If it is missing, the render fails and prints the addresses it discovered.
 
 ---
 
@@ -273,6 +298,10 @@ networkPolicy:
 ### Bundled PostgreSQL (`postgresql.enabled: true`)
 
 `charts/postgresql` keeps the Bitnami postgresql chart's value names (`auth.*`, `primary.persistence.*`) on the official `postgres` image. The gateway connects with a password-free URL, and its password comes from the `<release>-postgresql` Secret (key `password`) or `postgresql.auth.existingSecret`. `gateway.databaseUrl` / `databaseFromSecret` must then stay empty.
+
+- **GitOps:** PostgreSQL reads its passwords only at initdb, and a client-side render cannot keep generated ones stable. With `platform.clientSideRender`, set `postgresql.auth.existingSecret`, or both `auth.password` and `auth.postgresPassword` from an encrypted values file. Otherwise the render fails.
+- **Connections:** the default `max_connections` is 100. Keep gateway replicas (or `autoscaling.maxReplicas`) × (`gateway.dbPool.size` + `maxOverflow`) + about 10 spare below it. Raise it with `postgresql.primary.extendedConfiguration: "max_connections = 300"`, which restarts PostgreSQL.
+- **Production:** it is a single primary without backups. Prefer an external HA PostgreSQL (managed, or CloudNativePG) with PgBouncer in transaction mode.
 
 ### External PostgreSQL (`gateway.databaseUrl` / `gateway.databaseFromSecret`)
 
@@ -359,7 +388,7 @@ livekit:
   existingSecretApiSecretKey: secret
 ```
 
-No value may contain a newline. The matching values (`gateway.proxySharedSecret`, `redis.password`, `livekit.apiKey`/`apiSecret`, `coturn.sharedSecret`) must stay empty, and with cluster access `productionGuard` checks each Secret's key at install time. **Upgrading with `gateway.existingSecret`:** that Secret must now also hold `proxySharedSecret` (copy the current value from `<release>-secrets` to keep sessions undisturbed); `productionGuard` names the missing key. Once a component's Secret takes over, the chart deletes its own copy, so moving back to chart-managed credentials generates a new one (set the value explicitly to keep the old one). The chart cannot checksum a Secret it does not render, so pods pick up a rotated value when they next restart; use a reloader (for example stakater/Reloader) to roll them automatically. The bundled Valkey and livekit-server never roll on a credential change of their own (see [Rotating credentials](../charts/voiceplane/README.md#rotating-credentials)): restart them after rotating `redis.password` or `livekit.apiSecret`. The bundled Valkey reads its password from its mounted auth Secret (`<release>-valkey-auth`, holding only that password), livekit-server its keys from the mounted `<release>-livekit-keys` key file, and coturn its secret into a file on an in-memory volume, never from argv.
+No value may contain a newline. The matching values (`gateway.proxySharedSecret`, `redis.password`, `livekit.apiKey`/`apiSecret`, `coturn.sharedSecret`) must stay empty, and with cluster access `productionGuard` checks each Secret's key at install time. **Upgrading with `gateway.existingSecret`:** that Secret must now also hold `proxySharedSecret` (copy the current value from `<release>-secrets` to keep sessions undisturbed); `productionGuard` names the missing key. Once a component's Secret takes over, the chart deletes its own copy, so moving back to chart-managed credentials generates a new one (set the value explicitly to keep the old one). The chart cannot checksum a Secret it does not render, so pods pick up a rotated value when they next restart; use a reloader (for example stakater/Reloader) to roll them automatically. The bundled Valkey and livekit-server roll in the same upgrade when `redis.password` or `livekit.apiSecret` changes, through a digest annotation on their pods (see [Rotating credentials](../charts/voiceplane/README.md#rotating-credentials)). The bundled Valkey reads its password from its mounted auth Secret (`<release>-valkey-auth`, holding only that password), livekit-server its keys from the mounted `<release>-livekit-keys` key file, and coturn its secret into a file on an in-memory volume, never from argv.
 
 ---
 
@@ -461,6 +490,10 @@ Deploys `coturn` configured with `use-auth-secret` (REST API ephemeral credentia
   - `voiceplane_gateway_sessions_active{agent}`
   - `voiceplane_gateway_rejected_429_total{agent}`
   - `voiceplane_gateway_pod_claim_seconds`
-- **Built-In `PrometheusRule` Alerts:** `VoiceplanePoolSaturated429`, `VoiceplaneWarmPoolDepleted`, and `VoiceplaneHighSessionErrorRate`.
+- **Built-In `PrometheusRule` Alerts:** `VoiceplanePoolSaturated429`, `VoiceplaneWarmPoolDepleted`, `VoiceplaneHighSessionErrorRate`, and `VoiceplaneSlowColdStart` (p95 cold-start pod claim over 10 s: calls are waiting on pod creation).
+- **Pod churn:** with the default `reusePolicy: Never`, every call deletes its agent pod and creates a new one. Scheduler, CNI, kubelet, quota admission and registry latency then cap the call rate. For trusted single-tenant agents, use `spec.scaling.reusePolicy: Cooldown`, which returns the pod to the warm pool. Keep `minAgents` above the expected burst, and watch `VoiceplaneSlowColdStart`.
+- **Registry on the pod-start path:** `agents.forceImagePullAlways` (default true) makes every agent pod start check the registry, so a registry outage stops warm-pool refills. Put a pull-through mirror in the cluster or region (`platform.mirrorRegistry`). Only on trusted single-tenant clusters, pin agent images by digest and set it false (`IfNotPresent`); a cached image then runs without a pull-credential re-check.
+- **Tenant quotas:** `tenantDefaults.resourceQuota` applies per tenant namespace and is shared by all its agents. Size `pods`, `requests.cpu` and `requests.memory` together for the sum of the agents' `maxAgents` plus their warm pools. The defaults, 32 CPUs at a 250m request, fit 128 agent pods. An agent that reaches the quota shows `Degraded`.
+- **Credential rotation:** Valkey and livekit-server read their credentials only at start-up, so the chart puts a digest of them on their pods and `helm upgrade` restarts them when one changes (a short Redis outage for the standalone Valkey). The first upgrade to this chart version restarts both once. See the [chart README](../charts/voiceplane/README.md#rotating-credentials).
 - **Grafana Dashboard:** Automatically provisioned as a ConfigMap (`grafana_dashboard: "1"`) when `observability.grafanaDashboard.enabled: true`.
 - **OpenTelemetry:** Set `observability.defaultOtlpEndpoint` to inject `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME=voiceplane-<agent>` into agent pods.

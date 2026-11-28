@@ -55,30 +55,33 @@ The trade-offs:
 
 ### Rotating credentials
 
-This chart's own pods (gateway, operator, dashboard, SIP, coturn) carry per-component Secret checksums and roll when a credential they read changes. The dependency charts cannot see those checksums:
+This chart's own pods (gateway, operator, dashboard, SIP, coturn) carry per-component Secret checksums and roll when a credential they read changes. Valkey and livekit-server read theirs only at start-up (Valkey its password from `<release>-valkey-auth`; livekit-server its key file, mounted with `subPath`, which never refreshes), and their charts cannot hash a Secret this chart renders. So the chart puts a truncated digest of each (no secret material) on their pods as `voiceplane.io/credentials-digest` (on the Valkey HAProxy too, when enabled): changing `redis.password` or `livekit.apiSecret` restarts them in the same `helm upgrade`, and `helm upgrade --wait` finishes once every client has reconnected with the new value. Restarting the standalone Valkey is a short Redis outage; the clients reconnect on their own.
 
-- **Valkey** reads its password from `<release>-valkey-auth` at start-up and does not roll when `redis.password` changes.
-- **livekit-server** mounts its key file with `subPath`, which never refreshes, so it does not roll when `livekit.apiSecret` changes. It does roll when its `livekit:` block changes (a new Redis password literal).
-
-After rotating either credential, restart them yourself:
+A rotation inside `redis.existingSecret` / `livekit.existingSecret` is picked up the same way at the next `helm upgrade`, because the chart looks those Secrets up. `helm template` and GitOps renders cannot look them up: after rotating a pre-created Secret there, restart the servers yourself:
 
 ```bash
 kubectl -n voiceplane-system rollout restart deploy/voiceplane-valkey deploy/voiceplane-livekit-server
 ```
 
+The upgrade notes say which servers a rotation restarted (the chart compares the digests with the previous release's `<release>-server-credentials` ConfigMap). The first upgrade to a chart version with these annotations restarts Valkey and livekit-server once, because the annotation is new.
+
 ## Quick Install (Cluster with Access)
 
-When installing directly with `helm upgrade --install`, the chart generates strong random credentials. They stay stable across upgrades through a Kubernetes `Secret` lookup. It also discovers the Kubernetes API server `EndpointSlice` IPs and the `default/kubernetes` Service VIP for the egress NetworkPolicies:
+When installing directly with `helm upgrade --install`, the chart generates strong random credentials. They stay stable across upgrades through a Kubernetes `Secret` lookup. With `productionGuard` (the default) and NetworkPolicies on, list the Kubernetes API server addresses for the gateway and operator egress policies in `networkPolicy.apiServerCidrs`: addresses discovered at render time would be frozen into the policies, and a managed control plane (EKS, GKE, AKS) that changes its IPs would cut both off until the next upgrade. Use the stable ranges (the control-plane endpoint subnet or private endpoint CIDR) plus the `default/kubernetes` Service IP. If you leave it empty, the render fails and prints what it discovered:
 
 ```bash
+kubectl get endpointslice -n default kubernetes   # control-plane endpoints
+kubectl get svc -n default kubernetes             # Service IP (e.g. 10.96.0.1)
 helm upgrade --install voiceplane charts/voiceplane \
   --namespace voiceplane-system \
   --create-namespace \
   --set gateway.publicUrl="https://voiceplane.example.com" \
-  --set livekit.clientUrl="wss://livekit.example.com"
+  --set livekit.clientUrl="wss://livekit.example.com" \
+  --set "networkPolicy.apiServerCidrs[0]=10.0.0.0/28" \
+  --set "networkPolicy.apiServerCidrs[1]=10.96.0.1/32"
 ```
 
-The install notes print the admin password command, the dashboard URL and the API server endpoints the NetworkPolicies were built from. Pin those endpoints with `networkPolicy.apiServerCidrs` so a later control-plane IP change does not cut the gateway and operator off. Check the release with:
+The install notes print the admin password command and the dashboard URL. Check the release with:
 
 ```bash
 helm test voiceplane -n voiceplane-system
@@ -119,6 +122,15 @@ When upgrading without your values file, use `--reset-then-reuse-values` rather 
 The SIP objects keep their names (`<release>-livekit-sip`), so its LoadBalancer address survives the upgrade. The SIP Service now sets `externalTrafficPolicy: Local` (`sip.service.externalTrafficPolicy`), so the bridge sees carriers' own addresses instead of a node address after kube-proxy SNAT; on a LoadBalancer only nodes running the bridge then receive traffic. The SIP pod rolls once: it now gets `terminationGracePeriodSeconds: 3600` so a rollout drains active calls instead of cutting them after 30 seconds. livekit-server now rolls out one pod at a time (`livekit-server.deploymentStrategy`: `maxSurge: 0`, `maxUnavailable: 1`): its chart binds the RTC ports as hostPorts, so the default surge pod stayed Pending wherever every node already ran LiveKit (on a single node, every rollout).
 
 With `sip.podHostNetwork` or `livekit-server.podHostNetwork` on, `networkPolicy.hostNetworkDiscovery` is on by default: on upgrade the operator gains cluster-wide read access to Nodes and CiliumNodes and starts maintaining `voiceplane-agents-host-network` NetworkPolicies in the tenant namespaces (and, with NetworkPolicy enabled, `voiceplane-host-network-*` in the release namespace), and an admission policy limits which NetworkPolicies it may write. Whoever runs `helm upgrade` must be allowed to grant that access. An existing `networkPolicy.hostNetworkCidrs` keeps working alongside; set `networkPolicy.hostNetworkDiscovery.enabled: false` to keep only the static list.
+
+### Upgrading to the 2026-11 review fixes
+
+- **API server CIDRs.** `networkPolicy.apiServerCidrs` is now required with `productionGuard` and `networkPolicy.enabled` (see Quick Install). Existing releases that relied on discovery fail the next `helm upgrade` until it is set; the error lists the currently discovered addresses.
+- **One-time roll of every chart pod.** Pod templates no longer carry `helm.sh/chart` and `app.kubernetes.io/version`, so later chart bumps do not restart SIP, coturn and the rest (Deployment selectors are unchanged). Removing the labels rolls gateway, operator, dashboard, SIP and coturn once, on this upgrade. Valkey also restarts once (its config gains `maxmemory`).
+- **Gateway rollouts drain calls.** `gateway.terminationGracePeriodSeconds` is now 600 and bounds how long proxied WebSocket and telephony calls survive a rollout: with more than one replica the pod's preStop hook (`python -m voiceplane_gateway.drain`) fails readiness and waits up to `terminationGracePeriodSeconds - 15` s (`VOICEPLANE_SHUTDOWN_DRAIN_SECONDS`) for them to end. Rolling updates use `maxUnavailable: 0`. Raise the grace period towards your longest calls; a node drain then takes as long.
+- **Gateway PDB.** The default is now `maxUnavailable: 10%` (`pdb.gatewayMaxUnavailable`). Set `pdb.gatewayMinAvailable: 1` to keep the old PDB.
+- **Migrations in a pre-upgrade Job.** On `helm upgrade` with PostgreSQL, a `<release>-gateway-migrations` hook Job (with its own hook NetworkPolicies) runs the migrations before the new gateway pods start (`gateway.migrationsJob`). Keep `helm upgrade --timeout` above its `activeDeadlineSeconds` (600 s). A failed Job stays for `kubectl logs` and fails the upgrade; the old gateway keeps running. Renders without cluster access (Argo CD, Flux) do not include it and the gateway migrates at startup as before.
+- **Valkey sizing.** Valkey now gets 1Gi (guaranteed) and `maxmemory` at 75% of its limit with `noeviction`. Its 1Gi volume is left as it was, because most storage classes cannot resize it on upgrade. On new installs, or where your storage class can expand volumes, give it at least twice the memory limit.
 
 The old Redis and LiveKit Services had different names (`<release>-redis`, `<release>-livekit`). Internal clients are rewired automatically. Anything outside the chart that used them must move to `<release>-valkey` and `<release>-livekit-server` (port 80).
 
@@ -246,6 +258,19 @@ gateway:
 
 The gateway connects with a password-free `DATABASE_URL` and reads the password from the `<release>-postgresql` Secret (`VOICEPLANE_DATABASE_PASSWORD`). The password therefore never appears in a pod spec. PostgreSQL itself reads its passwords from files (`POSTGRES_PASSWORD_FILE`).
 
+PostgreSQL reads those passwords only at initdb. In GitOps renders (`platform.clientSideRender`) the subchart cannot keep generated passwords stable, so the render fails unless `postgresql.auth.existingSecret` or both `auth.password` and `auth.postgresPassword` are set.
+
+**Connections.** Each gateway pod opens up to `gateway.dbPool.size + gateway.dbPool.maxOverflow` connections (5 + 10 by default). PostgreSQL allows 100 by default, which runs out at about 7 replicas under burst (connection errors, then 30 s pool waits). Keep `replicas` (or `autoscaling.maxReplicas`) × pool + about 10 spare below `max_connections`, and raise it with:
+
+```yaml
+postgresql:
+  primary:
+    extendedConfiguration: |
+      max_connections = 300   # restarts PostgreSQL; allow ~10 MB of RAM per connection
+```
+
+The bundled PostgreSQL is a single primary without backups. In production, use an external HA PostgreSQL (a managed service or CloudNativePG) with PgBouncer in transaction mode in front of it.
+
 ## Call Recording (Egress)
 
 ```yaml
@@ -308,6 +333,15 @@ helm template voiceplane charts/voiceplane \
 
 `gateway.proxySharedSecret` then comes from `gateway.existingSecret` (key `proxySharedSecret`). The LiveKit API key defaults to `livekit-server.livekit.webhook.api_key` (`voiceplane`). With `livekit.existingSecret`, the chart cannot read the key offline to build the livekit-server key file. Provide that Secret yourself and name it in `livekit-server.storeKeysInSecret.existingSecret`. The render says so.
 
+## Scaling and Rollouts
+
+- **Gateway.** Set `gateway.autoscaling.enabled` (CPU, `minReplicas`/`maxReplicas`) for an HPA; the Deployment then leaves `replicas` to it. It needs an external or bundled PostgreSQL. With more than one replica, the chart spreads pods softly across nodes and zones, renders the PDB (`maxUnavailable: 10%`), and adds the draining preStop hook. Probe timings are values (`gateway.readinessProbe`, `livenessProbe`, `startupProbe`). `/readyz` reports only local health, so a Redis or PostgreSQL blip does not empty the Service. The startup budget defaults to 180 s.
+- **Valkey.** Holds sessions, warm-pool claims, nonces and revocations. Size `valkey.resources.limits.memory` for the load: about 100 MB per 1,000 internal callbacks/s of nonces, plus a few keys per live session. `maxmemory` follows it at 75%, so a full Valkey refuses writes instead of being OOM-killed. For HA use replication + Sentinel + HAProxy (see `values.yaml`) or a managed Redis (`redis.externalUrl`).
+- **Agent pods.** With the default `reusePolicy: Never`, every call costs a pod delete and a pod create, so scheduler, CNI, kubelet, quota admission and registry latency cap the call rate. For trusted single-tenant agents, use `spec.scaling.reusePolicy: Cooldown` to return pods to the warm pool. Keep `minAgents` above the expected burst. Enable `observability.prometheusRule` to get `VoiceplaneSlowColdStart`, which fires when the p95 cold-start claim exceeds 10 s.
+- **Registry.** `agents.forceImagePullAlways` (default true) makes every agent pod start check the registry. A registry outage then stops warm-pool refills. Put a pull-through mirror in the cluster or region (`platform.mirrorRegistry`). Only on trusted single-tenant clusters, pin agent images by digest and set it false (`IfNotPresent`).
+- **Tenant quotas.** `tenantDefaults.resourceQuota` is per tenant namespace and shared by every agent in it. Size `pods`, `requests.cpu` and `requests.memory` together. With the default 250m / 512Mi request, 32 CPUs fit 128 agent pods whatever `pods` says. An agent that reaches the quota shows `Degraded`.
+- **Node maintenance.** The active-calls PDB (`pdb.activeAgents`, `maxUnavailable: 0` over active and draining agent pods) makes node drains wait until the calls on a node end. That can take as long as the longest call (up to 4 h). Schedule node-pool upgrades in low-traffic windows, or set `pdb.activeAgents.enabled: false` if drains must not wait. Gateway-provisioned tenant namespaces always get this PDB from the gateway.
+
 ## Values Schema
 
 `values.schema.json` types every key of this chart, rejects unknown top-level keys and checks enums (service types, `gateway.auth.mode`, recording backends). It is generated from `values.yaml`:
@@ -328,7 +362,7 @@ The dependency sections are checked by their own charts' schemas. Cross-field an
 | `tenantDefaults.*` | Default `ResourceQuota` (CPU/RAM/ephemeral-storage/GPU/CRD count) and `LimitRange` applied to every tenant namespace. |
 | `agents.*` | Allowlists for `allowedServiceAccounts`, `allowedTolerationKeys`, `allowedNodeSelectorKeys`, and `forceImagePullAlways`. |
 | `operator.*` | Replicas (`> 1` requires `leaderElection: true`), `leaderElection` (`Lease` HA), image, metrics port, resources, scheduling (`nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`). |
-| `gateway.*` | Replicas, `terminationGracePeriodSeconds`, `existingSecret` (application keys and `proxySharedSecret`), `databaseUrl` / `databaseFromSecret`, `recordingStorage` (filesystem; S3 with static keys or the AWS credential chain; GCS with Workload Identity or a key file), `serviceAccount.annotations` (IRSA), `extraEnv` / `extraVolumes` / `extraVolumeMounts`, `auth` (local, OAuth2/OIDC, SAML 2.0, SCIM 2.0), `httpRoute`, `ingress`, `turn`, `sipDefault*`, `moq*`, scheduling. |
+| `gateway.*` | Replicas, `autoscaling` (HPA), `terminationGracePeriodSeconds` (call drain budget), `deploymentStrategy`, probe timings, `migrationsJob`, `dbPool`, `redisMaxConnections`, `existingSecret` (application keys and `proxySharedSecret`), `databaseUrl` / `databaseFromSecret`, `recordingStorage` (filesystem; S3 with static keys or the AWS credential chain; GCS with Workload Identity or a key file), `serviceAccount.annotations` (IRSA), `extraEnv` / `extraVolumes` / `extraVolumeMounts`, `auth` (local, OAuth2/OIDC, SAML 2.0, SCIM 2.0), `httpRoute`, `ingress`, `turn`, `sipDefault*`, `moq*`, scheduling. |
 | `dashboard.*` | React + Vite unprivileged Nginx SPA (`readOnlyRootFilesystem`), replicas, service, `cspConnectSrc`, scheduling. |
 | `redis.*` | Client settings: `password` / `existingSecret` (the bundled Valkey's password too), or `externalUrl` (credential-free `redis://` / `rediss://`) + `username` for your own Redis. |
 | `valkey.*` | The Valkey dependency (persistence, replication / Sentinel + HAProxy, resources, ...). |
@@ -339,6 +373,6 @@ The dependency sections are checked by their own charts' schemas. Cross-field an
 | `sip.*` | PSTN/SIP bridge (livekit/sip), laid out like the official LiveKit charts; `sip.sip` is its `config.yaml`. Metrics go to the cluster-internal `<release>-livekit-sip-metrics` Service, never the public SIP Service. |
 | `observability.*` | `defaultOtlpEndpoint`, `serviceMonitor` (`labels`, `interval`, `scrapeTimeout`), `prometheusRule` (`labels`), `grafanaDashboard`. |
 | `networkPolicy.*` | Release-namespace default-deny plus per-component policies (including the dependencies' pods), tenant isolation, DNS egress (`dns.nodeLocalCidrs` for NodeLocal DNSCache), `apiServerCidrs`, `allowedEgressCidrs`, `livekitEgressAllowedEgressCidrs`, `hostNetworkDiscovery` (operator-maintained node-address policies for host-network SIP / livekit-server, on default) and `hostNetworkCidrs` (static node CIDRs for the same rules). |
-| `pdb.*` | Protects both `active` and `draining` voice call pods (`maxUnavailable: 0`) and HA Gateway pods. |
+| `pdb.*` | Protects both `active` and `draining` voice call pods (`maxUnavailable: 0`) and HA Gateway pods (`gatewayMaxUnavailable`, 10% by default, or `gatewayMinAvailable`). |
 
 For full production configuration examples, see [docs/deployment.md](../../docs/deployment.md) and [values.yaml](values.yaml).

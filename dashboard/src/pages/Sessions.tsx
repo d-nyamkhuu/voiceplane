@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useSessionList } from "./useSessionList";
 import {
   Activity,
   ChevronDown,
@@ -31,14 +32,19 @@ import {
 } from "../components/ui";
 
 interface Props {
-  sessions: SessionRecord[];
   canOperate: boolean;
-  initialLoading: boolean;
+  /** The header's Live/Paused toggle. */
+  liveSyncPaused: boolean;
+  pollIntervalMs: number;
+  /** Bumped by the header Refresh button. */
+  refreshSeq: number;
   initialStatusFilter?: string | null;
   onConsumeStatusFilter?: () => void;
   onInspectPodLogs: (podName: string, podNamespace: string) => void;
-  onRefresh: () => void;
+  onUnauthorized?: () => void;
 }
+
+const SEARCH_DEBOUNCE_MS = 300;
 
 function formatLiveDuration(startedAt: string, nowMs: number): string {
   const start = new Date(startedAt).getTime();
@@ -50,13 +56,14 @@ function formatLiveDuration(startedAt: string, nowMs: number): string {
 }
 
 export function Sessions({
-  sessions,
   canOperate,
-  initialLoading,
+  liveSyncPaused,
+  pollIntervalMs,
+  refreshSeq,
   initialStatusFilter,
   onConsumeStatusFilter,
   onInspectPodLogs,
-  onRefresh
+  onUnauthorized
 }: Props) {
   const toast = useToast();
   const activeNs = getActiveNamespace();
@@ -70,6 +77,35 @@ export function Sessions({
   const [timelineSession, setTimelineSession] = useState<SessionRecord | null>(null);
   const [stopping, setStopping] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedQuery(query.trim()), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(id);
+  }, [query]);
+
+  // Status and search are applied by the gateway; the newest page is polled and
+  // older rows load on demand (keyset `before` cursor).
+  const {
+    rows: sessions,
+    visibleRows: filtered,
+    loading: initialLoading,
+    loadingMore,
+    hasMore,
+    error: listError,
+    pagingFallback,
+    reload,
+    loadMore
+  } = useSessionList({
+    activeNs,
+    status: statusFilter,
+    search: debouncedQuery,
+    paused: liveSyncPaused,
+    pollIntervalMs,
+    refreshSeq,
+    onUnauthorized
+  });
+  const onRefresh = () => void reload();
 
   useEffect(() => {
     if (initialStatusFilter) {
@@ -193,18 +229,6 @@ export function Sessions({
     }
   }
 
-  const filtered = sessions.filter((s) => {
-    if (statusFilter !== "all" && s.status !== statusFilter) return false;
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      s.sessionId.toLowerCase().includes(q) ||
-      s.agentName.toLowerCase().includes(q) ||
-      s.podName.toLowerCase().includes(q) ||
-      s.namespace.toLowerCase().includes(q)
-    );
-  });
-
   const finishedCount = (analytics?.completedSessions ?? 0) + (analytics?.errorSessions ?? 0);
   const successRate =
     finishedCount > 0
@@ -305,7 +329,7 @@ export function Sessions({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search session ID, agent, pod, or namespace..."
+            placeholder="Search session ID, agent, or pod..."
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-900 shadow-2xs placeholder:text-slate-400"
           />
         </div>
@@ -326,6 +350,19 @@ export function Sessions({
           ))}
         </div>
       </div>
+
+      {listError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+          <span>Could not load sessions: {listError}</span>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="shrink-0 font-semibold text-amber-800 underline hover:text-amber-950"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Sessions Table */}
       {initialLoading ? (
@@ -564,6 +601,25 @@ export function Sessions({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {!initialLoading && (hasMore || sessions.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+          <span className="tabular-nums">
+            Showing {filtered.length.toLocaleString()} session{filtered.length === 1 ? "" : "s"}
+            {pagingFallback ? " (this gateway does not support paging cursors)" : ""}
+          </span>
+          {hasMore && (
+            <button
+              type="button"
+              onClick={() => void loadMore()}
+              disabled={loadingMore}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 font-medium text-slate-700 shadow-2xs hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-50"
+            >
+              {loadingMore ? "Loading…" : "Load older sessions"}
+            </button>
+          )}
         </div>
       )}
 

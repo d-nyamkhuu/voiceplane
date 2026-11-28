@@ -10,16 +10,21 @@ and operational logs are pruned periodically according to configured retention p
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import math
 import random
+import re
 import secrets
+import time
 import uuid
 import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Index,
@@ -27,14 +32,18 @@ from sqlalchemy import (
     LargeBinary,
     String,
     Text,
+    and_,
     case,
     delete,
     event,
     func,
+    or_,
     select,
     text,
     update,
 )
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
@@ -108,6 +117,98 @@ def _percentile(sorted_vals: list[float], pct: float) -> float | None:
     return round(sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f), 1)
 
 
+# ---------- Keyset pagination & SQL scope helpers ----------
+
+Cursor = tuple[datetime, str]
+
+
+def encode_cursor(ts: datetime, row_id: str) -> str:
+    """Opaque keyset cursor for ``(timestamp, id)`` pagination (``X-Next-Cursor`` header)."""
+    raw = json.dumps([_as_utc(ts).isoformat(), row_id], separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor: str) -> Cursor:
+    """Inverse of :func:`encode_cursor`; raises ``ValueError`` on anything malformed."""
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        ts_raw, row_id = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        ts = datetime.fromisoformat(str(ts_raw))
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor") from exc
+    if not isinstance(row_id, str) or not row_id:
+        raise ValueError("Invalid pagination cursor")
+    return _as_utc(ts).astimezone(UTC), row_id
+
+
+def _normalize_cursor(cursor: Cursor | None) -> Cursor | None:
+    if cursor is None:
+        return None
+    ts, row_id = cursor
+    return _as_utc(ts).astimezone(UTC), row_id
+
+
+def _keyset_after(ts_col: Any, id_col: Any, cursor: Cursor, *, descending: bool) -> Any:
+    """Rows strictly after ``cursor`` in ``(ts, id)`` order (DESC or ASC)."""
+    ts, row_id = cursor
+    if descending:
+        return or_(ts_col < ts, and_(ts_col == ts, id_col < row_id))
+    return or_(ts_col > ts, and_(ts_col == ts, id_col > row_id))
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+# Kubernetes namespace names (DNS-1123 labels). Only these are spliced into the JSON-text
+# scope predicate below, so a scope entry can never match across element boundaries.
+_NAMESPACE_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+
+def _ns_subset_clause(column: Any, scope: Collection[str], *, allow_empty: bool) -> Any:
+    """SQL predicate: every namespace in the JSON list ``column`` is in ``scope``.
+
+    ``allowed_namespaces_json`` is written by ``json.dumps(list)``, i.e. ``["a", "b"]``. Each
+    in-scope element ``"ns"`` (quotes included, so ``"a"`` never matches inside ``"ab"``) is
+    removed with nested REPLACE, then the separators; the row is in scope exactly when only
+    ``[]`` is left. A ``"*"`` element, an out-of-scope namespace or corrupted JSON leaves
+    something behind and fails closed, matching :func:`_parse_namespaces`. Works the same on
+    SQLite and PostgreSQL, and needs no join table that pods of the previous release would not
+    maintain during a rollout.
+    """
+    expr: Any = func.coalesce(column, "")
+    for ns in sorted({s for s in scope if _NAMESPACE_NAME_RE.match(s)}):
+        expr = func.replace(expr, f'"{ns}"', "")
+    for sep in (",", " "):
+        expr = func.replace(expr, sep, "")
+    clause = expr == "[]"
+    if not allow_empty:
+        clause = and_(clause, func.replace(func.coalesce(column, ""), " ", "") != "[]")
+    return clause
+
+
+def _no_wildcard_clause(column: Any) -> Any:
+    return ~func.coalesce(column, "").like('%"*"%')
+
+
+def _month_key(ts: datetime) -> str:
+    return _as_utc(ts).astimezone(UTC).strftime("%Y-%m")
+
+
+def _month_start(ts: datetime) -> datetime:
+    return _as_utc(ts).astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _gateway_settings() -> Any:
+    """Process settings for defaults not passed to :class:`SessionStore` explicitly."""
+    try:
+        from voiceplane_gateway.config import GatewaySettings
+
+        return GatewaySettings()
+    except Exception:
+        return None
+
+
 class SessionRow(Base):
     __tablename__ = "sessions"
     __table_args__ = (
@@ -151,6 +252,9 @@ class SessionRow(Base):
 
 # Writers that take "max + 1" numbers retry on a unique-index collision with another replica.
 _NUMBERING_ATTEMPTS = 8
+
+# DB-7: analytics parses runner metrics of at most this many recent sessions (was 5,000).
+_ANALYTICS_METRIC_ROWS = 1000
 
 
 async def _numbering_backoff(attempt: int) -> None:
@@ -230,12 +334,41 @@ def resolve_database_url(database_url: str, password: str = "") -> str:
 class SessionStore:
     """Async repository for session lifecycle metadata."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        pool_size: int | None = None,
+        max_overflow: int | None = None,
+        stats_cache_seconds: float | None = None,
+    ) -> None:
+        """``pool_size`` / ``max_overflow`` (PostgreSQL only, RES-5) and ``stats_cache_seconds``
+        (DB-7) default to ``VOICEPLANE_DB_POOL_SIZE``, ``VOICEPLANE_DB_MAX_OVERFLOW`` and
+        ``VOICEPLANE_DB_STATS_CACHE_SECONDS`` when not given."""
         self.database_url = database_url
         is_sqlite = database_url.startswith("sqlite")
+        settings = (
+            _gateway_settings()
+            if None in (pool_size, max_overflow, stats_cache_seconds)
+            else None
+        )
         engine_kwargs: dict[str, Any] = {"future": True, "pool_pre_ping": True}
         if not is_sqlite:
             engine_kwargs["pool_recycle"] = 1800
+            engine_kwargs["pool_size"] = int(
+                pool_size if pool_size is not None else getattr(settings, "db_pool_size", 5)
+            )
+            engine_kwargs["max_overflow"] = int(
+                max_overflow
+                if max_overflow is not None
+                else getattr(settings, "db_max_overflow", 10)
+            )
+        self.stats_cache_seconds = float(
+            stats_cache_seconds
+            if stats_cache_seconds is not None
+            else getattr(settings, "db_stats_cache_seconds", 0.0)
+        )
+        self._stats_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
         self.engine: AsyncEngine = create_async_engine(database_url, **engine_kwargs)
         if is_sqlite and ":memory:" not in database_url:
 
@@ -283,6 +416,68 @@ class SessionStore:
             await db.commit()
             await db.refresh(row)
         return row
+
+    def _dialect_insert(self, table: Any) -> Any:
+        """``INSERT`` construct with ``ON CONFLICT`` support for the engine's dialect."""
+        if self.engine.dialect.name == "postgresql":
+            return pg_insert(table)
+        return sqlite_insert(table)
+
+    async def _cached_stat(self, key: tuple[Any, ...], loader: Callable[[], Awaitable[Any]]) -> Any:
+        """Per-replica TTL cache for dashboard aggregates (DB-7), keyed by the exact scope.
+
+        Concurrent misses for one key share a single query. Values may be up to
+        ``stats_cache_seconds`` stale; nothing on the call-setup path reads through it.
+        """
+        ttl = self.stats_cache_seconds
+        if ttl <= 0:
+            return await loader()
+        hit = self._stats_cache.get(key)
+        if hit is not None and hit[0] > time.monotonic():
+            return hit[1]
+        async with self._key_lock(f"stat:{key!r}"):
+            hit = self._stats_cache.get(key)
+            if hit is not None and hit[0] > time.monotonic():
+                return hit[1]
+            value = await loader()
+            if len(self._stats_cache) >= 4096:
+                self._stats_cache.clear()
+            self._stats_cache[key] = (time.monotonic() + ttl, value)
+            return value
+
+    async def _bump_org_usage(
+        self,
+        db: Any,
+        namespace: str,
+        started_at: datetime,
+        *,
+        sessions: int = 0,
+        settled_ms: int = 0,
+    ) -> None:
+        """Adjust an existing monthly usage rollup row inside the caller's transaction (DB-1).
+
+        A missing row is left missing: :meth:`_org_usage_rows` seeds it from ``sessions``
+        (which already contains this change), so nothing is counted twice.
+        """
+        if not sessions and not settled_ms:
+            return
+        values: dict[str, Any] = {"updated_at": datetime.now(UTC)}
+        if sessions:
+            values["session_count"] = case(
+                (OrgUsageMonthlyRow.session_count + sessions < 0, 0),
+                else_=OrgUsageMonthlyRow.session_count + sessions,
+            )
+        if settled_ms:
+            values["settled_ms"] = OrgUsageMonthlyRow.settled_ms + settled_ms
+        await db.execute(
+            update(OrgUsageMonthlyRow)
+            .where(
+                OrgUsageMonthlyRow.namespace == namespace,
+                OrgUsageMonthlyRow.month == _month_key(started_at),
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
 
     async def create_session(
         self,
@@ -338,6 +533,8 @@ class SessionStore:
         async with self.session_factory() as db:
             db.add(row)
             db.add(start_ev)
+            await db.flush()
+            await self._bump_org_usage(db, namespace, now, sessions=1)
             await db.commit()
             await db.refresh(row)
             return row.to_response()
@@ -388,6 +585,10 @@ class SessionStore:
                 )
                 if (result.rowcount or 0) == 1:
                     updated = True
+                    if duration_ms > 0:
+                        await self._bump_org_usage(
+                            db, row.namespace, started, settled_ms=duration_ms
+                        )
                     break
                 await db.rollback()
                 db.expire_all()
@@ -501,12 +702,22 @@ class SessionStore:
     async def delete_session(self, session_id: str) -> bool:
         """Delete an aborted pre-activation session row and its initial timeline event."""
         async with self.session_factory() as db:
+            found = (
+                await db.execute(
+                    select(SessionRow.namespace, SessionRow.started_at).where(
+                        SessionRow.session_id == session_id
+                    )
+                )
+            ).first()
             await db.execute(
                 delete(SessionEventRow).where(SessionEventRow.session_id == session_id)
             )
             res = await db.execute(delete(SessionRow).where(SessionRow.session_id == session_id))
+            deleted = int(res.rowcount or 0) > 0
+            if deleted and found is not None:
+                await self._bump_org_usage(db, found[0], found[1], sessions=-1)
             await db.commit()
-            return int(res.rowcount or 0) > 0
+            return deleted
 
     async def list_sessions(
         self,
@@ -515,8 +726,41 @@ class SessionStore:
         namespace: str | None = None,
         namespaces: list[str] | None = None,
         limit: int = 100,
+        *,
+        search: str | None = None,
+        before: Cursor | None = None,
     ) -> list[SessionRecordResponse]:
-        stmt = select(SessionRow).order_by(SessionRow.started_at.desc()).limit(limit)
+        """Newest first, ordered ``(started_at DESC, session_id DESC)``.
+
+        ``search`` is a case-insensitive substring match on session id, agent name or pod name;
+        ``before`` is a keyset cursor (the last row's ``(startedAt, sessionId)``) returning only
+        strictly older rows.
+        """
+        stmt = (
+            select(SessionRow)
+            .order_by(SessionRow.started_at.desc(), SessionRow.session_id.desc())
+            .limit(limit)
+        )
+        needle = (search or "").strip().lower()
+        if needle:
+            pattern = f"%{_like_escape(needle)}%"
+            stmt = stmt.where(
+                or_(
+                    *(
+                        func.lower(col).like(pattern, escape="\\")
+                        for col in (
+                            SessionRow.session_id,
+                            SessionRow.agent_name,
+                            SessionRow.pod_name,
+                        )
+                    )
+                )
+            )
+        cursor = _normalize_cursor(before)
+        if cursor is not None:
+            stmt = stmt.where(
+                _keyset_after(SessionRow.started_at, SessionRow.session_id, cursor, descending=True)
+            )
         if agent_name:
             stmt = stmt.where(SessionRow.agent_name == agent_name)
         if status:
@@ -530,18 +774,29 @@ class SessionStore:
             return [r.to_response() for r in result.scalars().all()]
 
     async def count_sessions(self, namespace: str | None = None) -> tuple[int, int]:
-        """Return (active_sessions, total_sessions)."""
+        """Return (active_sessions, total_sessions).
+
+        The active count walks the ``(namespace, status)`` / ``status`` index, bounded by the
+        number of live calls, so it stays exact. The total over the whole table is served
+        from the per-scope stats cache (DB-7).
+        """
+        scoped = bool(namespace and namespace != "*")
+        active_stmt = select(func.count(SessionRow.session_id)).where(
+            SessionRow.status == "active"
+        )
+        total_stmt = select(func.count(SessionRow.session_id))
+        if scoped:
+            active_stmt = active_stmt.where(SessionRow.namespace == namespace)
+            total_stmt = total_stmt.where(SessionRow.namespace == namespace)
+
+        async def load_total() -> int:
+            async with self.session_factory() as db:
+                return int((await db.execute(total_stmt)).scalar_one() or 0)
+
         async with self.session_factory() as db:
-            total_stmt = select(func.count(SessionRow.session_id))
-            active_stmt = select(func.count(SessionRow.session_id)).where(
-                SessionRow.status == "active"
-            )
-            if namespace and namespace != "*":
-                total_stmt = total_stmt.where(SessionRow.namespace == namespace)
-                active_stmt = active_stmt.where(SessionRow.namespace == namespace)
-            total = (await db.execute(total_stmt)).scalar_one()
-            active = (await db.execute(active_stmt)).scalar_one()
-            return int(active), int(total)
+            active = int((await db.execute(active_stmt)).scalar_one() or 0)
+        total = await self._cached_stat(("total", namespace if scoped else "*"), load_total)
+        return active, max(total, active)
 
     # ---------- Users & RBAC ----------
 
@@ -575,9 +830,43 @@ class SessionStore:
             await db.refresh(row)
             return row.to_response()
 
-    async def list_users(self) -> list[UserResponse]:
+    async def list_users(
+        self,
+        *,
+        max_role: str | None = None,
+        within_namespaces: Collection[str] | None = None,
+        exclude_wildcard: bool = False,
+        limit: int | None = None,
+        after: Cursor | None = None,
+    ) -> list[UserResponse]:
+        """Users ordered ``(created_at, id)``; every filter runs in SQL (DB-8).
+
+        ``max_role`` keeps roles at or below that level; ``within_namespaces`` keeps users whose
+        namespaces are all inside it (no ``*``; an empty list qualifies, as in
+        ``can_manage_scoped_resource``); ``exclude_wildcard`` drops ``*`` users. With no
+        arguments every user is returned, as before.
+        """
+        stmt = select(UserRow).order_by(UserRow.created_at.asc(), UserRow.id.asc())
+        if max_role is not None:
+            level = ROLE_LEVEL.get(max_role, 0)
+            stmt = stmt.where(UserRow.role.in_([r for r, lv in ROLE_LEVEL.items() if lv <= level]))
+        if within_namespaces is not None:
+            stmt = stmt.where(
+                _ns_subset_clause(
+                    UserRow.allowed_namespaces_json, within_namespaces, allow_empty=True
+                )
+            )
+        if exclude_wildcard:
+            stmt = stmt.where(_no_wildcard_clause(UserRow.allowed_namespaces_json))
+        cursor = _normalize_cursor(after)
+        if cursor is not None:
+            stmt = stmt.where(
+                _keyset_after(UserRow.created_at, UserRow.id, cursor, descending=False)
+            )
+        if limit is not None:
+            stmt = stmt.limit(max(1, limit))
         async with self.session_factory() as db:
-            res = await db.execute(select(UserRow).order_by(UserRow.created_at.asc()))
+            res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
 
     async def list_users_paginated(
@@ -588,28 +877,52 @@ class SessionStore:
         auth_providers: tuple[str, ...] | None = None,
         offset: int = 0,
         limit: int = 100,
+        scope: Collection[str] | None = None,
+        exclude_roles: Collection[str] | None = None,
+        after: Cursor | None = None,
     ) -> tuple[list[UserResponse], int]:
-        """SQL-filtered and paginated user listing (avoids full-table loads in SCIM)."""
-        filters = []
+        """SQL-filtered and paginated user listing for SCIM (DB-6).
+
+        ``scope`` (a tenant SCIM token's namespaces) keeps only users with a non-empty
+        namespace list entirely inside it, evaluated in SQL so ``total`` is exact and nothing is
+        truncated. Emails are stored lower-cased, so ``email`` compares the column directly
+        (index-friendly); ``externalId`` uses the ``lower(external_id)`` expression index.
+        Pages by ``offset`` (SCIM ``startIndex``) or, when ``after`` is given, by keyset on
+        ``(created_at, id)``.
+        """
+        filters: list[Any] = []
         if auth_providers is not None:
             filters.append(UserRow.auth_provider.in_(auth_providers))
         if email is not None:
-            filters.append(func.lower(UserRow.email) == email.strip().lower())
+            filters.append(UserRow.email == email.strip().lower())
         if external_id is not None:
+            ext = external_id.strip().lower()
+            if ext:
+                filters.append(func.lower(UserRow.external_id) == ext)
+            else:
+                filters.append(or_(UserRow.external_id.is_(None), UserRow.external_id == ""))
+        if scope is not None:
             filters.append(
-                func.lower(func.coalesce(UserRow.external_id, ""))
-                == external_id.strip().lower()
+                _ns_subset_clause(UserRow.allowed_namespaces_json, scope, allow_empty=False)
             )
+        if exclude_roles:
+            filters.append(UserRow.role.not_in(list(exclude_roles)))
         async with self.session_factory() as db:
             count_stmt = select(func.count(UserRow.id)).where(*filters)
             total = int((await db.execute(count_stmt)).scalar_one() or 0)
             page_stmt = (
                 select(UserRow)
                 .where(*filters)
-                .order_by(UserRow.created_at.asc())
-                .offset(max(0, offset))
+                .order_by(UserRow.created_at.asc(), UserRow.id.asc())
                 .limit(max(1, limit))
             )
+            cursor = _normalize_cursor(after)
+            if cursor is not None:
+                page_stmt = page_stmt.where(
+                    _keyset_after(UserRow.created_at, UserRow.id, cursor, descending=False)
+                )
+            else:
+                page_stmt = page_stmt.offset(max(0, offset))
             rows = (await db.execute(page_stmt)).scalars().all()
             return [r.to_response() for r in rows], total
 
@@ -858,10 +1171,37 @@ class SessionStore:
             base = row.to_response()
             return ApiKeyCreatedResponse(**base.model_dump(), key=plaintext)
 
-    async def list_api_keys(self, include_revoked: bool = True) -> list[ApiKeyResponse]:
-        stmt = select(ApiKeyRow).order_by(ApiKeyRow.created_at.desc())
+    async def list_api_keys(
+        self,
+        include_revoked: bool = True,
+        *,
+        exclude_roles: Collection[str] | None = None,
+        within_namespaces: Collection[str] | None = None,
+        limit: int | None = None,
+        before: Cursor | None = None,
+    ) -> list[ApiKeyResponse]:
+        """Newest first, ``(created_at DESC, id DESC)``; filters run in SQL (DB-8).
+
+        ``within_namespaces`` keeps keys whose namespaces are all inside it (never ``*``).
+        """
+        stmt = select(ApiKeyRow).order_by(ApiKeyRow.created_at.desc(), ApiKeyRow.id.desc())
         if not include_revoked:
             stmt = stmt.where(ApiKeyRow.revoked_at.is_(None))
+        if exclude_roles:
+            stmt = stmt.where(ApiKeyRow.role.not_in(list(exclude_roles)))
+        if within_namespaces is not None:
+            stmt = stmt.where(
+                _ns_subset_clause(
+                    ApiKeyRow.allowed_namespaces_json, within_namespaces, allow_empty=True
+                )
+            )
+        cursor = _normalize_cursor(before)
+        if cursor is not None:
+            stmt = stmt.where(
+                _keyset_after(ApiKeyRow.created_at, ApiKeyRow.id, cursor, descending=True)
+            )
+        if limit is not None:
+            stmt = stmt.limit(max(1, limit))
         async with self.session_factory() as db:
             res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
@@ -926,6 +1266,7 @@ class SessionStore:
         ip_address: str | None = None,
         outcome: str = "success",
         details: dict[str, Any] | None = None,
+        namespace: str | None = None,
     ) -> AuditLogResponse:
         row = AuditLogRow(
             id=str(uuid.uuid4()),
@@ -939,8 +1280,28 @@ class SessionStore:
             ip_address=ip_address,
             outcome=outcome,
             details_json=json.dumps(details or {}),
+            namespace=namespace,
         )
         return (await self._insert(row)).to_response()
+
+    def _audit_log_query(
+        self,
+        *,
+        action: str | None,
+        actor_email: str | None,
+        resource_type: str | None,
+        namespaces: Collection[str] | None,
+    ) -> Any:
+        stmt = select(AuditLogRow).order_by(AuditLogRow.timestamp.desc(), AuditLogRow.id.desc())
+        if action:
+            stmt = stmt.where(AuditLogRow.action == action)
+        if actor_email:
+            stmt = stmt.where(AuditLogRow.actor_email == actor_email)
+        if resource_type:
+            stmt = stmt.where(AuditLogRow.resource_type == resource_type)
+        if namespaces is not None:
+            stmt = stmt.where(AuditLogRow.namespace.in_(list(namespaces)))
+        return stmt
 
     async def list_audit_logs(
         self,
@@ -948,17 +1309,61 @@ class SessionStore:
         actor_email: str | None = None,
         resource_type: str | None = None,
         limit: int = 200,
+        *,
+        namespaces: Collection[str] | None = None,
+        before: Cursor | None = None,
     ) -> list[AuditLogResponse]:
-        stmt = select(AuditLogRow).order_by(AuditLogRow.timestamp.desc()).limit(limit)
-        if action:
-            stmt = stmt.where(AuditLogRow.action == action)
-        if actor_email:
-            stmt = stmt.where(AuditLogRow.actor_email == actor_email)
-        if resource_type:
-            stmt = stmt.where(AuditLogRow.resource_type == resource_type)
+        """Newest first, ``(timestamp DESC, id DESC)`` (DB-5).
+
+        ``namespaces`` limits to rows recorded for those tenants (rows without a namespace are
+        cluster-level and never match); ``before`` is a keyset cursor from the previous page.
+        """
+        stmt = self._audit_log_query(
+            action=action,
+            actor_email=actor_email,
+            resource_type=resource_type,
+            namespaces=namespaces,
+        ).limit(limit)
+        cursor = _normalize_cursor(before)
+        if cursor is not None:
+            stmt = stmt.where(
+                _keyset_after(AuditLogRow.timestamp, AuditLogRow.id, cursor, descending=True)
+            )
         async with self.session_factory() as db:
             res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
+
+    async def iter_audit_logs(
+        self,
+        *,
+        action: str | None = None,
+        actor_email: str | None = None,
+        resource_type: str | None = None,
+        namespaces: Collection[str] | None = None,
+        page_size: int = 1000,
+        max_rows: int | None = None,
+    ) -> AsyncIterator[list[AuditLogResponse]]:
+        """Yield matching audit rows page by page (keyset), each page its own short query, so
+        an export of any size streams without holding a transaction or the whole result."""
+        cursor: Cursor | None = None
+        sent = 0
+        while max_rows is None or sent < max_rows:
+            size = page_size if max_rows is None else min(page_size, max_rows - sent)
+            page = await self.list_audit_logs(
+                action=action,
+                actor_email=actor_email,
+                resource_type=resource_type,
+                limit=size,
+                namespaces=namespaces,
+                before=cursor,
+            )
+            if not page:
+                return
+            sent += len(page)
+            yield page
+            if len(page) < size:
+                return
+            cursor = (page[-1].timestamp, page[-1].id)
 
     # ---------- Multi-Tenant Projects ----------
 
@@ -974,9 +1379,26 @@ class SessionStore:
         )
         return (await self._insert(row)).to_response()
 
-    async def list_projects(self) -> list[ProjectResponse]:
+    async def list_projects(
+        self,
+        *,
+        namespaces: Collection[str] | None = None,
+        limit: int | None = None,
+        after: Cursor | None = None,
+    ) -> list[ProjectResponse]:
+        """Oldest first, ``(created_at, id)``; ``namespaces`` filters in SQL (DB-8)."""
+        stmt = select(ProjectRow).order_by(ProjectRow.created_at.asc(), ProjectRow.id.asc())
+        if namespaces is not None:
+            stmt = stmt.where(ProjectRow.namespace.in_(list(namespaces)))
+        cursor = _normalize_cursor(after)
+        if cursor is not None:
+            stmt = stmt.where(
+                _keyset_after(ProjectRow.created_at, ProjectRow.id, cursor, descending=False)
+            )
+        if limit is not None:
+            stmt = stmt.limit(max(1, limit))
         async with self.session_factory() as db:
-            res = await db.execute(select(ProjectRow).order_by(ProjectRow.created_at.asc()))
+            res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
 
     async def get_project(self, project_id: str) -> ProjectResponse | None:
@@ -1011,7 +1433,9 @@ class SessionStore:
         revoked), and webhooks bound to it are deleted, so access cannot survive deletion or
         carry over to a future project that reuses the namespace name. The tenant's sessions,
         timelines, recordings, agent revisions and webhook deliveries are purged too (S3), so a
-        later project given the same namespace starts empty. Audit logs are kept on purpose.
+        later project given the same namespace starts empty. Audit logs are kept on purpose,
+        but untagged from the namespace (DB-5), so the admins of a future organization that
+        reuses the name can never read this tenant's trail.
         External recording objects must be deleted by the caller first
         (:meth:`list_namespace_recording_uris`).
         """
@@ -1059,6 +1483,15 @@ class SessionStore:
             quota = await db.get(OrgQuotaRow, namespace)
             if quota is not None:
                 await db.delete(quota)
+            await db.execute(
+                delete(OrgUsageMonthlyRow).where(OrgUsageMonthlyRow.namespace == namespace)
+            )
+            await db.execute(
+                update(AuditLogRow)
+                .where(AuditLogRow.namespace == namespace)
+                .values(namespace=None)
+                .execution_options(synchronize_session=False)
+            )
             await db.delete(row)
             await db.commit()
             return True
@@ -1092,9 +1525,26 @@ class SessionStore:
         base = (await self._insert(row)).to_response()
         return WebhookCreatedResponse(**base.model_dump(), secret=signing_secret)
 
-    async def list_webhooks(self) -> list[WebhookResponse]:
+    async def list_webhooks(
+        self,
+        *,
+        namespaces: Collection[str] | None = None,
+        limit: int | None = None,
+        before: Cursor | None = None,
+    ) -> list[WebhookResponse]:
+        """Newest first, ``(created_at DESC, id DESC)``; ``namespaces`` filters in SQL (DB-8)."""
+        stmt = select(WebhookRow).order_by(WebhookRow.created_at.desc(), WebhookRow.id.desc())
+        if namespaces is not None:
+            stmt = stmt.where(WebhookRow.namespace.in_(list(namespaces)))
+        cursor = _normalize_cursor(before)
+        if cursor is not None:
+            stmt = stmt.where(
+                _keyset_after(WebhookRow.created_at, WebhookRow.id, cursor, descending=True)
+            )
+        if limit is not None:
+            stmt = stmt.limit(max(1, limit))
         async with self.session_factory() as db:
-            res = await db.execute(select(WebhookRow).order_by(WebhookRow.created_at.desc()))
+            res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
 
     async def get_webhook(self, webhook_id: str) -> WebhookRow | None:
@@ -1104,15 +1554,22 @@ class SessionStore:
     async def list_matching_webhooks(
         self, event_type: str, namespace: str = "*"
     ) -> list[WebhookRow]:
+        """Active webhooks subscribed to ``event_type`` for ``namespace`` (DB-2).
+
+        The namespace filter runs in SQL on the ``(namespace, is_active)`` index, so only this
+        tenant's hooks and the cluster-wide ``*`` ones are read; the small remaining set is
+        matched on its event list in Python.
+        """
+        scopes = ["*"] if namespace == "*" else [namespace, "*"]
+        stmt = select(WebhookRow).where(
+            WebhookRow.namespace.in_(scopes), WebhookRow.is_active.is_(True)
+        )
         async with self.session_factory() as db:
-            res = await db.execute(select(WebhookRow).where(WebhookRow.is_active.is_(True)))
+            res = await db.execute(stmt)
             matched: list[WebhookRow] = []
             for row in res.scalars().all():
-                events = json.loads(row.events_json or "[]")
-                ns_ok = row.namespace == "*" or (
-                    namespace != "*" and row.namespace == namespace
-                )
-                if ns_ok and ("*" in events or event_type in events):
+                events = _json_field(row.events_json, [], list)
+                if "*" in events or event_type in events:
                     matched.append(row)
             return matched
 
@@ -1212,77 +1669,206 @@ class SessionStore:
             await db.commit()
         return [r.id for r in rows]
 
+    async def finish_webhook_delivery(
+        self,
+        delivery_id: str,
+        lease_token: str | None,
+        *,
+        status_code: int | None,
+        success: bool,
+        error: str | None,
+        next_retry_at: datetime | None,
+        refund_attempt: bool = False,
+    ) -> bool:
+        """Record a claimed delivery's outcome, fenced by its lease (ERR-7).
+
+        Only the holder of the current ``lease_token`` can write, so a worker whose lease ran
+        out (and whose row another replica re-claimed) can no longer flip a later success back
+        to failure. The attempt was already counted in SQL at claim time; ``refund_attempt``
+        un-counts it when nothing was sent (webhook deleted, attempt cap reached).
+        Returns False when the lease was lost.
+        """
+        if lease_token is None:
+            return False
+        values: dict[str, Any] = {
+            "status_code": status_code,
+            "success": success,
+            "error": error,
+            "next_retry_at": next_retry_at,
+            "lease_token": None,
+        }
+        if refund_attempt:
+            values["attempts"] = case(
+                (WebhookDeliveryRow.attempts > 0, WebhookDeliveryRow.attempts - 1), else_=0
+            )
+        async with self.session_factory() as db:
+            res = await db.execute(
+                update(WebhookDeliveryRow)
+                .where(
+                    WebhookDeliveryRow.id == delivery_id,
+                    WebhookDeliveryRow.lease_token == lease_token,
+                )
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            return (res.rowcount or 0) == 1
+
+    async def release_webhook_delivery(
+        self, delivery_id: str, lease_token: str, *, now: datetime | None = None
+    ) -> bool:
+        """Hand a claimed-but-unstarted delivery back to the queue (attempt not counted)."""
+        async with self.session_factory() as db:
+            res = await db.execute(
+                update(WebhookDeliveryRow)
+                .where(
+                    WebhookDeliveryRow.id == delivery_id,
+                    WebhookDeliveryRow.lease_token == lease_token,
+                )
+                .values(
+                    lease_token=None,
+                    next_retry_at=now or datetime.now(UTC),
+                    attempts=case(
+                        (WebhookDeliveryRow.attempts > 0, WebhookDeliveryRow.attempts - 1),
+                        else_=0,
+                    ),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            return (res.rowcount or 0) == 1
+
+    async def requeue_webhook_delivery(
+        self,
+        delivery_id: str,
+        webhook_id: str,
+        *,
+        max_attempts: int,
+        now: datetime | None = None,
+    ) -> tuple[str, WebhookDeliveryResponse | None]:
+        """Manual retry (ERR-7): put a failed delivery back on the durable queue.
+
+        The worker then delivers it through the normal lease, so a manual retry never races a
+        worker holding the row. Leaves at least one attempt in the budget. Returns
+        ``("queued", row)``, ``("not_found", None)``, ``("delivered", row)`` for a delivery that
+        already succeeded, or ``("in_flight", row)`` while a worker holds a live lease.
+        """
+        ts = now or datetime.now(UTC)
+        cap = max(0, max_attempts - 1)
+        async with self.session_factory() as db:
+            res = await db.execute(
+                update(WebhookDeliveryRow)
+                .where(
+                    WebhookDeliveryRow.id == delivery_id,
+                    WebhookDeliveryRow.webhook_id == webhook_id,
+                    WebhookDeliveryRow.success.is_(False),
+                    or_(
+                        WebhookDeliveryRow.lease_token.is_(None),
+                        WebhookDeliveryRow.next_retry_at.is_(None),
+                        WebhookDeliveryRow.next_retry_at <= ts,
+                    ),
+                )
+                .values(
+                    next_retry_at=ts,
+                    lease_token=None,
+                    attempts=case(
+                        (func.coalesce(WebhookDeliveryRow.attempts, 0) > cap, cap),
+                        else_=func.coalesce(WebhookDeliveryRow.attempts, 0),
+                    ),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            queued = (res.rowcount or 0) == 1
+            row = await db.get(WebhookDeliveryRow, delivery_id, populate_existing=True)
+        if row is None or row.webhook_id != webhook_id:
+            return "not_found", None
+        if queued:
+            return "queued", row.to_response()
+        return ("delivered" if row.success else "in_flight"), row.to_response()
+
     async def claim_due_webhook_deliveries(
         self,
         *,
         limit: int = 10,
         lease_seconds: int = 60,
         now: datetime | None = None,
+        exclude_webhook_ids: Collection[str] | None = None,
     ) -> list[tuple[WebhookDeliveryRow, WebhookRow | None]]:
         """Atomically claim up to ``limit`` due webhook deliveries by extending their lease.
 
         PostgreSQL uses ``SELECT ... FOR UPDATE SKIP LOCKED`` so multiple replicas never claim
         the same delivery. SQLite uses an atomic conditional ``UPDATE`` per candidate row.
+        Every claim stamps a fresh ``lease_token`` (the fence for
+        :meth:`finish_webhook_delivery`) and counts the attempt with ``attempts + 1`` in SQL,
+        so an attempt whose worker died or stalled past its lease still counts toward the cap
+        (ERR-7). ``exclude_webhook_ids`` skips endpoints already at their concurrency cap.
         """
         ts = now or datetime.now(UTC)
         lease_until = ts + timedelta(seconds=max(1, lease_seconds))
+        token = uuid.uuid4().hex
         is_sqlite = self.database_url.startswith("sqlite")
         claimed_rows: list[WebhookDeliveryRow] = []
+        due = [
+            WebhookDeliveryRow.success.is_(False),
+            WebhookDeliveryRow.next_retry_at.is_not(None),
+            WebhookDeliveryRow.next_retry_at <= ts,
+        ]
+        if exclude_webhook_ids:
+            due.append(WebhookDeliveryRow.webhook_id.not_in(list(exclude_webhook_ids)))
+        lease_values = {
+            "next_retry_at": lease_until,
+            "lease_token": token,
+            "attempts": func.coalesce(WebhookDeliveryRow.attempts, 0) + 1,
+        }
 
         async with self.session_factory() as db:
+            claimed_ids: list[str] = []
             if not is_sqlite:
                 stmt = (
-                    select(WebhookDeliveryRow)
-                    .where(
-                        WebhookDeliveryRow.success.is_(False),
-                        WebhookDeliveryRow.next_retry_at.is_not(None),
-                        WebhookDeliveryRow.next_retry_at <= ts,
-                    )
+                    select(WebhookDeliveryRow.id)
+                    .where(*due)
                     .order_by(WebhookDeliveryRow.next_retry_at.asc())
                     .limit(limit)
                     .with_for_update(skip_locked=True)
                 )
-                res = await db.execute(stmt)
-                claimed_rows = list(res.scalars().all())
-                for row in claimed_rows:
-                    row.next_retry_at = lease_until
-                if claimed_rows:
-                    await db.commit()
+                claimed_ids = list((await db.execute(stmt)).scalars().all())
+                if claimed_ids:
+                    await db.execute(
+                        update(WebhookDeliveryRow)
+                        .where(WebhookDeliveryRow.id.in_(claimed_ids))
+                        .values(**lease_values)
+                        .execution_options(synchronize_session=False)
+                    )
             else:
                 cand_stmt = (
                     select(WebhookDeliveryRow.id)
-                    .where(
-                        WebhookDeliveryRow.success.is_(False),
-                        WebhookDeliveryRow.next_retry_at.is_not(None),
-                        WebhookDeliveryRow.next_retry_at <= ts,
-                    )
+                    .where(*due)
                     .order_by(WebhookDeliveryRow.next_retry_at.asc())
                     .limit(limit)
                 )
                 cand_ids = list((await db.execute(cand_stmt)).scalars().all())
-                claimed_ids: list[str] = []
                 for cid in cand_ids:
                     upd = await db.execute(
                         update(WebhookDeliveryRow)
-                        .where(
-                            WebhookDeliveryRow.id == cid,
-                            WebhookDeliveryRow.success.is_(False),
-                            WebhookDeliveryRow.next_retry_at.is_not(None),
-                            WebhookDeliveryRow.next_retry_at <= ts,
-                        )
-                        .values(next_retry_at=lease_until)
+                        .where(WebhookDeliveryRow.id == cid, *due)
+                        .values(**lease_values)
                         .execution_options(synchronize_session=False)
                     )
                     if (upd.rowcount or 0) == 1:
                         claimed_ids.append(cid)
-                if claimed_ids:
-                    await db.commit()
-                    fetched = await db.execute(
-                        select(WebhookDeliveryRow)
-                        .where(WebhookDeliveryRow.id.in_(claimed_ids))
-                        .order_by(WebhookDeliveryRow.created_at.asc())
+            if claimed_ids:
+                await db.commit()
+                fetched = await db.execute(
+                    select(WebhookDeliveryRow)
+                    .where(
+                        WebhookDeliveryRow.id.in_(claimed_ids),
+                        WebhookDeliveryRow.lease_token == token,
                     )
-                    claimed_rows = list(fetched.scalars().all())
+                    .order_by(WebhookDeliveryRow.created_at.asc(), WebhookDeliveryRow.id.asc())
+                    .execution_options(populate_existing=True)
+                )
+                claimed_rows = list(fetched.scalars().all())
 
             if not claimed_rows:
                 return []
@@ -1293,14 +1879,21 @@ class SessionStore:
             return [(row, hooks_by_id.get(row.webhook_id)) for row in claimed_rows]
 
     async def list_webhook_deliveries(
-        self, webhook_id: str, limit: int = 50
+        self, webhook_id: str, limit: int = 50, *, before: Cursor | None = None
     ) -> list[WebhookDeliveryResponse]:
         stmt = (
             select(WebhookDeliveryRow)
             .where(WebhookDeliveryRow.webhook_id == webhook_id)
-            .order_by(WebhookDeliveryRow.created_at.desc())
+            .order_by(WebhookDeliveryRow.created_at.desc(), WebhookDeliveryRow.id.desc())
             .limit(limit)
         )
+        cursor = _normalize_cursor(before)
+        if cursor is not None:
+            stmt = stmt.where(
+                _keyset_after(
+                    WebhookDeliveryRow.created_at, WebhookDeliveryRow.id, cursor, descending=True
+                )
+            )
         async with self.session_factory() as db:
             res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
@@ -1311,6 +1904,30 @@ class SessionStore:
         self,
         namespace: str | None = None,
         namespaces: list[str] | None = None,
+    ) -> SessionAnalyticsResponse:
+        """Session counts plus latency/usage over the most recent sessions' runner metrics.
+
+        Cached per exact scope for ``stats_cache_seconds`` (DB-7); latency percentiles and
+        token totals come from at most :data:`_ANALYTICS_METRIC_ROWS` recent sessions that
+        carry runner metrics.
+        """
+        scope_key: tuple[Any, ...] = (
+            "analytics",
+            namespace if namespace and namespace != "*" else None,
+            None if namespaces is None else tuple(sorted(set(namespaces))),
+            bool(namespace),
+        )
+
+        async def load() -> SessionAnalyticsResponse:
+            return await self._compute_session_analytics(namespace, namespaces)
+
+        result: SessionAnalyticsResponse = await self._cached_stat(scope_key, load)
+        return result.model_copy(deep=True)
+
+    async def _compute_session_analytics(
+        self,
+        namespace: str | None,
+        namespaces: list[str] | None,
     ) -> SessionAnalyticsResponse:
         if namespaces is not None and not namespaces and not namespace:
             return SessionAnalyticsResponse(
@@ -1328,22 +1945,19 @@ class SessionStore:
             func.coalesce(func.sum(case((SessionRow.status == "error", 1), else_=0)), 0),
             func.avg(SessionRow.duration_ms),
         )
-        meta_stmt = (
-            select(SessionRow.metadata_json)
-            .where(
-                SessionRow.metadata_json.is_not(None),
-                SessionRow.metadata_json != "{}",
-                SessionRow.metadata_json != "",
-            )
-            .order_by(SessionRow.started_at.desc())
-            .limit(5000)
-        )
+        # The window is the latest N sessions in scope (an index walk of N rows), and only
+        # those carrying runner metrics are parsed: the scan is bounded by N, not by matches.
+        recent = select(SessionRow.metadata_json).order_by(SessionRow.started_at.desc())
         if namespace and namespace != "*":
             agg_stmt = agg_stmt.where(SessionRow.namespace == namespace)
-            meta_stmt = meta_stmt.where(SessionRow.namespace == namespace)
+            recent = recent.where(SessionRow.namespace == namespace)
         elif namespaces is not None:
             agg_stmt = agg_stmt.where(SessionRow.namespace.in_(namespaces))
-            meta_stmt = meta_stmt.where(SessionRow.namespace.in_(namespaces))
+            recent = recent.where(SessionRow.namespace.in_(namespaces))
+        window = recent.limit(_ANALYTICS_METRIC_ROWS).subquery()
+        meta_stmt = select(window.c.metadata_json).where(
+            window.c.metadata_json.like('%"runnerMetrics"%')
+        )
 
         async with self.session_factory() as db:
             total, active, completed, errors, avg_dur = (await db.execute(agg_stmt)).one()
@@ -1584,6 +2198,15 @@ class SessionStore:
         async with self.session_factory() as db:
             return await db.get(OrgQuotaRow, namespace)
 
+    async def get_org_quotas(self, namespaces: Collection[str]) -> dict[str, OrgQuotaRow]:
+        """Quota rows for several organizations in one query."""
+        ns_list = list(namespaces)
+        if not ns_list:
+            return {}
+        async with self.session_factory() as db:
+            res = await db.execute(select(OrgQuotaRow).where(OrgQuotaRow.namespace.in_(ns_list)))
+            return {row.namespace: row for row in res.scalars().all()}
+
     async def upsert_org_quota(
         self,
         namespace: str,
@@ -1619,67 +2242,187 @@ class SessionStore:
     async def compute_org_usage(
         self, namespace: str, *, agent_count: int = 0
     ) -> OrgUsageSummary:
-        now = datetime.now(UTC)
-        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        month_str = month_start.strftime("%Y-%m")
-        async with self.session_factory() as db:
-            active_count = int(
-                (
-                    await db.execute(
-                        select(func.count(SessionRow.session_id)).where(
-                            SessionRow.namespace == namespace,
-                            SessionRow.status == "active",
-                        )
-                    )
-                ).scalar_one()
-                or 0
-            )
-            month_count, settled_ms = (
-                await db.execute(
-                    select(
-                        func.count(SessionRow.session_id),
-                        func.coalesce(
-                            func.sum(
-                                case((SessionRow.duration_ms > 0, SessionRow.duration_ms), else_=0)
-                            ),
-                            0,
-                        ),
-                    ).where(
-                        SessionRow.namespace == namespace,
-                        SessionRow.started_at >= month_start,
-                    )
-                )
-            ).one()
-            live_started_rows = list(
-                (
-                    await db.execute(
-                        select(SessionRow.started_at).where(
-                            SessionRow.namespace == namespace,
-                            SessionRow.status == "active",
-                            SessionRow.started_at >= month_start,
-                            SessionRow.duration_ms.is_(None),
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
+        """Current-month usage for one organization (see :meth:`compute_org_usage_many`)."""
+        usage = await self.compute_org_usage_many([namespace])
+        return usage[namespace].model_copy(update={"agentCount": agent_count})
 
-        total_ms = int(settled_ms or 0)
+    async def compute_org_usage_many(
+        self, namespaces: Collection[str]
+    ) -> dict[str, OrgUsageSummary]:
+        """Current-month usage for several organizations in a constant number of queries.
+
+        DB-1: monthly session count and settled minutes come from the ``org_usage_monthly``
+        rollup (maintained in the same transactions as ``create_session`` /
+        ``complete_session`` / ``delete_session``, seeded lazily and reconciled hourly by the
+        retention sweep), not from a whole-month aggregate per call start. Active sessions and
+        the in-flight minutes of live calls are read live; both are bounded by the number of
+        concurrent calls and use the ``(namespace, status)`` index. ``agentCount`` is 0.
+        """
+        ns_list = sorted({str(ns) for ns in namespaces})
+        now = datetime.now(UTC)
+        month_start = _month_start(now)
+        month_str = _month_key(now)
+        if not ns_list:
+            return {}
+        async with self.session_factory() as db:
+            active_rows = (
+                await db.execute(
+                    select(SessionRow.namespace, SessionRow.started_at, SessionRow.duration_ms)
+                    .where(SessionRow.namespace.in_(ns_list), SessionRow.status == "active")
+                )
+            ).all()
+            rollups = await self._org_usage_rows(db, ns_list, month_str, month_start)
+
         # Cap each in-flight session at the 4-hour maxDurationSeconds ceiling so an orphaned
         # row waiting for the reaper can never accrue unbounded phantom monthly minutes.
         max_live_ms = 14400 * 1000
-        for started_at in live_started_rows:
-            elapsed_ms = max(0, int((now - _as_utc(started_at)).total_seconds() * 1000))
-            total_ms += min(elapsed_ms, max_live_ms)
+        active: dict[str, int] = dict.fromkeys(ns_list, 0)
+        live_ms: dict[str, int] = dict.fromkeys(ns_list, 0)
+        for ns, started_at, duration_ms in active_rows:
+            active[ns] += 1
+            started = _as_utc(started_at)
+            if duration_ms is None and started >= month_start:
+                elapsed_ms = max(0, int((now - started).total_seconds() * 1000))
+                live_ms[ns] += min(elapsed_ms, max_live_ms)
 
-        return OrgUsageSummary(
-            month=month_str,
-            activeSessions=active_count,
-            monthlyMinutes=round(total_ms / 60000.0, 2),
-            monthlySessions=int(month_count or 0),
-            agentCount=agent_count,
+        out: dict[str, OrgUsageSummary] = {}
+        for ns in ns_list:
+            count, settled_ms = rollups.get(ns, (0, 0))
+            out[ns] = OrgUsageSummary(
+                month=month_str,
+                activeSessions=active[ns],
+                monthlyMinutes=round((settled_ms + live_ms[ns]) / 60000.0, 2),
+                monthlySessions=count,
+                agentCount=0,
+            )
+        return out
+
+    async def _org_usage_rows(
+        self, db: Any, namespaces: list[str], month: str, month_start: datetime
+    ) -> dict[str, tuple[int, int]]:
+        """``{namespace: (session_count, settled_ms)}`` for ``month``, seeding missing rows
+        from ``sessions`` with one grouped aggregate (first use in a month, or after upgrade)."""
+        rows = (
+            await db.execute(
+                select(
+                    OrgUsageMonthlyRow.namespace,
+                    OrgUsageMonthlyRow.session_count,
+                    OrgUsageMonthlyRow.settled_ms,
+                ).where(
+                    OrgUsageMonthlyRow.namespace.in_(namespaces),
+                    OrgUsageMonthlyRow.month == month,
+                )
+            )
+        ).all()
+        found = {ns: (int(c or 0), int(ms or 0)) for ns, c, ms in rows}
+        missing = [ns for ns in namespaces if ns not in found]
+        if not missing:
+            return found
+        seeded = await self._aggregate_org_usage(db, month_start, missing)
+        now = datetime.now(UTC)
+        stmt = self._dialect_insert(OrgUsageMonthlyRow).values(
+            [
+                {
+                    "namespace": ns,
+                    "month": month,
+                    "session_count": seeded.get(ns, (0, 0))[0],
+                    "settled_ms": seeded.get(ns, (0, 0))[1],
+                    "updated_at": now,
+                }
+                for ns in missing
+            ]
         )
+        await db.execute(stmt.on_conflict_do_nothing(index_elements=["namespace", "month"]))
+        await db.commit()
+        # Another replica may have seeded (and since bumped) a row first: read what won.
+        rows = (
+            await db.execute(
+                select(
+                    OrgUsageMonthlyRow.namespace,
+                    OrgUsageMonthlyRow.session_count,
+                    OrgUsageMonthlyRow.settled_ms,
+                ).where(
+                    OrgUsageMonthlyRow.namespace.in_(missing),
+                    OrgUsageMonthlyRow.month == month,
+                )
+            )
+        ).all()
+        found.update({ns: (int(c or 0), int(ms or 0)) for ns, c, ms in rows})
+        return found
+
+    async def _aggregate_org_usage(
+        self, db: Any, month_start: datetime, namespaces: list[str] | None
+    ) -> dict[str, tuple[int, int]]:
+        """Ground truth from ``sessions``: one ``GROUP BY namespace`` for the month."""
+        month_end = (month_start + timedelta(days=32)).replace(day=1)
+        stmt = (
+            select(
+                SessionRow.namespace,
+                func.count(SessionRow.session_id),
+                func.coalesce(
+                    func.sum(case((SessionRow.duration_ms > 0, SessionRow.duration_ms), else_=0)),
+                    0,
+                ),
+            )
+            .where(SessionRow.started_at >= month_start, SessionRow.started_at < month_end)
+            .group_by(SessionRow.namespace)
+        )
+        if namespaces is not None:
+            stmt = stmt.where(SessionRow.namespace.in_(namespaces))
+        return {
+            ns: (int(c or 0), int(ms or 0)) for ns, c, ms in (await db.execute(stmt)).all()
+        }
+
+    async def reconcile_org_usage(self, *, now: datetime | None = None) -> int:
+        """Rewrite this month's usage rollup rows from ``sessions`` (DB-1).
+
+        Heals drift from writers that did not maintain the rollup (pods of the previous release
+        during a rollout) and from the seeding race. Runs from the hourly retention sweep:
+        one grouped aggregate over this month's sessions for all organizations at once.
+        Returns the number of rows written.
+        """
+        ts = now or datetime.now(UTC)
+        month_start = _month_start(ts)
+        month = _month_key(ts)
+        async with self.session_factory() as db:
+            truth = await self._aggregate_org_usage(db, month_start, None)
+            existing = set(
+                (
+                    await db.execute(
+                        select(OrgUsageMonthlyRow.namespace).where(
+                            OrgUsageMonthlyRow.month == month
+                        )
+                    )
+                ).scalars()
+            )
+            for ns in existing - set(truth):
+                truth[ns] = (0, 0)
+            if not truth:
+                return 0
+            written_at = datetime.now(UTC)
+            stmt = self._dialect_insert(OrgUsageMonthlyRow).values(
+                [
+                    {
+                        "namespace": ns,
+                        "month": month,
+                        "session_count": count,
+                        "settled_ms": settled,
+                        "updated_at": written_at,
+                    }
+                    for ns, (count, settled) in truth.items()
+                ]
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["namespace", "month"],
+                set_={
+                    "session_count": stmt.excluded.session_count,
+                    "settled_ms": stmt.excluded.settled_ms,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            await db.execute(stmt)
+            await db.commit()
+            return len(truth)
 
     # ---------- SAML 2.0 & SCIM 2.0 Users + SCIM Tokens ----------
 
@@ -1811,102 +2554,224 @@ class SessionStore:
         *,
         max_events_per_session: int = 2000,
     ) -> int:
-        """Persist a bounded batch of runner-emitted call timeline events for ``session_id``."""
+        """Persist a bounded batch of runner-emitted call timeline events for ``session_id``.
+
+        DB-3: one ``INSERT … ON CONFLICT (session_id, seq) DO NOTHING RETURNING seq`` per batch,
+        plus one index-only ``MAX(seq)`` lookup, instead of COUNT + MAX + re-reading every
+        stored event. Semantics:
+
+        - A runner event keeps its own ``seq``, so a resent batch (at-least-once delivery)
+          conflicts and is dropped by the unique index.
+        - Gateway-side events without ``seq`` take the next numbers after ``MAX(seq)``.
+        - Only when a runner ``seq`` collides with a *different* event (a gateway-numbered row
+          took it: DTMF, transfer, the completion event before the final flush) is the stored
+          identity ``(timestamp, eventType, offsetMs)`` compared; a genuinely new event is then
+          renumbered after ``MAX(seq)`` as before. This read happens only on conflicts.
+        - The per-session cap is a bound on ``seq``: nothing is stored at ``seq >=
+          max_events_per_session``, so a session never holds more rows than the cap (seq 0 is
+          the gateway's ``session.started``). The completion event is exempt, as before.
+        """
         if not events:
             return 0
         async with self._key_lock(f"ev:{session_id}"):
-            for attempt in range(_NUMBERING_ATTEMPTS):
-                try:
-                    return await self._insert_session_events(
-                        session_id, events, max_events_per_session
-                    )
-                except IntegrityError:
-                    # Another replica took the same seq numbers: re-read and renumber.
-                    if attempt == _NUMBERING_ATTEMPTS - 1:
-                        raise
-                    await _numbering_backoff(attempt)
-        return 0
+            return await self._insert_session_events(session_id, events, max_events_per_session)
+
+    @staticmethod
+    def _event_values(
+        session_id: str, ev: SessionEventInput, seq: int, now: datetime
+    ) -> dict[str, Any]:
+        return {
+            "id": str(uuid.uuid4()),
+            "session_id": session_id,
+            "seq": seq,
+            "timestamp": ev.timestamp or now,
+            "offset_ms": ev.offsetMs,
+            "duration_ms": ev.durationMs,
+            "turn_index": ev.turnIndex,
+            "category": ev.category,
+            "event_type": ev.eventType,
+            "actor": ev.actor,
+            "title": ev.title,
+            "text": ev.text,
+            "status": ev.status,
+            "payload_json": json.dumps(ev.payload or {}, default=str),
+        }
+
+    async def _insert_event_rows(
+        self,
+        db: Any,
+        session_id: str,
+        planned: list[tuple[SessionEventInput, int]],
+        now: datetime,
+    ) -> set[int]:
+        """Insert ``planned`` rows, skipping taken ``(session_id, seq)``; return stored seqs."""
+        stored: set[int] = set()
+        for start in range(0, len(planned), 500):
+            chunk = planned[start : start + 500]
+            stmt = (
+                self._dialect_insert(SessionEventRow)
+                .values([self._event_values(session_id, ev, seq, now) for ev, seq in chunk])
+                .on_conflict_do_nothing(index_elements=["session_id", "seq"])
+                .returning(SessionEventRow.seq)
+            )
+            stored.update(int(s) for s in (await db.execute(stmt)).scalars().all())
+        return stored
+
+    @staticmethod
+    async def _stored_event_identities(
+        db: Any, session_id: str, events: list[SessionEventInput], *, min_seq: int | None = None
+    ) -> set[tuple[datetime, str, int]]:
+        """``(timestamp, eventType, offsetMs)`` of stored events that could match ``events``.
+
+        ``min_seq`` bounds the read to the ``(session_id, seq)`` index range at or above it: a
+        stored copy of a runner event sits at its own seq or, if it was renumbered, higher.
+        """
+        if not events:
+            return set()
+        stmt = select(
+            SessionEventRow.timestamp, SessionEventRow.event_type, SessionEventRow.offset_ms
+        ).where(
+            SessionEventRow.session_id == session_id,
+            SessionEventRow.event_type.in_({ev.eventType for ev in events}),
+            SessionEventRow.offset_ms.in_({ev.offsetMs for ev in events}),
+        )
+        if min_seq is not None:
+            stmt = stmt.where(SessionEventRow.seq >= min_seq)
+        res = await db.execute(stmt)
+        return {(_as_utc(ts), et, off) for ts, et, off in res.all()}
+
+    @staticmethod
+    def _event_identity(ev: SessionEventInput) -> tuple[datetime, str, int]:
+        assert ev.timestamp is not None
+        return (_as_utc(ev.timestamp), ev.eventType, ev.offsetMs)
+
+    async def _max_event_seq(self, db: Any, session_id: str) -> int:
+        res = await db.execute(
+            select(func.max(SessionEventRow.seq)).where(SessionEventRow.session_id == session_id)
+        )
+        return int(res.scalar_one() or 0)
 
     async def _insert_session_events(
         self, session_id: str, events: list[SessionEventInput], max_events_per_session: int
     ) -> int:
+        cap = max_events_per_session
+        now = datetime.now(UTC)
         async with self.session_factory() as db:
-            count_res = await db.execute(
-                select(func.count(SessionEventRow.id)).where(
-                    SessionEventRow.session_id == session_id
-                )
-            )
-            existing_count = int(count_res.scalar_one() or 0)
-            remaining = max(0, max_events_per_session - existing_count)
-            if remaining == 0:
-                return 0
-
-            max_seq_res = await db.execute(
-                select(func.max(SessionEventRow.seq)).where(
-                    SessionEventRow.session_id == session_id
-                )
-            )
-            next_seq = int(max_seq_res.scalar_one() or 0) + 1
-
-            # Delivery is at-least-once: a runner that lost the response to a batch the gateway
-            # had already stored sends it again. A runner event's (timestamp, type, offset) is
-            # unique in practice (microsecond timestamps), so skip the ones already stored. A
-            # session holds at most max_events_per_session rows, so reading them is bounded.
-            if any(ev.timestamp is not None for ev in events):
-                seen_res = await db.execute(
-                    select(
-                        SessionEventRow.timestamp,
-                        SessionEventRow.event_type,
-                        SessionEventRow.offset_ms,
-                    ).where(SessionEventRow.session_id == session_id)
-                )
-                seen = {(_as_utc(ts), et, off) for ts, et, off in seen_res.all()}
+            # Runner events without a seq (not sent by current runners) are deduplicated by
+            # identity up front, as before; they have no seq for the unique index to catch.
+            loose = [ev for ev in events if ev.seq is None and ev.timestamp is not None]
+            if loose:
+                seen = await self._stored_event_identities(db, session_id, loose)
                 events = [
                     ev
                     for ev in events
-                    if ev.timestamp is None
-                    or (_as_utc(ev.timestamp), ev.eventType, ev.offsetMs) not in seen
-                ]
-
-            now = datetime.now(UTC)
-            to_insert = events[:remaining]
-            for ev in to_insert:
-                seq = ev.seq if (ev.seq is not None and ev.seq >= next_seq) else next_seq
-                next_seq = seq + 1
-                db.add(
-                    SessionEventRow(
-                        id=str(uuid.uuid4()),
-                        session_id=session_id,
-                        seq=seq,
-                        timestamp=ev.timestamp or now,
-                        offset_ms=ev.offsetMs,
-                        duration_ms=ev.durationMs,
-                        turn_index=ev.turnIndex,
-                        category=ev.category,
-                        event_type=ev.eventType,
-                        actor=ev.actor,
-                        title=ev.title,
-                        text=ev.text,
-                        status=ev.status,
-                        payload_json=json.dumps(ev.payload or {}, default=str),
+                    if not (
+                        ev.seq is None
+                        and ev.timestamp is not None
+                        and self._event_identity(ev) in seen
                     )
-                )
-            try:
-                await db.commit()
-            except IntegrityError:
-                await db.rollback()
-                raise
-            return len(to_insert)
+                ]
+                if not events:
+                    return 0
 
-    async def purge_session_events(self, older_than: datetime) -> int:
-        """Delete timeline events of sessions that started before ``older_than`` (C1)."""
-        old_sessions = select(SessionRow.session_id).where(SessionRow.started_at < older_than)
-        async with self.session_factory() as db:
-            res = await db.execute(
-                delete(SessionEventRow).where(SessionEventRow.session_id.in_(old_sessions))
-            )
+            max_seq = await self._max_event_seq(db, session_id)
+            next_free = max([max_seq, *(ev.seq for ev in events if ev.seq is not None)]) + 1
+            planned: list[tuple[SessionEventInput, int]] = []
+            for ev in events:
+                if ev.seq is not None:
+                    seq = ev.seq
+                else:
+                    seq = next_free
+                    next_free += 1
+                if seq < cap:
+                    planned.append((ev, seq))
+            stored = await self._insert_event_rows(db, session_id, planned, now)
+            accepted = len(stored)
+            skipped = [(ev, seq) for ev, seq in planned if seq not in stored]
+
+            if skipped:
+                # Rare path: a taken seq. Drop true resends; renumber everything else.
+                stamped = [
+                    ev for ev, _ in skipped if ev.seq is not None and ev.timestamp is not None
+                ]
+                seen = await self._stored_event_identities(
+                    db,
+                    session_id,
+                    stamped,
+                    min_seq=min((ev.seq for ev in stamped if ev.seq is not None), default=None),
+                )
+                retry = [
+                    ev
+                    for ev, _ in skipped
+                    if not (
+                        ev.seq is not None
+                        and ev.timestamp is not None
+                        and self._event_identity(ev) in seen
+                    )
+                ]
+                for attempt in range(_NUMBERING_ATTEMPTS):
+                    if not retry:
+                        break
+                    base = await self._max_event_seq(db, session_id) + 1
+                    renumbered = [
+                        (ev, base + i) for i, ev in enumerate(retry) if base + i < cap
+                    ]
+                    if not renumbered:
+                        break
+                    got = await self._insert_event_rows(db, session_id, renumbered, now)
+                    accepted += len(got)
+                    retry = [ev for ev, seq in renumbered if seq not in got]
+                    if retry:
+                        await _numbering_backoff(attempt)
             await db.commit()
-            return int(res.rowcount or 0)
+            return accepted
+
+    async def _delete_in_batches(
+        self,
+        pk: Any,
+        *where: Any,
+        batch_size: int = 10_000,
+        deadline: float | None = None,
+    ) -> int:
+        """``DELETE … WHERE pk IN (SELECT pk … WHERE <where> LIMIT batch)`` until nothing
+        matches, committing after every batch (DB-4): no single huge transaction, WAL spike or
+        long lock. Stops early once ``deadline`` (``time.monotonic()``) has passed; the next
+        sweep continues where this one stopped."""
+        table = pk.class_
+        total = 0
+        while True:
+            batch = (
+                select(pk).where(*where).limit(max(1, batch_size)).correlate(None).scalar_subquery()
+            )
+            async with self.session_factory() as db:
+                res = await db.execute(
+                    delete(table)
+                    .where(pk.in_(batch))
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+            deleted = int(res.rowcount or 0)
+            total += deleted
+            if deleted < batch_size or (deadline is not None and time.monotonic() >= deadline):
+                return total
+            await asyncio.sleep(0)
+
+    async def purge_session_events(
+        self,
+        older_than: datetime,
+        *,
+        batch_size: int = 10_000,
+        deadline: float | None = None,
+    ) -> int:
+        """Delete timeline events of sessions that started before ``older_than`` (C1), in
+        batches (DB-4)."""
+        old_sessions = select(SessionRow.session_id).where(SessionRow.started_at < older_than)
+        return await self._delete_in_batches(
+            SessionEventRow.id,
+            SessionEventRow.session_id.in_(old_sessions),
+            batch_size=batch_size,
+            deadline=deadline,
+        )
 
     # ---------- Call Audio Recordings ----------
 
@@ -1965,14 +2830,57 @@ class SessionStore:
             res = await db.execute(stmt)
             return res.scalar_one_or_none()
 
+    @staticmethod
+    def _expired_recording_predicate(older_than: datetime) -> Any:
+        old_sessions = select(SessionRow.session_id).where(SessionRow.started_at < older_than)
+        return SessionRecordingRow.session_id.in_(old_sessions) | (
+            SessionRecordingRow.created_at < older_than
+        )
+
+    async def list_expired_recordings(
+        self, older_than: datetime, *, after: str | None = None, limit: int = 500
+    ) -> list[tuple[str, str | None]]:
+        """``(session_id, storage_uri)`` of expired recordings, keyset-paged by session id.
+
+        The retention sweep deletes each page's objects first and only then the rows whose
+        object is gone (ERR-6), so a storage outage leaves rows to retry instead of orphaned
+        objects. Paging by ``after`` keeps a failed row from being re-selected forever within a
+        sweep.
+        """
+        stmt = (
+            select(SessionRecordingRow.session_id, SessionRecordingRow.storage_uri)
+            .where(self._expired_recording_predicate(older_than))
+            .order_by(SessionRecordingRow.session_id.asc())
+            .limit(max(1, limit))
+        )
+        if after is not None:
+            stmt = stmt.where(SessionRecordingRow.session_id > after)
+        async with self.session_factory() as db:
+            return [(str(sid), uri) for sid, uri in (await db.execute(stmt)).all()]
+
+    async def delete_session_recording_rows(self, session_ids: Collection[str]) -> int:
+        """Delete recording metadata rows (after their objects were removed)."""
+        ids = list(session_ids)
+        if not ids:
+            return 0
+        async with self.session_factory() as db:
+            res = await db.execute(
+                delete(SessionRecordingRow)
+                .where(SessionRecordingRow.session_id.in_(ids))
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            return int(res.rowcount or 0)
+
     async def purge_session_recordings_with_uris(
         self, older_than: datetime
     ) -> tuple[int, list[str]]:
-        """Delete recording rows older than ``older_than`` and return their external URIs."""
-        old_sessions = select(SessionRow.session_id).where(SessionRow.started_at < older_than)
-        predicate = SessionRecordingRow.session_id.in_(old_sessions) | (
-            SessionRecordingRow.created_at < older_than
-        )
+        """Delete recording rows older than ``older_than`` and return their external URIs.
+
+        Legacy helper: it drops rows before their objects. The retention sweep uses
+        :meth:`list_expired_recordings` + :meth:`delete_session_recording_rows` instead.
+        """
+        predicate = self._expired_recording_predicate(older_than)
         async with self.session_factory() as db:
             uri_res = await db.execute(
                 select(SessionRecordingRow.storage_uri).where(
@@ -1990,55 +2898,94 @@ class SessionStore:
         return count
 
     async def list_active_sessions(
-        self, *, older_than: datetime | None = None, limit: int = 500
+        self,
+        *,
+        older_than: datetime | None = None,
+        limit: int = 500,
+        after: tuple[datetime, str] | None = None,
     ) -> list[SessionRecordResponse]:
-        """Return currently active sessions (optionally started before ``older_than``)."""
+        """Return currently active sessions (optionally started before ``older_than``).
+
+        Ordered by ``(started_at, session_id)``; pass the last row's pair as ``after`` to page.
+        """
         stmt = select(SessionRow).where(SessionRow.status == "active")
         if older_than is not None:
             stmt = stmt.where(SessionRow.started_at <= older_than)
-        stmt = stmt.order_by(SessionRow.started_at.asc()).limit(limit)
+        if after is not None:
+            after_ts, after_id = after
+            stmt = stmt.where(
+                (SessionRow.started_at > after_ts)
+                | ((SessionRow.started_at == after_ts) & (SessionRow.session_id > after_id))
+            )
+        stmt = stmt.order_by(SessionRow.started_at.asc(), SessionRow.session_id.asc()).limit(
+            limit
+        )
         async with self.session_factory() as db:
             res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
 
-    async def purge_webhook_deliveries(self, older_than: datetime) -> int:
-        """Delete historical webhook delivery records older than ``older_than``."""
-        async with self.session_factory() as db:
-            res = await db.execute(
-                delete(WebhookDeliveryRow).where(
-                    WebhookDeliveryRow.created_at < older_than,
-                    (WebhookDeliveryRow.success.is_(True))
-                    | (WebhookDeliveryRow.next_retry_at.is_(None)),
-                )
-            )
-            await db.commit()
-            return int(res.rowcount or 0)
+    async def purge_webhook_deliveries(
+        self,
+        older_than: datetime,
+        *,
+        batch_size: int = 10_000,
+        deadline: float | None = None,
+    ) -> int:
+        """Delete historical webhook delivery records older than ``older_than`` (batched)."""
+        return await self._delete_in_batches(
+            WebhookDeliveryRow.id,
+            WebhookDeliveryRow.created_at < older_than,
+            (WebhookDeliveryRow.success.is_(True)) | (WebhookDeliveryRow.next_retry_at.is_(None)),
+            batch_size=batch_size,
+            deadline=deadline,
+        )
 
-    async def purge_old_sessions(self, older_than: datetime) -> int:
-        """Delete finished sessions (and any leftover events) older than ``older_than``."""
-        async with self.session_factory() as db:
-            old_ids = select(SessionRow.session_id).where(
-                SessionRow.status != "active",
-                SessionRow.started_at < older_than,
-            )
-            await db.execute(delete(SessionEventRow).where(SessionEventRow.session_id.in_(old_ids)))
-            res = await db.execute(
-                delete(SessionRow).where(
-                    SessionRow.status != "active",
-                    SessionRow.started_at < older_than,
-                )
-            )
-            await db.commit()
-            return int(res.rowcount or 0)
+    async def purge_old_sessions(
+        self,
+        older_than: datetime,
+        *,
+        batch_size: int = 10_000,
+        deadline: float | None = None,
+    ) -> int:
+        """Delete finished sessions (and any leftover events) older than ``older_than``.
 
-    async def purge_audit_logs(self, older_than: datetime) -> int:
-        """Delete audit log entries older than ``older_than``."""
-        async with self.session_factory() as db:
-            res = await db.execute(
-                delete(AuditLogRow).where(AuditLogRow.timestamp < older_than)
-            )
-            await db.commit()
-            return int(res.rowcount or 0)
+        Events go first, then the session rows, each in committed batches (DB-4); a sweep cut
+        short by ``deadline`` leaves only whole sessions or event-less sessions behind.
+        """
+        old = (SessionRow.status != "active", SessionRow.started_at < older_than)
+        await self._delete_in_batches(
+            SessionEventRow.id,
+            SessionEventRow.session_id.in_(select(SessionRow.session_id).where(*old)),
+            batch_size=batch_size,
+            deadline=deadline,
+        )
+        if deadline is not None and time.monotonic() >= deadline:
+            return 0
+        no_events = ~select(SessionEventRow.id).where(
+            SessionEventRow.session_id == SessionRow.session_id
+        ).exists()
+        return await self._delete_in_batches(
+            SessionRow.session_id,
+            *old,
+            no_events,
+            batch_size=batch_size,
+            deadline=deadline,
+        )
+
+    async def purge_audit_logs(
+        self,
+        older_than: datetime,
+        *,
+        batch_size: int = 10_000,
+        deadline: float | None = None,
+    ) -> int:
+        """Delete audit log entries older than ``older_than`` (batched)."""
+        return await self._delete_in_batches(
+            AuditLogRow.id,
+            AuditLogRow.timestamp < older_than,
+            batch_size=batch_size,
+            deadline=deadline,
+        )
 
     async def prune_agent_revisions(self, keep_latest: int = 50) -> int:
         """Keep at most ``keep_latest`` revision snapshots per ``(namespace, agent_name)``."""
@@ -2329,6 +3276,11 @@ class ApiKeyRow(Base):
 
 class AuditLogRow(Base):
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        Index("ix_audit_logs_ns_ts", "namespace", "timestamp"),
+        Index("ix_audit_logs_action_ts", "action", "timestamp"),
+        Index("ix_audit_logs_actor_ts", "actor_email", "timestamp"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     timestamp: Mapped[datetime] = mapped_column(
@@ -2343,6 +3295,8 @@ class AuditLogRow(Base):
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     outcome: Mapped[str] = mapped_column(String(32), default="success")
     details_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Tenant the action concerned (DB-5); NULL for cluster-level actions and older rows.
+    namespace: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     def to_response(self) -> AuditLogResponse:
         details = _json_field(self.details_json, {})
@@ -2384,6 +3338,7 @@ class ProjectRow(Base):
 
 class WebhookRow(Base):
     __tablename__ = "webhooks"
+    __table_args__ = (Index("ix_webhooks_ns_active", "namespace", "is_active"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(128))
@@ -2428,6 +3383,8 @@ class WebhookDeliveryRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
+    # Fences the current lease (ERR-7): set on claim, required to record the outcome.
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     def to_response(self) -> WebhookDeliveryResponse:
         return WebhookDeliveryResponse(
@@ -2531,6 +3488,23 @@ class OrgQuotaRow(Base):
     )
 
 
+class OrgUsageMonthlyRow(Base):
+    """Per-organization monthly usage rollup read by quota checks (DB-1).
+
+    ``month`` is the UTC ``YYYY-MM`` of the sessions' ``started_at``, matching the old
+    "sessions started this month" aggregate. Maintained in the session write transactions,
+    seeded lazily from ``sessions`` and reconciled by the retention sweep.
+    """
+
+    __tablename__ = "org_usage_monthly"
+
+    namespace: Mapped[str] = mapped_column(String(128), primary_key=True)
+    month: Mapped[str] = mapped_column(String(7), primary_key=True)
+    session_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    settled_ms: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class ScimTokenRow(Base):
     __tablename__ = "scim_tokens"
 
@@ -2613,3 +3587,7 @@ class SessionEventRow(Base):
             status=self.status,
             payload=payload,
         )
+
+
+# SCIM ``externalId eq`` lookups compare lower(external_id) (DB-6, migration 0010).
+Index("ix_users_lower_external_id", func.lower(UserRow.external_id))

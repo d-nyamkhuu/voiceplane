@@ -19,6 +19,7 @@ from voiceplane_common.constants import (
     PodState,
     canary_code_configmap_name,
     code_configmap_name,
+    legacy_canary_code_configmap_name,
 )
 from voiceplane_common.crd import VoiceAgentSpec
 from voiceplane_common.profiles import resolve_resources
@@ -88,7 +89,12 @@ def validate_tenant_pod_spec(
         key = str(tol.get("key") or "")
         if not key or key not in allowed_toleration_keys:
             raise PodSpecRejected(f"toleration '{key or '<any>'}' is not allowed")
-    allowed_cms = {code_configmap_name(agent_name), canary_code_configmap_name(agent_name)}
+    # The legacy canary name is still accepted: canaries deployed before SPEC-3 reference it.
+    allowed_cms = {
+        code_configmap_name(agent_name),
+        canary_code_configmap_name(agent_name),
+        legacy_canary_code_configmap_name(agent_name),
+    }
     if spec.codeConfigMap and spec.codeConfigMap not in allowed_cms:
         raise PodSpecRejected(
             f"codeConfigMap must be the managed '{code_configmap_name(agent_name)}' "

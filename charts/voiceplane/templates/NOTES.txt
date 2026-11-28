@@ -97,6 +97,15 @@ Note: the SIP Service ({{ .Values.sip.service.type }}) only carries SIP signalin
    have one-way audio. For external carriers set sip.podHostNetwork=true (see the host-network
    caveat about NetworkPolicy).
 {{- end }}
+{{- with include "voiceplane.rotatedServers" . }}
+{{- $valkey := contains "valkey" . }}
+{{- $livekit := contains "livekit" . }}
+
+Note: the {{ if $valkey }}Redis password{{ end }}{{ if and $valkey $livekit }} and the {{ end }}{{ if $livekit }}LiveKit API key/secret{{ end }} changed in this upgrade. This upgrade
+   restarted {{ if $valkey }}Valkey{{ end }}{{ if and $valkey $livekit }} and {{ end }}{{ if $livekit }}livekit-server{{ end }} with the new value, which is read only at start-up (the
+   pods carry a digest of it).{{ if and $valkey (not (dig "replica" "enabled" false $.Values.valkey)) }} Redis was briefly unavailable while the standalone
+   Valkey restarted; clients reconnect on their own.{{ end }}
+{{- end }}
 {{- if not .Values.platform.productionGuard }}
 
 WARNING: platform.productionGuard=false: secure-default checks are off. Use this only for a

@@ -196,6 +196,9 @@ async function ensurePcmCaptureWorklet(ctx: AudioContext): Promise<boolean> {
   }
 }
 
+/** How often the Playground checks whether its own session ended elsewhere. */
+const SESSION_END_CHECK_MS = 3000;
+
 function formatElapsed(seconds: number): string {
   const m = Math.floor(seconds / 60)
     .toString()
@@ -284,6 +287,10 @@ export function Playground({
   const dcRef = useRef<RTCDataChannel | null>(null);
   const swTransceiverRef = useRef<RTCRtpTransceiver | null>(null);
   const swMicStreamRef = useRef<MediaStream | null>(null);
+  // Bumped by stopWsMic / stopSmallWebRtc: an enable still awaiting getUserMedia when the mic is
+  // stopped, muted, re-enabled or the call hangs up sees a newer generation and drops its stream.
+  const micGenRef = useRef(0);
+  const swMicPendingRef = useRef(false);
   const telephonyStreamIdRef = useRef<string>("");
   const telephonyChunkSeqRef = useRef<number>(0);
   const sessionRef = useRef<StartSessionResponse | null>(null);
@@ -487,30 +494,45 @@ export function Playground({
 
   // End the call here when the agent finishes or the session is stopped elsewhere (Sessions
   // page, API, max duration). Without this the page kept showing "Live" in an empty room.
+  // Reads this one session by id (not a scan of the agent's newest sessions, which misses it
+  // on a busy agent), on a chained timeout so a slow response never overlaps the next check.
   useEffect(() => {
     if (!connected || !session) return;
-    const { sessionId, agentName } = session;
+    const { sessionId } = session;
     let cancelled = false;
-    const timer = setInterval(async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+
+    const check = async () => {
+      timer = null;
+      if (cancelled) return;
+      controller = new AbortController();
       try {
-        const recent = await api.listSessions(agentName, { limit: 25 });
-        const rec = recent.find((s) => s.sessionId === sessionId);
-        if (cancelled || !rec || rec.status === "active") return;
-        // Already over on the server: hang up locally without a redundant stop call.
-        stoppedIdsRef.current.add(sessionId);
-        log(`Session ended by the agent or control plane (status: ${rec.status})`);
-        void handleDisconnectRef.current();
+        const rec = await api.getSession(sessionId, controller.signal);
+        if (cancelled) return;
+        if (rec.status !== "active") {
+          // Already over on the server: hang up locally without a redundant stop call.
+          stoppedIdsRef.current.add(sessionId);
+          log(`Session ended by the agent or control plane (status: ${rec.status})`);
+          void handleDisconnectRef.current();
+          return;
+        }
       } catch {
-        // Transient API errors: keep the call and try again on the next tick.
+        // Transient API errors (and a 404 during a gateway rollout): keep the call, retry.
       }
-    }, 3000);
+      if (!cancelled) timer = setTimeout(() => void check(), SESSION_END_CHECK_MS);
+    };
+
+    timer = setTimeout(() => void check(), SESSION_END_CHECK_MS);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
+      controller?.abort();
     };
   }, [connected, session, log]);
 
   const stopSmallWebRtc = useCallback(() => {
+    micGenRef.current += 1;
     if (dcRef.current) {
       dcRef.current.close();
       dcRef.current = null;
@@ -528,6 +550,7 @@ export function Playground({
   }, [attachMicMeter]);
 
   const stopWsMic = useCallback(() => {
+    micGenRef.current += 1;
     if (wsWorkletNodeRef.current) {
       wsWorkletNodeRef.current.port.onmessage = null;
       wsWorkletNodeRef.current.disconnect();
@@ -714,6 +737,18 @@ export function Playground({
     [attachMicMeter, log, refreshDevices, selectedMicId]
   );
 
+  // Never overwrite a live stream reference: stop whatever is there first.
+  const claimWsMicStream = useCallback((stream: MediaStream) => {
+    const prev = wsMicStreamRef.current;
+    if (prev && prev !== stream) prev.getTracks().forEach((t) => t.stop());
+    wsMicStreamRef.current = stream;
+  }, []);
+  const claimSwMicStream = useCallback((stream: MediaStream) => {
+    const prev = swMicStreamRef.current;
+    if (prev && prev !== stream) prev.getTracks().forEach((t) => t.stop());
+    swMicStreamRef.current = stream;
+  }, []);
+
   const attachPcmMicGraph = useCallback(
     async (
       ctx: AudioContext,
@@ -768,9 +803,14 @@ export function Playground({
       }
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       stopWsMic();
+      // Captured after our own stopWsMic(): any later stop/enable makes this call stale.
+      const gen = micGenRef.current;
+      const isStaleMic = () => gen !== micGenRef.current;
+      let stream: MediaStream | null = null;
       try {
         const ctx = await ensureAudioContext();
-        const stream = await navigator.mediaDevices.getUserMedia({
+        if (isStaleMic()) return;
+        stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
@@ -778,11 +818,11 @@ export function Playground({
             ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
           }
         });
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        if (isStaleMic() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-        wsMicStreamRef.current = stream;
+        claimWsMicStream(stream);
         void refreshDevices();
         const micTrack = stream.getAudioTracks()[0];
         if (micTrack) void attachMicMeter(micTrack);
@@ -793,15 +833,30 @@ export function Playground({
           const pcm16 = downsampleToInt16(input, ctx.sampleRate, 16000);
           ws.send(pcm16.buffer as ArrayBuffer);
         });
+        // A newer stop already tore down this stream (it was in wsMicStreamRef).
+        if (isStaleMic()) return;
         setMicEnabled(true);
         log("Microphone streaming 16kHz PCM audio over WebSocket");
       } catch (err) {
+        if (isStaleMic()) {
+          stream?.getTracks().forEach((t) => t.stop());
+          return;
+        }
         stopWsMic();
         setMicEnabled(false);
         log(`Microphone error: ${String(err)}`);
       }
     },
-    [attachMicMeter, attachPcmMicGraph, ensureAudioContext, log, refreshDevices, selectedMicId, stopWsMic]
+    [
+      attachMicMeter,
+      attachPcmMicGraph,
+      claimWsMicStream,
+      ensureAudioContext,
+      log,
+      refreshDevices,
+      selectedMicId,
+      stopWsMic
+    ]
   );
 
   const toggleTelephonyMic = useCallback(
@@ -815,9 +870,14 @@ export function Playground({
       }
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       stopWsMic();
+      // Captured after our own stopWsMic(): any later stop/enable makes this call stale.
+      const gen = micGenRef.current;
+      const isStaleMic = () => gen !== micGenRef.current;
+      let stream: MediaStream | null = null;
       try {
         const ctx = await ensureAudioContext();
-        const stream = await navigator.mediaDevices.getUserMedia({
+        if (isStaleMic()) return;
+        stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
@@ -825,11 +885,11 @@ export function Playground({
             ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
           }
         });
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        if (isStaleMic() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-        wsMicStreamRef.current = stream;
+        claimWsMicStream(stream);
         void refreshDevices();
         const micTrack = stream.getAudioTracks()[0];
         if (micTrack) void attachMicMeter(micTrack);
@@ -896,6 +956,8 @@ export function Playground({
             );
           }
         });
+        // A newer stop already tore down this stream (it was in wsMicStreamRef).
+        if (isStaleMic()) return;
         setMicEnabled(true);
         log(
           carrier === "vonage"
@@ -905,6 +967,10 @@ export function Playground({
               : `Microphone streaming 8kHz G.711 μ-law frames (${carrier})`
         );
       } catch (err) {
+        if (isStaleMic()) {
+          stream?.getTracks().forEach((t) => t.stop());
+          return;
+        }
         stopWsMic();
         setMicEnabled(false);
         log(`Microphone error: ${String(err)}`);
@@ -913,6 +979,7 @@ export function Playground({
     [
       attachMicMeter,
       attachPcmMicGraph,
+      claimWsMicStream,
       ensureAudioContext,
       log,
       refreshDevices,
@@ -948,7 +1015,10 @@ export function Playground({
       log(`Fetching ${telephonyCarrier} webhook for '${selectedAgent}' (ns:${targetNs})`);
       try {
         const wh = await api.previewTelephonyWebhook(selectedAgent, telephonyCarrier, targetNs);
-        if (isStale()) return;
+        if (isStale()) {
+          setConnecting(false);
+          return;
+        }
         const match = wh.body.match(/(wss?:\/\/[^\s"'<>]+)/);
         if (!match) {
           throw new Error(`No WebSocket URL found in ${telephonyCarrier} webhook payload`);
@@ -966,9 +1036,16 @@ export function Playground({
         telephonyStreamIdRef.current = streamId;
         telephonyChunkSeqRef.current = 0;
 
+        // Handlers ignore a socket that is no longer the current one, so a late event from an
+        // old call can't touch (or disconnect) the current call.
         ws.onopen = () => {
+          if (wsRef.current !== ws) {
+            ws.close();
+            return;
+          }
           log(`Connected to /ws/${telephonyCarrier} as simulated carrier`);
           setConnected(true);
+          setConnecting(false);
           if (telephonyCarrier === "twilio") {
             ws.send(JSON.stringify({ event: "connected" }));
             ws.send(
@@ -1062,6 +1139,7 @@ export function Playground({
         };
 
         ws.onmessage = (ev) => {
+          if (wsRef.current !== ws) return;
           if (ev.data instanceof ArrayBuffer) {
             if (telephonyCarrier === "genesys") {
               void playWsPcm16(mulawBytesToPcm16Buffer(new Uint8Array(ev.data)), 8000);
@@ -1091,16 +1169,20 @@ export function Playground({
         };
 
         ws.onclose = () => {
+          if (wsRef.current !== ws) return;
+          wsRef.current = null;
           log(`Telephony (${telephonyCarrier}) WebSocket closed`);
           stopWsMic();
           setConnected(false);
+          setConnecting(false);
           setMicEnabled(false);
           onRefresh();
         };
+        // `connecting` stays true until onopen/onclose: there is no session yet to show
+        // Hang Up, and a second Connect click would claim a second pod.
         onRefresh();
       } catch (err) {
         log(`Telephony error: ${String(err)}`);
-      } finally {
         setConnecting(false);
       }
       return;
@@ -1236,6 +1318,10 @@ export function Playground({
         wsNextPlayTimeRef.current = 0;
 
         ws.onopen = () => {
+          if (wsRef.current !== ws) {
+            ws.close();
+            return;
+          }
           log("WebSocket connected through Session Gateway proxy");
           setConnected(true);
           ws.send(JSON.stringify({ command: "ping_audio" }));
@@ -1244,6 +1330,7 @@ export function Playground({
           }
         };
         ws.onmessage = (ev) => {
+          if (wsRef.current !== ws) return;
           if (ev.data instanceof ArrayBuffer) {
             void playWsPcm16(ev.data, 16000);
           } else {
@@ -1251,6 +1338,8 @@ export function Playground({
           }
         };
         ws.onclose = () => {
+          if (wsRef.current !== ws) return;
+          wsRef.current = null;
           log("WebSocket closed");
           stopWsMic();
           setConnected(false);
@@ -1363,6 +1452,7 @@ export function Playground({
 
         // Attach local microphone or bidirectional transceiver (so late mic enable works without renegotiation)
         if (autoEnableMic && navigator.mediaDevices?.getUserMedia) {
+          const micGen = micGenRef.current;
           try {
             const stream = await navigator.mediaDevices.getUserMedia({
               audio: {
@@ -1372,7 +1462,15 @@ export function Playground({
                 ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
               }
             });
-            swMicStreamRef.current = stream;
+            // Hung up (or unmounted) while the permission prompt was open.
+            if (isStale() || micGen !== micGenRef.current || pcRef.current !== pc) {
+              stream.getTracks().forEach((t) => t.stop());
+              pc.close();
+              if (pcRef.current === pc) pcRef.current = null;
+              void stopBackendSession(startResp.sessionId);
+              return;
+            }
+            claimSwMicStream(stream);
             const micTrack = stream.getAudioTracks()[0];
             if (micTrack) {
               swTransceiverRef.current = pc.addTransceiver(micTrack, {
@@ -1477,8 +1575,16 @@ export function Playground({
         }
         log(next ? "SmallWebRTC microphone unmuted" : "SmallWebRTC microphone muted");
       } else if (!micEnabled && navigator.mediaDevices?.getUserMedia) {
+        // `micEnabled` stays false until getUserMedia resolves, so a second click would pass the
+        // check above and open a second stream.
+        if (swMicPendingRef.current) return;
+        swMicPendingRef.current = true;
+        const pc = pcRef.current;
+        const gen = micGenRef.current;
+        const isStaleMic = () => gen !== micGenRef.current || pcRef.current !== pc;
+        let stream: MediaStream | null = null;
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({
+          stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
@@ -1486,21 +1592,32 @@ export function Playground({
               ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {})
             }
           });
-          swMicStreamRef.current = stream;
+          if (isStaleMic()) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          claimSwMicStream(stream);
           const micTrack = stream.getAudioTracks()[0];
           if (micTrack) {
             if (swTransceiverRef.current?.sender) {
               await swTransceiverRef.current.sender.replaceTrack(micTrack);
             } else {
-              pcRef.current.addTrack(micTrack, stream);
+              pc.addTrack(micTrack, stream);
             }
+            if (isStaleMic()) return;
             void attachMicMeter(micTrack);
             setMicEnabled(true);
             void refreshDevices();
             log("SmallWebRTC microphone enabled and attached");
           }
         } catch (err) {
+          if (isStaleMic()) {
+            stream?.getTracks().forEach((t) => t.stop());
+            return;
+          }
           log(`SmallWebRTC microphone error: ${String(err)}`);
+        } finally {
+          swMicPendingRef.current = false;
         }
       }
     }

@@ -12,6 +12,7 @@ import yaml
 from helm_render import (
     API_CIDR,
     CHART_DIR,
+    GUARD_OFF,
     container,
     env,
     find,
@@ -335,7 +336,9 @@ def test_secret_checksums_cover_only_the_keys_a_component_reads() -> None:
 
 def test_gateway_rolls_on_an_explicit_database_password_only() -> None:
     def checksum(*sets: str) -> str:
-        docs = render(*POSTGRES[3:], "postgresql.enabled=true", *sets, base=BASE)
+        # Guard off: a client-side render with generated PostgreSQL passwords is refused (OPS-2),
+        # but the checksum rules are the same with cluster access.
+        docs = render(*POSTGRES[3:], "postgresql.enabled=true", *sets, base=(*GUARD_OFF, *BASE))
         meta = find(docs, "Deployment", "voiceplane-gateway")["spec"]["template"]["metadata"]
         return meta["annotations"]["checksum/secrets"]
 

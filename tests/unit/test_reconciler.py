@@ -259,7 +259,7 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
     assert manifest["spec"]["containers"][0]["image"] == "repo/voice-bot:v2-canary"
     assert (
         manifest["spec"]["volumes"][0]["configMap"]["name"]
-        == "voiceplane-code-voice-agent-canary"
+        == "voiceplane-code--voice-agent-canary"
     )
 
     bad_spec = canary_pod_spec.model_copy(update={"codeConfigMap": "kube-root-ca.crt"})

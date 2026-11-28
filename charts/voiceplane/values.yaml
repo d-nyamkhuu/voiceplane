@@ -57,6 +57,12 @@ platform:
 # Per-tenant-namespace defaults. Rendered as ResourceQuota/LimitRange in the agents namespace
 # and passed to the gateway (VOICEPLANE_TENANT_RESOURCE_QUOTA_JSON / VOICEPLANE_TENANT_LIMIT_RANGE_JSON)
 # so every tenant namespace it provisions gets the same limits.
+# Size these together: the quota is per tenant NAMESPACE and is shared by every agent in it, so
+# pods must cover the sum of the agents' maxAgents plus their warm pools (a VoiceAgent allows
+# maxAgents up to 500), and requests.cpu / requests.memory must cover pods x the per-pod request
+# (the LimitRange below defaults it to 250m / 512Mi: 32 CPUs fit 128 agent pods whatever pods
+# says). An agent that hits the quota cannot create pods and shows Degraded. Raise all three for
+# large tenants (or give big tenants their own namespace).
 tenantDefaults:
   resourceQuota:
     # ResourceQuota spec.hard
@@ -122,6 +128,12 @@ agents:
   # Force imagePullPolicy: Always on agent pods (VOICEPLANE_FORCE_IMAGE_PULL_ALWAYS) so tenants
   # cannot run another tenant's cached private image. When false, a spec's imagePullPolicy is used,
   # and IfNotPresent when the spec leaves it unset. deploy/kind sets false (locally loaded images).
+  # With Always every agent pod start makes a manifest request to the registry, so a registry
+  # outage stops warm-pool refills. In production keep Always and put a pull-through cache or
+  # mirror in the cluster or region (platform.mirrorRegistry), which keeps the per-pod credential
+  # check cheap and local. Only on a trusted single-tenant cluster: pin agent images by digest
+  # and set false (IfNotPresent), which removes the registry from the pod-start path but lets a
+  # cached image run without a pull-credential re-check.
   forceImagePullAlways: true
 
 operator:
@@ -158,9 +170,69 @@ operator:
   podAnnotations: {}
 
 gateway:
+  # Ignored with autoscaling.enabled (the HPA owns the replica count) and with SQLite (always 1).
   replicas: 1
-  # Grace period for active WebSocket / streaming log connections to finish during rollouts.
-  terminationGracePeriodSeconds: 120
+  # How long a gateway pod may take to stop. This bounds how long live proxied WebSocket and
+  # telephony calls survive a rollout, scale-down or node drain: on SIGTERM the gateway (with
+  # more than one replica, through its preStop hook) stops taking new sessions, waits for the
+  # proxied calls to end for up to this period minus 15 s (VOICEPLANE_SHUTDOWN_DRAIN_SECONDS, at
+  # least 5 s), then closes what is left. Raise it towards your longest call (calls may run up
+  # to 4 h); LiveKit and Daily media do not go through the gateway and are not affected.
+  terminationGracePeriodSeconds: 600
+  # Deployment strategy. Empty = Recreate with SQLite (one pod on a ReadWriteOnce volume), else
+  # RollingUpdate with maxSurge 25% and maxUnavailable 0, so no draining pod is removed before its
+  # replacement is Ready.
+  deploymentStrategy: {}
+  # Horizontal Pod Autoscaler (autoscaling/v2) on CPU. Requires an external database (not SQLite);
+  # the Deployment then leaves spec.replicas to the HPA. Scale-down drains pods like a rollout.
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    # Optional HPA spec.behavior (scaleUp / scaleDown policies).
+    behavior: {}
+  # Probe timings (the paths are fixed). /readyz reports local health only (not draining, event
+  # loop responsive), so a Redis or PostgreSQL blip does not take every replica out at once.
+  readinessProbe:
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 3
+  livenessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  # Startup budget (periodSeconds x failureThreshold, 180 s by default). Startup runs the database
+  # migrations on a fresh install (on upgrades migrationsJob runs them first) and the tenant RBAC
+  # repair: raise it for a large tenant count or a slow database.
+  startupProbe:
+    periodSeconds: 2
+    timeoutSeconds: 5
+    failureThreshold: 90
+  # Run the database migrations in a Helm pre-upgrade hook Job (python -m
+  # voiceplane_gateway.migrations_runner with the new gateway image) before the new gateway pods
+  # start, instead of inside the first pod's startup budget. Only with an external or bundled
+  # PostgreSQL (never SQLite), only on helm upgrade (on a fresh install, and when the bundled
+  # PostgreSQL or the databaseUrl Secret key does not exist yet, the gateway migrates at startup
+  # as before), and only when Helm runs the upgrade: renders without cluster access (helm template,
+  # Argo CD, Flux) never include it, and the gateway migrates at startup. helm upgrade --timeout
+  # (5m by default) must be at least activeDeadlineSeconds, or Helm gives up first.
+  migrationsJob:
+    enabled: true
+    activeDeadlineSeconds: 600
+    backoffLimit: 1
+  # SQLAlchemy connection pool per gateway pod (VOICEPLANE_DB_POOL_SIZE / VOICEPLANE_DB_MAX_OVERFLOW).
+  # Every replica can open size + maxOverflow connections: keep replicas x (size + maxOverflow)
+  # plus a few for migrations and admin sessions below the server's max_connections (100 by
+  # default; for the bundled PostgreSQL raise it with postgresql.primary.extendedConfiguration),
+  # or put PgBouncer in front.
+  dbPool:
+    size: 5
+    maxOverflow: 10
+  # Redis connection pool per gateway pod (VOICEPLANE_REDIS_MAX_CONNECTIONS).
+  redisMaxConnections: 200
   image:
     repository: voiceplane/gateway
     tag: "" # Empty = the chart appVersion
@@ -390,8 +462,9 @@ gateway:
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
-  # Pod scheduling and metadata. With more than one replica and no topologySpreadConstraints, the
-  # chart adds a soft (ScheduleAnyway) spread across nodes.
+  # Pod scheduling and metadata. With more than one replica (or autoscaling) and no
+  # topologySpreadConstraints, the chart adds a soft (ScheduleAnyway) spread across nodes and
+  # zones (topology.kubernetes.io/zone).
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -468,8 +541,20 @@ redis:
 # High availability (replica.enabled + sentinel.enabled + haproxy.enabled): the StatefulSet makes
 # one PVC per pod, so also set persistence.keepOnUninstall=null (standalone-only) and
 # sentinel.password.
+# Memory: maxmemory is derived from resources.limits.memory (75%, leaving room for the AOF
+# rewrite fork's copy-on-write pages) with maxmemory-policy noeviction: when full, Valkey refuses
+# writes instead of being OOM-killed, and never evicts a claim, owner or revocation key (an
+# allkeys-* policy would corrupt maxAgents accounting). Size the limit for your load (about
+# 100 MB per 1,000 internal callbacks/s of nonces, plus ~5 keys per live session) and keep
+# persistence.size at 2x or more of it for the AOF and its rewrite. If you replace extraConfig,
+# keep the maxmemory lines. Changing Valkey's password (redis.password, or the Secret named by
+# redis.existingSecret, which is looked up) restarts Valkey in the same upgrade: the chart adds a
+# digest of it to podAnnotations (voiceplane.io/credentials-digest), so Redis is briefly down.
 valkey:
   enabled: true
+  # Pinned to the chart name so the Service and pod labels the gateway, operator and
+  # NetworkPolicies derive (templates/_helpers.tpl) cannot drift from the subchart's own.
+  nameOverride: valkey
   image:
     tag: "9.2-alpine"
   auth:
@@ -484,6 +569,7 @@ valkey:
         passwordKey: redisPassword
   extraConfig: |
     appendonly yes
+    {{ include "voiceplane.valkeyMemoryConfig" . }}
   # The official chart's defaults plus runAsNonRoot at pod level (restricted Pod Security).
   podSecurityContext:
     runAsNonRoot: true
@@ -494,17 +580,20 @@ valkey:
       type: RuntimeDefault
   persistence:
     enabled: true
+    # Kept at 1Gi so existing claims are not resized on upgrade (most storage classes cannot
+    # expand them). New production installs: 2x the memory limit or more.
     size: 1Gi
     storageClass: ""
     existingClaim: ""
     keepOnUninstall: true
+  # Requests = limits for memory, so the node never overcommits it. maxmemory = 75% of the limit.
   resources:
     requests:
-      cpu: 50m
-      memory: 64Mi
-    limits:
       cpu: 250m
-      memory: 256Mi
+      memory: 1Gi
+    limits:
+      cpu: "1"
+      memory: 1Gi
 
 # LiveKit client and exposure settings of this chart. The server itself is the "livekit-server"
 # subchart; with livekit-server.enabled=false, point clientUrl/internalUrl and the keys at your own
@@ -561,9 +650,13 @@ livekit:
 #   - livekit.redis.password, when Redis is needed (replicaCount > 1, egress or SIP enabled), is
 #     stored in that ConfigMap in plain text. It then becomes the bundled Valkey password too.
 #   - the API secret is NOT in the ConfigMap: it is in the key file mounted from the
-#     "<release>-livekit-keys" Secret this chart renders.
+#     "<release>-livekit-keys" Secret this chart renders. Changing the API key or secret restarts
+#     livekit-server in the same upgrade: the chart adds a digest of them to podAnnotations
+#     (voiceplane.io/credentials-digest).
 livekit-server:
   enabled: true
+  # Pinned to the chart name (see valkey.nameOverride).
+  nameOverride: livekit-server
   replicaCount: 1
   image:
     repository: livekit/livekit-server
@@ -785,6 +878,8 @@ sip:
 # and S3 access keys, when not using IRSA / Workload Identity, are stored there in plain text.
 egress:
   enabled: false
+  # Pinned to the chart name (see valkey.nameOverride).
+  nameOverride: egress
   replicaCount: 1
   image:
     repository: livekit/egress
@@ -838,18 +933,30 @@ egress:
 # Bundled PostgreSQL for the gateway: charts/postgresql, the Bitnami postgresql chart's layout and
 # value names on the official postgres image. Everything under this key is passed to it unchanged.
 # When enabled the gateway uses it instead of SQLite (gateway.databaseUrl / databaseFromSecret
-# must stay empty) and gateway.replicas may exceed 1.
+# must stay empty) and gateway.replicas may exceed 1. It is a single primary without backups:
+# for production prefer an external HA PostgreSQL (managed, or CloudNativePG) with PgBouncer.
 postgresql:
   enabled: false
+  # Pinned to the chart name (see valkey.nameOverride).
+  nameOverride: postgresql
   auth:
     username: voiceplane
     database: voiceplane
     # Empty = generated by the subchart and kept stable across upgrades (Secret
     # "<release>-postgresql", key "password"); or name your own Secret (supports templating).
+    # Renders without cluster access (platform.clientSideRender: helm template, Argo CD, Flux)
+    # cannot keep generated passwords stable, so there set existingSecret, or both password
+    # and postgresPassword from an encrypted values file.
     password: ""
     postgresPassword: ""
     existingSecret: ""
   primary:
+    # postgresql.conf additions. max_connections defaults to 100: keep it above the gateway
+    # pools (gateway.dbPool size + maxOverflow, times replicas or autoscaling.maxReplicas, plus
+    # ~10 spare). Raising it restarts PostgreSQL.
+    #   extendedConfiguration: |
+    #     max_connections = 300
+    extendedConfiguration: ""
     persistence:
       enabled: true
       size: 8Gi
@@ -904,11 +1011,15 @@ networkPolicy:
     - protocol: TCP
       port: 443
   # Kubernetes API endpoints for the gateway/operator egress policies (ports 443/6443).
-  # Empty = discovered at install time from the default/kubernetes EndpointSlice. Renders without
-  # cluster access (helm template, Argo CD, Flux; see platform.clientSideRender) MUST set this:
-  # productionGuard fails otherwise, and with the guard off no API-server rule is rendered at all
-  # (the gateway and operator then cannot reach the API). A port-only rule is never emitted.
-  # Find the addresses with: kubectl get endpointslice -n default kubernetes
+  # Required with productionGuard (and networkPolicy.enabled): addresses discovered at render
+  # time would be frozen into the policies as /32s, and a managed control plane (EKS, GKE, AKS)
+  # that changes its IPs would then cut the gateway and operator off until the next upgrade.
+  # List the stable ranges: the control-plane endpoint subnet (or the private endpoint's CIDR)
+  # plus the default/kubernetes Service IP. The render error prints the currently discovered
+  # addresses. With the guard off, empty = discovered from the default/kubernetes EndpointSlice
+  # and Service (none without cluster access, and then no API-server rule is rendered at all).
+  # A port-only rule is never emitted. Find the addresses with:
+  #   kubectl get endpointslice -n default kubernetes; kubectl get svc -n default kubernetes
   # On Cilium, ipBlock does not match node IPs unless policyCIDRMatchMode includes nodes (a
   # beta Cilium option): where the API server runs on cluster nodes (self-hosted, e.g. kind) the
   # gateway then cannot reach the API and crash-loops. Every *AllowedEgressCidrs list that names in-cluster pod or Service ranges
@@ -971,7 +1082,15 @@ networkPolicy:
 
 pdb:
   enabled: true
-  gatewayMinAvailable: 1
-  # Set activeAgents.enabled=false if long-lived calls should not block node drains/upgrades.
+  # Gateway PDB (rendered with more than one replica or autoscaling). Empty = maxUnavailable
+  # 10% (at least one pod), so a node-pool upgrade evicts the gateway a few pods at a time.
+  # Set one of the two, never both (e.g. gatewayMinAvailable: 1 for the former default).
+  gatewayMaxUnavailable: null
+  gatewayMinAvailable: null
+  # PDB with maxUnavailable 0 over active and draining agent pods in platform.agentsNamespace:
+  # a node drain (cluster upgrade, autoscaler scale-down) waits until every call on the node
+  # has ended, which can take as long as the longest call (up to 4 h). Plan node maintenance in
+  # low-traffic windows, or set false if long-lived calls should not block drains. Tenant
+  # namespaces the gateway provisions follow the same setting (the gateway creates the PDB).
   activeAgents:
     enabled: true

@@ -18,10 +18,10 @@ cross-site POST from the identity provider, authenticated by its signed assertio
 from __future__ import annotations
 
 import json
-from http.cookies import SimpleCookie
 from typing import Any
 
 from starlette.datastructures import Headers
+from starlette.requests import cookie_parser
 
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _EXEMPT_PREFIXES = ("/auth/saml/acs", "/internal/", "/scim/")
@@ -40,9 +40,11 @@ class CookieOriginCheckMiddleware:
         raw = headers.get("cookie")
         if not raw:
             return False
-        jar: SimpleCookie = SimpleCookie()
+        # Starlette's parser, the same one authentication uses (request.cookies). SimpleCookie
+        # silently stops at the first malformed cookie (e.g. x=a"b), which hid the session
+        # cookie from this check while auth still found it.
         try:
-            jar.load(raw)
+            jar = cookie_parser(raw)
         except Exception:
             return True  # unparsable cookie header: treat as cookie-authenticated
         return any(name in jar for name in self.cookie_names)

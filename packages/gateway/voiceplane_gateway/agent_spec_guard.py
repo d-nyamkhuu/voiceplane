@@ -10,7 +10,11 @@ from __future__ import annotations
 import logging
 
 from fastapi import HTTPException
-from voiceplane_common.constants import canary_code_configmap_name, code_configmap_name
+from voiceplane_common.constants import (
+    canary_code_configmap_name,
+    code_configmap_name,
+    legacy_canary_code_configmap_name,
+)
 from voiceplane_common.crd import VoiceAgentSpec
 
 from voiceplane_gateway.auth_service import Principal
@@ -103,12 +107,18 @@ async def enforce_agent_spec_write(
     # M2: code ConfigMaps are always the managed ones for this agent, never caller-chosen.
     managed_cm = code_configmap_name(name)
     canary_cm = canary_code_configmap_name(name)
+    # Canaries started before SPEC-3 still reference the old name until they end.
+    legacy_canary_cm = legacy_canary_code_configmap_name(name)
     if spec.codeConfigMap not in (None, managed_cm):
         raise HTTPException(
             status_code=400,
             detail=f"codeConfigMap may only reference the managed ConfigMap '{managed_cm}'",
         )
-    if spec.canary is not None and spec.canary.codeConfigMap not in (None, canary_cm):
+    if spec.canary is not None and spec.canary.codeConfigMap not in (
+        None,
+        canary_cm,
+        legacy_canary_cm,
+    ):
         raise HTTPException(
             status_code=400,
             detail=f"canary.codeConfigMap may only reference '{canary_cm}'",
