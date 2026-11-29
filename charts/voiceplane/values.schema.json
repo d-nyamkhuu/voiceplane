@@ -505,6 +505,7 @@
         "rateLimitStartRpm": {
           "type": "integer"
         },
+        "enableDocs": {},
         "auth": {
           "type": "object",
           "properties": {

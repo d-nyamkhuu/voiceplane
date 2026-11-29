@@ -387,6 +387,10 @@ class AgentScaleRequest(BaseModel):
     maxAgents: int = Field(..., ge=1, le=500)
 
 
+class AgentRestartRequest(BaseModel):
+    note: str = Field(default="", max_length=512)
+
+
 class PodSummary(BaseModel):
     name: str
     namespace: str

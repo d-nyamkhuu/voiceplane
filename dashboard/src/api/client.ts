@@ -912,23 +912,25 @@ export const api = {
 
   // Audit Logs
   listAuditLogs: (
-    params?: { action?: string; actor?: string; limit?: number },
+    params?: { action?: string; actor?: string; namespace?: string; limit?: number },
     signal?: AbortSignal
   ) => {
     const q = new URLSearchParams();
     if (params?.action) q.set("action", params.action);
     if (params?.actor) q.set("actor", params.actor);
+    if (params?.namespace && params.namespace !== "*") q.set("namespace", params.namespace);
     if (params?.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
     return req<AuditLogEntry[]>(`/v1/audit-logs${qs ? `?${qs}` : ""}`, signal ? { signal } : undefined);
   },
   exportAuditLogs: async (
     format: "csv" | "json",
-    params?: { action?: string; actor?: string }
+    params?: { action?: string; actor?: string; namespace?: string }
   ): Promise<Blob> => {
     const q = new URLSearchParams({ format });
     if (params?.action) q.set("action", params.action);
     if (params?.actor) q.set("actor", params.actor);
+    if (params?.namespace && params.namespace !== "*") q.set("namespace", params.namespace);
     const res = await fetch(`/v1/audit-logs/export?${q.toString()}`, {
       credentials: "include",
       headers: authHeaders(false)

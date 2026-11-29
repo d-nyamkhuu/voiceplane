@@ -15,6 +15,7 @@ import {
 import { AgentRevisionsDrawer } from "../components/AgentRevisionsDrawer";
 import { SessionTimelineDrawer } from "../components/SessionTimelineDrawer";
 import { ToastProvider } from "../components/Toast";
+import { buildNavGroups } from "../app/Sidebar";
 import { Agents } from "./Agents";
 import { AuditLogs } from "./AuditLogs";
 import { Organizations } from "./Organizations";
@@ -591,5 +592,56 @@ describe("L-21: Sessions analytics refetches on refreshSeq, not on client filter
       </ToastProvider>
     );
     await waitFor(() => expect(analyticsSpy).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("Org admin audit log visibility and namespace scoping", () => {
+  it("shows Audit Logs in sidebar navigation for org admins and hides it for operators", () => {
+    const adminIds = buildNavGroups({ canOperate: true, canAdmin: true }).flatMap((g) =>
+      g.items.map((i) => i.id)
+    );
+    const opIds = buildNavGroups({ canOperate: true, canAdmin: false }).flatMap((g) =>
+      g.items.map((i) => i.id)
+    );
+    expect(adminIds).toContain("audit");
+    expect(opIds).not.toContain("audit");
+  });
+
+  it("scopes AuditLogs queries and exports to activeNs for org admins", async () => {
+    const listSpy = vi.spyOn(api, "listAuditLogs").mockResolvedValue([]);
+    const exportSpy = vi
+      .spyOn(api, "exportAuditLogs")
+      .mockResolvedValue(new Blob(["id\n"], { type: "text/csv" }));
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(() => "blob:test");
+    URL.revokeObjectURL = vi.fn<(url: string) => void>();
+
+    try {
+      render(
+        <ToastProvider>
+          <AuditLogs activeNs="team-a" isSystemAdmin={false} />
+        </ToastProvider>
+      );
+
+      await waitFor(() =>
+        expect(listSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ namespace: "team-a" }),
+          expect.anything()
+        )
+      );
+      expect(screen.getByText(/scoped to team-a/i)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /Export CSV/i }));
+      await waitFor(() =>
+        expect(exportSpy).toHaveBeenCalledWith(
+          "csv",
+          expect.objectContaining({ namespace: "team-a" })
+        )
+      );
+    } finally {
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+    }
   });
 });

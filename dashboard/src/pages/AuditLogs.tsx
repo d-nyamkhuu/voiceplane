@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, Eye, FileText, RefreshCw, Search } from "lucide-react";
-import { api, formatApiError, type AuditLogEntry } from "../api/client";
+import { api, formatApiError, getActiveNamespace, type AuditLogEntry } from "../api/client";
 import { StatusBadge } from "../components/Badges";
 import { useToast } from "../components/Toast";
 import {
@@ -24,8 +24,16 @@ const COMMON_ACTIONS = [
   "webhook.create"
 ];
 
-export function AuditLogs() {
+export function AuditLogs({
+  activeNs,
+  isSystemAdmin = true
+}: {
+  activeNs?: string;
+  isSystemAdmin?: boolean;
+} = {}) {
   const toast = useToast();
+  const resolvedNs = activeNs ?? getActiveNamespace();
+  const scopedNamespace = !isSystemAdmin && resolvedNs && resolvedNs !== "*" ? resolvedNs : undefined;
   const [rows, setRows] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -61,6 +69,7 @@ export function AuditLogs() {
           {
             action: debouncedAction || undefined,
             actor: debouncedActor || undefined,
+            ...(scopedNamespace ? { namespace: scopedNamespace } : {}),
             limit: 200
           },
           controller.signal
@@ -84,7 +93,7 @@ export function AuditLogs() {
         }
       }
     },
-    [debouncedAction, debouncedActor]
+    [debouncedAction, debouncedActor, scopedNamespace]
   );
 
   useEffect(() => {
@@ -97,6 +106,7 @@ export function AuditLogs() {
         {
           action: debouncedAction || undefined,
           actor: debouncedActor || undefined,
+          ...(scopedNamespace ? { namespace: scopedNamespace } : {}),
           limit: 200
         },
         controller.signal
@@ -126,14 +136,15 @@ export function AuditLogs() {
       controller.abort();
       loadReqIdRef.current += 1;
     };
-  }, [debouncedAction, debouncedActor]);
+  }, [debouncedAction, debouncedActor, scopedNamespace]);
 
   async function handleExport(format: "csv" | "json") {
     setExporting(format);
     try {
       const blob = await api.exportAuditLogs(format, {
         action: debouncedAction || undefined,
-        actor: debouncedActor || undefined
+        actor: debouncedActor || undefined,
+        ...(scopedNamespace ? { namespace: scopedNamespace } : {})
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -163,7 +174,9 @@ export function AuditLogs() {
         <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Audit Logs</h1>
           <p className="mt-0.5 text-xs text-slate-500">
-            Immutable SOC 2 / HIPAA control-plane activity ledger (secret values are never logged).
+            {scopedNamespace
+              ? `Immutable SOC 2 / HIPAA activity ledger scoped to ${scopedNamespace} (secret values are never logged).`
+              : "Immutable SOC 2 / HIPAA control-plane activity ledger (secret values are never logged)."}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">

@@ -144,3 +144,58 @@ async def test_spa_path_traversal_blocked(tmp_path: Path, gateway_app, asgi_clie
             assert "SUPER_SECRET_TOKEN" not in resp.text
             assert "root:x:0:0:" not in resp.text
             assert resp.text == "<html>SPA</html>"
+
+
+async def test_openapi_docs_gated_by_auth_mode_and_enable_docs(
+    tmp_path: Path, gateway_app, asgi_client
+) -> None:
+    no_dist = str(tmp_path / "no-dist")
+    cases = [
+        ({"auth_mode": "enforced", "enable_docs": None}, 404),
+        ({"auth_mode": "optional", "enable_docs": None}, 200),
+        ({"auth_mode": "enforced", "enable_docs": True}, 200),
+        ({"auth_mode": "optional", "enable_docs": False}, 404),
+    ]
+    for overrides, expected_status in cases:
+        app = gateway_app(dashboard_dist_dir=no_dist, **overrides)
+        async with app.router.lifespan_context(app), asgi_client(app) as client:
+            assert (await client.get("/docs")).status_code == expected_status, overrides
+            assert (await client.get("/redoc")).status_code == expected_status, overrides
+            assert (await client.get("/openapi.json")).status_code == expected_status, overrides
+
+
+async def test_agent_restart_honors_custom_note(tmp_path: Path, gateway_app, asgi_client) -> None:
+    app = gateway_app(auth_mode="optional", dashboard_dist_dir=str(tmp_path / "no-dist"))
+    async with app.router.lifespan_context(app), asgi_client(app) as client:
+        create = await client.post(
+            "/v1/agents",
+            json={
+                "name": "restart-note-bot",
+                "spec": {"image": "ghcr.io/acme/restart-note-bot:1.0.0"},
+            },
+        )
+        assert create.status_code == 200
+
+        custom_restart = await client.post(
+            "/v1/agents/restart-note-bot/restart",
+            json={"note": "Rotate STT credentials"},
+        )
+        assert custom_restart.status_code == 200
+
+        default_restart = await client.post("/v1/agents/restart-note-bot/restart")
+        assert default_restart.status_code == 200
+
+        revs = (await client.get("/v1/agents/restart-note-bot/revisions")).json()
+        notes = [r.get("note") for r in revs]
+        assert "Rotate STT credentials" in notes
+        assert "Manual rolling restart" in notes
+
+        audits = (
+            await client.get(
+                "/v1/audit-logs",
+                params={"action": "agent.restart", "limit": 10},
+            )
+        ).json()
+        audit_notes = [a.get("details", {}).get("note") for a in audits]
+        assert "Rotate STT credentials" in audit_notes
+        assert "Manual rolling restart" in audit_notes

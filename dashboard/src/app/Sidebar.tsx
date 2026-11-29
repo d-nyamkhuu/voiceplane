@@ -38,17 +38,16 @@ export interface NavGroup {
 }
 
 export function buildNavGroups({
-  isSystemAdmin,
   canOperate,
   canAdmin
-}: Pick<RoleCapabilities, "isSystemAdmin" | "canOperate" | "canAdmin">): NavGroup[] {
+}: Pick<RoleCapabilities, "canOperate" | "canAdmin">): NavGroup[] {
   return [
     {
       heading: "OBSERVABILITY",
       items: [
         { id: "overview", label: "Overview", icon: BarChart3 },
         { id: "sessions", label: "Sessions", icon: Play },
-        ...(isSystemAdmin ? [{ id: "audit", label: "Audit Logs", icon: FileText }] : [])
+        ...(canAdmin ? [{ id: "audit", label: "Audit Logs", icon: FileText }] : [])
       ]
     },
     {

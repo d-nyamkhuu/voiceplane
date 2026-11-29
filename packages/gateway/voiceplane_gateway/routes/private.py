@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from voiceplane_common.constants import (
@@ -32,6 +32,7 @@ from voiceplane_common.models import (
     AgentCanaryRequest,
     AgentCodeResponse,
     AgentResponse,
+    AgentRestartRequest,
     AgentRevisionResponse,
     AgentRollbackRequest,
     AgentScaleRequest,
@@ -923,9 +924,11 @@ async def restart_agent(
     name: str,
     request: Request,
     ctx: Ctx,
+    req: AgentRestartRequest | None = Body(default=None),
     scoped: ScopedAgent = Depends(get_agent_or_404("operator", "restart an agent")),
 ) -> AgentResponse:
     principal, target_ns = scoped.principal, scoped.namespace
+    effective_note = (req.note.strip() if req and req.note else "") or "Manual rolling restart"
     spec = scoped.agent.spec.model_copy(deep=True)
     nonce = secrets.token_hex(4)
     spec.rolloutNonce = nonce
@@ -948,7 +951,7 @@ async def restart_agent(
         spec_dict=spec.model_dump(mode="json", exclude_none=True),
         bot_code=bot_code,
         created_by=principal.email,
-        note="Manual rolling restart",
+        note=effective_note,
     )
     await record_audit(
         ctx,
@@ -961,6 +964,7 @@ async def restart_agent(
             "namespace": target_ns,
             "revision": res.revision,
             "rolloutNonce": spec.rolloutNonce,
+            "note": effective_note,
         },
     )
     return res

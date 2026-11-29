@@ -595,12 +595,12 @@ const ROLE_OPTIONS: Array<{
   {
     value: "admin",
     label: "Org Admin",
-    desc: "Manage team members, API keys, and org resources"
+    desc: "Manage team members, API keys, SIP trunks, and org audit logs"
   },
   {
     value: "system_admin",
     label: "System Admin",
-    desc: "Cluster-wide orgs, SIP trunks, and audit exports",
+    desc: "Cluster-wide orgs, quotas, SCIM tokens, SIP trunks, and audit exports",
     sysAdminOnly: true
   }
 ];

@@ -44,6 +44,8 @@ Use External Secrets Operator, Sealed Secrets, or Vault to create `voiceplane-ap
 | `oauth2ClientSecret` | Optional | >= 16 chars (OIDC client secret). |
 | `scimBearerToken` | Optional | >= 32 chars (static SCIM 2.0 bearer token). |
 | `dailyApiKey` | Optional | Daily.co REST API key. |
+| `publicApiKeys` | Optional | Comma-separated static public API keys (`pk_...`, scoped by `gateway.staticKeyNamespaces`). |
+| `privateApiKeys` | Optional | Comma-separated static private API keys (`sk_...`, scoped by `gateway.staticKeyNamespaces`). |
 
 ### 2. Configure `values-prod.yaml`
 
@@ -445,13 +447,13 @@ Setting `platform.mirrorRegistry` rewrites this chart's images (Gateway, Operato
 ## Optional Enterprise Add-Ons
 
 ### LiveKit SIP Trunking (`sip.enabled: true`)
-Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `10000-10100` (`sip.sip.sip_port` / `sip.sip.rtp_port`; `sip.sip` takes any other option of livekit/sip's `config.yaml`) for inbound/outbound PSTN calls (Twilio, Telnyx, Asterisk, FreeSWITCH). Manage inbound trunks, outbound trunks, dispatch rules, and outbound dialouts via the Dashboard (`SIP & Telephony`) or `/v1/sip/trunks`, `/v1/sip/outbound-trunks`, `/v1/sip/dispatch-rules`, and `/v1/agents/{name}/dialout` (`operator`+ for active namespace, `system_admin` cluster-wide).
+Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `10000-10100` (`sip.sip.sip_port` / `sip.sip.rtp_port`; `sip.sip` takes any other option of livekit/sip's `config.yaml`) for inbound/outbound PSTN calls (Twilio, Telnyx, Asterisk, FreeSWITCH). Manage inbound trunks, outbound trunks, dispatch rules, and outbound dialouts via the Dashboard (`SIP & Telephony`) or API: `/v1/sip/trunks` and `/v1/sip/outbound-trunks` require `admin`+ for the active namespace (`system_admin` cluster-wide), while `/v1/sip/dispatch-rules` and `/v1/agents/{name}/dialout` require `operator`+.
 
 The SIP Service (`sip.service`, `LoadBalancer` by default, with `annotations` for your cloud's UDP load balancer; set `sip.service.splitProtocols: true` on GKE so UDP and TCP get separate single-protocol LoadBalancers) carries SIP signaling only, with `externalTrafficPolicy: Local` so the bridge sees the carrier's own address (trunk IP allow-lists depend on it). RTP goes to the pod itself, so a carrier or PBX outside the cluster needs `sip.podHostNetwork: true` (or routable pod IPs). On **GKE with Workload Identity** enabled, every node carries a fixed link-local metadata interface (`169.254.169.252/32`); when running `sip.podHostNetwork: true` with `sip.sip.use_external_ip: false` (private/VPC PBXs), set `sip.sip.local_net` to your node subnet (for example `"10.128.0.0/20"`) so `livekit/sip` binds the node's VPC IP instead of `169.254.169.252`. Tested with an external Asterisk behind MetalLB on kind: in the pod network the call dropped after about 8 seconds because the carrier's ACK went to the pod IP; with `sip.sip.nat_1_to_1_ip` set to the LoadBalancer address the call stayed up but the carrier's audio never reached the bridge. On the host network the call carried audio both ways and hung up cleanly. A rollout drains active calls for up to `sip.terminationGracePeriodSeconds` (3600). With `podHostNetwork` and one replica the chart uses `Recreate`; with more it rolls one pod at a time (`maxSurge: 0`), because a new pod cannot bind the node's SIP port while the old one drains. Set `sip.deploymentStrategy` to override. Readiness follows the bridge's health endpoint (`sip.sip.health_port`): above `max_cpu_utilization` (0.9 by default) it answers 429, and while draining 503, so the pod leaves the Service and new inbound INVITEs go to other replicas. With a single replica inbound calls fail until the load drops; LiveKit already refuses outbound calls to a loaded bridge (`503` from `CreateSIPParticipant`) whatever the probe. Liveness only checks the SIP port over TCP, so Kubernetes never restarts a busy or draining bridge. Override either with `sip.readinessProbe` / `sip.livenessProbe`, but never point liveness at the health endpoint.
 
 ### Opt-In Call Recording (`spec.observability.autoRecord` & `egress.enabled: true`)
 Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in recording modes:
-1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures stereo/mixed caller + assistant WAV audio across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`. The runner uploads the WAV to the Gateway, which stores it in `gateway.recordingStorage` (the database keeps only metadata):
+1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures **16 kHz 16-bit mono** mixed caller + assistant WAV audio (capped at 20 MiB PCM / ~10.9 min per call in the runner; 25 MiB gateway upload limit) across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`. The runner uploads the WAV to the Gateway, which stores it in `gateway.recordingStorage` (the database keeps only metadata):
    - `backend: filesystem` (default) writes to `/data/recordings` on the Gateway pod. That is durable only as the SQLite PVC of a single replica.
    - `backend: s3` (any S3-compatible store) or `backend: gcs` (Google Cloud Storage, see above) is required with an external database or `gateway.replicas > 1`; otherwise `/data` is an `emptyDir` wiped on restart, or each replica serves only its own recordings. `productionGuard` refuses those combinations unless you set `gateway.recordingStorage.allowEphemeral: true` (only if you never record calls). For a private endpoint (MinIO, RustFS, Ceph), add its host to `gateway.allowedInternalHosts`.
 
@@ -510,10 +512,36 @@ Deploys `coturn` configured with `use-auth-secret` (REST API ephemeral credentia
 - **Built-In `PrometheusRule` Alerts:** `VoiceplanePoolSaturated429`, `VoiceplaneWarmPoolDepleted`, `VoiceplaneHighSessionErrorRate`, and `VoiceplaneSlowColdStart` (p95 cold-start pod claim over 10 s: calls are waiting on pod creation).
 - **Pod churn:** with the default `reusePolicy: Never`, every call deletes its agent pod and creates a new one. Scheduler, CNI, kubelet, quota admission and registry latency then cap the call rate. For trusted single-tenant agents, use `spec.scaling.reusePolicy: Cooldown`, which returns the pod to the warm pool. Keep `minAgents` above the expected burst, and watch `VoiceplaneSlowColdStart`.
 - **Registry on the pod-start path:** `agents.forceImagePullAlways` (default true) makes every agent pod start check the registry, so a registry outage stops warm-pool refills. Put a pull-through mirror in the cluster or region (`platform.mirrorRegistry`). Only on trusted single-tenant clusters, pin agent images by digest and set it false (`IfNotPresent`); a cached image then runs without a pull-credential re-check.
-- **Tenant quotas:** `tenantDefaults.resourceQuota` applies per tenant namespace and is shared by all its agents. Size `pods`, `requests.cpu` and `requests.memory` together for the sum of the agents' `maxAgents` plus their warm pools. The defaults, 32 CPUs at a 250m request, fit 128 agent pods. An agent that reaches the quota shows `Degraded`.
+- **Tenant quotas:** `tenantDefaults.resourceQuota` applies per tenant namespace and is shared by all its agents. Size `pods`, `requests.cpu` and `requests.memory` together for the sum of the agents' `maxAgents` plus their warm pools. With the default `agent-1x` profile (`500m` CPU / `1Gi` RAM request), `32` CPUs / `64Gi` fit **64** default agent pods whatever `pods` says (the `LimitRange` `250m` / `512Mi` defaultRequest only fills in containers that omit explicit requests). An agent that reaches the quota shows `Degraded`.
+- **Custom runner ports & legacy Ingress:** If any `VoiceAgent` sets `spec.runnerPort` to a port other than `8080`, add it to `networkPolicy.extraRunnerPorts` so the tenant isolation policy permits Gateway ingress to that port. On clusters without Gateway API CRDs, enable `gateway.ingress.enabled: true` (routes `/v1`, `/auth`, `/scim`, `/ws`, `/healthz`, and `/` to Dashboard; never `/internal` or `/metrics`).
+- **Extensible AI provider catalog:** Add custom or on-prem AI provider presets at runtime without rebuilding the Gateway via Helm `gateway.extraProviders` or env vars `VOICEPLANE_EXTRA_PROVIDERS_JSON` / `VOICEPLANE_EXTRA_PROVIDERS_FILE`.
 - **Credential rotation:** Valkey and livekit-server read their credentials only at start-up, so the chart puts a digest of them on their pods and `helm upgrade` restarts them when one changes (a short Redis outage for the standalone Valkey). The first upgrade to this chart version restarts both once. See the [chart README](../charts/voiceplane/README.md#rotating-credentials).
 - **Grafana Dashboard:** Automatically provisioned as a ConfigMap (`grafana_dashboard: "1"`) when `observability.grafanaDashboard.enabled: true`.
 - **OpenTelemetry:** Set `observability.defaultOtlpEndpoint` to inject `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME=voiceplane-<agent>` into agent pods.
+
+### Data Retention, Session Reaper & Operator Tuning
+
+Configure via `gateway.extraEnv` / `operator.extraEnv` as needed (setting a retention period or reaper interval to `0` disables that sweep):
+
+| Component | Environment Variable | Default | Purpose |
+|---|---|---|---|
+| Gateway | `VOICEPLANE_SESSION_EVENT_RETENTION_DAYS` | `30` | Purges call timeline events **and** stored WAV recordings older than N days. |
+| Gateway | `VOICEPLANE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `30` | Purges historical webhook delivery rows. |
+| Gateway | `VOICEPLANE_SESSION_RETENTION_DAYS` | `90` | Purges completed session metadata records. |
+| Gateway | `VOICEPLANE_AUDIT_LOG_RETENTION_DAYS` | `365` | Purges audit trail rows older than N days (`0` = keep forever). |
+| Gateway | `VOICEPLANE_AGENT_REVISION_RETENTION_COUNT` | `50` | Keeps the latest N deployment revisions per agent. |
+| Gateway | `VOICEPLANE_RETENTION_DELETE_BATCH_SIZE` | `10000` | Rows deleted per batch commit during retention cleanup. |
+| Gateway | `VOICEPLANE_SESSION_REAPER_INTERVAL_SECONDS` | `60` | Interval for reaping orphaned/crashed `active` sessions. |
+| Gateway | `VOICEPLANE_SESSION_REAPER_GRACE_SECONDS` | `90` | Grace window before marking an orphaned session timed out. |
+| Gateway | `VOICEPLANE_WEBHOOK_MAX_ATTEMPTS` | `5` | Maximum durable delivery attempts (`2s, 10s, 30s, 120s` backoff). |
+| Gateway | `VOICEPLANE_MAX_COLD_START_WAITERS` | `500` | Cap on concurrent cold-start waiters (excess returns `503` + `Retry-After: 5`). |
+| Gateway | `VOICEPLANE_ENABLE_DOCS` | unset | Overrides OpenAPI `/docs` & `/openapi.json` (`true` / `false`; default off in `auth.mode=enforced`). |
+| Operator | `VOICEPLANE_RECONCILE_WORKERS` | `16` | Concurrent agent reconciliation workers. |
+| Operator | `VOICEPLANE_RECONCILE_INTERVAL_SECONDS` | `60` | Periodic reconciliation resync interval. |
+| Operator | `VOICEPLANE_MAX_POD_CREATES_PER_PASS` | `50` | Max new agent pods created per reconcile pass. |
+| Operator | `VOICEPLANE_POD_CREATE_CONCURRENCY` | `10` | Parallel Kubernetes pod-create API calls. |
+| Operator | `VOICEPLANE_CRASH_BACKOFF_BASE_SECONDS` / `MAX_SECONDS` | `10` / `300` | Exponential backoff when an agent revision crash-loops. |
+| Operator | `VOICEPLANE_REQUIRE_NETWORK_POLICY` | `true` | Refuse creating agent pods in a namespace missing `voiceplane-agents-isolation`. |
 
 ---
 
@@ -529,4 +557,4 @@ make gke-e2e
 make eks-e2e
 ```
 
-Both scripts push images before creating the cluster and tear down all cloud resources automatically on exit (pass `KEEP_CLUSTER=1` to keep the cluster for debugging, then run `make gke-e2e-down` or `make eks-e2e-down`; set `SKIP_UI_E2E=1` or `SKIP_UPGRADE_ROLLBACK_E2E=1` for faster runs).
+Both scripts push images before creating the cluster and tear down all cloud resources automatically on exit (pass `KEEP_CLUSTER=1` to keep the cluster for debugging, then run `make gke-e2e-down` or `make eks-e2e-down`; set `SKIP_BUILD=1`, `SKIP_UI_E2E=1`, or `SKIP_UPGRADE_ROLLBACK_E2E=1` for faster reruns, and `HELM_TIMEOUT`/`ROLLOUT_TIMEOUT` or `PLAYWRIGHT_LOCAL=1` for `kind-e2e-enterprise` / `kind-e2e-ui`).

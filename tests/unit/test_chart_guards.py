@@ -397,3 +397,14 @@ def test_valkey_reads_only_the_redis_password() -> None:
     spec = find(docs, "Deployment", "voiceplane-valkey")["spec"]["template"]["spec"]
     secrets_mounted = {v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v}
     assert secrets_mounted == {"voiceplane-valkey-auth"}
+
+
+def test_gateway_enable_docs_env_rendering() -> None:
+    base_env = env(container(render(), "voiceplane-gateway"))
+    assert "VOICEPLANE_ENABLE_DOCS" not in base_env
+
+    on_env = env(container(render("gateway.enableDocs=true"), "voiceplane-gateway"))
+    assert on_env["VOICEPLANE_ENABLE_DOCS"]["value"] == "true"
+
+    off_env = env(container(render("gateway.enableDocs=false"), "voiceplane-gateway"))
+    assert off_env["VOICEPLANE_ENABLE_DOCS"]["value"] == "false"

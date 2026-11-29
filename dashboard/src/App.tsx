@@ -93,8 +93,8 @@ export default function App() {
   const { isSystemAdmin, canAdmin: isAdmin, canOperate } = caps;
 
   const navGroups = useMemo(
-    () => buildNavGroups({ isSystemAdmin, canOperate, canAdmin: isAdmin }),
-    [canOperate, isAdmin, isSystemAdmin]
+    () => buildNavGroups({ canOperate, canAdmin: isAdmin }),
+    [canOperate, isAdmin]
   );
   const flatNavItems = useMemo(() => navGroups.flatMap((g) => g.items), [navGroups]);
   const tab = authMe && !flatNavItems.some((item) => item.id === rawTab) ? "overview" : rawTab;
@@ -601,7 +601,9 @@ export default function App() {
                     currentUserEmail={authMe?.user.email}
                   />
                 )}
-                {tab === "audit" && isSystemAdmin && <AuditLogs />}
+                {tab === "audit" && isAdmin && (
+                  <AuditLogs activeNs={activeNs} isSystemAdmin={isSystemAdmin} />
+                )}
                 {tab === "playground" && canOperate && (
                   <Playground
                     agents={agents}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import sys
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -472,9 +473,30 @@ def create_dev_runner_app(
     return create_runner_app(runner, register_routes_fn=register_routes_fn, dev_mode=True)
 
 
+def create_dev_app_from_env() -> FastAPI:
+    """Uvicorn factory used by ``voiceplane dev --reload`` to re-import the bot on file changes."""
+    from voiceplane_runner.server import AgentRunner, load_bot_entrypoint
+
+    extra_paths = os.getenv("VOICEPLANE_DEV_SYS_PATH", "")
+    for entry in reversed([p for p in extra_paths.split(os.pathsep) if p]):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+    target = os.getenv("VOICEPLANE_DEV_BOT_TARGET", "bot:bot")
+    bot_fn, prewarm_fn, register_routes_fn = load_bot_entrypoint(target)
+    runner = AgentRunner(
+        bot_fn=bot_fn,
+        prewarm_fn=prewarm_fn,
+        reuse_policy=ReusePolicy.COOLDOWN,
+        auto_exit_on_complete=False,
+    )
+    return create_dev_runner_app(runner, register_routes_fn=register_routes_fn)
+
+
 __all__ = [
     "DevStartRequest",
     "configure_dev_runner",
+    "create_dev_app_from_env",
     "create_dev_runner_app",
     "mount_dev_routes",
 ]

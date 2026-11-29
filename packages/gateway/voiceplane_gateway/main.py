@@ -523,6 +523,7 @@ def create_gateway_app(
                 except Exception:  # noqa: BLE001
                     logger.warning("Closing a gateway client failed", exc_info=True)
 
+    docs_on = cfg.docs_enabled()
     app = FastAPI(
         title="Voiceplane Gateway",
         version="0.1.0",
@@ -530,6 +531,9 @@ def create_gateway_app(
             "Self-hosted Kubernetes Session Gateway & Control Plane for Real-Time Voice AI Agents"
         ),
         lifespan=lifespan,
+        docs_url="/docs" if docs_on else None,
+        redoc_url="/redoc" if docs_on else None,
+        openapi_url="/openapi.json" if docs_on else None,
         # D2: never parse a body without a JSON Content-Type as JSON (no preflight-free CSRF).
         strict_content_type=True,
     )

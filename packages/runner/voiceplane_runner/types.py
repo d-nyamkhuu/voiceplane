@@ -64,17 +64,24 @@ def reset_current_runner_args(token: contextvars.Token[Any]) -> None:
 class _K8sSessionMixin:
     """Kubernetes runner extensions mixed into native Pipecat runner argument classes."""
 
+    agent_name: str = field(default="", kw_only=True)
+    pod_name: str = field(default="", kw_only=True)
     idle_timeout_seconds: int = field(default=300, kw_only=True)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
     timeline: Any = field(default=None, kw_only=True)
     on_dtmf: Callable[[str], Any] | None = field(default=None, kw_only=True)
+    on_transfer: Callable[[str, str, dict[str, str]], Any] | None = field(
+        default=None, kw_only=True
+    )
 
     def _apply_k8s_defaults(self) -> None:
         self.handle_sigint = False
         self.handle_sigterm = False
         self.pipeline_idle_timeout_secs = float(self.idle_timeout_seconds)
         self._dtmf_callbacks: list[Callable[[str], Any]] = []
+        self._transfer_callbacks: list[Callable[[str, str, dict[str, str]], Any]] = []
         self._pipeline_task: Any = None
+        self._transport: Any = None
 
     def register_dtmf_handler(self, callback: Callable[[str], Any]) -> Callable[[str], Any]:
         """Register an async or sync callback invoked when ``POST /dtmf`` dispatches digits."""
@@ -82,6 +89,20 @@ class _K8sSessionMixin:
             self._dtmf_callbacks = []
         self._dtmf_callbacks.append(callback)
         return callback
+
+    def register_transfer_handler(
+        self, callback: Callable[[str, str, dict[str, str]], Any]
+    ) -> Callable[[str, str, dict[str, str]], Any]:
+        """Register a sync or async callback invoked when ``POST /transfer`` triggers a transfer."""
+        if not hasattr(self, "_transfer_callbacks"):
+            self._transfer_callbacks = []
+        self._transfer_callbacks.append(callback)
+        return callback
+
+    def register_transport(self, transport: Any) -> Any:
+        """Bind a transport instance (e.g. ``SIPTransport``) for runner-level call control."""
+        self._transport = transport
+        return transport
 
     def create_timeline_observer(
         self,
@@ -304,10 +325,17 @@ def install_pipecat_hooks() -> None:
                     isinstance(runner_args, PipecatWebSocketRunnerArguments)
                     and provider in _EXTENDED_TELEPHONY_PROVIDERS
                 ):
-                    return _build_extended_telephony_transport(
+                    transport = _build_extended_telephony_transport(
                         runner_args, transport_params, provider
                     )
-                return await orig_create_transport(runner_args, transport_params)
+                else:
+                    transport = await orig_create_transport(runner_args, transport_params)
+                active_args = _CURRENT_RUNNER_ARGS.get()
+                if active_args is not None:
+                    active_args._transport = transport
+                if hasattr(runner_args, "_transport"):
+                    runner_args._transport = transport
+                return transport
 
             _wrapped_create_transport._voiceplane_patched = True  # type: ignore[attr-defined]
             runner_utils.create_transport = _wrapped_create_transport
@@ -316,6 +344,24 @@ def install_pipecat_hooks() -> None:
             "pipecat.runner.utils.create_transport not found; Vonage/Jambonz/Genesys "
             "transports are unavailable through create_transport (unsupported pipecat version?)"
         )
+
+    # 3. Record directly constructed SIPTransport instances so signed POST /transfer can
+    #    invoke Pipecat's native sip_refer() / sip_attended_transfer() automatically.
+    with contextlib.suppress(ImportError, AttributeError):
+        from pipecat.transports.sip.transport import SIPTransport
+
+        orig_sip_init = SIPTransport.__init__
+        if not getattr(orig_sip_init, "_voiceplane_patched", False):
+
+            @functools.wraps(orig_sip_init)
+            def _wrapped_sip_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                orig_sip_init(self, *args, **kwargs)
+                active_args = _CURRENT_RUNNER_ARGS.get()
+                if active_args is not None:
+                    active_args._transport = self
+
+            _wrapped_sip_init._voiceplane_patched = True  # type: ignore[attr-defined]
+            SIPTransport.__init__ = _wrapped_sip_init  # type: ignore[method-assign]
 
 
 def _default_transport_params() -> dict[str, Callable[[], Any]]:

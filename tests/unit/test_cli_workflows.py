@@ -624,3 +624,255 @@ def test_cli_remaining_agent_session_key_webhook_and_analytics_commands(
     assert runner.invoke(cli.app, ["-o", "json", "webhooks", "test", "wh-1"]).exit_code == 0
     r_ana = runner.invoke(cli.app, ["-o", "json", "analytics"])
     assert r_ana.exit_code == 0 and json.loads(r_ana.output)["totalSessions"] == 12
+
+
+def test_cli_aligned_flags_and_commands(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import uvicorn
+
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_get(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("GET", url, kwargs))
+        if url.endswith("/v1/agents/bot-1"):
+            return _FakeResp(
+                {
+                    "name": "bot-1",
+                    "namespace": "team-a",
+                    "phase": "Degraded",
+                    "statusMessage": "Quota exceeded: requests.cpu",
+                    "revision": "rev1",
+                    "generation": 2,
+                    "spec": {
+                        "image": "ghcr.io/acme/bot:1.0.0",
+                        "scaling": {"minAgents": 1, "maxAgents": 5},
+                    },
+                    "counts": {"warm": 0, "active": 0, "pending": 1, "draining": 0},
+                }
+            )
+        if url.endswith("/v1/secrets"):
+            return _FakeResp(
+                [
+                    {
+                        "name": "ai-keys",
+                        "namespace": "team-a",
+                        "type": "Opaque",
+                        "keys": ["OPENAI_API_KEY"],
+                        "managed": True,
+                    },
+                    {
+                        "name": "ext-sec",
+                        "namespace": "team-a",
+                        "type": "Opaque",
+                        "keys": ["K"],
+                        "managed": False,
+                    },
+                ]
+            )
+        if url.endswith("/v1/sessions"):
+            return _FakeResp([])
+        if url.endswith("/v1/webhooks/wh-1/deliveries"):
+            return _FakeResp(
+                [
+                    {
+                        "id": "del-1",
+                        "event": "session.completed",
+                        "statusCode": 200,
+                        "success": True,
+                        "attempt": 1,
+                        "createdAt": "2026-11-28T00:00:00Z",
+                    }
+                ]
+            )
+        if url.endswith("/v1/audit-logs/export"):
+            resp = _FakeResp(None)
+            resp.text = "id,action\na1,agent.upsert\n"
+            resp.content = resp.text.encode("utf-8")
+            return resp
+        if url.endswith("/v1/audit-logs"):
+            return _FakeResp([])
+        return _FakeResp({})
+
+    def fake_post(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("POST", url, kwargs))
+        if url.endswith("/v1/agents"):
+            return _FakeResp(
+                {
+                    "name": "bot-1",
+                    "namespace": "team-a",
+                    "revision": "rev-force",
+                    "spec": kwargs["json"]["spec"],
+                }
+            )
+        if url.endswith("/start"):
+            return _FakeResp({"sessionId": "s-new", "transport": "livekit", "roomName": "rm-1"})
+        if url.endswith("/transfer"):
+            return _FakeResp({"sessionId": "s-1", "transferred": True, "mode": "cold"})
+        if url.endswith("/dtmf"):
+            return _FakeResp({"sessionId": "s-1", "digits": "123#", "sent": True})
+        return _FakeResp({})
+
+    def fake_put(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("PUT", url, kwargs))
+        return _FakeResp({"name": "bot-1", "spec": {"canary": None}})
+
+    def fake_delete(url: str, **kwargs: Any) -> _FakeResp:
+        calls.append(("DELETE", url, kwargs))
+        if "/v1/projects/" in url:
+            return _FakeResp({"deleted": True, "namespaceDeleted": True})
+        return _FakeResp({"deleted": True})
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "put", fake_put)
+    monkeypatch.setattr(httpx, "delete", fake_delete)
+
+    # 1. agent status displays statusMessage in plain/rich output
+    r_status = runner.invoke(cli.app, ["-o", "plain", "agent", "status", "bot-1"])
+    assert r_status.exit_code == 0
+    assert "Quota exceeded: requests.cpu" in r_status.output
+
+    # 2. agent canary --abort sets weight=0; mutually exclusive with --promote
+    r_abort = runner.invoke(cli.app, ["-o", "json", "agent", "canary", "bot-1", "--abort"])
+    assert r_abort.exit_code == 0
+    put_call = [c for c in calls if c[0] == "PUT" and c[1].endswith("/canary")][-1]
+    assert put_call[2]["json"] == {"weight": 0}
+    r_bad_canary = runner.invoke(cli.app, ["agent", "canary", "bot-1", "--abort", "--promote"])
+    assert r_bad_canary.exit_code == 2
+
+    # 3. agent start --canary & --record
+    r_start = runner.invoke(
+        cli.app,
+        ["-o", "json", "agent", "start", "bot-1", "--canary", "canary", "--record"],
+    )
+    assert r_start.exit_code == 0
+    start_call = [c for c in calls if c[0] == "POST" and c[1].endswith("/start")][-1]
+    assert start_call[2]["headers"]["X-Voiceplane-Canary"] == "canary"
+    assert start_call[2]["json"]["recordSession"] is True
+
+    # 4. sessions list --search, transfer --dialtone, dtmf
+    assert (
+        runner.invoke(cli.app, ["-o", "json", "sessions", "list", "--search", "acme"]).exit_code
+        == 0
+    )
+    sess_list_call = [c for c in calls if c[0] == "GET" and c[1].endswith("/v1/sessions")][-1]
+    assert sess_list_call[2]["params"]["search"] == "acme"
+
+    assert (
+        runner.invoke(
+            cli.app,
+            ["-o", "json", "sessions", "transfer", "s-1", "--to", "+15551234567", "--dialtone"],
+        ).exit_code
+        == 0
+    )
+    transfer_call = [c for c in calls if c[0] == "POST" and c[1].endswith("/transfer")][-1]
+    assert transfer_call[2]["json"]["playDialtone"] is True
+
+    assert (
+        runner.invoke(
+            cli.app, ["-o", "json", "sessions", "dtmf", "s-1", "--digits", "123#"]
+        ).exit_code
+        == 0
+    )
+    dtmf_call = [c for c in calls if c[0] == "POST" and c[1].endswith("/dtmf")][-1]
+    assert dtmf_call[2]["json"] == {"digits": "123#"}
+
+    # 5. secrets list [name] & --include-external
+    r_sec_one = runner.invoke(cli.app, ["-o", "json", "secrets", "list", "ai-keys"])
+    assert r_sec_one.exit_code == 0 and json.loads(r_sec_one.output)["keys"] == ["OPENAI_API_KEY"]
+    assert (
+        runner.invoke(cli.app, ["-o", "json", "secrets", "list", "--include-external"]).exit_code
+        == 0
+    )
+    sec_all_call = [c for c in calls if c[0] == "GET" and c[1].endswith("/v1/secrets")][-1]
+    assert sec_all_call[2]["params"]["includeExternal"] == "true"
+
+    # 6. webhooks deliveries & delete
+    assert runner.invoke(cli.app, ["-o", "json", "webhooks", "deliveries", "wh-1"]).exit_code == 0
+    assert runner.invoke(cli.app, ["-o", "json", "webhooks", "delete", "wh-1"]).exit_code == 0
+
+    # 7. audit list -n --resource-type & audit export --output-file
+    assert (
+        runner.invoke(
+            cli.app,
+            ["-o", "json", "audit", "list", "-n", "team-a", "--resource-type", "agent"],
+        ).exit_code
+        == 0
+    )
+    audit_list_call = [c for c in calls if c[0] == "GET" and c[1].endswith("/v1/audit-logs")][-1]
+    assert audit_list_call[2]["params"]["namespace"] == "team-a"
+    assert audit_list_call[2]["params"]["resource_type"] == "agent"
+
+    export_out = tmp_path / "audit.csv"
+    r_exp = runner.invoke(
+        cli.app,
+        [
+            "audit",
+            "export",
+            "--format",
+            "csv",
+            "-n",
+            "team-a",
+            "--output-file",
+            str(export_out),
+        ],
+    )
+    assert r_exp.exit_code == 0
+    assert export_out.read_text(encoding="utf-8") == "id,action\na1,agent.upsert\n"
+
+    # 8. projects delete prints namespaceDeleted
+    r_proj_del = runner.invoke(cli.app, ["projects", "delete", "proj-1"])
+    assert r_proj_del.exit_code == 0
+    assert "namespaceDeleted=True" in r_proj_del.output
+
+    # 9. deploy -c/--credentials and --force rolling nonce
+    toml_path = tmp_path / "voiceplane.toml"
+    toml_path.write_text(
+        'agent_name = "bot-1"\nimage = "ghcr.io/acme/bot:1.0.0"\n', encoding="utf-8"
+    )
+    r_dep = runner.invoke(
+        cli.app,
+        ["-o", "json", "deploy", "-f", str(toml_path), "-c", "ghcr-creds", "--force"],
+    )
+    assert r_dep.exit_code == 0
+    dep_call = [c for c in calls if c[0] == "POST" and c[1].endswith("/v1/agents")][-1]
+    dep_spec = dep_call[2]["json"]["spec"]
+    assert dep_spec["imagePullSecrets"] == ["ghcr-creds"]
+    assert dep_spec["rolloutNonce"]
+
+    # 10. init --transport --profile
+    init_toml = tmp_path / "scaffold" / "voiceplane.toml"
+    init_toml.parent.mkdir()
+    r_init = runner.invoke(
+        cli.app,
+        [
+            "init",
+            "--name",
+            "demo-agent",
+            "--transport",
+            "smallwebrtc",
+            "--profile",
+            "agent-2x",
+            "--config-only",
+            "-f",
+            str(init_toml),
+        ],
+    )
+    assert r_init.exit_code == 0
+    init_text = init_toml.read_text(encoding="utf-8")
+    assert 'default = "smallwebrtc"' in init_text
+    assert 'agent_profile = "agent-2x"' in init_text
+
+    # 11. dev --reload vs --no-reload
+    dev_bot = tmp_path / "dev_bot.py"
+    dev_bot.write_text("async def bot(args):\n    return None\n", encoding="utf-8")
+    uvicorn_calls: list[tuple[Any, dict[str, Any]]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda target, **kw: uvicorn_calls.append((target, kw)))
+
+    assert runner.invoke(cli.app, ["dev", str(dev_bot), "--reload"]).exit_code == 0
+    assert uvicorn_calls[-1][0] == "voiceplane_runner.dev:create_dev_app_from_env"
+    assert uvicorn_calls[-1][1]["factory"] is True
+    assert uvicorn_calls[-1][1]["reload"] is True
+
+    assert runner.invoke(cli.app, ["dev", str(dev_bot), "--no-reload"]).exit_code == 0
+    assert not isinstance(uvicorn_calls[-1][0], str)
+    assert "reload" not in uvicorn_calls[-1][1]

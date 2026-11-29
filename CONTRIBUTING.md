@@ -58,7 +58,7 @@ The gateway serves a curated declarative catalog (`packages/gateway/voiceplane_g
 
 ## Coding & Security Guidelines
 
-- **Python style:** Target Python 3.12+, line length 100, enforced by Ruff (`E`, `F`, `I`, `UP`, `B`, `SIM`).
+- **Python style:** Target Python 3.12+, line length 100, enforced by Ruff (`E`, `F`, `I`, `UP`, `B`, `SIM`, `ASYNC`, and Bandit security rules `S102`, `S103`, `S307`, `S324`, `S602`, `S608`).
 - **Preserve security invariants:**
   - Never accept secrets as positional CLI arguments (`argv`); use stdin, files, or hidden prompts.
   - Every route that writes a `VoiceAgent` spec must call `enforce_agent_spec_write(...)`.
@@ -71,5 +71,5 @@ The gateway serves a curated declarative catalog (`packages/gateway/voiceplane_g
 1. `make lint` passes with zero errors.
 2. `make test` passes (add unit or integration tests for new features or bug fixes).
 3. `make helm-lint` passes if Helm templates or `values.yaml` changed.
-4. `make dashboard-build` passes if `dashboard/` changed.
+4. `cd dashboard && npm run lint && npm test && npm run build` (or `make dashboard-build`) passes if `dashboard/` changed.
 5. Relevant documentation under `docs/` or `README.md` is updated.

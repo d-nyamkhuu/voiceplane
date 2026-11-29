@@ -244,7 +244,9 @@ test("an org admin manages members of their organization but cannot grant system
     const errors = failOnPageErrors(admin);
     await expectSignedIn(admin);
     const nav = admin.getByRole("navigation");
-    await expect(nav.getByRole("button", { name: "Audit Logs", exact: true })).toHaveCount(0);
+    await expect(nav.getByRole("button", { name: "Audit Logs", exact: true })).toBeVisible();
+    await openSection(admin, "Audit Logs");
+    await expect(admin.getByText(`scoped to ${NS}`)).toBeVisible();
     await openSection(admin, "Users & RBAC");
 
     const row = admin.getByRole("row").filter({ hasText: managed.email });

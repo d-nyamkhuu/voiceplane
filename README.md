@@ -42,7 +42,7 @@ An open-source, 100% self-hosted Kubernetes control plane and data plane for dep
 ## Quickstart (Local `kind` Cluster)
 
 ### Prerequisites
-- Docker, [`kind`](https://kind.sigs.k8s.io/), `kubectl`, `helm` (>= 3.14), Python 3.12+ with [`uv`](https://docs.astral.sh/uv/), and Node.js 20+ (only if rebuilding the dashboard).
+- Docker, [`kind`](https://kind.sigs.k8s.io/), `kubectl`, `helm` (>= 3.14), Python 3.12+ with [`uv`](https://docs.astral.sh/uv/), and Node.js 22+ (Node 24 in CI; only needed if rebuilding or testing the dashboard).
 - Kubernetes >= 1.30 (for `ValidatingAdmissionPolicy`).
 
 ### 1. Boot the Local Cluster
@@ -69,7 +69,7 @@ make kind-e2e
 # IdPs and webhook sink itself); `SKIP_UI_E2E=1` skips it, `make kind-e2e-ui` reruns it alone.
 # `VOICEPLANE_UI_TOUR=1 make kind-e2e-ui` also saves desktop + mobile screenshots of every page
 # and the key dialogs to dashboard/e2e/.screenshots/ for a visual review. In GitHub Actions the
-# same suites run on release tags (and on a manual "Run workflow" of CI), not on every PR.
+# same suites run on release tags, nightly on `main`, and on a manual "Run workflow" of CI (not on every PR).
 make kind-e2e-enterprise
 ```
 
@@ -105,7 +105,7 @@ open http://localhost:8000
 | Guide | What It Covers |
 |---|---|
 | **[Architecture](docs/architecture.md)** | System topology, components, Pod FSM, atomic warm-pool claiming, zero-downtime draining, canary rollouts, and per-pod key derivation. |
-| **[CLI Reference & `voiceplane.toml`](docs/cli.md)** | Full `voiceplane` CLI command reference (`auth`, `projects`, `deploy`, `agent`, `secrets`, `sessions`, `keys`, `webhooks`, `audit`, `analytics`), `voiceplane.toml` schema, output modes, and CI usage. |
+| **[CLI Reference & `voiceplane.toml`](docs/cli.md)** | Full `voiceplane` CLI command reference (`init`, `dev`, `auth`, `projects`, `deploy`, `agent`, `secrets`, `sessions`, `keys`, `webhooks`, `audit`, `analytics`), `voiceplane.toml` schema, output modes, and CI usage. |
 | **[Production Deployment & Helm](docs/deployment.md)** | Hardened Helm installs, `productionGuard`, GitOps (`clientSideRender`), PostgreSQL, `existingSecret`, Gateway API `HTTPRoute`, air-gapped `mirrorRegistry`, SIP, Egress, and monitoring. |
 | **[Bots & Transports](docs/bots-and-transports.md)** | Authoring bots with `voiceplane-runner` (`prewarm()`, `RunnerArguments`, inline `bot.py` vs Docker), Pipecat client SDK usage, and configuring LiveKit, Daily, WebSocket, Telephony, SmallWebRTC/coturn, SIP, and MOQ. |
 | **[Security, Auth & Multi-Tenancy](docs/security-and-auth.md)** | RBAC roles, OIDC/OAuth2, SAML 2.0, SCIM 2.0, tenant namespaces & quotas, NetworkPolicies, `ValidatingAdmissionPolicy`, HMAC signing, webhooks, and audit log exports. |

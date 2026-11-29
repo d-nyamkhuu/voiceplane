@@ -67,6 +67,9 @@ class GatewaySettings(BaseSettings):
     # and public endpoints) or "optional" (anonymous local development access). Any other value
     # is rejected at startup, so a typo can never open the control plane (H4).
     auth_mode: Literal["enforced", "optional"] = "enforced"
+    # Interactive OpenAPI docs (/docs, /redoc, /openapi.json). None = enabled only when
+    # auth_mode="optional" and disabled by default in enforced production installs.
+    enable_docs: bool | None = None
     production_mode: bool = False
     # Escape hatch for throwaway local runs only: skip the startup refusal of empty/short/
     # published secrets. Never set this on a reachable deployment.
@@ -463,3 +466,9 @@ class GatewaySettings(BaseSettings):
 
     def parsed_saml_group_namespace_map(self) -> dict[str, list[str]]:
         return _list_map(self.saml_group_namespace_map_json)
+
+    def docs_enabled(self) -> bool:
+        """Return whether OpenAPI endpoints (/docs, /redoc, /openapi.json) are enabled."""
+        if self.enable_docs is not None:
+            return self.enable_docs
+        return self.auth_mode != "enforced"

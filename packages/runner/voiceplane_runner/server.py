@@ -25,6 +25,7 @@ from voiceplane_common.models import (
     ActivatePodRequest,
     SessionCompletionRequest,
     SessionDtmfRequest,
+    SessionTransferRequest,
 )
 
 from voiceplane_runner.recording import derive_recording_url
@@ -323,22 +324,24 @@ class AgentRunner:
 
     def _build_outbound_args(self, req: ActivatePodRequest) -> RunnerArguments:
         assert self._cancel_event is not None
+        common = {
+            "session_id": req.sessionId,
+            "agent_name": req.agentName,
+            "pod_name": self.pod_name,
+            "body": req.body,
+            "idle_timeout_seconds": req.idleTimeoutSeconds,
+            "cancel_event": self._cancel_event,
+        }
         if req.transport == TransportType.LIVEKIT:
             return LiveKitRunnerArguments(
-                session_id=req.sessionId,
-                body=req.body,
-                idle_timeout_seconds=req.idleTimeoutSeconds,
-                cancel_event=self._cancel_event,
+                **common,
                 url=req.livekitUrl or "",
                 token=req.livekitToken or "",
                 room_name=req.roomName or "",
             )
         if req.transport == TransportType.DAILY:
             return DailyRunnerArguments(
-                session_id=req.sessionId,
-                body=req.body,
-                idle_timeout_seconds=req.idleTimeoutSeconds,
-                cancel_event=self._cancel_event,
+                **common,
                 room_url=req.dailyRoom or "",
                 token=req.dailyToken,
             )
@@ -347,10 +350,7 @@ class AgentRunner:
                 req.sipPassword if req.sipPassword is not None else os.getenv("SIP_PASS", "")
             )
             return SIPRunnerArguments(
-                session_id=req.sessionId,
-                body=req.body,
-                idle_timeout_seconds=req.idleTimeoutSeconds,
-                cancel_event=self._cancel_event,
+                **common,
                 user=req.sipUser or os.getenv("SIP_USER", "voiceplane"),
                 domain=req.sipDomain or os.getenv("SIP_DOMAIN", ""),
                 password=sip_password,
@@ -359,10 +359,7 @@ class AgentRunner:
             )
         if req.transport == TransportType.MOQ:
             return MOQRunnerArguments(
-                session_id=req.sessionId,
-                body=req.body,
-                idle_timeout_seconds=req.idleTimeoutSeconds,
-                cancel_event=self._cancel_event,
+                **common,
                 relay_url=req.moqRelayUrl,
                 namespace=req.moqNamespace or f"voiceplane-{req.sessionId[:12]}",
                 participant_id=req.moqParticipantId or "bot",
@@ -406,6 +403,8 @@ class AgentRunner:
                 websocket=websocket,
                 transport_type=req.telephonyProvider or "websocket",
                 session_id=req.sessionId,
+                agent_name=req.agentName,
+                pod_name=self.pod_name,
                 body=req.body,
                 call_data=parsed_call_data,
                 idle_timeout_seconds=req.idleTimeoutSeconds,
@@ -496,6 +495,8 @@ class AgentRunner:
                 ):
                     runner_args = SmallWebRTCRunnerArguments(
                         session_id=req.sessionId,
+                        agent_name=req.agentName,
+                        pod_name=self.pod_name,
                         body=req.body,
                         idle_timeout_seconds=req.idleTimeoutSeconds,
                         cancel_event=cancel_event,
@@ -615,6 +616,97 @@ class AgentRunner:
             "dispatched": "".join(dispatched_digits),
             "sessionId": req.sessionId,
         }
+
+    async def _dispatch_transfer(
+        self,
+        transfer_to: str,
+        mode: str = "cold",
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a Direct SIP call transfer via custom hooks or Pipecat SIPTransport.
+
+        Follows Pipecat's native ``SIPTransport`` semantics:
+        - ``cold`` -> ``sip_refer({"toEndPoint": uri})`` (blind SIP REFER)
+        - ``warm`` -> ``sip_attended_transfer({"toEndPoint": uri})`` (consult leg + REFER/Replaces)
+        """
+        req = self._active_request
+        if self.state not in (PodState.ACTIVE, PodState.DRAINING) or req is None:
+            raise HTTPException(status_code=409, detail="No active session")
+
+        uri = transfer_to.strip()
+        if not uri.lower().startswith(("sip:", "sips:", "tel:")):
+            uri = f"sip:{uri}" if "@" in uri else f"tel:{uri}"
+
+        runner_args = self._active_runner_args
+        collector = getattr(runner_args, "timeline", None) if runner_args is not None else None
+        if collector is not None:
+            collector.record(
+                category="lifecycle",
+                event_type="session.transfer",
+                actor="system",
+                title=f"SIP transfer ({mode}) to {uri}",
+                payload={"transferTo": uri, "mode": mode},
+            )
+
+        hdrs = dict(headers or {})
+        if runner_args is not None:
+            callbacks: list[Callable[..., Any]] = []
+            direct_cb = getattr(runner_args, "on_transfer", None)
+            if callable(direct_cb):
+                callbacks.append(direct_cb)
+            for cb in getattr(runner_args, "_transfer_callbacks", None) or []:
+                if callable(cb):
+                    callbacks.append(cb)
+            if callbacks:
+                for cb in callbacks:
+                    res = cb(uri, mode, hdrs)
+                    if inspect.isawaitable(res):
+                        await res
+                return {
+                    "transferred": True,
+                    "transferTo": uri,
+                    "mode": mode,
+                    "sessionId": req.sessionId,
+                    "via": "callback",
+                }
+
+        transport = getattr(runner_args, "_transport", None) if runner_args is not None else None
+        if transport is not None:
+            settings: dict[str, Any] = {"toEndPoint": uri}
+            if hdrs:
+                settings["headers"] = hdrs
+            err: str | None = None
+            if mode == "warm" and callable(getattr(transport, "sip_attended_transfer", None)):
+                err = await transport.sip_attended_transfer(settings)
+            elif mode == "cold" and callable(getattr(transport, "sip_refer", None)):
+                err = await transport.sip_refer(settings)
+            elif callable(getattr(transport, "sip_call_transfer", None)):
+                err = await transport.sip_call_transfer(settings)
+            elif callable(getattr(transport, "sip_refer", None)):
+                err = await transport.sip_refer(settings)
+            else:
+                raise HTTPException(
+                    status_code=501,
+                    detail="Active transport does not support SIP call transfers",
+                )
+            if err:
+                raise HTTPException(status_code=502, detail=f"SIP transfer failed: {err}")
+            return {
+                "transferred": True,
+                "transferTo": uri,
+                "mode": mode,
+                "sessionId": req.sessionId,
+                "via": "sip_transport",
+            }
+
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                "No SIPTransport or transfer handler is attached to this session "
+                "(use create_voiceplane_transport(), SIPTransport, or "
+                "args.register_transfer_handler())"
+            ),
+        )
 
     async def stop_active_session(self, reason: str = "stopped_by_gateway") -> dict[str, Any]:
         """Gracefully signal the running bot pipeline to end, cancelling if it stalls."""
@@ -1153,9 +1245,9 @@ def _parse_trickle_ice_sdpfrag(body: str) -> list[dict[str, Any]]:
 
 
 # Paths reachable without the per-session token: health probes, and the HMAC-signed control
-# endpoints (/activate, /stop, /dtmf) which carry their own authentication.
+# endpoints (/activate, /stop, /dtmf, /transfer) which carry their own authentication.
 _PUBLIC_RUNNER_PATHS = frozenset(
-    {"/healthz/live", "/healthz/ready", "/status", "/activate", "/stop", "/dtmf"}
+    {"/healthz/live", "/healthz/ready", "/status", "/activate", "/stop", "/dtmf", "/transfer"}
 )
 
 
@@ -1310,6 +1402,19 @@ def create_runner_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="Invalid DTMF payload") from exc
         return await runner._dispatch_dtmf(payload.digits)
+
+    @app.post("/transfer")
+    async def transfer(request: Request) -> dict[str, Any]:
+        await _verify_internal(request)
+        try:
+            payload = SessionTransferRequest.model_validate_json(await request.body())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid transfer payload") from exc
+        return await runner._dispatch_transfer(
+            payload.transferTo,
+            mode=payload.mode,
+            headers=payload.headers,
+        )
 
     @app.websocket("/ws/{session_id}")
     async def ws_endpoint(websocket: WebSocket, session_id: str) -> None:

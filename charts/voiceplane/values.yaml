@@ -45,9 +45,11 @@ platform:
   # ghcr.io/d-nyamkhuu/voiceplane/gateway. Repositories that already name a host are used as-is.
   # Third-party and tenant images are NOT affected (see mirrorRegistry).
   imageRegistry: ghcr.io/d-nyamkhuu
-  # Air-gapped VPC mirroring: rewrite EVERY image (first-party, Redis, LiveKit, coturn, SIP,
-  # Egress, and operator-spawned tenant agent pods via VOICEPLANE_DEFAULT_IMAGE_REGISTRY) to your
-  # internal registry, e.g. "registry.internal.corp/voiceplane-mirror". Empty = no rewrite.
+  # Air-gapped VPC mirroring: rewrite this chart's images (first-party, coturn, SIP, and
+  # operator-spawned tenant agent pods via VOICEPLANE_DEFAULT_IMAGE_REGISTRY) to your internal
+  # registry, e.g. "registry.internal.corp/voiceplane-mirror". Subchart images (valkey,
+  # livekit-server, egress, postgresql) must be pointed at the mirror in their own sections.
+  # Empty = no rewrite.
   mirrorRegistry: ""
   # Narrow productionGuard opt-out for locally built images loaded into kind (`kind load`):
   # allows first-party images without a registry host and with the dev/latest tag.
@@ -60,9 +62,10 @@ platform:
 # Size these together: the quota is per tenant NAMESPACE and is shared by every agent in it, so
 # pods must cover the sum of the agents' maxAgents plus their warm pools (a VoiceAgent allows
 # maxAgents up to 500), and requests.cpu / requests.memory must cover pods x the per-pod request
-# (the LimitRange below defaults it to 250m / 512Mi: 32 CPUs fit 128 agent pods whatever pods
-# says). An agent that hits the quota cannot create pods and shows Degraded. Raise all three for
-# large tenants (or give big tenants their own namespace).
+# (the default agent-1x profile requests 500m / 1Gi, so 32 CPUs / 64Gi fit 64 default agent pods;
+# the LimitRange below only fills in containers without explicit requests). An agent that hits
+# the quota cannot create pods and shows Degraded. Raise all three for large tenants (or give big
+# tenants their own namespace).
 tenantDefaults:
   resourceQuota:
     # ResourceQuota spec.hard
@@ -72,8 +75,9 @@ tenantDefaults:
       requests.memory: 64Gi
       limits.cpu: "64"
       limits.memory: 128Gi
-      # Node disk: agent containers have a writable root filesystem. The LimitRange below gives
-      # every container an ephemeral-storage request/limit, which these totals require.
+      # Node disk: agent pods mount a writable /tmp emptyDir (root filesystem is read-only).
+      # The LimitRange below gives every container an ephemeral-storage request/limit, which these
+      # totals require.
       requests.ephemeral-storage: 50Gi
       limits.ephemeral-storage: 100Gi
       # GPUs are not granted by default; this also blocks the built-in agent-gpu-small profile
@@ -262,8 +266,8 @@ gateway:
   # Optional pre-created Secret (External Secrets / Vault) holding the gateway application keys:
   #   jwtSecret, sessionTokenSecret, internalAuthSecret, adminPassword (when auth.localEnabled),
   #   proxySharedSecret (>= 32 of A-Z a-z 0-9 ._~+/=-: the dashboard nginx sends it to the
-  #   gateway), and optionally telephonyAuthSecret, oauth2ClientSecret, dailyApiKey,
-  #   publicApiKeys, privateApiKeys, databaseUrl (see databaseFromSecret).
+  #   gateway), and optionally telephonyAuthSecret, oauth2ClientSecret, scimBearerToken,
+  #   dailyApiKey, publicApiKeys, privateApiKeys, databaseUrl (see databaseFromSecret).
   # gateway.proxySharedSecret must then stay empty. The Redis, LiveKit and TURN credentials have
   # their own existingSecret settings under redis, livekit and coturn.
   existingSecret: ""
@@ -281,6 +285,9 @@ gateway:
   proxySharedSecret: ""
   rateLimitLoginRpm: 20
   rateLimitStartRpm: 120
+  # Interactive OpenAPI docs (/docs, /redoc, /openapi.json). null = enabled only when
+  # auth.mode=optional and disabled in enforced production installs; true/false overrides.
+  enableDocs: null
   auth:
     mode: "enforced" # "enforced" (default/production) or "optional" (dev bypass)
     jwtSecret: "" # Empty = generated
@@ -305,7 +312,7 @@ gateway:
       scopes: "openid email profile"
       allowedDomains: ""
       defaultRole: "viewer"
-      # Comma-separated emails that receive the admin role on first OAuth login.
+      # Comma-separated emails that receive the cluster-wide system_admin role on OAuth login.
       adminEmails: ""
       # Allow any identity the provider authenticates to self-register. Required to enable
       # OAuth without allowedDomains or groupRoleMapJson.
@@ -350,7 +357,7 @@ gateway:
       - ReadWriteOnce
   # External call recording storage (audio files are never stored as BLOBs in the OLTP DB).
   # "filesystem" writes to the gateway's /data volume, which is durable only as the SQLite PVC of
-  # a single replica; with an external database or gateway.replicas > 1 use "s3" so every
+  # a single replica; with an external database or gateway.replicas > 1 use "s3" or "gcs" so every
   # replica reads and writes the same object store (productionGuard enforces this).
   recordingStorage:
     backend: "filesystem" # "filesystem", "s3" or "gcs"
@@ -429,7 +436,7 @@ gateway:
     hostnames:
       - voiceplane.local
     timeouts:
-      # Optional Gateway API timeouts for REST/SPA rules (/v1, /auth, /healthz, /).
+      # Optional Gateway API timeouts for REST/SPA rules (/v1, /auth, /scim, /healthz, /).
       # Leave empty ("") to inherit Gateway defaults (recommended if streaming /v1/pods/*/logs).
       request: ""
       backendRequest: ""
@@ -438,7 +445,7 @@ gateway:
   ingress:
     # Legacy networking.k8s.io/v1 Ingress fallback for clusters without Gateway API CRDs.
     # Prefer gateway.httpRoute (Gateway API) for new deployments; community ingress-nginx is retired.
-    # Only /v1, /auth, /ws and /healthz are routed to the gateway (never /internal or /metrics).
+    # Only /v1, /auth, /scim, /ws and /healthz are routed to the gateway (never /internal or /metrics).
     enabled: false
     className: ""
     annotations: {}
@@ -453,8 +460,9 @@ gateway:
       cpu: 500m
       memory: 512Mi
   serviceAccount:
-    # Annotations on the gateway ServiceAccount, e.g. for workload identity on S3 recording storage:
-    #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/voiceplane-recordings  (IRSA)
+    # Annotations on the gateway ServiceAccount, e.g. for workload identity on recording storage:
+    #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/voiceplane-recordings  (AWS IRSA)
+    #   iam.gke.io/gcp-service-account: voiceplane-recordings@my-project.iam.gserviceaccount.com  (GKE)
     annotations: {}
   # Extra env vars, volumes and mounts for the gateway container, e.g. a private CA bundle for
   # PostgreSQL with sslmode verify-full (databaseUrl ...?ssl=verify-full):

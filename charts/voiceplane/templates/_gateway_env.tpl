@@ -95,6 +95,10 @@ The gateway's environment, as a YAML list. templates/gateway.yaml moves every pl
               value: {{ .Values.gateway.rateLimitStartRpm | quote }}
             - name: VOICEPLANE_AUTH_MODE
               value: {{ .Values.gateway.auth.mode | quote }}
+            {{- if not (kindIs "invalid" .Values.gateway.enableDocs) }}
+            - name: VOICEPLANE_ENABLE_DOCS
+              value: {{ .Values.gateway.enableDocs | quote }}
+            {{- end }}
             - name: VOICEPLANE_JWT_SECRET
               valueFrom:
                 secretKeyRef:
