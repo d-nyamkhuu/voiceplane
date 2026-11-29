@@ -61,7 +61,9 @@ function useDialogA11y(
   containerRef: React.RefObject<HTMLDivElement | null>
 ) {
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -347,7 +349,20 @@ export function ConfirmDialog({
 
 /* ---------- One-Time Secret / Credential Reveal Modal ---------- */
 
-export function OneTimeSecretModal({
+export function OneTimeSecretModal(props: {
+  open: boolean;
+  title: string;
+  subtitle: string;
+  secretLabel: string;
+  secretValue: string;
+  snippets?: Array<{ label: string; code: string }>;
+  onClose: () => void;
+}) {
+  if (!props.open) return null;
+  return <OneTimeSecretModalContent key={props.secretValue} {...props} />;
+}
+
+function OneTimeSecretModalContent({
   open,
   title,
   subtitle,
@@ -364,21 +379,9 @@ export function OneTimeSecretModal({
   snippets?: Array<{ label: string; code: string }>;
   onClose: () => void;
 }) {
-  const { copied, copy: copySecret, reset: resetCopied } = useCopyFeedback(1800);
-  const {
-    copied: copiedSnippet,
-    copy: copySnippet,
-    reset: resetCopiedSnippet
-  } = useCopyFeedback(1800);
+  const { copied, copy: copySecret } = useCopyFeedback(1800);
+  const { copied: copiedSnippet, copy: copySnippet } = useCopyFeedback(1800);
   const [activeTab, setActiveTab] = useState(0);
-
-  useEffect(() => {
-    if (open) {
-      resetCopied();
-      resetCopiedSnippet();
-      setActiveTab(0);
-    }
-  }, [open, secretValue, resetCopied, resetCopiedSnippet]);
 
   return (
     <Modal
@@ -821,13 +824,15 @@ export function CodeEditor({
   onChange,
   disabled = false,
   required = false,
-  rows = 14
+  rows = 14,
+  placeholder
 }: {
   value: string;
   onChange: (next: string) => void;
   disabled?: boolean;
   required?: boolean;
   rows?: number;
+  placeholder?: string;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
@@ -882,6 +887,7 @@ export function CodeEditor({
         }}
         disabled={disabled}
         required={required}
+        placeholder={placeholder}
         spellCheck={false}
         wrap="off"
         aria-label="Python bot.py source code"
@@ -1079,6 +1085,17 @@ function nextKvRowId(): string {
   kvRowSeq += 1;
   return `kv-${kvRowSeq}`;
 }
+const fallbackKvRowIds = new WeakMap<KeyValueRow, string>();
+
+function getKvRowKey(row: KeyValueRow): string {
+  if (row.id) return row.id;
+  let assigned = fallbackKvRowIds.get(row);
+  if (!assigned) {
+    assigned = nextKvRowId();
+    fallbackKvRowIds.set(row, assigned);
+  }
+  return assigned;
+}
 
 export function KeyValueEditor({
   label,
@@ -1098,28 +1115,17 @@ export function KeyValueEditor({
   addLabel?: string;
 }) {
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const fallbackIdsRef = useRef<WeakMap<KeyValueRow, string>>(new WeakMap());
-
-  function getRowKey(row: KeyValueRow): string {
-    if (row.id) return row.id;
-    let assigned = fallbackIdsRef.current.get(row);
-    if (!assigned) {
-      assigned = nextKvRowId();
-      fallbackIdsRef.current.set(row, assigned);
-    }
-    return assigned;
-  }
 
   function updateRow(idx: number, field: "key" | "value", val: string) {
     onChange(
-      rows.map((r, i) => (i === idx ? { ...r, id: getRowKey(r), [field]: val } : r))
+      rows.map((r, i) => (i === idx ? { ...r, id: getKvRowKey(r), [field]: val } : r))
     );
   }
 
   function removeRow(idx: number) {
     const target = rows[idx];
     if (target) {
-      const targetKey = getRowKey(target);
+      const targetKey = getKvRowKey(target);
       setRevealed((prev) => {
         const next = { ...prev };
         delete next[targetKey];
@@ -1153,7 +1159,7 @@ export function KeyValueEditor({
       ) : (
         <div className="space-y-2">
           {rows.map((row, idx) => {
-            const rowKey = getRowKey(row);
+            const rowKey = getKvRowKey(row);
             const isShown = !maskValues || Boolean(revealed[rowKey]);
             return (
               <div key={rowKey} className="flex items-center gap-2">

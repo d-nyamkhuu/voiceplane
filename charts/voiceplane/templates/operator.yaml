@@ -46,9 +46,9 @@ spec:
             - name: VOICEPLANE_DEFAULT_IMAGE_REGISTRY
               value: {{ .Values.platform.mirrorRegistry | quote }}
             {{- end }}
-            {{- if .Values.global.imagePullSecrets }}
+            {{- with include "voiceplane.imagePullSecretNames" . | fromJsonArray }}
             - name: VOICEPLANE_DEFAULT_IMAGE_PULL_SECRETS
-              value: {{ join "," .Values.global.imagePullSecrets | quote }}
+              value: {{ join "," . | quote }}
             {{- end }}
             - name: VOICEPLANE_INTERNAL_AUTH_SECRET
               valueFrom:

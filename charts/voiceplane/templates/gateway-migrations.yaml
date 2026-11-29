@@ -2,13 +2,34 @@
 GW-4: database migrations in a pre-upgrade hook, so a slow migration no longer runs inside the new
 gateway pods' startup budget (where it crash-looped every replica) and the new schema is in place
 before any new pod starts. Helm runs hooks before it applies this release's manifests, so
-everything the Job needs comes from the previous release (the gateway ServiceAccount, the database
-Secret) or is a lower-weight hook itself (the NetworkPolicies below). See gateway.migrationsJob
-and voiceplane.gatewayMigrationsJob for when it is rendered.
+chart-managed DB credentials are carried in a lower-weight hook Secret below (so rotated DB URLs
+and passwords take effect during the hook rather than reading the previous release's Secret), and
+NetworkPolicies are lower-weight hooks too. External DB Secrets (gateway.databaseFromSecret or
+postgresql.auth.existingSecret) are read directly. See gateway.migrationsJob and
+voiceplane.gatewayMigrationsJob for when it is rendered.
 */ -}}
 {{- if include "voiceplane.gatewayMigrationsJob" . }}
 {{- $name := include "voiceplane.name" (list . "gateway-migrations") }}
 {{- $job := .Values.gateway.migrationsJob }}
+{{- $hookSecretName := include "voiceplane.name" (list . "migrations-db") }}
+{{- $hookSecretData := include "voiceplane.gatewayMigrationsHookSecretData" . | fromJson }}
+{{- if $hookSecretData }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $hookSecretName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "gateway-migrations") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
+type: Opaque
+data:
+  {{ $hookSecretData.key }}: {{ $hookSecretData.value | toString | b64enc | quote }}
+---
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 # The release namespace denies all traffic by default and the PostgreSQL policy of the previous
 # release only admits gateway pods: allow the Job's pod (NetworkPolicies add up).
@@ -120,7 +141,7 @@ spec:
           imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
           command: ["python", "-m", "voiceplane_gateway.migrations_runner"]
           env:
-            {{- include "voiceplane.gatewayDatabaseEnv" . | nindent 12 }}
+            {{- include "voiceplane.gatewayDatabaseEnv" (dict "ctx" . "secretName" (ternary $hookSecretName "" (not (empty $hookSecretData)))) | nindent 12 }}
             - name: TMPDIR
               value: /tmp
             {{- with .Values.gateway.extraEnv }}

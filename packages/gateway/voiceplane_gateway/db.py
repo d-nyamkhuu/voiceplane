@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import math
 import random
 import re
@@ -33,10 +34,13 @@ from sqlalchemy import (
     String,
     Text,
     and_,
+    bindparam,
     case,
     delete,
     event,
+    exists,
     func,
+    literal,
     or_,
     select,
     text,
@@ -72,6 +76,8 @@ from voiceplane_common.models import (
     WebhookDeliveryResponse,
     WebhookResponse,
 )
+
+logger = logging.getLogger("voiceplane_gateway.db")
 
 
 class Base(DeclarativeBase):
@@ -165,26 +171,73 @@ def _like_escape(value: str) -> str:
 _NAMESPACE_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
 
-def _ns_subset_clause(column: Any, scope: Collection[str], *, allow_empty: bool) -> Any:
+def _ns_subset_clause(
+    column: Any,
+    scope: Collection[str],
+    *,
+    allow_empty: bool,
+    dialect: str | None = None,
+) -> Any:
     """SQL predicate: every namespace in the JSON list ``column`` is in ``scope``.
 
-    ``allowed_namespaces_json`` is written by ``json.dumps(list)``, i.e. ``["a", "b"]``. Each
-    in-scope element ``"ns"`` (quotes included, so ``"a"`` never matches inside ``"ab"``) is
-    removed with nested REPLACE, then the separators; the row is in scope exactly when only
-    ``[]`` is left. A ``"*"`` element, an out-of-scope namespace or corrupted JSON leaves
-    something behind and fails closed, matching :func:`_parse_namespaces`. Works the same on
-    SQLite and PostgreSQL, and needs no join table that pods of the previous release would not
-    maintain during a rollout.
+    On SQLite, evaluates ``json_each`` against a single bound JSON array so expression depth
+    stays O(1) regardless of ``len(scope)`` (L-8). On PostgreSQL (or dialect-agnostic callers),
+    removes each valid namespace element from the JSON text (using chunked ``regexp_replace``
+    above 200 entries) and requires ``[]`` to remain. A ``"*"`` element, an out-of-scope
+    namespace, or corrupted JSON always fails closed, matching :func:`_parse_namespaces`.
     """
+    valid_scope = sorted({s for s in scope if _NAMESPACE_NAME_RE.match(s)})
+    if dialect == "sqlite":
+        if not valid_scope:
+            if not allow_empty:
+                return literal(False)
+            return and_(
+                func.json_valid(column) == 1,
+                func.json_type(column) == "array",
+                func.json_array_length(column) == 0,
+            )
+        row_each = func.json_each(column).table_valued("value", "type").alias()
+        scope_each = (
+            func.json_each(bindparam(None, value=json.dumps(valid_scope)))
+            .table_valued("value")
+            .alias()
+        )
+        bad_el = exists(
+            select(literal(1))
+            .select_from(row_each)
+            .where(
+                or_(
+                    row_each.c.type != "text",
+                    row_each.c.value.not_in(select(scope_each.c.value)),
+                )
+            )
+        )
+        checks: list[Any] = [
+            func.json_valid(column) == 1,
+            func.json_type(column) == "array",
+        ]
+        if not allow_empty:
+            checks.append(func.json_array_length(column) > 0)
+        return case((and_(*checks), ~bad_el), else_=False)
+
     expr: Any = func.coalesce(column, "")
-    for ns in sorted({s for s in scope if _NAMESPACE_NAME_RE.match(s)}):
-        expr = func.replace(expr, f'"{ns}"', "")
+    if dialect == "postgresql" and len(valid_scope) > 200:
+        for i in range(0, len(valid_scope), 200):
+            chunk = "|".join(valid_scope[i : i + 200])
+            expr = func.regexp_replace(expr, f'"({chunk})"', "", "g")
+    else:
+        for ns in valid_scope:
+            expr = func.replace(expr, f'"{ns}"', "")
     for sep in (",", " "):
         expr = func.replace(expr, sep, "")
     clause = expr == "[]"
     if not allow_empty:
-        clause = and_(clause, func.replace(func.coalesce(column, ""), " ", "") != "[]")
+        clause = and_(clause, _non_empty_ns_clause(column))
     return clause
+
+
+def _non_empty_ns_clause(column: Any) -> Any:
+    return func.replace(func.coalesce(column, ""), " ", "") != "[]"
 
 
 def _no_wildcard_clause(column: Any) -> Any:
@@ -348,9 +401,7 @@ class SessionStore:
         self.database_url = database_url
         is_sqlite = database_url.startswith("sqlite")
         settings = (
-            _gateway_settings()
-            if None in (pool_size, max_overflow, stats_cache_seconds)
-            else None
+            _gateway_settings() if None in (pool_size, max_overflow, stats_cache_seconds) else None
         )
         engine_kwargs: dict[str, Any] = {"future": True, "pool_pre_ping": True}
         if not is_sqlite:
@@ -556,7 +607,7 @@ class SessionStore:
         async with self.session_factory() as db:
             now = datetime.now(UTC)
             duration_ms = 0
-            updated = False
+            committed: SessionRecordResponse | None = None
             for _ in range(5):
                 row = await db.get(SessionRow, session_id)
                 if row is None or row.status != "active":
@@ -584,7 +635,20 @@ class SessionStore:
                     .execution_options(synchronize_session=False)
                 )
                 if (result.rowcount or 0) == 1:
-                    updated = True
+                    committed = SessionRecordResponse(
+                        sessionId=row.session_id,
+                        agentName=row.agent_name,
+                        namespace=row.namespace,
+                        podName=row.pod_name,
+                        revision=row.revision,
+                        transport=row.transport,
+                        status=status,
+                        exitReason=exit_reason,
+                        startedAt=row.started_at,
+                        endedAt=now,
+                        durationMs=duration_ms,
+                        metadata=metadata,
+                    )
                     if duration_ms > 0:
                         await self._bump_org_usage(
                             db, row.namespace, started, settled_ms=duration_ms
@@ -592,7 +656,7 @@ class SessionStore:
                     break
                 await db.rollback()
                 db.expire_all()
-            if not updated:
+            if committed is None:
                 return None
             # The status change commits on its own: a seq collision on the completion event
             # (C2: a concurrent timeline flush from another replica) must never roll it back.
@@ -603,50 +667,61 @@ class SessionStore:
             if status in ("error", "timeout")
             else ("cancelled" if status == "cancelled" else "ok")
         )
-        async with self._key_lock(f"ev:{session_id}"):
-            for attempt in range(_NUMBERING_ATTEMPTS):
-                try:
-                    async with self.session_factory() as db:
-                        max_seq_val, max_offset_val = (
-                            await db.execute(
-                                select(
-                                    func.max(SessionEventRow.seq),
-                                    func.max(SessionEventRow.offset_ms),
-                                ).where(SessionEventRow.session_id == session_id)
+        # H-7: never raise after committing the terminal status, or finish_session would abort
+        # pod release, token/quota/room cleanup, and webhooks while retries see status != active.
+        try:
+            async with self._key_lock(f"ev:{session_id}"):
+                for attempt in range(_NUMBERING_ATTEMPTS):
+                    try:
+                        async with self.session_factory() as db:
+                            max_seq_val, max_offset_val = (
+                                await db.execute(
+                                    select(
+                                        func.max(SessionEventRow.seq),
+                                        func.max(SessionEventRow.offset_ms),
+                                    ).where(SessionEventRow.session_id == session_id)
+                                )
+                            ).one()
+                            db.add(
+                                SessionEventRow(
+                                    id=str(uuid.uuid4()),
+                                    session_id=session_id,
+                                    seq=int(max_seq_val or 0) + 1,
+                                    timestamp=now,
+                                    offset_ms=max(duration_ms, int(max_offset_val or 0)),
+                                    duration_ms=None,
+                                    turn_index=None,
+                                    category=(
+                                        "error" if status in ("error", "timeout") else "lifecycle"
+                                    ),
+                                    event_type=f"session.{status}",
+                                    actor="system",
+                                    title=f"Session {status}",
+                                    text=exit_reason
+                                    or f"Session ended ({status}) after {duration_ms / 1000:.1f}s",
+                                    status=ev_status,
+                                    payload_json=json.dumps(
+                                        {
+                                            "status": status,
+                                            "exitReason": exit_reason,
+                                            "durationMs": duration_ms,
+                                        }
+                                    ),
+                                )
                             )
-                        ).one()
-                        db.add(
-                            SessionEventRow(
-                                id=str(uuid.uuid4()),
-                                session_id=session_id,
-                                seq=int(max_seq_val or 0) + 1,
-                                timestamp=now,
-                                offset_ms=max(duration_ms, int(max_offset_val or 0)),
-                                duration_ms=None,
-                                turn_index=None,
-                                category="error" if status in ("error", "timeout") else "lifecycle",
-                                event_type=f"session.{status}",
-                                actor="system",
-                                title=f"Session {status}",
-                                text=exit_reason
-                                or f"Session ended ({status}) after {duration_ms / 1000:.1f}s",
-                                status=ev_status,
-                                payload_json=json.dumps(
-                                    {
-                                        "status": status,
-                                        "exitReason": exit_reason,
-                                        "durationMs": duration_ms,
-                                    }
-                                ),
-                            )
-                        )
-                        await db.commit()
-                    break
-                except IntegrityError:
-                    if attempt == _NUMBERING_ATTEMPTS - 1:
-                        raise
-                    await _numbering_backoff(attempt)
-        return await self.get_session(session_id)
+                            await db.commit()
+                        break
+                    except IntegrityError:
+                        if attempt == _NUMBERING_ATTEMPTS - 1:
+                            raise
+                        await _numbering_backoff(attempt)
+        except Exception:
+            logger.warning(
+                "Failed to record completion timeline event for session %s",
+                session_id,
+                exc_info=True,
+            )
+        return committed
 
     async def get_session(self, session_id: str) -> SessionRecordResponse | None:
         async with self.session_factory() as db:
@@ -781,9 +856,7 @@ class SessionStore:
         from the per-scope stats cache (DB-7).
         """
         scoped = bool(namespace and namespace != "*")
-        active_stmt = select(func.count(SessionRow.session_id)).where(
-            SessionRow.status == "active"
-        )
+        active_stmt = select(func.count(SessionRow.session_id)).where(SessionRow.status == "active")
         total_stmt = select(func.count(SessionRow.session_id))
         if scoped:
             active_stmt = active_stmt.where(SessionRow.namespace == namespace)
@@ -841,8 +914,8 @@ class SessionStore:
     ) -> list[UserResponse]:
         """Users ordered ``(created_at, id)``; every filter runs in SQL (DB-8).
 
-        ``max_role`` keeps roles at or below that level; ``within_namespaces`` keeps users whose
-        namespaces are all inside it (no ``*``; an empty list qualifies, as in
+        ``max_role`` keeps roles at or below that level; ``within_namespaces`` keeps users with a
+        non-empty namespace list entirely inside it (no ``*`` and no empty ``[]`` scopes, matching
         ``can_manage_scoped_resource``); ``exclude_wildcard`` drops ``*`` users. With no
         arguments every user is returned, as before.
         """
@@ -853,7 +926,10 @@ class SessionStore:
         if within_namespaces is not None:
             stmt = stmt.where(
                 _ns_subset_clause(
-                    UserRow.allowed_namespaces_json, within_namespaces, allow_empty=True
+                    UserRow.allowed_namespaces_json,
+                    within_namespaces,
+                    allow_empty=False,
+                    dialect=self.engine.dialect.name,
                 )
             )
         if exclude_wildcard:
@@ -903,7 +979,12 @@ class SessionStore:
                 filters.append(or_(UserRow.external_id.is_(None), UserRow.external_id == ""))
         if scope is not None:
             filters.append(
-                _ns_subset_clause(UserRow.allowed_namespaces_json, scope, allow_empty=False)
+                _ns_subset_clause(
+                    UserRow.allowed_namespaces_json,
+                    scope,
+                    allow_empty=False,
+                    dialect=self.engine.dialect.name,
+                )
             )
         if exclude_roles:
             filters.append(UserRow.role.not_in(list(exclude_roles)))
@@ -932,9 +1013,7 @@ class SessionStore:
 
     async def get_user_by_email(self, email: str) -> UserRow | None:
         async with self.session_factory() as db:
-            res = await db.execute(
-                select(UserRow).where(UserRow.email == email.strip().lower())
-            )
+            res = await db.execute(select(UserRow).where(UserRow.email == email.strip().lower()))
             return res.scalar_one_or_none()
 
     async def create_user(
@@ -1177,12 +1256,14 @@ class SessionStore:
         *,
         exclude_roles: Collection[str] | None = None,
         within_namespaces: Collection[str] | None = None,
+        exclude_empty: bool = False,
         limit: int | None = None,
         before: Cursor | None = None,
     ) -> list[ApiKeyResponse]:
         """Newest first, ``(created_at DESC, id DESC)``; filters run in SQL (DB-8).
 
-        ``within_namespaces`` keeps keys whose namespaces are all inside it (never ``*``).
+        ``within_namespaces`` keeps keys with a non-empty namespace list entirely inside it
+        (never ``*`` and never empty ``[]`` scopes).
         """
         stmt = select(ApiKeyRow).order_by(ApiKeyRow.created_at.desc(), ApiKeyRow.id.desc())
         if not include_revoked:
@@ -1192,9 +1273,14 @@ class SessionStore:
         if within_namespaces is not None:
             stmt = stmt.where(
                 _ns_subset_clause(
-                    ApiKeyRow.allowed_namespaces_json, within_namespaces, allow_empty=True
+                    ApiKeyRow.allowed_namespaces_json,
+                    within_namespaces,
+                    allow_empty=False,
+                    dialect=self.engine.dialect.name,
                 )
             )
+        elif exclude_empty:
+            stmt = stmt.where(_non_empty_ns_clause(ApiKeyRow.allowed_namespaces_json))
         cursor = _normalize_cursor(before)
         if cursor is not None:
             stmt = stmt.where(
@@ -1211,9 +1297,7 @@ class SessionStore:
     ) -> ApiKeyResponse | None:
         now = datetime.now(UTC)
         async with self.session_factory() as db:
-            row = await _live_credential(
-                db, ApiKeyRow.key_hash, hash_api_key(plaintext_key), now
-            )
+            row = await _live_credential(db, ApiKeyRow.key_hash, hash_api_key(plaintext_key), now)
             if row is None or row.key_type not in allowed_types:
                 return None
             if row.owner_user_id is not None:
@@ -1407,13 +1491,22 @@ class SessionStore:
             return row.to_response() if row else None
 
     async def get_project_by_org(self, org: str) -> ProjectResponse | None:
-        """Resolve an organization slug/name OR Kubernetes namespace to a Project record."""
+        """Resolve an organization Kubernetes namespace or name to a Project record (M-8).
+
+        Checks ``namespace`` first and then ``name``, so an organization whose ``name`` equals
+        another organization's ``namespace`` resolves deterministically without raising
+        ``MultipleResultsFound``.
+        """
         async with self.session_factory() as db:
-            res = await db.execute(
-                select(ProjectRow).where((ProjectRow.name == org) | (ProjectRow.namespace == org))
-            )
-            row = res.scalar_one_or_none()
-            return row.to_response() if row else None
+            by_ns = (
+                await db.execute(select(ProjectRow).where(ProjectRow.namespace == org))
+            ).scalar_one_or_none()
+            if by_ns is not None:
+                return by_ns.to_response()
+            by_name = (
+                await db.execute(select(ProjectRow).where(ProjectRow.name == org))
+            ).scalar_one_or_none()
+            return by_name.to_response() if by_name else None
 
     async def list_namespace_recording_uris(self, namespace: str) -> list[str]:
         """External object-store URIs of every recording stored for ``namespace``."""
@@ -1476,9 +1569,21 @@ class SessionStore:
                     key.allowed_namespaces_json = json.dumps(remaining)
                     if not remaining and key.revoked_at is None:
                         key.revoked_at = now
+            # H-1: strip deleted namespace from SCIM tokens and revoke any token left empty.
+            for scim_tok in (await db.execute(select(ScimTokenRow))).scalars().all():
+                if scim_tok.allowed_namespaces_json is None:
+                    continue
+                scopes = scim_tok.parsed_namespaces()
+                if namespace in scopes:
+                    remaining = [ns for ns in scopes if ns != namespace]
+                    scim_tok.allowed_namespaces_json = json.dumps(remaining)
+                    if not remaining and scim_tok.revoked_at is None:
+                        scim_tok.revoked_at = now
             for hook in (
-                await db.execute(select(WebhookRow).where(WebhookRow.namespace == namespace))
-            ).scalars().all():
+                (await db.execute(select(WebhookRow).where(WebhookRow.namespace == namespace)))
+                .scalars()
+                .all()
+            ):
                 await db.delete(hook)
             quota = await db.get(OrgQuotaRow, namespace)
             if quota is not None:
@@ -1499,6 +1604,11 @@ class SessionStore:
     async def is_registered_namespace(self, namespace: str) -> bool:
         async with self.session_factory() as db:
             res = await db.execute(select(ProjectRow.id).where(ProjectRow.namespace == namespace))
+            return res.first() is not None
+
+    async def is_registered_project_name(self, name: str) -> bool:
+        async with self.session_factory() as db:
+            res = await db.execute(select(ProjectRow.id).where(ProjectRow.name == name))
             return res.first() is not None
 
     # ---------- Signed Outbound Webhooks ----------
@@ -1804,25 +1914,35 @@ class SessionStore:
         so an attempt whose worker died or stalled past its lease still counts toward the cap
         (ERR-7). ``exclude_webhook_ids`` skips endpoints already at their concurrency cap.
         """
-        ts = now or datetime.now(UTC)
-        lease_until = ts + timedelta(seconds=max(1, lease_seconds))
+        lease_secs = max(1, int(lease_seconds))
         token = uuid.uuid4().hex
         is_sqlite = self.database_url.startswith("sqlite")
         claimed_rows: list[WebhookDeliveryRow] = []
-        due = [
-            WebhookDeliveryRow.success.is_(False),
-            WebhookDeliveryRow.next_retry_at.is_not(None),
-            WebhookDeliveryRow.next_retry_at <= ts,
-        ]
-        if exclude_webhook_ids:
-            due.append(WebhookDeliveryRow.webhook_id.not_in(list(exclude_webhook_ids)))
-        lease_values = {
-            "next_retry_at": lease_until,
-            "lease_token": token,
-            "attempts": func.coalesce(WebhookDeliveryRow.attempts, 0) + 1,
-        }
 
         async with self.session_factory() as db:
+            # L-1: compute lease_until in SQL on PostgreSQL (or after pool checkout on SQLite)
+            # so connection-pool wait time never eats into the worker's delivery lease.
+            if not is_sqlite and now is None:
+                due_cutoff: Any = func.now()
+                lease_until_val: Any = func.now() + text(f"INTERVAL '{lease_secs} seconds'")
+            else:
+                ts = now or datetime.now(UTC)
+                due_cutoff = ts
+                lease_until_val = ts + timedelta(seconds=lease_secs)
+
+            due = [
+                WebhookDeliveryRow.success.is_(False),
+                WebhookDeliveryRow.next_retry_at.is_not(None),
+                WebhookDeliveryRow.next_retry_at <= due_cutoff,
+            ]
+            if exclude_webhook_ids:
+                due.append(WebhookDeliveryRow.webhook_id.not_in(list(exclude_webhook_ids)))
+            lease_values = {
+                "next_retry_at": lease_until_val,
+                "lease_token": token,
+                "attempts": func.coalesce(WebhookDeliveryRow.attempts, 0) + 1,
+            }
+
             claimed_ids: list[str] = []
             if not is_sqlite:
                 stmt = (
@@ -2239,9 +2359,7 @@ class SessionStore:
             await db.refresh(row)
             return row
 
-    async def compute_org_usage(
-        self, namespace: str, *, agent_count: int = 0
-    ) -> OrgUsageSummary:
+    async def compute_org_usage(self, namespace: str, *, agent_count: int = 0) -> OrgUsageSummary:
         """Current-month usage for one organization (see :meth:`compute_org_usage_many`)."""
         usage = await self.compute_org_usage_many([namespace])
         return usage[namespace].model_copy(update={"agentCount": agent_count})
@@ -2267,8 +2385,9 @@ class SessionStore:
         async with self.session_factory() as db:
             active_rows = (
                 await db.execute(
-                    select(SessionRow.namespace, SessionRow.started_at, SessionRow.duration_ms)
-                    .where(SessionRow.namespace.in_(ns_list), SessionRow.status == "active")
+                    select(
+                        SessionRow.namespace, SessionRow.started_at, SessionRow.duration_ms
+                    ).where(SessionRow.namespace.in_(ns_list), SessionRow.status == "active")
                 )
             ).all()
             rollups = await self._org_usage_rows(db, ns_list, month_str, month_start)
@@ -2369,39 +2488,67 @@ class SessionStore:
         )
         if namespaces is not None:
             stmt = stmt.where(SessionRow.namespace.in_(namespaces))
-        return {
-            ns: (int(c or 0), int(ms or 0)) for ns, c, ms in (await db.execute(stmt)).all()
-        }
+        return {ns: (int(c or 0), int(ms or 0)) for ns, c, ms in (await db.execute(stmt)).all()}
 
-    async def reconcile_org_usage(self, *, now: datetime | None = None) -> int:
-        """Rewrite this month's usage rollup rows from ``sessions`` (DB-1).
+    async def reconcile_org_usage(
+        self,
+        *,
+        now: datetime | None = None,
+        session_retention_days: int | None = None,
+        batch_size: int = 500,
+    ) -> int:
+        """Reconcile this month's usage rollup rows from ``sessions`` (DB-1 / M-4).
 
         Heals drift from writers that did not maintain the rollup (pods of the previous release
-        during a rollout) and from the seeding race. Runs from the hourly retention sweep:
-        one grouped aggregate over this month's sessions for all organizations at once.
-        Returns the number of rows written.
+        during a rollout) and from the seeding race. Locks current-month rollup rows with
+        ``SELECT ... FOR UPDATE`` on PostgreSQL before aggregating so concurrent
+        ``_bump_org_usage`` increments are never overwritten. When ``session_retention_days > 0``
+        purges sessions inside the current month, only raises (never lowers) counts so purged
+        sessions never erase current-month usage. Chunks bulk upserts to stay well below
+        asyncpg's bind-parameter limit. Returns the number of rows written.
         """
         ts = now or datetime.now(UTC)
         month_start = _month_start(ts)
         month = _month_key(ts)
+        only_raise = bool(
+            session_retention_days is not None
+            and session_retention_days > 0
+            and (ts - timedelta(days=session_retention_days)) > month_start
+        )
+        chunk_size = max(1, int(batch_size))
         async with self.session_factory() as db:
-            truth = await self._aggregate_org_usage(db, month_start, None)
-            existing = set(
-                (
-                    await db.execute(
-                        select(OrgUsageMonthlyRow.namespace).where(
-                            OrgUsageMonthlyRow.month == month
-                        )
-                    )
-                ).scalars()
+            # Lock existing current-month rollup rows first (in deterministic namespace order)
+            # so concurrent _bump_org_usage transactions serialize around our aggregate.
+            existing_stmt = (
+                select(
+                    OrgUsageMonthlyRow.namespace,
+                    OrgUsageMonthlyRow.session_count,
+                    OrgUsageMonthlyRow.settled_ms,
+                )
+                .where(OrgUsageMonthlyRow.month == month)
+                .order_by(OrgUsageMonthlyRow.namespace.asc())
             )
-            for ns in existing - set(truth):
-                truth[ns] = (0, 0)
+            if self.engine.dialect.name == "postgresql":
+                existing_stmt = existing_stmt.with_for_update()
+            existing_map = {
+                ns: (int(c or 0), int(ms or 0))
+                for ns, c, ms in (await db.execute(existing_stmt)).all()
+            }
+
+            truth = await self._aggregate_org_usage(db, month_start, None)
+            if not only_raise:
+                for ns in set(existing_map) - set(truth):
+                    truth[ns] = (0, 0)
             if not truth:
                 return 0
             written_at = datetime.now(UTC)
-            stmt = self._dialect_insert(OrgUsageMonthlyRow).values(
-                [
+            rows_to_write: list[dict[str, Any]] = []
+            for ns, (count, settled) in truth.items():
+                if only_raise and ns in existing_map:
+                    prev_c, prev_ms = existing_map[ns]
+                    count = max(prev_c, count)
+                    settled = max(prev_ms, settled)
+                rows_to_write.append(
                     {
                         "namespace": ns,
                         "month": month,
@@ -2409,20 +2556,43 @@ class SessionStore:
                         "settled_ms": settled,
                         "updated_at": written_at,
                     }
-                    for ns, (count, settled) in truth.items()
-                ]
-            )
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["namespace", "month"],
-                set_={
-                    "session_count": stmt.excluded.session_count,
-                    "settled_ms": stmt.excluded.settled_ms,
-                    "updated_at": stmt.excluded.updated_at,
-                },
-            )
-            await db.execute(stmt)
+                )
+            for i in range(0, len(rows_to_write), chunk_size):
+                chunk = rows_to_write[i : i + chunk_size]
+                stmt = self._dialect_insert(OrgUsageMonthlyRow).values(chunk)
+                if only_raise:
+                    stmt = stmt.on_conflict_do_update(
+                        index_elements=["namespace", "month"],
+                        set_={
+                            "session_count": case(
+                                (
+                                    stmt.excluded.session_count > OrgUsageMonthlyRow.session_count,
+                                    stmt.excluded.session_count,
+                                ),
+                                else_=OrgUsageMonthlyRow.session_count,
+                            ),
+                            "settled_ms": case(
+                                (
+                                    stmt.excluded.settled_ms > OrgUsageMonthlyRow.settled_ms,
+                                    stmt.excluded.settled_ms,
+                                ),
+                                else_=OrgUsageMonthlyRow.settled_ms,
+                            ),
+                            "updated_at": stmt.excluded.updated_at,
+                        },
+                    )
+                else:
+                    stmt = stmt.on_conflict_do_update(
+                        index_elements=["namespace", "month"],
+                        set_={
+                            "session_count": stmt.excluded.session_count,
+                            "settled_ms": stmt.excluded.settled_ms,
+                            "updated_at": stmt.excluded.updated_at,
+                        },
+                    )
+                await db.execute(stmt)
             await db.commit()
-            return len(truth)
+            return len(rows_to_write)
 
     # ---------- SAML 2.0 & SCIM 2.0 Users + SCIM Tokens ----------
 
@@ -2675,7 +2845,10 @@ class SessionStore:
                     return 0
 
             max_seq = await self._max_event_seq(db, session_id)
-            next_free = max([max_seq, *(ev.seq for ev in events if ev.seq is not None)]) + 1
+            next_free = (
+                max([max_seq, *(ev.seq for ev in events if ev.seq is not None and ev.seq < cap)])
+                + 1
+            )
             planned: list[tuple[SessionEventInput, int]] = []
             for ev in events:
                 if ev.seq is not None:
@@ -2713,9 +2886,7 @@ class SessionStore:
                     if not retry:
                         break
                     base = await self._max_event_seq(db, session_id) + 1
-                    renumbered = [
-                        (ev, base + i) for i, ev in enumerate(retry) if base + i < cap
-                    ]
+                    renumbered = [(ev, base + i) for i, ev in enumerate(retry) if base + i < cap]
                     if not renumbered:
                         break
                     got = await self._insert_event_rows(db, session_id, renumbered, now)
@@ -2745,9 +2916,7 @@ class SessionStore:
             )
             async with self.session_factory() as db:
                 res = await db.execute(
-                    delete(table)
-                    .where(pk.in_(batch))
-                    .execution_options(synchronize_session=False)
+                    delete(table).where(pk.in_(batch)).execution_options(synchronize_session=False)
                 )
                 await db.commit()
             deleted = int(res.rowcount or 0)
@@ -2917,9 +3086,7 @@ class SessionStore:
                 (SessionRow.started_at > after_ts)
                 | ((SessionRow.started_at == after_ts) & (SessionRow.session_id > after_id))
             )
-        stmt = stmt.order_by(SessionRow.started_at.asc(), SessionRow.session_id.asc()).limit(
-            limit
-        )
+        stmt = stmt.order_by(SessionRow.started_at.asc(), SessionRow.session_id.asc()).limit(limit)
         async with self.session_factory() as db:
             res = await db.execute(stmt)
             return [r.to_response() for r in res.scalars().all()]
@@ -2961,9 +3128,11 @@ class SessionStore:
         )
         if deadline is not None and time.monotonic() >= deadline:
             return 0
-        no_events = ~select(SessionEventRow.id).where(
-            SessionEventRow.session_id == SessionRow.session_id
-        ).exists()
+        no_events = (
+            ~select(SessionEventRow.id)
+            .where(SessionEventRow.session_id == SessionRow.session_id)
+            .exists()
+        )
         return await self._delete_in_batches(
             SessionRow.session_id,
             *old,
@@ -3197,9 +3366,7 @@ class SessionStore:
 
 class UserRow(Base):
     __tablename__ = "users"
-    __table_args__ = (
-        Index("ix_users_provider_subject", "auth_provider", "oauth_subject"),
-    )
+    __table_args__ = (Index("ix_users_provider_subject", "auth_provider", "oauth_subject"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
@@ -3548,9 +3715,7 @@ class ScimTokenRow(Base):
 
 class SessionEventRow(Base):
     __tablename__ = "session_events"
-    __table_args__ = (
-        Index("uq_session_events_session_seq", "session_id", "seq", unique=True),
-    )
+    __table_args__ = (Index("uq_session_events_session_seq", "session_id", "seq", unique=True),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     session_id: Mapped[str] = mapped_column(String(64), index=True)

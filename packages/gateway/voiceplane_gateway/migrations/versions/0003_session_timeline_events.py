@@ -38,9 +38,7 @@ def upgrade() -> None:
     )
     op.create_index("ix_session_events_session_id", "session_events", ["session_id"])
     op.create_index("ix_session_events_category", "session_events", ["category"])
-    op.create_index(
-        "ix_session_events_session_seq", "session_events", ["session_id", "seq"]
-    )
+    op.create_index("ix_session_events_session_seq", "session_events", ["session_id", "seq"])
 
 
 def downgrade() -> None:

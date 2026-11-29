@@ -181,10 +181,7 @@ class OperatorRedisSync:
     ) -> list[str]:
         active_key = agent_active_set_key(namespace, agent)
         raw_members = await self.redis.smembers(active_key)  # type: ignore[misc]
-        members = {
-            m.decode() if isinstance(m, bytes) else str(m)
-            for m in raw_members
-        }
+        members = {m.decode() if isinstance(m, bytes) else str(m) for m in raw_members}
 
         # Self-heal Redis after an ephemeral Redis restart: re-hydrate active/draining K8s pods
         # back into agent_active_set_key, pod_owner_key, and active_session_key so maxAgents

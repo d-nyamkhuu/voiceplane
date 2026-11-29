@@ -9,6 +9,8 @@ server {
     server_tokens off;
     absolute_redirect off;
     port_in_redirect off;
+    # Match gateway's 10 MiB session HTTP proxy body limit.
+    client_max_body_size 10m;
 
     root /usr/share/nginx/html;
     index index.html;
@@ -58,6 +60,8 @@ server {
     location /v1/ {
         include /etc/nginx/snippets/security-headers.conf;
         include /etc/nginx/snippets/proxy-gateway.conf;
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header X-Content-Type-Options;
         proxy_pass ${GATEWAY_UPSTREAM};
         proxy_buffering off;
         proxy_read_timeout 3600s;

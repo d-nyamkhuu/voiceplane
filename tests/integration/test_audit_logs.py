@@ -90,7 +90,7 @@ async def test_audit_logs_rate_limiting_and_internal_hmac(client, admin_headers)
 
 # Combined security review 2026-11-24, finding M10.
 def test_csv_cells_are_neutralised() -> None:
-    assert _csv_safe('=HYPERLINK("http://x")') == "'=HYPERLINK(\"http://x\")"
+    assert _csv_safe('=HYPERLINK("http://x")') == '\'=HYPERLINK("http://x")'
     assert _csv_safe("+1") == "'+1"
     assert _csv_safe("@SUM(A1)") == "'@SUM(A1)"
     assert _csv_safe("user@example.com") == "user@example.com"

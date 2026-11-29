@@ -483,9 +483,7 @@ def test_discovery_grants_node_reads_and_writes_to_its_own_policies_only() -> No
     assert vap["spec"]["matchConditions"][0]["expression"].endswith(
         '"system:serviceaccount:voiceplane-system:voiceplane-operator"'
     )
-    no_vap = _sip(
-        "sip.podHostNetwork=true", "rbac.admissionPolicy.enabled=false", *GUARD_OFF
-    )
+    no_vap = _sip("sip.podHostNetwork=true", "rbac.admissionPolicy.enabled=false", *GUARD_OFF)
     assert not [
         d
         for d in no_vap

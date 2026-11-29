@@ -36,8 +36,14 @@ from voiceplane_common.constants import (
     MANAGED_BY_VALUE,
     RESERVED_SYSTEM_NAMESPACES,
     PodState,
+    ReusePolicy,
 )
-from voiceplane_common.crd import VoiceAgentSpec, build_canary_pod_spec, compute_revision
+from voiceplane_common.crd import (
+    VoiceAgentSpec,
+    build_canary_pod_spec,
+    compute_canary_revision,
+    compute_revision,
+)
 from voiceplane_common.state import DEMAND_CHANNEL
 
 from voiceplane_operator.host_network import (
@@ -62,11 +68,14 @@ POOL_GAUGE = Gauge(
     ["namespace", "agent", "state"],
 )
 
+_LEGACY_KOPF_FINALIZER = "kopf.zalando.org/KopfFinalizerMarker"
+
 _core_v1: client.CoreV1Api | None = None
 _custom_api: client.CustomObjectsApi | None = None
 _redis: Redis | None = None
 _redis_sync: OperatorRedisSync | None = None
 _demand_task: asyncio.Task[Any] | None = None
+_periodic_reconcile_task: asyncio.Task[Any] | None = None
 _leader_elector: LeaseLeaderElector | None = None
 _networking_v1: client.NetworkingV1Api | None = None
 _host_network: HostNetworkPolicySync | None = None
@@ -396,14 +405,21 @@ async def _mark_pod_draining(namespace: str, pod_name: str, now: float) -> bool:
     )
 
 
-async def _delete_pod(namespace: str, pod_name: str, resource_version: str | None) -> bool:
+async def _delete_pod(
+    namespace: str,
+    pod_name: str,
+    resource_version: str | None,
+    *,
+    grace_period_seconds: int | None = None,
+) -> bool:
     """Delete a pod; with ``resource_version`` only if it has not changed since the LIST."""
     assert _core_v1 is not None
-    body = None
+    opts: dict[str, Any] = {}
     if resource_version:
-        body = client.V1DeleteOptions(
-            preconditions=client.V1Preconditions(resource_version=resource_version)
-        )
+        opts["preconditions"] = client.V1Preconditions(resource_version=resource_version)
+    if grace_period_seconds is not None:
+        opts["grace_period_seconds"] = grace_period_seconds
+    body = client.V1DeleteOptions(**opts) if opts else None
     try:
         await _core_v1.delete_namespaced_pod(
             name=pod_name, namespace=namespace, body=body, _request_timeout=_k8s_timeout()
@@ -485,7 +501,7 @@ def _update_crash_backoff(
         failures = (prev.failures if prev else 0) + 1
         delay = min(
             operator_config.crash_backoff_max_seconds,
-            operator_config.crash_backoff_base_seconds * (2 ** (failures - 1)),
+            operator_config.crash_backoff_base_seconds * (2 ** min(failures - 1, 30)),
         )
         per_rev[rev] = _CrashBackoff(
             failures=failures,
@@ -557,13 +573,7 @@ async def reconcile_agent(
     }
 
     current_rev = compute_revision(spec)
-    canary_rev = (
-        spec.canary.revision
-        if spec.canary is not None
-        and spec.canary.weight > 0
-        and spec.canary.revision != current_rev
-        else None
-    )
+    canary_rev = compute_canary_revision(spec)
     demand, stable_demand, canary_demand = await _redis_sync.get_demands(
         namespace, name, current_rev, canary_rev
     )
@@ -579,6 +589,8 @@ async def reconcile_agent(
     )
 
     _ensure_leader()
+    if _is_agent_deleted(key, uid):
+        return None
     await _redis_sync.set_current_revision(namespace, name, plan.current_revision)
     await _redis_sync.set_canary_revision(namespace, name, plan.canary_revision)
 
@@ -603,6 +615,7 @@ async def reconcile_agent(
     # is patched first (POD-2): once a pod is in the Redis warm set a gateway may claim it and
     # patch ACTIVE, and a later operator WARM write would overwrite that on a live call.
     promoted_revisions: set[str] = set()
+    promoted_pods_by_rev: dict[str, set[str]] = {}
     for pod in plan.pods_to_mark_warm:
         if not pod.pod_ip:
             continue
@@ -616,6 +629,7 @@ async def reconcile_agent(
         if not moved:
             continue
         promoted_revisions.add(pod.revision)
+        promoted_pods_by_rev.setdefault(pod.revision, set()).add(pod.name)
         await _redis_sync.register_warm_pod(
             namespace=namespace,
             agent=name,
@@ -627,16 +641,19 @@ async def reconcile_agent(
         )
         logger.info("Promoted pod %s/%s to WARM (ip=%s)", namespace, pod.name, pod.pod_ip)
 
-    # Keep existing warm pods synchronized in Redis (self-healing after a Redis wipe or a crash
-    # between the WARM patch and the registration). One SMEMBERS per revision, and the claim-
-    # guarded registration only for pods missing from their set (OPR-2).
-    if plan.pods_to_sync_warm_redis:
-        _ensure_leader()
-        members = await _redis_sync.warm_pool_members(
-            namespace, name, {p.revision for p in plan.pods_to_sync_warm_redis}
-        )
-        for pod in plan.pods_to_sync_warm_redis:
-            if pod.pod_ip and pod.name not in members.get(pod.revision, set()):
+    # Keep existing warm pods synchronized in Redis and prune ghost members no longer backed
+    # by a live warm pod (OPR-2, M-18). Always inspect valid revisions even when no warm pods
+    # remain locally so out-of-band deleted pods do not linger in warm_pool_key.
+    _ensure_leader()
+    revs_to_sync = set(valid_revs) | {p.revision for p in plan.pods_to_sync_warm_redis}
+    members = await _redis_sync.warm_pool_members(namespace, name, revs_to_sync)
+    live_warm_by_rev: dict[str, set[str]] = {rev: set() for rev in revs_to_sync}
+    for rev, pod_names in promoted_pods_by_rev.items():
+        live_warm_by_rev.setdefault(rev, set()).update(pod_names)
+    for pod in plan.pods_to_sync_warm_redis:
+        if pod.pod_ip:
+            live_warm_by_rev.setdefault(pod.revision, set()).add(pod.name)
+            if pod.name not in members.get(pod.revision, set()):
                 await _redis_sync.register_warm_pod(
                     namespace=namespace,
                     agent=name,
@@ -646,14 +663,33 @@ async def reconcile_agent(
                     runner_port=pod.runner_port,
                     publish_ready=False,
                 )
+    # On Cooldown agents, an ACTIVE pod from our LIST may have just completed and returned
+    # to warm_pool_key via the Gateway after the LIST; do not evict it as a ghost.
+    cooldown_returning: set[tuple[str, str]] = set()
+    if spec.scaling.reusePolicy == ReusePolicy.COOLDOWN:
+        cooldown_returning = {
+            (s.revision, s.name)
+            for s in snapshots
+            if not s.deleting
+            and s.phase not in ("Succeeded", "Failed")
+            and s.state == PodState.ACTIVE
+            and s.revision in valid_revs
+        }
+    for rev, redis_pods in members.items():
+        live_for_rev = live_warm_by_rev.get(rev, set())
+        for ghost_pod in sorted(redis_pods - live_for_rev):
+            if (rev, ghost_pod) in cooldown_returning:
+                continue
+            await _redis_sync.remove_warm_pod(namespace, name, rev, ghost_pod)
 
+    # M-13: keep deleting ACTIVE/DRAINING pods (and expired pods being deleted this pass) in
+    # live_active_or_draining until they actually exit (Succeeded/Failed/gone) so the gateway
+    # never admits sessions beyond maxAgents while a terminating pod still holds a live call.
     live_active_or_draining: set[str] = {
         s.name
         for s in snapshots
-        if not s.deleting
-        and s.phase not in ("Succeeded", "Failed")
+        if s.phase not in ("Succeeded", "Failed")
         and s.state in (PodState.ACTIVE, PodState.DRAINING)
-        and s.name not in plan.pods_to_delete_unconditional
     }
     deleted_pods: set[str] = set()
 
@@ -690,7 +726,13 @@ async def reconcile_agent(
         # Scale-down / recycle deletes carry a resourceVersion precondition: a pod the
         # gateway touched since the LIST (claim label patch) is left for the next pass.
         rv = None if unconditional else resource_versions.get(pod_name)
-        if await _per_pod("delete", namespace, pod_name, _delete_pod(namespace, pod_name, rv)):
+        grace_override = plan.pods_to_delete_grace_seconds.get(pod_name)
+        if await _per_pod(
+            "delete",
+            namespace,
+            pod_name,
+            _delete_pod(namespace, pod_name, rv, grace_period_seconds=grace_override),
+        ):
             deleted_pods.add(pod_name)
             logger.info("Deleted pod %s/%s", namespace, pod_name)
 
@@ -736,20 +778,6 @@ async def reconcile_agent(
         plan.counts.total = max(0, plan.counts.total - held_back)
 
     # Spawn new pre-warmed pods to satisfy minAgents + demand (stable + canary tracks)
-    if (plan.pods_to_create or plan.canary_pods_to_create) and _host_network is not None:
-        # A new tenant namespace gets its node-address policy before its first agent pod, not
-        # one resync later (the agent could not reach a host-network LiveKit/SIP until then).
-        # Per-namespace and time-bounded: it never waits behind a full resync (HN-1).
-        try:
-            await _host_network.ensure_tenant_namespace(
-                namespace, timeout=operator_config.k8s_request_timeout_seconds
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not apply host-network NetworkPolicy in %s: %s",
-                namespace,
-                _describe_error(exc),
-            )
     if (plan.pods_to_create or plan.canary_pods_to_create) and not await _namespace_isolated(
         namespace
     ):
@@ -770,6 +798,20 @@ async def reconcile_agent(
             ),
             "conditions": [],
         }
+    if (plan.pods_to_create or plan.canary_pods_to_create) and _host_network is not None:
+        # A new tenant namespace gets its node-address policy before its first agent pod, not
+        # one resync later (the agent could not reach a host-network LiveKit/SIP until then).
+        # Per-namespace and time-bounded: it never waits behind a full resync (HN-1).
+        try:
+            await _host_network.ensure_tenant_namespace(
+                namespace, timeout=operator_config.k8s_request_timeout_seconds
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not apply host-network NetworkPolicy in %s: %s",
+                namespace,
+                _describe_error(exc),
+            )
 
     create_batches: list[tuple[int, str, VoiceAgentSpec]] = [
         (plan.pods_to_create, plan.current_revision, spec)
@@ -825,8 +867,8 @@ async def reconcile_agent(
 
     async def _create(rev: str, manifest: dict[str, Any]) -> bool:
         async with sem:
-            if create_errors or not _is_active_leader():
-                return False  # stop after the first failure, or once leadership is lost
+            if create_errors or not _is_active_leader() or _is_agent_deleted(key, uid):
+                return False  # stop after the first failure, loss of leadership, or agent delete
             try:
                 await _core_v1.create_namespaced_pod(
                     namespace=namespace, body=manifest, _request_timeout=_k8s_timeout()
@@ -847,10 +889,13 @@ async def reconcile_agent(
     created_count = sum(1 for r in results if r)
     create_error = create_errors[0] if create_errors else None
 
-    if create_error is not None or created_count < len(manifests):
+    if create_error is not None or created_count < total_planned_creates:
         uncreated = max(0, total_planned_creates - created_count)
         plan.counts.pending = max(0, plan.counts.pending - uncreated)
         plan.counts.total = max(0, plan.counts.total - uncreated)
+
+    if _is_agent_deleted(key, uid):
+        return None
 
     # Update Prometheus gauges
     for state_name in ("pending", "warm", "active", "draining"):
@@ -899,8 +944,7 @@ def _is_owned_by(pod: Any, uid: str | None) -> bool:
         return False
     refs = getattr(pod.metadata, "owner_references", None) or []
     return any(
-        getattr(ref, "uid", None) == uid and getattr(ref, "kind", None) == CRD_KIND
-        for ref in refs
+        getattr(ref, "uid", None) == uid and getattr(ref, "kind", None) == CRD_KIND for ref in refs
     )
 
 
@@ -1093,9 +1137,20 @@ def _start_workers() -> None:
         _request_reconcile(namespace, name)
 
 
+def _is_agent_deleted(key: tuple[str, str], uid: str | None) -> bool:
+    """True when ``(namespace, name)`` was deleted or replaced by a newer UID (M-16)."""
+    if key in _deleted_agents:
+        return True
+    ref = _agents.get(key)
+    return bool(ref is not None and uid and ref.uid and ref.uid != uid)
+
+
 def _on_leadership_change(is_leader: bool) -> None:
     # ERR-8: a cached status from an earlier term may be wrong (the other leader wrote since).
     _last_patched_status.clear()
+    # M-14: clear cached host-network policy hashes/CIDRs so a newly elected leader re-verifies.
+    if _host_network is not None:
+        _host_network.reset_cache()
     if is_leader:
         logger.info("Leadership gained; reconciling all %d known agents", len(_agents))
         _request_all_reconciles()
@@ -1216,7 +1271,8 @@ async def _patch_crd_status(namespace: str, name: str, status: dict[str, Any]) -
 
 @kopf.on.startup()
 async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
-    global _demand_task, _leader_elector, _host_network, _host_network_task
+    global _demand_task, _periodic_reconcile_task, _leader_elector
+    global _host_network, _host_network_task
     settings.posting.level = logging.WARNING
     settings.watching.connect_timeout = 30
     settings.watching.server_timeout = 60
@@ -1250,6 +1306,9 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
         )
         await _leader_elector.start()
     _demand_task = asyncio.create_task(_demand_listener_loop(), name="redis-demand-listener")
+    _periodic_reconcile_task = asyncio.create_task(
+        _periodic_reconcile_loop(), name="periodic-reconcile"
+    )
     if operator_config.host_network_policies is not None:
         _host_network = HostNetworkPolicySync(
             skeletons=operator_config.host_network_policies,
@@ -1259,19 +1318,20 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
             resync_seconds=operator_config.host_network_resync_seconds,
             request_timeout=operator_config.k8s_request_timeout_seconds,
         )
-        _host_network_task = asyncio.create_task(
-            _host_network.run(), name="host-network-policies"
-        )
+        _host_network_task = asyncio.create_task(_host_network.run(), name="host-network-policies")
 
 
 @kopf.on.cleanup()
 async def on_cleanup(**_kwargs: Any) -> None:
-    global _queue
-    for task in (_demand_task, _host_network_task, *_workers):
+    global _queue, _demand_task, _periodic_reconcile_task, _host_network_task
+    for task in (_demand_task, _periodic_reconcile_task, _host_network_task, *_workers):
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+    _demand_task = None
+    _periodic_reconcile_task = None
+    _host_network_task = None
     _workers.clear()
     _queue = None
     _queued.clear()
@@ -1304,6 +1364,40 @@ def _forget_agent(namespace: str, name: str) -> None:
             POOL_GAUGE.remove(namespace, name, state_name)
 
 
+async def _strip_legacy_kopf_finalizer(namespace: str, name: str, finalizers: list[str]) -> None:
+    """Remove Kopf's legacy timer finalizer so VoiceAgents never strand in Terminating (M-17)."""
+    if _custom_api is None or not _is_active_leader():
+        return
+    remaining = [f for f in finalizers if f != _LEGACY_KOPF_FINALIZER]
+    try:
+        await _custom_api.patch_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=namespace,
+            plural=CRD_PLURAL,
+            name=name,
+            body={"metadata": {"finalizers": remaining}},
+            _content_type="application/merge-patch+json",
+            _request_timeout=_k8s_timeout(),
+        )
+        logger.info("Removed legacy Kopf finalizer from VoiceAgent %s/%s", namespace, name)
+    except ApiException as exc:
+        if exc.status not in (404, 409):
+            logger.warning(
+                "Could not remove legacy Kopf finalizer from %s/%s: %s",
+                namespace,
+                name,
+                _format_api_error(exc),
+            )
+    except (TimeoutError, aiohttp.ClientError) as exc:
+        logger.warning(
+            "Could not remove legacy Kopf finalizer from %s/%s: %s",
+            namespace,
+            name,
+            _describe_error(exc),
+        )
+
+
 # VoiceAgents are observed through the raw watch (``on.event``) rather than kopf's
 # create/update/resume handlers (RES-6, OPR-6): those persist "handled" state on the object,
 # so a standby replica that no-ops would mark a change handled before the leader saw it.
@@ -1322,9 +1416,12 @@ async def on_agent_event(event: dict[str, Any], **_kwargs: Any) -> None:
             # A late DELETED of an earlier object with the same name: the agent was already
             # re-created, so keep its cache entry and its Redis state.
             return
-        await on_agent_deleted(namespace, name, raw.get("status") or {})
+        await on_agent_deleted(namespace, name, raw.get("status") or {}, uid=meta.get("uid"))
         return
     key, ref, prev = _remember_agent(raw)
+    finalizers = meta.get("finalizers") or []
+    if _LEGACY_KOPF_FINALIZER in finalizers and _is_active_leader():
+        await _strip_legacy_kopf_finalizer(namespace, name, list(finalizers))
     if ref.deleting:
         return
     # New (or first seen at start-up), spec changed (generation), or re-created. Status
@@ -1334,17 +1431,52 @@ async def on_agent_event(event: dict[str, Any], **_kwargs: Any) -> None:
         _request_reconcile(*key)
 
 
-async def on_agent_deleted(namespace: str, name: str, status: dict[str, Any]) -> None:
-    _forget_agent(namespace, name)
-    if not _is_active_leader():
+async def on_agent_deleted(
+    namespace: str,
+    name: str,
+    status: dict[str, Any],
+    *,
+    uid: str | None = None,
+) -> None:
+    """Serialize agent deletion with any in-flight reconcile pass so Redis keys, Prometheus
+    gauges, and per-agent locks are never leaked or resurrected (M-16)."""
+    key = (namespace, name)
+    cached = _agents.get(key)
+    if cached is not None and uid and cached.uid and cached.uid != uid:
         return
-    if _redis_sync is not None:
-        await _redis_sync.cleanup_agent(
-            namespace,
-            name,
-            status.get("currentRevision", ""),
-            status.get("canaryRevision"),
-        )
+    # Extract revisions before popping _agents in case status was never patched yet.
+    current_rev = status.get("currentRevision", "")
+    canary_rev = status.get("canaryRevision")
+    if (not current_rev or canary_rev is None) and cached is not None:
+        with contextlib.suppress(ValidationError):
+            parsed_spec = VoiceAgentSpec.model_validate(cached.spec)
+            current_rev = current_rev or compute_revision(parsed_spec)
+            if canary_rev is None:
+                canary_rev = compute_canary_revision(parsed_spec)
+
+    # Signal any in-flight reconcile_agent pass to stop before writing final state.
+    _agents.pop(key, None)
+    _deleted_agents.add(key)
+    _dirty.discard(key)
+
+    lock = _agent_lock(namespace, name)
+    async with lock:
+        # Re-check in case a brand-new CR with the same name was created while waiting on lock.
+        recreated = _agents.get(key)
+        if recreated is not None and uid and recreated.uid and recreated.uid != uid:
+            return
+        _forget_agent(namespace, name)
+        if _is_active_leader() and _redis_sync is not None:
+            await _redis_sync.cleanup_agent(
+                namespace,
+                name,
+                current_rev,
+                canary_rev,
+            )
+
+    # Lock is now released: drop it from _reconcile_locks so deleted agents never leak locks.
+    if _reconcile_locks.get(key) is lock and not lock.locked() and key in _deleted_agents:
+        _reconcile_locks.pop(key, None)
 
 
 def _timer_initial_delay(**_kwargs: Any) -> float:
@@ -1352,20 +1484,21 @@ def _timer_initial_delay(**_kwargs: Any) -> float:
     return secrets.SystemRandom().uniform(0.0, operator_config.reconcile_interval_seconds)
 
 
-@kopf.timer(
-    CRD_GROUP,
-    CRD_VERSION,
-    CRD_PLURAL,
-    interval=operator_config.reconcile_interval_seconds,
-    initial_delay=_timer_initial_delay,
-)
-async def on_agent_timer(body: dict[str, Any], **_kwargs: Any) -> None:
-    """Periodic safety net (watchdogs, cooldown expiry, Redis self-heal). Events drive the
-    normal reconciles, so this runs every ``VOICEPLANE_RECONCILE_INTERVAL_SECONDS`` (60 s)."""
-    raw = {"metadata": dict(body.get("metadata") or {}), "spec": body.get("spec") or {}}
-    key, ref, _prev = _remember_agent(raw)
-    if not ref.deleting and _is_active_leader():
-        _request_reconcile(*key)
+async def _periodic_reconcile_loop() -> None:
+    """Leader-only periodic safety net (watchdogs, cooldown expiry, Redis self-heal).
+
+    Replaces ``@kopf.timer`` (M-17): Kopf timers force ``requires_finalizer=True`` on every
+    watched CR even on standby replicas under ``standalone=True``, causing finalizer patch
+    races and stranding CRs in Terminating when the operator is scaled to 0.
+    """
+    interval = max(5.0, float(operator_config.reconcile_interval_seconds))
+    await asyncio.sleep(_timer_initial_delay())
+    while True:
+        if _is_active_leader():
+            for (namespace, name), ref in list(_agents.items()):
+                if not ref.deleting:
+                    _request_reconcile(namespace, name)
+        await asyncio.sleep(interval)
 
 
 @kopf.on.event("", "v1", "pods", labels={LABEL_MANAGED_BY: MANAGED_BY_VALUE})

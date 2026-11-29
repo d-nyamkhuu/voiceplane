@@ -226,21 +226,46 @@ async def _execute_claimed_delivery(
 
     payload = _parse_stored_payload(delivery.payload_json)
     lease = lease_seconds if lease_seconds is not None else ctx.settings.webhook_lease_seconds
-    budget = max(1.0, float(lease) - _LEASE_SAFETY_MARGIN_SECONDS)
+    remaining_lease = float(lease)
+    if delivery.next_retry_at is not None:
+        lease_until = (
+            delivery.next_retry_at
+            if delivery.next_retry_at.tzinfo is not None
+            else delivery.next_retry_at.replace(tzinfo=UTC)
+        )
+        remaining_lease = min(remaining_lease, (lease_until - datetime.now(UTC)).total_seconds())
     reset = _current_delivery_id.set(delivery.id)
     try:
-        success, status_code, err_msg, retryable = await asyncio.wait_for(
-            attempt_webhook_post(
-                ctx=ctx,
-                url=hook.url,
-                secret=hook.secret,
-                event_type=delivery.event_type,
-                payload=payload,
-            ),
-            timeout=budget,
-        )
-    except TimeoutError:
-        success, status_code, err_msg, retryable = False, None, "Delivery timed out", True
+        if remaining_lease <= 0:
+            success, status_code, err_msg, retryable = (
+                False,
+                None,
+                "Lease expired before delivery attempt",
+                True,
+            )
+        else:
+            budget = min(
+                remaining_lease,
+                max(1.0, remaining_lease - _LEASE_SAFETY_MARGIN_SECONDS),
+            )
+            try:
+                success, status_code, err_msg, retryable = await asyncio.wait_for(
+                    attempt_webhook_post(
+                        ctx=ctx,
+                        url=hook.url,
+                        secret=hook.secret,
+                        event_type=delivery.event_type,
+                        payload=payload,
+                    ),
+                    timeout=budget,
+                )
+            except TimeoutError:
+                success, status_code, err_msg, retryable = (
+                    False,
+                    None,
+                    "Delivery timed out",
+                    True,
+                )
     finally:
         _current_delivery_id.reset(reset)
     will_retry = retryable and attempts < max_attempts

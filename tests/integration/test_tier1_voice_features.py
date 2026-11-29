@@ -144,9 +144,7 @@ async def test_session_recording_upload_playback_range_and_viewer_rbac(
             headers=admin_hdrs,
         )
         viewer_hdrs = await login(client, "viewer@voiceplane.local", "ViewerPassword123!")
-        denied = await client.get(
-            f"/v1/sessions/{session_id}/recording/audio", headers=viewer_hdrs
-        )
+        denied = await client.get(f"/v1/sessions/{session_id}/recording/audio", headers=viewer_hdrs)
         assert denied.status_code == 403
 
 
@@ -481,14 +479,18 @@ async def test_runner_connect_timeout_dtmf_and_local_dev_server(monkeypatch) -> 
             transport=httpx.ASGITransport(app=prod_app), base_url="http://10.0.0.2:8080"
         ) as r_client,
     ):
-        act_body = ActivatePodRequest(
-            sessionId="dtmf-sess-1",
-            agentName="ivr-bot",
-            transport=TransportType.LIVEKIT,
-            livekitUrl="ws://localhost:7880",
-            livekitToken="tok",
-            roomName="rm-1",
-        ).model_dump_json().encode()
+        act_body = (
+            ActivatePodRequest(
+                sessionId="dtmf-sess-1",
+                agentName="ivr-bot",
+                transport=TransportType.LIVEKIT,
+                livekitUrl="ws://localhost:7880",
+                livekitToken="tok",
+                roomName="rm-1",
+            )
+            .model_dump_json()
+            .encode()
+        )
         await r_client.post(
             "/activate",
             content=act_body,

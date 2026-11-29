@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronRight, Menu, Pause, RefreshCw } from "lucide-react";
 import { api, getActiveNamespace, setActiveNamespace } from "./api/client";
 import { ChangePasswordModal } from "./app/ChangePasswordModal";
@@ -11,23 +11,36 @@ import { getRoleCapabilities } from "./auth/permissions";
 import { PodLogDrawer, type LogTarget } from "./components/PodLogDrawer";
 import { useToast } from "./components/Toast";
 import { ConfirmDialog, type OrgOption } from "./components/ui";
-import { Agents } from "./pages/Agents";
-import { ApiKeys } from "./pages/ApiKeys";
-import { AuditLogs } from "./pages/AuditLogs";
-import { Login } from "./pages/Login";
-import { Organizations } from "./pages/Organizations";
-import { Overview } from "./pages/Overview";
-import { Playground } from "./pages/Playground";
-import { Secrets } from "./pages/Secrets";
-import { Sessions } from "./pages/Sessions";
-import { Sip } from "./pages/Sip";
-import { Users } from "./pages/Users";
-import { Webhooks } from "./pages/Webhooks";
+
+const Agents = lazy(() => import("./pages/Agents").then((m) => ({ default: m.Agents })));
+const ApiKeys = lazy(() => import("./pages/ApiKeys").then((m) => ({ default: m.ApiKeys })));
+const AuditLogs = lazy(() => import("./pages/AuditLogs").then((m) => ({ default: m.AuditLogs })));
+const Login = lazy(() => import("./pages/Login").then((m) => ({ default: m.Login })));
+const Organizations = lazy(() =>
+  import("./pages/Organizations").then((m) => ({ default: m.Organizations }))
+);
+const Overview = lazy(() => import("./pages/Overview").then((m) => ({ default: m.Overview })));
+const Playground = lazy(() =>
+  import("./pages/Playground").then((m) => ({ default: m.Playground }))
+);
+const Secrets = lazy(() => import("./pages/Secrets").then((m) => ({ default: m.Secrets })));
+const Sessions = lazy(() => import("./pages/Sessions").then((m) => ({ default: m.Sessions })));
+const Sip = lazy(() => import("./pages/Sip").then((m) => ({ default: m.Sip })));
+const Users = lazy(() => import("./pages/Users").then((m) => ({ default: m.Users })));
+const Webhooks = lazy(() => import("./pages/Webhooks").then((m) => ({ default: m.Webhooks })));
+
+function PageFallback() {
+  return (
+    <div className="flex min-h-[240px] items-center justify-center text-xs text-slate-500">
+      Loading view…
+    </div>
+  );
+}
 
 export default function App() {
   const toast = useToast();
 
-  const [tab, setTabState] = useState(() => readRouteFromUrl().tab);
+  const [rawTab, setTabState] = useState(() => readRouteFromUrl().tab);
   const [openDeployFlag, setOpenDeployFlag] = useState(false);
   const [playgroundAgent, setPlaygroundAgent] = useState<string | null>(null);
   const [currentPlaygroundAgent, setCurrentPlaygroundAgent] = useState<string | null>(null);
@@ -78,6 +91,13 @@ export default function App() {
 
   const caps = getRoleCapabilities(authMe?.user.role);
   const { isSystemAdmin, canAdmin: isAdmin, canOperate } = caps;
+
+  const navGroups = useMemo(
+    () => buildNavGroups({ isSystemAdmin, canOperate, canAdmin: isAdmin }),
+    [canOperate, isAdmin, isSystemAdmin]
+  );
+  const flatNavItems = useMemo(() => navGroups.flatMap((g) => g.items), [navGroups]);
+  const tab = authMe && !flatNavItems.some((item) => item.id === rawTab) ? "overview" : rawTab;
 
   const handleUnauthorized = useCallback(() => setShowLogin(true), [setShowLogin]);
   const handleConsumeOpenDeploy = useCallback(() => setOpenDeployFlag(false), []);
@@ -238,21 +258,6 @@ export default function App() {
     }
   }
 
-  const navGroups = useMemo(
-    () => buildNavGroups({ isSystemAdmin, canOperate, canAdmin: isAdmin }),
-    [canOperate, isAdmin, isSystemAdmin]
-  );
-
-  const flatNavItems = useMemo(() => navGroups.flatMap((g) => g.items), [navGroups]);
-
-  useEffect(() => {
-    if (!authMe) return;
-    if (!flatNavItems.some((item) => item.id === tab)) {
-      setTabState("overview");
-      writeRouteToUrl("overview", activeNs, true);
-    }
-  }, [authMe, flatNavItems, tab, activeNs]);
-
   const defaultNs = authMe?.defaultNamespace || "voiceplane-agents";
   const allowedNs = authMe?.user.allowedNamespaces || ["*"];
   const canUseDefaultNs = isSystemAdmin || allowedNs.includes("*") || allowedNs.includes(defaultNs);
@@ -335,14 +340,21 @@ export default function App() {
 
   if (showLogin) {
     return (
-      <Login
-        config={authConfig}
-        onSuccess={async () => {
-          setShowLogin(false);
-          await checkAuth();
-        }}
-        onCancel={!authConfig?.authRequired ? () => setShowLogin(false) : undefined}
-      />
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-slate-50 text-xs text-slate-500">
+            Loading Voiceplane…
+          </div>
+        }
+      >
+        <Login
+          config={authConfig}
+          onSuccess={async () => {
+            await checkAuth();
+          }}
+          onCancel={!authConfig?.authRequired ? () => setShowLogin(false) : undefined}
+        />
+      </Suspense>
     );
   }
 
@@ -485,122 +497,126 @@ export default function App() {
             )}
 
             <div key={activeNs}>
-              {tab === "overview" && (
-                <Overview
-                  overview={overview}
-                  agents={agents}
-                  pods={pods}
-                  sessions={sessions}
-                  secrets={secrets}
-                  organizations={concreteOrgs}
-                  canOperate={canOperate}
-                  initialLoading={initialLoading}
-                  onSwitchOrg={handleNamespaceChange}
-                  onNavigate={navigateTab}
-                  onOpenPlayground={(agentName) => navigateTab("playground", { agentName })}
-                  onInspectPodLogs={(name, namespace) => setLogTarget({ name, namespace })}
-                />
-              )}
-              {tab === "agents" && (
-                <Agents
-                  agents={agents}
-                  pods={pods}
-                  secrets={secrets}
-                  organizations={concreteOrgs}
-                  canOperate={canOperate}
-                  initialLoading={initialLoading}
-                  defaultRunnerImage={
-                    overview?.defaultRunnerImage || "voiceplane/runner-base:dev"
-                  }
-                  initialOpenDeploy={openDeployFlag}
-                  onConsumeOpenDeploy={handleConsumeOpenDeploy}
-                  onSwitchOrg={handleNamespaceChange}
-                  onNavigate={navigateTab}
-                  onOpenPlayground={handleOpenPlayground}
-                  onInspectPodLogs={handleInspectPodLogs}
-                  onRefresh={handleRefresh}
-                />
-              )}
-              {tab === "sessions" && (
-                <Sessions
-                  canOperate={canOperate}
-                  liveSyncPaused={liveSyncPaused}
-                  pollIntervalMs={pollIntervalMs}
-                  refreshSeq={manualRefreshSeq}
-                  initialStatusFilter={sessionsStatusFilter}
-                  onConsumeStatusFilter={handleConsumeStatusFilter}
-                  onInspectPodLogs={handleInspectPodLogs}
-                  onUnauthorized={handleUnauthorized}
-                />
-              )}
-              {tab === "secrets" && canOperate && (
-                <Secrets
-                  secrets={secrets}
-                  agents={agents}
-                  organizations={concreteOrgs}
-                  canOperate={canOperate}
-                  onSwitchOrg={handleNamespaceChange}
-                  onRefresh={handleRefresh}
-                />
-              )}
-              {tab === "webhooks" && (
-                <Webhooks
-                  isSystemAdmin={isSystemAdmin}
-                  canOperate={canOperate}
-                  organizations={concreteOrgs}
-                  onSwitchOrg={handleNamespaceChange}
-                />
-              )}
-              {tab === "sip" && canOperate && (
-                <Sip
-                  agents={agents}
-                  secrets={secrets}
-                  isSystemAdmin={isSystemAdmin}
-                  canOperate={canOperate}
-                  organizations={concreteOrgs}
-                  gatewayPublicUrl={authConfig?.gatewayPublicUrl}
-                  onSwitchOrg={handleNamespaceChange}
-                  onRefresh={handleRefresh}
-                />
-              )}
-              {tab === "organizations" && (
-                <Organizations
-                  isSystemAdmin={isSystemAdmin}
-                  defaultNamespace={defaultNs}
-                  agents={agents}
-                  pods={pods}
-                  onSwitchOrg={handleNamespaceChange}
-                />
-              )}
-              {tab === "apikeys" && (
-                <ApiKeys
-                  organizations={concreteOrgs}
-                  caps={caps}
-                  gatewayPublicUrl={authConfig?.gatewayPublicUrl}
-                />
-              )}
-              {tab === "users" && isAdmin && (
-                <Users
-                  organizations={concreteOrgs}
-                  caps={caps}
-                  currentUserEmail={authMe?.user.email}
-                />
-              )}
-              {tab === "audit" && isSystemAdmin && <AuditLogs />}
-              {tab === "playground" && canOperate && (
-                <Playground
-                  agents={agents}
-                  organizations={concreteOrgs}
-                  initialAgent={playgroundAgent}
-                  onConsumeInitialAgent={handleConsumeInitialAgent}
-                  onSelectedAgentChange={setCurrentPlaygroundAgent}
-                  onActiveCallChange={setPlaygroundCallActive}
-                  onSwitchOrg={handleNamespaceChange}
-                  onNavigate={navigateTab}
-                  onInspectPodLogs={handleInspectPodLogs}
-                  onRefresh={handleRefresh}
-                />
-              )}
+              <Suspense fallback={<PageFallback />}>
+                {tab === "overview" && (
+                  <Overview
+                    overview={overview}
+                    agents={agents}
+                    pods={pods}
+                    sessions={sessions}
+                    secrets={secrets}
+                    organizations={concreteOrgs}
+                    canOperate={canOperate}
+                    initialLoading={initialLoading}
+                    onSwitchOrg={handleNamespaceChange}
+                    onNavigate={navigateTab}
+                    onOpenPlayground={(agentName) => navigateTab("playground", { agentName })}
+                    onInspectPodLogs={(name, namespace) => setLogTarget({ name, namespace })}
+                  />
+                )}
+                {tab === "agents" && (
+                  <Agents
+                    agents={agents}
+                    pods={pods}
+                    secrets={secrets}
+                    organizations={concreteOrgs}
+                    canOperate={canOperate}
+                    initialLoading={initialLoading}
+                    defaultRunnerImage={
+                      overview?.defaultRunnerImage || "voiceplane/runner-base:dev"
+                    }
+                    initialOpenDeploy={openDeployFlag}
+                    onConsumeOpenDeploy={handleConsumeOpenDeploy}
+                    onSwitchOrg={handleNamespaceChange}
+                    onNavigate={navigateTab}
+                    onOpenPlayground={handleOpenPlayground}
+                    onInspectPodLogs={handleInspectPodLogs}
+                    onRefresh={handleRefresh}
+                  />
+                )}
+                {tab === "sessions" && (
+                  <Sessions
+                    canOperate={canOperate}
+                    liveSyncPaused={liveSyncPaused}
+                    pollIntervalMs={pollIntervalMs}
+                    refreshSeq={manualRefreshSeq}
+                    initialStatusFilter={sessionsStatusFilter}
+                    onConsumeStatusFilter={handleConsumeStatusFilter}
+                    onInspectPodLogs={handleInspectPodLogs}
+                    onUnauthorized={handleUnauthorized}
+                  />
+                )}
+                {tab === "secrets" && canOperate && (
+                  <Secrets
+                    secrets={secrets}
+                    agents={agents}
+                    organizations={concreteOrgs}
+                    canOperate={canOperate}
+                    onSwitchOrg={handleNamespaceChange}
+                    onRefresh={handleRefresh}
+                  />
+                )}
+                {tab === "webhooks" && (
+                  <Webhooks
+                    isSystemAdmin={isSystemAdmin}
+                    canOperate={canOperate}
+                    organizations={concreteOrgs}
+                    onSwitchOrg={handleNamespaceChange}
+                  />
+                )}
+                {tab === "sip" && canOperate && (
+                  <Sip
+                    agents={agents}
+                    secrets={secrets}
+                    isSystemAdmin={isSystemAdmin}
+                    canAdmin={isAdmin}
+                    canOperate={canOperate}
+                    organizations={concreteOrgs}
+                    gatewayPublicUrl={authConfig?.gatewayPublicUrl}
+                    onSwitchOrg={handleNamespaceChange}
+                    onRefresh={handleRefresh}
+                  />
+                )}
+                {tab === "organizations" && (
+                  <Organizations
+                    isSystemAdmin={isSystemAdmin}
+                    canUseDefaultNs={canUseDefaultNs}
+                    defaultNamespace={defaultNs}
+                    agents={agents}
+                    pods={pods}
+                    onSwitchOrg={handleNamespaceChange}
+                  />
+                )}
+                {tab === "apikeys" && (
+                  <ApiKeys
+                    organizations={concreteOrgs}
+                    caps={caps}
+                    gatewayPublicUrl={authConfig?.gatewayPublicUrl}
+                  />
+                )}
+                {tab === "users" && isAdmin && (
+                  <Users
+                    organizations={concreteOrgs}
+                    caps={caps}
+                    currentUserEmail={authMe?.user.email}
+                  />
+                )}
+                {tab === "audit" && isSystemAdmin && <AuditLogs />}
+                {tab === "playground" && canOperate && (
+                  <Playground
+                    agents={agents}
+                    organizations={concreteOrgs}
+                    initialAgent={playgroundAgent}
+                    onConsumeInitialAgent={handleConsumeInitialAgent}
+                    onSelectedAgentChange={setCurrentPlaygroundAgent}
+                    onActiveCallChange={setPlaygroundCallActive}
+                    onSwitchOrg={handleNamespaceChange}
+                    onNavigate={navigateTab}
+                    onInspectPodLogs={handleInspectPodLogs}
+                    onRefresh={handleRefresh}
+                  />
+                )}
+              </Suspense>
             </div>
           </div>
         </main>

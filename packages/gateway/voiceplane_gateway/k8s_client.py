@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -355,6 +356,7 @@ class K8sControlPlane:
     ) -> AgentResponse | None:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
+        self.invalidate_agent_cache(name, ns)
         with ignore_404():
             patched = await custom.patch_namespaced_custom_object(
                 **_crd(
@@ -364,6 +366,7 @@ class K8sControlPlane:
                     _content_type="application/merge-patch+json",
                 )
             )
+            self.invalidate_agent_cache(name, ns)
             return self._crd_to_agent_response(patched)
         return None
 
@@ -404,19 +407,22 @@ class K8sControlPlane:
             if owner_uid
             else None
         )
-        body = client.V1ConfigMap(
-            metadata=client.V1ObjectMeta(
-                name=cm_name,
-                namespace=ns,
-                labels={
-                    LABEL_MANAGED_BY: MANAGED_BY_VALUE,
-                    LABEL_AGENT: agent_name,
-                    "voiceplane.io/component": "agent-code",
-                },
-                owner_references=owner_refs,
-            ),
-            data={"bot.py": code},
-        )
+
+        def _fresh_body() -> client.V1ConfigMap:
+            return client.V1ConfigMap(
+                metadata=client.V1ObjectMeta(
+                    name=cm_name,
+                    namespace=ns,
+                    labels={
+                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                        LABEL_AGENT: agent_name,
+                        "voiceplane.io/component": "agent-code",
+                    },
+                    owner_references=list(owner_refs) if owner_refs else None,
+                ),
+                data={"bot.py": code},
+            )
+
         for attempt in range(3):
             with ignore_404():
                 existing = await core.read_namespaced_config_map(name=cm_name, namespace=ns)
@@ -432,11 +438,11 @@ class K8sControlPlane:
                     raise PermissionError(
                         f"ConfigMap '{cm_name}' in '{ns}' holds code of agent '{owner_agent}'"
                     )
-                merged_labels = {**labels, **(body.metadata.labels or {})}
+                body = _fresh_body()
+                body.metadata.labels = {**labels, **(body.metadata.labels or {})}
                 merged_annotations = (
                     dict(existing.metadata.annotations or {}) if existing.metadata else None
                 )
-                body.metadata.labels = merged_labels
                 if merged_annotations:
                     body.metadata.annotations = merged_annotations
                 if existing.metadata and existing.metadata.resource_version:
@@ -451,7 +457,7 @@ class K8sControlPlane:
                         continue
                     raise
             try:
-                await core.create_namespaced_config_map(namespace=ns, body=body)
+                await core.create_namespaced_config_map(namespace=ns, body=_fresh_body())
                 return cm_name
             except ApiException as exc:
                 if exc.status == 409 and attempt < 2:
@@ -612,6 +618,40 @@ class K8sControlPlane:
             )
         return summaries
 
+    async def get_pod_state_and_version(
+        self, pod_name: str, namespace: str | None = None
+    ) -> tuple[PodState | None, str | None] | None:
+        """Read a pod's ``voiceplane.io/state`` label and ``resourceVersion``.
+
+        Returns ``None`` when the pod does not exist (404). Raises non-404 API errors.
+        """
+        if not self.connected:
+            return (None, None)
+        ns = namespace or self.default_namespace
+        if self._core is None:
+            pods = await self.list_pods(namespace=ns)
+            matched = next((p for p in pods if p.name == pod_name), None)
+            if matched is None:
+                return None
+            with contextlib.suppress(ValueError):
+                return (PodState(matched.state), None)
+            return (None, None)
+        try:
+            pod = await self._core.read_namespaced_pod(name=pod_name, namespace=ns)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        meta = pod.metadata
+        labels = (meta.labels or {}) if meta else {}
+        rv = meta.resource_version if meta else None
+        raw = labels.get(LABEL_STATE)
+        state: PodState | None = None
+        if raw:
+            with contextlib.suppress(ValueError):
+                state = PodState(raw)
+        return state, rv
+
     async def patch_pod_state(
         self,
         pod_name: str,
@@ -619,6 +659,7 @@ class K8sControlPlane:
         namespace: str | None = None,
         session_id: str | None = None,
         cooldown_until: float | None = None,
+        resource_version: str | None = None,
     ) -> bool:
         """Patch a pod's state label. Returns ``False`` if the pod no longer exists.
 
@@ -642,9 +683,12 @@ class K8sControlPlane:
         if cooldown_until is not None:
             annotations[ANNOTATION_COOLDOWN_UNTIL] = str(cooldown_until)
 
-        body: dict[str, Any] = {"metadata": {"labels": labels}}
+        metadata: dict[str, Any] = {"labels": labels}
         if annotations:
-            body["metadata"]["annotations"] = annotations
+            metadata["annotations"] = annotations
+        if resource_version:
+            metadata["resourceVersion"] = resource_version
+        body: dict[str, Any] = {"metadata": metadata}
         try:
             await self._core.patch_namespaced_pod(name=pod_name, namespace=ns, body=body)
         except ApiException as exc:
@@ -734,18 +778,21 @@ class K8sControlPlane:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
         encoded = {k: base64.b64encode(v.encode("utf-8")).decode("ascii") for k, v in data.items()}
-        secret_body = client.V1Secret(
-            metadata=client.V1ObjectMeta(
-                name=name,
-                namespace=ns,
-                labels={
-                    LABEL_MANAGED_BY: MANAGED_BY_VALUE,
-                    LABEL_SECRET_TYPE: "secret-set",
-                },
-            ),
-            type="Opaque",
-            data=encoded,
-        )
+
+        def _fresh_secret() -> client.V1Secret:
+            return client.V1Secret(
+                metadata=client.V1ObjectMeta(
+                    name=name,
+                    namespace=ns,
+                    labels={
+                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                        LABEL_SECRET_TYPE: "secret-set",
+                    },
+                ),
+                type="Opaque",
+                data=dict(encoded),
+            )
+
         for attempt in range(3):
             with ignore_404():
                 existing = await core.read_namespaced_secret(name=name, namespace=ns)
@@ -753,6 +800,7 @@ class K8sControlPlane:
                     raise PermissionError(
                         f"Secret '{name}' in '{ns}' is not managed by voiceplane-operator"
                     )
+                secret_body = _fresh_secret()
                 merged = dict(existing.data or {})
                 merged.update(encoded)
                 secret_body.data = merged
@@ -775,7 +823,7 @@ class K8sControlPlane:
                         continue
                     raise
             try:
-                created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
+                created = await core.create_namespaced_secret(namespace=ns, body=_fresh_secret())
                 return _secret_summary(created)
             except ApiException as exc:
                 if exc.status == 409 and attempt < 2:
@@ -806,18 +854,21 @@ class K8sControlPlane:
             }
         }
         cfg_b64 = base64.b64encode(json.dumps(docker_cfg).encode("utf-8")).decode("ascii")
-        secret_body = client.V1Secret(
-            metadata=client.V1ObjectMeta(
-                name=name,
-                namespace=ns,
-                labels={
-                    LABEL_MANAGED_BY: MANAGED_BY_VALUE,
-                    LABEL_SECRET_TYPE: "image-pull-secret",
-                },
-            ),
-            type="kubernetes.io/dockerconfigjson",
-            data={".dockerconfigjson": cfg_b64},
-        )
+
+        def _fresh_pull_secret() -> client.V1Secret:
+            return client.V1Secret(
+                metadata=client.V1ObjectMeta(
+                    name=name,
+                    namespace=ns,
+                    labels={
+                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                        LABEL_SECRET_TYPE: "image-pull-secret",
+                    },
+                ),
+                type="kubernetes.io/dockerconfigjson",
+                data={".dockerconfigjson": cfg_b64},
+            )
+
         summary = {"default_type": "kubernetes.io/dockerconfigjson", "keys": [".dockerconfigjson"]}
         for attempt in range(3):
             with ignore_404():
@@ -826,6 +877,7 @@ class K8sControlPlane:
                     raise PermissionError(
                         f"Secret '{name}' in '{ns}' is not managed by voiceplane-operator"
                     )
+                secret_body = _fresh_pull_secret()
                 if existing.metadata:
                     secret_body.metadata.labels = {
                         **(existing.metadata.labels or {}),
@@ -845,7 +897,9 @@ class K8sControlPlane:
                         continue
                     raise
             try:
-                created = await core.create_namespaced_secret(namespace=ns, body=secret_body)
+                created = await core.create_namespaced_secret(
+                    namespace=ns, body=_fresh_pull_secret()
+                )
                 return _secret_summary(created, **summary)
             except ApiException as exc:
                 if exc.status == 409 and attempt < 2:

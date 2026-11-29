@@ -31,11 +31,30 @@ interface Props {
 
 const WEIGHT_PRESETS = [0, 10, 25, 50, 100];
 
-export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: Props) {
+export function AgentRevisionsDrawer(props: Props) {
+  if (!props.agent) return null;
+  return (
+    <AgentRevisionsDrawerBody
+      key={`${props.agent.namespace}/${props.agent.name}`}
+      agent={props.agent}
+      canOperate={props.canOperate}
+      onClose={props.onClose}
+      onChanged={props.onChanged}
+    />
+  );
+}
+
+function AgentRevisionsDrawerBody({
+  agent,
+  canOperate,
+  onClose,
+  onChanged
+}: Omit<Props, "agent"> & { agent: AgentResponse }) {
   const toast = useToast();
+  const isInitialCodeAgent = Boolean(agent.spec.codeConfigMap);
   const [revisions, setRevisions] = useState<AgentRevisionRecord[]>([]);
   const [canary, setCanary] = useState<CanaryStatusResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -46,10 +65,12 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
   const [canaryNote, setCanaryNote] = useState("");
 
   // New canary staging fields
-  const [newSource, setNewSource] = useState<"code" | "image">("code");
-  const [newImage, setNewImage] = useState("");
-  const [newBotCode, setNewBotCode] = useState(BOT_TEMPLATES[0].code);
-  const [newCodeLoading, setNewCodeLoading] = useState(false);
+  const [newSource, setNewSource] = useState<"code" | "image">(
+    isInitialCodeAgent ? "code" : "image"
+  );
+  const [newImage, setNewImage] = useState(agent.spec.image);
+  const [newBotCode, setNewBotCode] = useState(isInitialCodeAgent ? "" : BOT_TEMPLATES[0].code);
+  const [newCodeLoading, setNewCodeLoading] = useState(isInitialCodeAgent);
   const [newCodeError, setNewCodeError] = useState<string | null>(null);
 
   // Confirmations
@@ -57,25 +78,13 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
   const [confirmPromote, setConfirmPromote] = useState(false);
   const [confirmAbort, setConfirmAbort] = useState(false);
 
-  const agentName = agent?.name ?? null;
-  const agentNamespace = agent?.namespace ?? null;
+  const agentName = agent.name;
+  const agentNamespace = agent.namespace;
   const loadReqIdRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async () => {
-    if (!agentName || !agentNamespace) return;
-    loadAbortRef.current?.abort();
-    const controller = new AbortController();
-    loadAbortRef.current = controller;
-    const reqId = ++loadReqIdRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const [revs, canaryStatus] = await Promise.all([
-        api.listAgentRevisions(agentName, agentNamespace, controller.signal),
-        api.getAgentCanary(agentName, agentNamespace, controller.signal)
-      ]);
-      if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
+  const applyRevisionData = useCallback(
+    (revs: AgentRevisionRecord[], canaryStatus: CanaryStatusResponse) => {
       setRevisions(revs);
       setCanary(canaryStatus);
       const firstOther = revs.find((r) => !r.isCurrent);
@@ -90,6 +99,24 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
         setCanaryNote("");
         if (!firstOther) setCanaryMode("new");
       }
+    },
+    []
+  );
+
+  const load = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const [revs, canaryStatus] = await Promise.all([
+        api.listAgentRevisions(agentName, agentNamespace, controller.signal),
+        api.getAgentCanary(agentName, agentNamespace, controller.signal)
+      ]);
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
+      applyRevisionData(revs, canaryStatus);
     } catch (err) {
       if (
         reqId !== loadReqIdRef.current ||
@@ -102,25 +129,11 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
     } finally {
       if (reqId === loadReqIdRef.current) setLoading(false);
     }
-  }, [agentName, agentNamespace]);
+  }, [agentName, agentNamespace, applyRevisionData]);
 
   useEffect(() => {
-    if (!agent || !agentName || !agentNamespace) {
-      loadAbortRef.current?.abort();
-      loadReqIdRef.current += 1;
-      setRevisions([]);
-      setCanary(null);
-      setError(null);
-      setNewCodeError(null);
-      return;
-    }
     const codeController = new AbortController();
-    const isCode = Boolean(agent.spec.codeConfigMap);
-    setNewSource(isCode ? "code" : "image");
-    setNewImage(agent.spec.image);
-    setNewCodeError(null);
-    if (isCode) {
-      setNewCodeLoading(true);
+    if (isInitialCodeAgent) {
       api
         .getAgentCode(agentName, agentNamespace, codeController.signal)
         .then((res) => {
@@ -138,24 +151,47 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
           }
           setNewBotCode("");
           setNewCodeError(
-            `Failed to load current bot.py (${formatApiError(err)}). Reload before staging a code canary.`
+            `Failed to load current bot.py (${formatApiError(err)}). Reload, edit code, or select a template before staging a code canary.`
           );
         })
         .finally(() => {
           if (!codeController.signal.aborted) setNewCodeLoading(false);
         });
-    } else {
-      setNewBotCode(BOT_TEMPLATES[0].code);
-      setNewCodeLoading(false);
     }
-    void load();
+
+    loadAbortRef.current?.abort();
+    const listController = new AbortController();
+    loadAbortRef.current = listController;
+    const reqId = ++loadReqIdRef.current;
+    void Promise.all([
+      api.listAgentRevisions(agentName, agentNamespace, listController.signal),
+      api.getAgentCanary(agentName, agentNamespace, listController.signal)
+    ])
+      .then(([revs, canaryStatus]) => {
+        if (reqId !== loadReqIdRef.current || listController.signal.aborted) return;
+        applyRevisionData(revs, canaryStatus);
+        setError(null);
+      })
+      .catch((err) => {
+        if (
+          reqId !== loadReqIdRef.current ||
+          listController.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError(formatApiError(err));
+      })
+      .finally(() => {
+        if (reqId === loadReqIdRef.current) setLoading(false);
+      });
+
     return () => {
       codeController.abort();
-      loadAbortRef.current?.abort();
+      listController.abort();
       loadReqIdRef.current += 1;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentName, agentNamespace, load]);
+  }, [agentName, agentNamespace, isInitialCodeAgent, applyRevisionData]);
 
   async function applyCanary() {
     if (!agent) return;
@@ -576,7 +612,11 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
                             value=""
                             onChange={(e) => {
                               const tpl = BOT_TEMPLATES.find((t) => t.id === e.target.value);
-                              if (tpl) setNewBotCode(tpl.code);
+                              if (tpl) {
+                                setNewBotCode(tpl.code);
+                                setNewCodeError(null);
+                                setError(null);
+                              }
                             }}
                             className="rounded-md border border-slate-200 bg-white py-1 pl-2 text-[11px] font-medium text-slate-700"
                           >
@@ -588,10 +628,21 @@ export function AgentRevisionsDrawer({ agent, canOperate, onClose, onChanged }: 
                             ))}
                           </select>
                         </div>
+                        {newCodeError && (
+                          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                            {newCodeError}
+                          </div>
+                        )}
                         <CodeEditor
                           rows={9}
                           value={newBotCode}
-                          onChange={setNewBotCode}
+                          placeholder={
+                            newCodeLoading ? "Loading current bot.py..." : undefined
+                          }
+                          onChange={(val) => {
+                            setNewBotCode(val);
+                            if (newCodeError) setNewCodeError(null);
+                          }}
                           disabled={newCodeLoading || busy}
                         />
                       </div>

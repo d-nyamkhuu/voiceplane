@@ -111,11 +111,20 @@ def _host_cidr(value: Any) -> str | None:
 
 
 def node_addresses(node: dict[str, Any]) -> set[str]:
-    """Host CIDRs (/32, /128) of one Node (API JSON form)."""
-    out: set[str] = set()
+    """Host CIDRs (/32, /128) of one Node (API JSON form).
+
+    Prefers ``InternalIP`` (the address kubelet assigns to host-network pods); falls back
+    to ``ExternalIP`` only when a node reports no ``InternalIP`` (L-11).
+    """
+    internal: set[str] = set()
+    external: set[str] = set()
     for addr in (node.get("status") or {}).get("addresses") or []:
-        if addr.get("type") in NODE_ADDRESS_TYPES and (cidr := _host_cidr(addr.get("address"))):
-            out.add(cidr)
+        addr_type = addr.get("type")
+        if addr_type in NODE_ADDRESS_TYPES and (cidr := _host_cidr(addr.get("address"))):
+            internal.add(cidr)
+        elif addr_type == "ExternalIP" and (cidr := _host_cidr(addr.get("address"))):
+            external.add(cidr)
+    out: set[str] = set(internal) if internal else set(external)
     annotations = (node.get("metadata") or {}).get("annotations") or {}
     for key in NODE_ADDRESS_ANNOTATIONS:
         if cidr := _host_cidr(annotations.get(key)):
@@ -282,6 +291,11 @@ class HostNetworkPolicySync:
     def enabled(self) -> bool:
         return bool(self.release or self.tenant)
 
+    def reset_cache(self) -> None:
+        """Clear cached policy hashes and discovered CIDRs on leadership change (M-14)."""
+        self._tenant_applied.clear()
+        self.cidrs = None
+
     # ----------------------------------------------------------------- discovery
 
     async def discover(self) -> set[str] | None:
@@ -433,6 +447,22 @@ class HostNetworkPolicySync:
             (p.metadata.namespace, p.metadata.name): p for page in pages for p in _page_items(page)
         }
 
+    async def _is_tenant_namespace(self, namespace: str) -> bool:
+        """Return whether ``namespace`` is an active tenant-labeled namespace (M-14)."""
+        read_ns = getattr(self._core, "read_namespace", None)
+        if read_ns is None:
+            return True
+        try:
+            ns_obj = await read_ns(name=namespace, _request_timeout=self.request_timeout)
+        except ApiException as exc:
+            if exc.status == 404:
+                return False
+            raise
+        if ns_obj.status and ns_obj.status.phase == "Terminating":
+            return False
+        labels = (ns_obj.metadata.labels or {}) if ns_obj.metadata else {}
+        return labels.get(LABEL_TENANT_NAMESPACE) == "true"
+
     async def sync_once(self) -> bool:
         """One reconcile pass (leader only). True when it completed."""
         if not self.is_leader():
@@ -448,8 +478,11 @@ class HostNetworkPolicySync:
                     self.cidrs = found
                 if self.cidrs is None:
                     return False
-            desired = await self._desired(self.cidrs or set()) if self.enabled else {}
+            # M-14: list existing policies BEFORE desired namespaces so a policy created
+            # concurrently by ensure_tenant_namespace for a brand-new namespace is never
+            # misclassified in (existing - desired) and deleted.
             existing = await self._owned_policies()
+            desired = await self._desired(self.cidrs or set()) if self.enabled else {}
             # HN-2: writes run in bounded parallel; _apply only writes changed policies.
             sem = asyncio.Semaphore(self.max_parallel)
 
@@ -497,11 +530,15 @@ class HostNetworkPolicySync:
                 *(delete_one(key) for key in existing.keys() - desired.keys()),
             )
             # Forget namespaces that are gone or no longer tenants: a namespace re-created under
-            # the same name must get its policy again on the pod-create path.
+            # the same name must get its policy again on the pod-create path, and per-namespace
+            # locks must not grow unboundedly (M-14).
             current = {ns for ns, name in desired if name == HOST_NETWORK_TENANT_POLICY}
             for ns in list(self._tenant_applied):
                 if ns not in current:
                     self._tenant_applied.pop(ns, None)
+            for ns in list(self._ns_locks):
+                if ns not in current and not self._ns_locks[ns].locked():
+                    self._ns_locks.pop(ns, None)
             return all(results) and self.is_leader()
 
     async def ensure_tenant_namespace(self, namespace: str, timeout: float = 10.0) -> None:
@@ -528,6 +565,11 @@ class HostNetworkPolicySync:
                 )
                 want = body["metadata"]["annotations"][ANNOTATION_SPEC_HASH]
                 if self._tenant_applied.get(namespace) == want:
+                    return
+                # M-14: align with sync_once() so non-tenant-labeled or terminating namespaces
+                # do not get a policy that sync_once() deletes 15s later.
+                if not await self._is_tenant_namespace(namespace):
+                    self._tenant_applied.pop(namespace, None)
                     return
                 existing = None
                 try:

@@ -10,6 +10,7 @@ SIGTERM: without the drain, every proxied call on a pod drops a few seconds into
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -27,6 +28,12 @@ def is_draining() -> bool:
 def mark_draining() -> None:
     DRAIN_FILE.parent.mkdir(parents=True, exist_ok=True)
     DRAIN_FILE.touch()
+
+
+def clear_draining() -> None:
+    """Remove any leftover drain marker from a previous container run (H-4)."""
+    with contextlib.suppress(OSError):
+        DRAIN_FILE.unlink(missing_ok=True)
 
 
 def _active_websockets(url: str) -> int | None:
@@ -50,10 +57,17 @@ def drain(*, budget_seconds: float, url: str, poll_seconds: float = 1.0) -> int:
     started = time.monotonic()
     time.sleep(min(_ENDPOINT_PROPAGATION_SECONDS, max(budget_seconds, 0.0)))
     remaining = _active_websockets(url)
-    while remaining and time.monotonic() - started < budget_seconds:
+    last_known: int | None = remaining
+    # Treat None as "unknown" (transient probe timeout/error) and keep waiting until the
+    # drain budget expires rather than aborting preStop early and dropping live calls (H-5).
+    while (remaining is None or remaining > 0) and time.monotonic() - started < budget_seconds:
         time.sleep(poll_seconds)
         remaining = _active_websockets(url)
-    return remaining or 0
+        if remaining is not None:
+            last_known = remaining
+    if remaining is not None:
+        return remaining
+    return last_known if last_known is not None else 0
 
 
 def main() -> None:

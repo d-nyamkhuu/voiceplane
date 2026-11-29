@@ -11,7 +11,7 @@
   - **High:** live calls dropped or misrouted, silent data loss, or a hard scaling ceiling likely to be hit at the target scale.
   - **Medium:** wrong behaviour in a realistic edge case, a resource leak, or a scaling cost that grows with tenants or traffic.
   - **Low:** a narrow race, hardening, or maintainability.
-- **Not covered:** the uncommitted host-network work, except where it is listed in [§12](#12-uncommitted-host-network-work).
+- **Not covered:** host-network node-address discovery (then uncommitted on `operator-node-address-discovery`, since merged into `main`), except where it is listed in [§12](#12-uncommitted-host-network-work).
 
 ## Summary
 
@@ -34,7 +34,7 @@
 
 ## Fix status (2026-11-28)
 
-All Critical, High and Medium tasks were worked on, in the uncommitted working tree on `operator-node-address-discovery`.
+All Critical, High and Medium tasks were worked on and merged into `main` (see [`docs/review-findings-2026-11-28.md`](review-findings-2026-11-28.md) for the subsequent follow-up review).
 
 - **Done:** the failure described in the row is removed.
 - **Partial:** the failure is removed or bounded, but part of the suggested fix is deferred. The deferred part is named.
@@ -101,7 +101,7 @@ Regression tests are in `tests/unit/test_review_fixes_2026_11_27.py` (gateway), 
 | UI-3 | Medium | Done | Browser-tested (`playground-fixes.spec.ts`): the page polls `GET /v1/sessions/{id}` and hangs up when the session is stopped elsewhere; it fails on the pre-fix dashboard. |
 | UI-4 | Medium | Done | Server `search` and `before` params added. |
 | OPS-3 | Medium | Partial | HAProxy name fixed, `nameOverride` pinned, selector tests added. `fullnameOverride` not pinned, because the subcharts don't template it. |
-| OPS-4 | Medium | Fixed | Valkey (and its HAProxy) and livekit-server pods carry a digest of their start-up credential (`voiceplane.io/credentials-digest`, set by `templates/subchart-values/.../server-credential-annotations.yaml`), so a rotation restarts them in the same upgrade; NOTES says which ones restarted. Verified on kind with SIP and Egress, 2026-11-28: `helm upgrade --reuse-values --wait` finished in 8 s (no-op, nothing restarted), 30 s (Redis only), 22 s (LiveKit secret only) and 31 s (both), with no crash loops, `/readyz` ready, and Valkey refusing the old password. Before the fix the same upgrade hung on WRONGPASS until its timeout. The first upgrade to this chart version restarts both servers once. |
+| OPS-4 | Medium | Done | Valkey (and its HAProxy and Sentinel — Sentinel added in the 2026-11-28 follow-up) and livekit-server pods carry a digest of their start-up credential (`voiceplane.io/credentials-digest`, set by `templates/subchart-values/.../server-credential-annotations.yaml`), so a rotation restarts them in the same upgrade; NOTES says which ones restarted. Verified on kind with SIP and Egress, 2026-11-28: `helm upgrade --reuse-values --wait` finished in 8 s (no-op, nothing restarted), 30 s (Redis only), 22 s (LiveKit secret only) and 31 s (both), with no crash loops, `/readyz` ready, and Valkey refusing the old password. Before the fix the same upgrade hung on WRONGPASS until its timeout. The first upgrade to this chart version restarts both servers once. |
 | OPS-5 | Medium | Done | — |
 | OPS-6 | Medium | Done | **Upgrades with productionGuard and NetworkPolicies now need `networkPolicy.apiServerCidrs`.** |
 | OPS-7 | Medium | Done | Deferred: an HPA on the active-WebSocket count. |

@@ -111,9 +111,7 @@ def mint_livekit_sip_token(
     return _mint(api_key, api_secret, ttl_seconds, grants)
 
 
-def _mint_room_admin_token(
-    api_key: str, api_secret: str, room_name: str | None = None
-) -> str:
+def _mint_room_admin_token(api_key: str, api_secret: str, room_name: str | None = None) -> str:
     """Short-lived ``roomCreate``/``roomAdmin`` token for RoomService RPCs (no ``jti``)."""
     video: dict[str, object] = {"roomCreate": True, "roomAdmin": True, "roomList": True}
     if room_name:
@@ -529,9 +527,7 @@ async def _build_custom_livekit_provisioner(
             resolve_dns=False,
         )
     except SSRFBlockedError as exc:
-        raise HTTPException(
-            status_code=400, detail=f"Invalid LiveKit internal URL: {exc}"
-        ) from exc
+        raise HTTPException(status_code=400, detail=f"Invalid LiveKit internal URL: {exc}") from exc
     return LiveKitProvisioner(
         client_url=custom_lk_url,
         internal_url=custom_lk_internal,

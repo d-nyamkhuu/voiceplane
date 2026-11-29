@@ -206,6 +206,8 @@ def can_manage_scoped_resource(
         return False
     if "*" in resource_namespaces:
         return False
+    if not resource_namespaces:
+        return "*" in principal.allowed_namespaces and principal.role == "admin"
     if "*" in principal.allowed_namespaces:
         return True
     return all(ns in principal.allowed_namespaces for ns in resource_namespaces)
@@ -418,11 +420,7 @@ async def authenticate_public(
 
         # In optional mode with no static keys and no DB keys, allow arbitrary dev token
         # (e.g. official pipecatcloud Session(api_key="pk_dev_test") on local kind)
-        if (
-            _dev_mode(ctx)
-            and not env_keys
-            and not await ctx.sessions.has_active_keys("public")
-        ):
+        if _dev_mode(ctx) and not env_keys and not await ctx.sessions.has_active_keys("public"):
             return Principal(
                 "dev-open", "dev@voiceplane.local", "Dev Caller", "operator", "dev_open", ["*"]
             )
@@ -440,11 +438,7 @@ async def authenticate_public(
 
     # 3. No credentials provided
     env_public = ctx.settings.parsed_public_keys()
-    if (
-        not _dev_mode(ctx)
-        or env_public
-        or await ctx.sessions.has_active_keys("public")
-    ):
+    if not _dev_mode(ctx) or env_public or await ctx.sessions.has_active_keys("public"):
         raise HTTPException(status_code=401, detail="Missing public API key")
 
     return Principal(
@@ -512,11 +506,7 @@ async def authenticate_private(
 
     if principal is None:
         env_private = ctx.settings.parsed_private_keys()
-        if (
-            not _dev_mode(ctx)
-            or env_private
-            or await ctx.sessions.has_active_keys("private")
-        ):
+        if not _dev_mode(ctx) or env_private or await ctx.sessions.has_active_keys("private"):
             raise HTTPException(status_code=401, detail="Authentication required")
         principal = Principal(
             "dev-admin", "admin@voiceplane.local", "Dev Admin", "system_admin", "dev_open", ["*"]
@@ -552,9 +542,7 @@ async def resolve_oauth2_endpoints(ctx: GatewayContext) -> tuple[str, str, str]:
     userinfo_url = cfg.oauth2_userinfo_url
 
     if cfg.oauth2_issuer_url and not (auth_url and token_url and userinfo_url):
-        discovery_url = (
-            f"{cfg.oauth2_issuer_url.rstrip('/')}/.well-known/openid-configuration"
-        )
+        discovery_url = f"{cfg.oauth2_issuer_url.rstrip('/')}/.well-known/openid-configuration"
         now = time.monotonic()
         cached = _OIDC_DISCOVERY_CACHE.get(discovery_url)
         if cached is not None and now < cached[0]:

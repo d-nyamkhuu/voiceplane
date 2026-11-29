@@ -39,6 +39,7 @@ _FINAL_FLUSH_GRACE = timedelta(seconds=60)
 def _aware(ts: datetime) -> datetime:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
 
+
 router = APIRouter(prefix="/internal")
 
 
@@ -66,14 +67,12 @@ async def _read_body_limited(request: Request, *, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
-async def _authenticate_internal_session_callback(
+async def _verify_internal_session_headers(
     ctx: GatewayContext,
     session_id: str,
     request: Request,
-    *,
-    max_body_bytes: int = MAX_INTERNAL_JSON_BYTES,
-) -> tuple[SessionRecordResponse, bytes]:
-    """Authenticate a Runner -> Gateway callback using callback token + per-pod v2 HMAC + nonce."""
+) -> SessionRecordResponse:
+    """Authenticate session existence and ``X-Voiceplane-Callback-Token`` before reading body."""
     if not ctx.settings.internal_auth_secret:
         raise HTTPException(status_code=503, detail="Internal authentication is not configured")
 
@@ -92,7 +91,17 @@ async def _authenticate_internal_session_callback(
         is None
     ):
         raise HTTPException(status_code=401, detail="Internal authentication required")
+    return session
 
+
+async def _read_and_verify_internal_body(
+    ctx: GatewayContext,
+    session: SessionRecordResponse,
+    request: Request,
+    *,
+    max_body_bytes: int = MAX_INTERNAL_JSON_BYTES,
+) -> bytes:
+    """Read bounded callback body, verify per-pod v2 HMAC signature, and enforce replay nonce."""
     raw_body = await _read_body_limited(request, max_bytes=max_body_bytes)
     nonce_hdr = request.headers.get("X-Voiceplane-Nonce")
     if not verify_internal_request(
@@ -110,6 +119,21 @@ async def _authenticate_internal_session_callback(
         f"voiceplane:intnonce:{nonce_hdr}", "1", nx=True, ex=_INTERNAL_NONCE_TTL_SECONDS
     ):
         raise HTTPException(status_code=401, detail="Replayed internal request nonce")
+    return raw_body
+
+
+async def _authenticate_internal_session_callback(
+    ctx: GatewayContext,
+    session_id: str,
+    request: Request,
+    *,
+    max_body_bytes: int = MAX_INTERNAL_JSON_BYTES,
+) -> tuple[SessionRecordResponse, bytes]:
+    """Authenticate a Runner -> Gateway callback using callback token + per-pod v2 HMAC + nonce."""
+    session = await _verify_internal_session_headers(ctx, session_id, request)
+    raw_body = await _read_and_verify_internal_body(
+        ctx, session, request, max_body_bytes=max_body_bytes
+    )
     return session, raw_body
 
 
@@ -127,8 +151,7 @@ async def ingest_session_events(session_id: str, request: Request) -> dict[str, 
     # C1: a finished session takes no more events, apart from the runner's final flush racing
     # the completion callback.
     if session.status != "active" and (
-        session.endedAt is None
-        or datetime.now(UTC) - _aware(session.endedAt) > _FINAL_FLUSH_GRACE
+        session.endedAt is None or datetime.now(UTC) - _aware(session.endedAt) > _FINAL_FLUSH_GRACE
     ):
         raise HTTPException(status_code=409, detail="Session has already finished")
     events = redact_ingested_events(
@@ -192,11 +215,15 @@ async def upload_session_recording(
     if ctx.recordings is None:
         raise HTTPException(status_code=503, detail="Recording storage backend is not configured")
 
+    # M-9: authenticate session existence and X-Voiceplane-Callback-Token before acquiring a
+    # recording upload slot so unauthenticated callers cannot queue ahead of real runners.
+    session = await _verify_internal_session_headers(ctx, session_id, request)
+
     # GW-3: at most N recordings are buffered in this process at once. Waiting uploads stay
     # unread in the socket, so a shift-end burst costs latency instead of an OOMKill that
     # would drop every live call proxied by this pod.
     async with _recording_upload_slots():
-        return await _store_recording(ctx, session_id, request, content_type, duration_ms)
+        return await _store_recording(ctx, session, request, content_type, duration_ms)
 
 
 _RECORDING_UPLOAD_SLOTS: asyncio.Semaphore | None = None
@@ -212,13 +239,14 @@ def _recording_upload_slots() -> asyncio.Semaphore:
 
 async def _store_recording(
     ctx: Any,
-    session_id: str,
+    session: SessionRecordResponse,
     request: Request,
     content_type: str,
     duration_ms: int | None,
 ) -> dict[str, Any]:
-    session, raw_body = await _authenticate_internal_session_callback(
-        ctx, session_id, request, max_body_bytes=MAX_RECORDING_BYTES
+    session_id = session.sessionId
+    raw_body = await _read_and_verify_internal_body(
+        ctx, session, request, max_body_bytes=MAX_RECORDING_BYTES
     )
     if len(raw_body) == 0:
         raise HTTPException(status_code=400, detail="Recording payload must not be empty")

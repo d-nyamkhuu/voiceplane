@@ -37,6 +37,7 @@ Use External Secrets Operator, Sealed Secrets, or Vault to create `voiceplane-ap
 | `jwtSecret` | Yes | >= 32 random chars (user session JWT signing). |
 | `sessionTokenSecret` | Yes | >= 32 random chars (one-time WS/session tokens). |
 | `internalAuthSecret` | Yes | >= 32 random chars (cluster KDF master for Gateway ↔ Runner). |
+| `proxySharedSecret` | Yes | >= 32 chars of `A-Z a-z 0-9 ._~+/=-` (Dashboard nginx → Gateway proxy auth). |
 | `adminPassword` | If `localEnabled: true` | >= 12 chars (bootstrap admin password). |
 | `databaseUrl` | If `databaseFromSecret: true` | `postgresql+asyncpg://user:pass@host:5432/voiceplane` |
 | `telephonyAuthSecret` | Optional | >= 32 chars (shared secret for telephony webhooks/WS). |
@@ -69,6 +70,12 @@ gateway:
     maxOverflow: 10
   persistence:
     enabled: false
+  # Multi-replica / PostgreSQL deployments must store recordings in shared object storage (s3 or gcs).
+  recordingStorage:
+    backend: s3
+    s3:
+      bucket: voiceplane-recordings
+      region: us-east-1
   auth:
     mode: enforced
     cookieSecure: true
@@ -121,6 +128,11 @@ networkPolicy:
   apiServerCidrs:
     - "10.0.0.0/28"
     - "172.20.0.1/32"
+  # Permit the Gateway API controller in gateway-system to reach gateway :8000 (HTTPRoute)
+  gatewayIngressPeers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateway-system
   # Permit Gateway pods to reach external managed PostgreSQL (RDS) and Valkey/Redis (ElastiCache) CIDRs
   gatewayAllowedEgressCidrs:
     - "10.20.30.0/24"
@@ -130,7 +142,7 @@ networkPolicy:
   # ...and the bundled media components that use Redis too (release namespace is default-deny):
   livekitAllowedEgressCidrs:
     - "10.20.30.0/24"
-  livekitSipAllowedEgressCidrs: # only when livekitSip.enabled
+  livekitSipAllowedEgressCidrs: # only when sip.enabled
     - "10.20.30.0/24"
   livekitEgressAllowedEgressCidrs: # only when egress.enabled
     - "10.20.30.0/24"
@@ -154,9 +166,9 @@ helm upgrade --install voiceplane charts/voiceplane \
   --wait
 ```
 
-> **Migrations:** on `helm upgrade` with PostgreSQL, the `<release>-gateway-migrations` pre-upgrade hook Job runs the Alembic migrations (`python -m voiceplane_gateway.migrations_runner`, new gateway image) before any new gateway pod starts. It has its own deadline (`gateway.migrationsJob.activeDeadlineSeconds`, 600 s): keep `helm upgrade --timeout` above it. On a fresh install, with SQLite, on the upgrade that first enables the bundled PostgreSQL or a `databaseUrl`, and in renders without cluster access (Argo CD / Flux), the gateway runs them at startup instead, within `gateway.startupProbe` (180 s by default). Write migrations expand/contract (add, backfill, then drop in a later release) and build indexes `CONCURRENTLY`: old gateway pods keep running against the new schema during the rollout.
+> **Migrations:** on `helm upgrade` with PostgreSQL (or `helm template --is-upgrade`), the `<release>-gateway-migrations` pre-upgrade hook Job runs the Alembic migrations (`python -m voiceplane_gateway.migrations_runner`, new gateway image) before any new gateway pod starts. Chart-managed DB credentials (`gateway.databaseUrl` or bundled PostgreSQL without `existingSecret`) are passed in a temporary hook-owned Secret (`<release>-migrations-db`) so rotated credentials take effect during the hook; external Secrets (`gateway.databaseFromSecret`, `postgresql.auth.existingSecret`) are read directly. It has its own deadline (`gateway.migrationsJob.activeDeadlineSeconds`, 600 s): keep `helm upgrade --timeout` above it. On a fresh install, with SQLite, on the upgrade that first enables the bundled PostgreSQL, and in standard `helm template` renders (Argo CD / Flux, where `.Release.IsUpgrade` is false), the gateway runs them at startup instead, within `gateway.startupProbe` (180 s by default). Write migrations expand/contract (add, backfill, then drop in a later release) and build indexes `CONCURRENTLY`: old gateway pods keep running against the new schema during the rollout.
 >
-> **Rollouts and live calls:** with more than one gateway replica, a terminating pod first fails readiness and then waits for its proxied WebSocket and telephony calls to end. It waits up to `gateway.terminationGracePeriodSeconds - 15` s (600 s by default, so 585 s), then closes the calls that are left. Rolling updates use `maxUnavailable: 0`. LiveKit and Daily media do not pass through the gateway and are not affected. Raise the grace period towards your longest calls. Rollouts, scale-downs and node drains then take that long per pod.
+> **Rollouts and live calls:** with PostgreSQL (not SQLite), a terminating gateway pod first fails readiness and then waits for its proxied WebSocket and telephony calls to end. It waits up to `gateway.terminationGracePeriodSeconds - 15` s (600 s by default, so 585 s), then closes the calls that are left. Rolling updates use `maxUnavailable: 0`. LiveKit and Daily media do not pass through the gateway and are not affected. Raise the grace period towards your longest calls. Rollouts, scale-downs and node drains then take that long per pod.
 >
 > **Node maintenance:** the active-calls PDB (`pdb.activeAgents`, and the same PDB in every gateway-provisioned tenant namespace) keeps agent pods in a call from being evicted. A node drain therefore waits until the calls on that node end, which can take up to `maxDurationSeconds` (4 h at most). Upgrade node pools in low-traffic windows, cordon nodes ahead of time so no new calls land on them, or set `pdb.activeAgents.enabled: false` where drains must not wait.
 
@@ -264,7 +276,7 @@ Any pod you add to the release namespace yourself needs its own NetworkPolicy, o
 ## GitOps Rendering (Argo CD / Flux / `helm template`)
 
 Because offline template rendering has no Kubernetes API access (`lookup` returns empty), set `platform.clientSideRender: true` and supply:
-- `networkPolicy.apiServerCidrs` — discover via `kubectl get endpointslice -n default kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'`
+- `networkPolicy.apiServerCidrs` — discover both the control-plane endpoints (`kubectl get endpointslice -n default kubernetes -o jsonpath='{.endpoints[*].addresses[*]}'`) and the `default/kubernetes` Service ClusterIP (`kubectl get svc -n default kubernetes -o jsonpath='{.spec.clusterIPs[*]}'`), then pin the stable ranges where applicable.
 - `gateway.existingSecret`
 - `proxySharedSecret` as a key of `gateway.existingSecret`, and each other infrastructure credential either from its component's Secret (`redis.existingSecret`, `livekit.existingSecret`, `coturn.existingSecret`; see [Pre-Created Credential Secrets](#pre-created-credential-secrets)) or as an explicit value stored encrypted via SOPS / Sealed Secrets: `livekit.apiSecret` (the API key defaults to `livekit-server.livekit.webhook.api_key`), `redis.password`, and `coturn.sharedSecret` (if `coturn.enabled: true`). The literals the livekit-server and egress charts need (`livekit-server.livekit.redis.password`, `egress.egress.api_secret`, ...) can stand in for `redis.password` / `livekit.apiSecret`. With `livekit.existingSecret`, also create the livekit-server key file Secret yourself and set `livekit-server.storeKeysInSecret.existingSecret`.
 
@@ -388,7 +400,7 @@ livekit:
   existingSecretApiSecretKey: secret
 ```
 
-No value may contain a newline. The matching values (`gateway.proxySharedSecret`, `redis.password`, `livekit.apiKey`/`apiSecret`, `coturn.sharedSecret`) must stay empty, and with cluster access `productionGuard` checks each Secret's key at install time. **Upgrading with `gateway.existingSecret`:** that Secret must now also hold `proxySharedSecret` (copy the current value from `<release>-secrets` to keep sessions undisturbed); `productionGuard` names the missing key. Once a component's Secret takes over, the chart deletes its own copy, so moving back to chart-managed credentials generates a new one (set the value explicitly to keep the old one). The chart cannot checksum a Secret it does not render, so pods pick up a rotated value when they next restart; use a reloader (for example stakater/Reloader) to roll them automatically. The bundled Valkey and livekit-server roll in the same upgrade when `redis.password` or `livekit.apiSecret` changes, through a digest annotation on their pods (see [Rotating credentials](../charts/voiceplane/README.md#rotating-credentials)). The bundled Valkey reads its password from its mounted auth Secret (`<release>-valkey-auth`, holding only that password), livekit-server its keys from the mounted `<release>-livekit-keys` key file, and coturn its secret into a file on an in-memory volume, never from argv.
+No value may contain a newline. The matching values (`gateway.proxySharedSecret`, `redis.password`, `livekit.apiKey`/`apiSecret`, `coturn.sharedSecret`) must stay empty, and with cluster access `productionGuard` checks each Secret's key at install time. **Upgrading with `gateway.existingSecret`:** that Secret must now also hold `proxySharedSecret` (copy the current value from `<release>-secrets` to keep sessions undisturbed); `productionGuard` names the missing key. Once a component's Secret takes over, the chart deletes its own copy, so moving back to chart-managed credentials generates a new one (set the value explicitly to keep the old one). On `helm upgrade` with cluster access, the chart looks up each pre-created Secret and checksums the keys each workload consumes, so rotating an external Secret and running `helm upgrade` rolls the affected pods automatically. For out-of-band Secret rotations (without a `helm upgrade`) or offline/GitOps renders without cluster access, pods pick up the rotated value when they next restart; use a reloader (for example stakater/Reloader) or `kubectl rollout restart` to roll them automatically. The bundled Valkey and livekit-server roll in the same upgrade when `redis.password` or `livekit.apiSecret` changes, through a digest annotation on their pods (see [Rotating credentials](../charts/voiceplane/README.md#rotating-credentials)). The bundled Valkey reads its password from its mounted auth Secret (`<release>-valkey-auth`, holding only that password), livekit-server its keys from the mounted `<release>-livekit-keys` key file, and coturn its secret into a file on an in-memory volume, never from argv.
 
 ---
 

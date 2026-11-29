@@ -17,9 +17,7 @@ async def test_dynamic_model_discovery_openai_ollama_gemini_anthropic() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == "http://vllm.local:8000/v1/models":
-            return httpx.Response(
-                200, json={"data": [{"id": "meta-llama/Llama-3.3-70B-Instruct"}]}
-            )
+            return httpx.Response(200, json={"data": [{"id": "meta-llama/Llama-3.3-70B-Instruct"}]})
         if url == "http://ollama.local:11434/v1/models":
             return httpx.Response(404)
         if url == "http://ollama.local:11434/api/tags":
@@ -151,9 +149,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(
             # L1: changing the password revokes every JWT minted before it
             stale = await client.get("/auth/me", headers=admin_hdr)
             assert stale.status_code == 401
-            admin_hdr = {
-                "Authorization": f"Bearer {relogin.cookies['__Host-voiceplane_session']}"
-            }
+            admin_hdr = {"Authorization": f"Bearer {relogin.cookies['__Host-voiceplane_session']}"}
 
             # 2. Cross-tenant webhook scoping
             wh_hr = await client.post(

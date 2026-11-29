@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
 from voiceplane_common.constants import (
     CRD_API_VERSION,
     CRD_KIND,
@@ -22,6 +21,7 @@ from voiceplane_common.constants import (
     TransportType,
 )
 from voiceplane_common.crd import VoiceAgentSpec
+from voiceplane_common.models import VoiceAgentSpecInput
 
 DEFAULT_DEPLOY_CONFIG = Path("voiceplane.toml")
 DEFAULT_RUNNER_IMAGE = "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0"
@@ -263,6 +263,8 @@ def peek_deploy_agent_name(path: Path) -> str | None:
 def load_deploy_toml(
     path: Path,
     existing_spec: dict[str, Any] | VoiceAgentSpec | None = None,
+    *,
+    allow_missing_image: bool = False,
 ) -> LoadedDeployConfig:
     """Parse a `voiceplane.toml` file into ``LoadedDeployConfig(agent_name, VoiceAgentSpec)``.
 
@@ -304,7 +306,7 @@ def load_deploy_toml(
     raw_image = raw.get("image")
     if raw_image is not None and str(raw_image).strip():
         merged["image"] = str(raw_image).strip()
-    elif bot_code is not None:
+    elif bot_code is not None or allow_missing_image:
         if not merged.get("image"):
             merged["image"] = ""
     elif not merged.get("image"):
@@ -380,14 +382,10 @@ def load_deploy_toml(
             dict(merged.get("transports") or {}), raw["transports"]
         )
 
-    try:
+    if (bot_code is not None or allow_missing_image) and not merged.get("image"):
+        spec: VoiceAgentSpec = VoiceAgentSpecInput.model_validate(merged)
+    else:
         spec = VoiceAgentSpec.model_validate(merged)
-    except ValidationError:
-        if bot_code is not None and merged.get("image") == "":
-            spec = VoiceAgentSpec.model_validate({**merged, "image": DEFAULT_RUNNER_IMAGE})
-            object.__setattr__(spec, "image", "")
-        else:
-            raise
 
     return LoadedDeployConfig(
         str(agent_name).strip(),

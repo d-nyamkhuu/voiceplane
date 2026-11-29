@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import logging
+from collections.abc import Iterator
 from html import escape
 from typing import Any
 
@@ -407,19 +408,31 @@ async def read_telephony_handshake(
 ACTIVE_PROXIED_WEBSOCKETS = 0
 
 
+@contextlib.contextmanager
+def track_proxied_websocket() -> Iterator[None]:
+    """Count an accepted client WebSocket for graceful preStop drain (OPS-1 / L-2)."""
+    global ACTIVE_PROXIED_WEBSOCKETS
+    ACTIVE_PROXIED_WEBSOCKETS += 1
+    try:
+        yield
+    finally:
+        ACTIVE_PROXIED_WEBSOCKETS -= 1
+
+
 async def proxy_websocket_to_pod(
     client_ws: WebSocket,
     pod_ws_url: str,
     initial_frames: list[str | bytes] | None = None,
     pod_headers: dict[str, str] | None = None,
+    *,
+    count_active: bool = True,
 ) -> None:
     """Bidirectionally proxy text & binary WebSocket frames between client and agent pod."""
-    global ACTIVE_PROXIED_WEBSOCKETS
-    ACTIVE_PROXIED_WEBSOCKETS += 1
-    try:
+    if count_active:
+        with track_proxied_websocket():
+            await _proxy_websocket_to_pod(client_ws, pod_ws_url, initial_frames, pod_headers)
+    else:
         await _proxy_websocket_to_pod(client_ws, pod_ws_url, initial_frames, pod_headers)
-    finally:
-        ACTIVE_PROXIED_WEBSOCKETS -= 1
 
 
 async def _proxy_websocket_to_pod(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,7 +25,7 @@ from voiceplane_gateway.config import GatewaySettings
 from voiceplane_gateway.context import GatewayContext, new_runner_http_client
 from voiceplane_gateway.csrf import CookieOriginCheckMiddleware
 from voiceplane_gateway.db import SessionStore, resolve_database_url
-from voiceplane_gateway.drain import is_draining
+from voiceplane_gateway.drain import clear_draining, is_draining
 from voiceplane_gateway.k8s_client import (
     AgentNotFoundError,
     AgentSpecConflictError,
@@ -54,6 +55,9 @@ logger = logging.getLogger("voiceplane_gateway")
 
 _RETENTION_SWEEP_SECONDS = 3600
 _RETENTION_LOCK_KEY = "voiceplane:lock:retention-sweep"
+_USAGE_RECONCILE_SECONDS = 3600
+_USAGE_RECONCILE_LOCK_KEY = "voiceplane:lock:org-usage-reconcile"
+_USAGE_RECONCILE_LOCK_TTL_SECONDS = max(60, _USAGE_RECONCILE_SECONDS - 60)
 _REAPER_LOCK_KEY = "voiceplane:lock:session-reaper"
 _REAPER_PAGE_SIZE = 500
 _REAPER_MAX_PAGES = 40
@@ -189,17 +193,33 @@ async def run_retention_sweep_once(
         await db.incremental_vacuum()
         logger.info("Retention sweep pruned records: %s", stats)
 
-    # DB-1: heal the monthly usage rollup from the sessions table (one grouped aggregate).
-    try:
-        await db.reconcile_org_usage()
-    except Exception:
-        logger.warning("Monthly usage rollup reconciliation failed", exc_info=True)
     return stats
 
 
-async def _purge_expired_timelines(
-    ctx: GatewayContext, *, startup_jitter: bool = True
-) -> None:
+async def run_org_usage_reconcile_once(ctx: GatewayContext) -> int:
+    """Reconcile current-month ``org_usage_monthly`` rollups from ``sessions`` (M-4)."""
+    return await ctx.sessions.reconcile_org_usage(
+        session_retention_days=ctx.settings.session_retention_days
+    )
+
+
+async def _reconcile_org_usage_loop(ctx: GatewayContext, *, startup_jitter: bool = True) -> None:
+    """Periodic leader-locked monthly usage rollup reconciliation (independent of retention)."""
+    if startup_jitter:
+        await asyncio.sleep(secrets.SystemRandom().uniform(0.5, 15.0))
+    while True:
+        try:
+            acquired = await ctx.redis.set(
+                _USAGE_RECONCILE_LOCK_KEY, "1", nx=True, ex=_USAGE_RECONCILE_LOCK_TTL_SECONDS
+            )
+            if acquired:
+                await run_org_usage_reconcile_once(ctx)
+        except Exception:
+            logger.warning("Monthly usage rollup reconciliation failed", exc_info=True)
+        await asyncio.sleep(_USAGE_RECONCILE_SECONDS)
+
+
+async def _purge_expired_timelines(ctx: GatewayContext, *, startup_jitter: bool = True) -> None:
     """Periodic retention sweep across call timelines, recordings, and operational tables.
 
     The sweep runs under a Redis lock whose TTL doubles as the hourly throttle; it is bounded
@@ -304,6 +324,7 @@ async def reap_orphaned_sessions_once(ctx: GatewayContext) -> int:
                 session,
                 status="timeout" if reason == "session_max_duration_exceeded" else "error",
                 exit_reason=reason,
+                stop_runner=(reason == "session_max_duration_exceeded"),
                 delete_livekit_room=True,
             )
             if closed is not None:
@@ -321,18 +342,14 @@ async def reap_orphaned_sessions_once(ctx: GatewayContext) -> int:
     return reaped
 
 
-async def _reap_orphaned_sessions_loop(
-    ctx: GatewayContext, *, startup_jitter: bool = True
-) -> None:
+async def _reap_orphaned_sessions_loop(ctx: GatewayContext, *, startup_jitter: bool = True) -> None:
     """Periodically reconcile orphaned active DB sessions across HA replicas."""
     interval = max(10, ctx.settings.session_reaper_interval_seconds)
     if startup_jitter:
         await asyncio.sleep(secrets.SystemRandom().uniform(0.5, 10.0))
     while True:
         try:
-            acquired = await ctx.redis.set(
-                _REAPER_LOCK_KEY, "1", nx=True, ex=max(10, interval - 5)
-            )
+            acquired = await ctx.redis.set(_REAPER_LOCK_KEY, "1", nx=True, ex=max(10, interval - 5))
             if acquired:
                 await reap_orphaned_sessions_once(ctx)
                 await retry_pending_releases(ctx)
@@ -365,6 +382,8 @@ def create_gateway_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # H-4: remove any stale drain marker left on /tmp emptyDir by a probe-triggered restart.
+        clear_draining()
         if production:
             cfg.enforce_security()
             if cfg.metrics_port > 0:
@@ -452,6 +471,9 @@ def create_gateway_app(
             if has_retention
             else None
         )
+        usage_reconcile_task = asyncio.create_task(
+            _reconcile_org_usage_loop(app.state.ctx), name="voiceplane-usage-reconcile"
+        )
         rbac_task = (
             asyncio.create_task(
                 _refresh_role_bindings_once(app.state.ctx), name="voiceplane-rbac-repair"
@@ -470,14 +492,19 @@ def create_gateway_app(
             else None
         )
         webhook_task = (
-            asyncio.create_task(
-                run_webhook_worker(app.state.ctx), name="voiceplane-webhook-worker"
-            )
+            asyncio.create_task(run_webhook_worker(app.state.ctx), name="voiceplane-webhook-worker")
             if cfg.webhook_worker_enabled
             else None
         )
         yield
-        for bg_task in (webhook_task, reaper_task, retention_task, rbac_task, ready_listener):
+        for bg_task in (
+            webhook_task,
+            reaper_task,
+            usage_reconcile_task,
+            retention_task,
+            rbac_task,
+            ready_listener,
+        ):
             if bg_task is not None:
                 bg_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -614,25 +641,45 @@ def create_gateway_app(
                 status_code=503,
                 content={"status": "not_ready", "checks": {"lifespan": "initializing"}},
             )
+        active_ws = websocket_transport.ACTIVE_PROXIED_WEBSOCKETS
+        # H-5: when draining, return immediately with zero dependency I/O so preStop polling
+        # never stalls or times out on a slow Redis/Postgres check and drops live calls.
+        if is_draining():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "draining",
+                    "checks": {},
+                    "activeWebsockets": active_ws,
+                },
+            )
+
         # Readiness is local: is this process up and not draining? Redis and Postgres are
-        # reported (and exported as metrics/logs) but never fail readiness, because they are
-        # shared by every replica — a 10 s dependency blip must not empty the Service at once.
-        checks: dict[str, str] = {}
-        for name, probe in (("redis", ctx.redis.ping), ("database", ctx.sessions.ping)):
+        # probed concurrently and reported (plus logged when degraded) but never fail
+        # readiness, because a shared dependency blip must not empty the Service at once.
+        async def _probe(name: str, fn: Callable[[], Awaitable[Any]]) -> tuple[str, str]:
             try:
-                await asyncio.wait_for(probe(), timeout=1.0)
-                checks[name] = "ok"
+                await asyncio.wait_for(fn(), timeout=0.75)
+                return name, "ok"
             except Exception as exc:
-                checks[name] = f"error: {type(exc).__name__}"
-        draining = is_draining()
+                logger.warning(
+                    "Readiness dependency check '%s' degraded: %s", name, type(exc).__name__
+                )
+                return name, f"error: {type(exc).__name__}"
+
+        checks = dict(
+            await asyncio.gather(
+                _probe("redis", ctx.redis.ping),
+                _probe("database", ctx.sessions.ping),
+            )
+        )
         degraded = any(v != "ok" for v in checks.values())
-        status = "draining" if draining else ("degraded" if degraded else "ready")
         return JSONResponse(
-            status_code=503 if draining else 200,
+            status_code=200,
             content={
-                "status": status,
+                "status": "degraded" if degraded else "ready",
                 "checks": checks,
-                "activeWebsockets": websocket_transport.ACTIVE_PROXIED_WEBSOCKETS,
+                "activeWebsockets": active_ws,
             },
         )
 

@@ -94,10 +94,26 @@ spec:
       {{- if $pgAuth.existingSecret }}
       {{- $gwSecrets = append $gwSecrets (printf "ext:%s/%s" (include "voiceplane.pgSecretName" .) (include "voiceplane.pgPasswordKey" .)) }}
       {{- else }}
-      {{- $pgPassword := ternary $pgAuth.password $pgAuth.postgresPassword (ne (toString ($pgAuth.username | default "")) "") }}
+      {{- $pgUser := toString ($pgAuth.username | default "") }}
+      {{- $pgPassword := ternary $pgAuth.postgresPassword $pgAuth.password (or (not $pgUser) (eq $pgUser "postgres")) }}
       {{- with $pgPassword }}
       {{- $gwSecrets = append $gwSecrets (printf "pg:%s" (toString . | sha256sum)) }}
       {{- end }}
+      {{- end }}
+      {{- end }}
+      {{- $recBackend := .Values.gateway.recordingStorage.backend | default "filesystem" }}
+      {{- if eq $recBackend "s3" }}
+      {{- $s3Secret := dig "s3" "existingSecret" "" .Values.gateway.recordingStorage }}
+      {{- if $s3Secret }}
+      {{- range $k := list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" "AWS_SESSION_TOKEN" }}
+      {{- $gwSecrets = append $gwSecrets (printf "ext:%s/%s" $s3Secret $k) }}
+      {{- end }}
+      {{- end }}
+      {{- else if eq $recBackend "gcs" }}
+      {{- $gcsSecret := dig "gcs" "existingSecret" "" .Values.gateway.recordingStorage }}
+      {{- if $gcsSecret }}
+      {{- $gcsKey := (dig "gcs" "credentialsKey" "" .Values.gateway.recordingStorage) | default "credentials.json" }}
+      {{- $gwSecrets = append $gwSecrets (printf "ext:%s/%s" $gcsSecret $gcsKey) }}
       {{- end }}
       {{- end }}
       {{- range list "jwtSecret" "sessionTokenSecret" "internalAuthSecret" "adminPassword" "telephonyAuthSecret" "oauth2ClientSecret" "scimBearerToken" "dailyApiKey" "publicApiKeys" "privateApiKeys" "databaseUrl" }}
@@ -145,7 +161,7 @@ spec:
               path: /healthz
               port: http
             {{- toYaml .Values.gateway.livenessProbe | nindent 12 }}
-          {{- if include "voiceplane.gatewayMulti" . }}
+          {{- if not $sqlite }}
           lifecycle:
             preStop:
               # Marks the pod draining (/readyz 503), waits >= 5 s for endpoint removal, then until

@@ -854,7 +854,7 @@ def test_migrations_runner_runs_standalone(tmp_path: Path) -> None:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(webhook_deliveries)")}
         audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_logs)")}
         indexes = {r[1] for r in conn.execute("PRAGMA index_list(users)")}
-    assert version == "0010_scaling_usage_leases"
+    assert version == "0011_scaling_indexes_concurrent"
     assert "lease_token" in cols and "namespace" in audit_cols
     assert "ix_users_lower_external_id" in indexes
     # Idempotent: a second run (e.g. the gateway's own startup upgrade) is a no-op.

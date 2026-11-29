@@ -427,9 +427,21 @@ chart name", else <release>-<name>). Usage: include "voiceplane.subFullname" (li
 {{- end -}}
 {{- end -}}
 
-{{/* Valkey server port on the pods (the NetworkPolicy port; HAProxy listens on the same one). */}}
+{{/* Valkey client-facing port on the pods (HAProxy's containerPort when enabled, else Valkey's). */}}
 {{- define "voiceplane.valkeyPodPort" -}}
-{{- dig "service" "port" 6379 .Values.valkey -}}
+{{- include "voiceplane.valkeyPort" . -}}
+{{- end -}}
+
+{{/* NetworkPolicyPort list for client traffic to Valkey pods (Valkey port, plus HAProxy's when HAProxy is enabled). */}}
+{{- define "voiceplane.valkeyPodPortList" -}}
+{{- $ports := list (int (dig "service" "port" 6379 .Values.valkey)) -}}
+{{- if dig "haproxy" "enabled" false .Values.valkey -}}
+{{- $ports = append $ports (int (dig "haproxy" "service" "port" 6379 .Values.valkey)) -}}
+{{- end -}}
+{{- range uniq $ports }}
+- protocol: TCP
+  port: {{ . }}
+{{- end }}
 {{- end -}}
 
 {{/* podSelector body matching the Valkey server, Sentinel and HAProxy pods of this release. */}}
@@ -854,10 +866,22 @@ uses the mutable tag {{ $tag | quote }} without a digest
 {{- end -}}
 {{- end -}}
 
+{{/* Deduplicated Secret names from global.imagePullSecrets (supports string or {name: ...} entries), as JSON array. */}}
+{{- define "voiceplane.imagePullSecretNames" -}}
+{{- $names := list -}}
+{{- range (.Values.global.imagePullSecrets | default list) -}}
+{{- $name := . -}}
+{{- if kindIs "map" . -}}{{- $name = .name -}}{{- end -}}
+{{- if $name -}}{{- $names = append $names (toString $name) -}}{{- end -}}
+{{- end -}}
+{{- uniq $names | toJson -}}
+{{- end -}}
+
 {{- define "voiceplane.imagePullSecrets" -}}
-{{- if .Values.global.imagePullSecrets }}
+{{- $names := include "voiceplane.imagePullSecretNames" . | fromJsonArray -}}
+{{- if $names }}
 imagePullSecrets:
-{{- range .Values.global.imagePullSecrets }}
+{{- range $names }}
   - name: {{ . }}
 {{- end }}
 {{- end }}
@@ -1337,8 +1361,7 @@ release:
       {{- include "voiceplane.valkeyPodSelector" . | nindent 6 }}
     ingress:
       - ports:
-          - protocol: TCP
-            port: {{ include "voiceplane.valkeyPodPort" . }}
+          {{- include "voiceplane.valkeyPodPortList" . | nindent 10 }}
   {{- end }}
   {{- if $lk }}
   {{- if and .Values.sip.enabled (not .Values.sip.podHostNetwork) }}
@@ -1405,8 +1428,7 @@ Redis is reached through the *AllowedEgressCidrs lists). */}}
     - podSelector:
         {{- include "voiceplane.valkeyPodSelector" . | nindent 8 }}
   ports:
-    - protocol: TCP
-      port: {{ include "voiceplane.valkeyPodPort" . }}
+    {{- include "voiceplane.valkeyPodPortList" . | nindent 4 }}
 {{- end }}
 {{- end -}}
 
@@ -1476,27 +1498,34 @@ true
 {{/*
 The gateway's database connection env (VOICEPLANE_DATABASE_URL and, for the bundled PostgreSQL,
 VOICEPLANE_DATABASE_PASSWORD), as a YAML list. Shared by the gateway Deployment and the
-pre-upgrade migrations Job.
+pre-upgrade migrations Job. Pass either the root context `.` or `(dict "ctx" . "secretName" "...")`
+to override the chart-managed Secret name (used by the pre-upgrade hook Secret).
 */}}
 {{- define "voiceplane.gatewayDatabaseEnv" -}}
+{{- $ctx := . -}}
+{{- $secretOverride := "" -}}
+{{- if hasKey . "ctx" -}}
+{{- $ctx = .ctx -}}
+{{- $secretOverride = .secretName | default "" -}}
+{{- end -}}
 - name: VOICEPLANE_DATABASE_URL
-  {{- if .Values.postgresql.enabled }}
+  {{- if $ctx.Values.postgresql.enabled }}
   # Bundled PostgreSQL (postgresql subchart); the password comes separately below.
-  value: {{ printf "postgresql+asyncpg://%s@%s.%s.svc.cluster.local:%v/%s" (include "voiceplane.pgUser" .) (include "voiceplane.pgService" .) .Release.Namespace (include "voiceplane.pgPort" .) (include "voiceplane.pgDatabase" .) | quote }}
+  value: {{ printf "postgresql+asyncpg://%s@%s.%s.svc.cluster.local:%v/%s" (include "voiceplane.pgUser" $ctx) (include "voiceplane.pgService" $ctx) $ctx.Release.Namespace (include "voiceplane.pgPort" $ctx) (include "voiceplane.pgDatabase" $ctx) | quote }}
 - name: VOICEPLANE_DATABASE_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ include "voiceplane.pgSecretName" . }}
-      key: {{ include "voiceplane.pgPasswordKey" . }}
-  {{- else if .Values.gateway.databaseFromSecret }}
+      name: {{ $secretOverride | default (include "voiceplane.pgSecretName" $ctx) }}
+      key: {{ include "voiceplane.pgPasswordKey" $ctx }}
+  {{- else if $ctx.Values.gateway.databaseFromSecret }}
   valueFrom:
     secretKeyRef:
-      name: {{ include "voiceplane.secretName" . }}
+      name: {{ include "voiceplane.secretName" $ctx }}
       key: databaseUrl
-  {{- else if .Values.gateway.databaseUrl }}
+  {{- else if $ctx.Values.gateway.databaseUrl }}
   valueFrom:
     secretKeyRef:
-      name: {{ include "voiceplane.chartSecretName" . }}
+      name: {{ $secretOverride | default (include "voiceplane.chartSecretName" $ctx) }}
       key: databaseUrl
   {{- else }}
   value: "sqlite+aiosqlite:////data/voiceplane.db"
@@ -1504,10 +1533,43 @@ pre-upgrade migrations Job.
 {{- end -}}
 
 {{/*
-"true" when the pre-upgrade migrations Job should run: helm upgrade, an external or bundled
-PostgreSQL, and (with cluster access) a database that already exists: the bundled PostgreSQL
-StatefulSet, or the Secret key holding gateway.databaseUrl. Otherwise (fresh install, switching
-from SQLite, bundled PostgreSQL enabled in this upgrade) the gateway migrates at startup.
+Credential payload for the pre-upgrade migrations hook Secret, as JSON {"key": ..., "value": ...},
+or "{}" when the migrations Job should read an external Secret directly (gateway.databaseFromSecret
+or postgresql.auth.existingSecret) or no chart-managed value is available offline.
+*/}}
+{{- define "voiceplane.gatewayMigrationsHookSecretData" -}}
+{{- if .Values.postgresql.enabled -}}
+{{- $pgAuth := .Values.postgresql.auth | default dict -}}
+{{- if not $pgAuth.existingSecret -}}
+{{- $pgKey := include "voiceplane.pgPasswordKey" . -}}
+{{- $pgUser := dig "username" "" $pgAuth | toString -}}
+{{- $val := ternary ($pgAuth.postgresPassword | default "" | toString) ($pgAuth.password | default "" | toString) (or (not $pgUser) (eq $pgUser "postgres")) -}}
+{{- if not $val -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "voiceplane.pgService" .) -}}
+{{- if $existing -}}{{- $val = dig "data" $pgKey "" $existing | b64dec -}}{{- end -}}
+{{- end -}}
+{{- if $val -}}
+{{- dict "key" $pgKey "value" $val | toJson -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- else if and (not .Values.gateway.databaseFromSecret) .Values.gateway.databaseUrl -}}
+{{- dict "key" "databaseUrl" "value" (toString .Values.gateway.databaseUrl) | toJson -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when the pre-upgrade migrations Job should run: .Release.IsUpgrade is true (helm upgrade,
+or helm template --is-upgrade), gateway.migrationsJob.enabled is true, an external or bundled
+PostgreSQL is configured, and (when cluster access is available) the target database/Secret already
+exists: the bundled PostgreSQL StatefulSet, or the databaseUrl key in gateway.existingSecret when
+gateway.databaseFromSecret is true. Standard helm template (without --is-upgrade, e.g. Argo CD or
+Flux) leaves .Release.IsUpgrade false so the Job is omitted and the gateway migrates at startup.
 */}}
 {{- define "voiceplane.gatewayMigrationsJob" -}}
 {{- if and .Release.IsUpgrade .Values.gateway.migrationsJob.enabled (not (include "voiceplane.gatewayUsesSqlite" .)) -}}
@@ -1515,9 +1577,8 @@ from SQLite, bundled PostgreSQL enabled in this upgrade) the gateway migrates at
 {{- if include "voiceplane.clusterAccess" . -}}
 {{- if .Values.postgresql.enabled -}}
 {{- $ok = not (empty (lookup "apps/v1" "StatefulSet" .Release.Namespace (include "voiceplane.pgService" .))) -}}
-{{- else -}}
-{{- $name := ternary (include "voiceplane.secretName" .) (include "voiceplane.chartSecretName" .) (eq (toString .Values.gateway.databaseFromSecret) "true") -}}
-{{- $sec := lookup "v1" "Secret" .Release.Namespace $name -}}
+{{- else if .Values.gateway.databaseFromSecret -}}
+{{- $sec := lookup "v1" "Secret" .Release.Namespace (include "voiceplane.secretName" .) -}}
 {{- $ok = hasKey (dig "data" dict $sec) "databaseUrl" -}}
 {{- end -}}
 {{- end -}}

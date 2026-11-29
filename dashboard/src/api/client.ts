@@ -265,6 +265,14 @@ export interface SessionRecord {
   metadata: Record<string, unknown>;
 }
 
+export interface SessionPageResponse {
+  rows: SessionRecord[];
+  /** Opaque microsecond cursor from `X-Next-Cursor` when the gateway signals another page. */
+  nextCursor: string | null;
+  /** True when the response carried an `X-Next-Cursor` header (even if empty). */
+  hasCursorHeader: boolean;
+}
+
 export interface SipInboundTrunkRecord {
   sip_trunk_id?: string;
   sipTrunkId?: string;
@@ -834,7 +842,8 @@ export const api = {
     }),
 
   // Organization Usage Quotas
-  listOrgQuotas: () => req<OrgQuotaRecord[]>("/v1/quotas"),
+  listOrgQuotas: (signal?: AbortSignal) =>
+    req<OrgQuotaRecord[]>("/v1/quotas", signal ? { signal } : undefined),
   getOrgQuota: (namespace: string) =>
     req<OrgQuotaRecord>(`/v1/quotas/${encodeURIComponent(namespace)}`),
   updateOrgQuota: (
@@ -868,7 +877,8 @@ export const api = {
     req<ApiKeyRecord>(`/v1/api-keys/${encodeURIComponent(keyId)}`, { method: "DELETE" }),
 
   // Projects & Signed Webhooks & Analytics
-  listProjects: () => req<ProjectRecord[]>("/v1/projects"),
+  listProjects: (signal?: AbortSignal) =>
+    req<ProjectRecord[]>("/v1/projects", signal ? { signal } : undefined),
   createProject: (payload: { name: string; namespace: string; description?: string }) =>
     req<ProjectRecord>("/v1/projects", { method: "POST", body: JSON.stringify(payload) }),
   deleteProject: (id: string) =>
@@ -1075,32 +1085,62 @@ export const api = {
     return txt;
   },
   /**
-   * `search` (substring of session id / agent / pod) and `before` (keyset
-   * cursor `<startedAtMs>:<sessionId>`, see `sessionCursor`) are newer
-   * gateway params; older gateways ignore them, so callers must cope.
+   * Fetch one page of sessions along with the gateway's `X-Next-Cursor` header.
+   * Newer gateways return `X-Next-Cursor` and accept `?cursor=` (exact microsecond keyset).
+   * Older gateways ignore `cursor`/`search`/`before`, so callers fall back gracefully.
+   */
+  listSessionsPage: async (
+    agent?: string,
+    opts?: {
+      status?: string;
+      search?: string;
+      cursor?: string;
+      before?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    }
+  ): Promise<SessionPageResponse> => {
+    const q = new URLSearchParams();
+    if (agent) q.set("agent", agent);
+    if (opts?.status) q.set("status", opts.status);
+    if (opts?.search) q.set("search", opts.search);
+    if (opts?.cursor) q.set("cursor", opts.cursor);
+    else if (opts?.before) q.set("before", opts.before);
+    if (opts?.limit) q.set("limit", String(opts.limit));
+    const qs = q.toString();
+    const res = await fetch(withNs(`/v1/sessions${qs ? `?${qs}` : ""}`), {
+      credentials: "include",
+      headers: authHeaders(false),
+      ...(opts?.signal ? { signal: opts.signal } : {})
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(parseErrorText(res, txt));
+    }
+    const rows = (await res.json()) as SessionRecord[];
+    const rawCursor = res.headers.get("X-Next-Cursor");
+    return {
+      rows,
+      nextCursor: rawCursor?.trim() || null,
+      hasCursorHeader: rawCursor !== null
+    };
+  },
+  /**
+   * `search` (substring of session id / agent / pod), `cursor` (opaque `X-Next-Cursor`
+   * token), and `before` (legacy `<startedAtMs>:<sessionId>` cursor) are newer gateway
+   * params; older gateways ignore them, so callers must cope.
    */
   listSessions: (
     agent?: string,
     opts?: {
       status?: string;
       search?: string;
+      cursor?: string;
       before?: string;
       limit?: number;
       signal?: AbortSignal;
     }
-  ) => {
-    const q = new URLSearchParams();
-    if (agent) q.set("agent", agent);
-    if (opts?.status) q.set("status", opts.status);
-    if (opts?.search) q.set("search", opts.search);
-    if (opts?.before) q.set("before", opts.before);
-    if (opts?.limit) q.set("limit", String(opts.limit));
-    const qs = q.toString();
-    return req<SessionRecord[]>(
-      withNs(`/v1/sessions${qs ? `?${qs}` : ""}`),
-      opts?.signal ? { signal: opts.signal } : undefined
-    );
-  },
+  ) => api.listSessionsPage(agent, opts).then((page) => page.rows),
   getSession: (sessionId: string, signal?: AbortSignal) =>
     req<SessionRecord>(
       `/v1/sessions/${encodeURIComponent(sessionId)}`,

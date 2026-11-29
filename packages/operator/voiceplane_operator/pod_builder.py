@@ -53,6 +53,7 @@ def _build_pod_name(agent_name: str, revision: str, suffix: str) -> str:
     trimmed = agent_name[: max(1, max_prefix - 7)].rstrip("-")
     return f"{trimmed}-{digest}{tail}"
 
+
 _DEFAULT_CACHE_ENV: tuple[tuple[str, str], ...] = (
     ("HOME", "/tmp"),
     ("XDG_CACHE_HOME", "/tmp/.cache"),
@@ -193,9 +194,7 @@ def build_agent_pod_manifest(
             env_list.append({"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": otlp})
             env_list.append({"name": "OTEL_SERVICE_NAME", "value": f"voiceplane-{agent_name}"})
 
-    user_env_names = {
-        env_var.name for env_var in spec.env if not _is_reserved_env(env_var.name)
-    }
+    user_env_names = {env_var.name for env_var in spec.env if not _is_reserved_env(env_var.name)}
     for cache_key, cache_val in _DEFAULT_CACHE_ENV:
         if cache_key not in user_env_names:
             env_list.append({"name": cache_key, "value": cache_val})
@@ -214,8 +213,7 @@ def build_agent_pod_manifest(
     ]
     deduped_secrets = list(dict.fromkeys(s.strip() for s in raw_secret_refs if s and s.strip()))
     env_from: list[dict[str, Any]] = [
-        {"secretRef": {"name": secret_name, "optional": False}}
-        for secret_name in deduped_secrets
+        {"secretRef": {"name": secret_name, "optional": False}} for secret_name in deduped_secrets
     ]
 
     container: dict[str, Any] = {

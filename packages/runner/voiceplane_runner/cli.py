@@ -66,14 +66,18 @@ async def serve_runner(
     drain_wait_task: asyncio.Task[None] | None = None
     signal_count = 0
 
+    # Reserve a small cleanup buffer before kubelet's SIGKILL when effective_grace is large so
+    # bot cancellation, timeline flush, and completion callback can finish cleanly (M-13).
+    drain_wait_seconds = effective_grace - 15.0 if effective_grace > 30.0 else effective_grace
+
     async def _wait_for_active_call_then_exit() -> None:
         try:
             logger.info(
                 "Pod %s received shutdown signal during active call; draining (grace=%.0fs)...",
                 runner.pod_name,
-                effective_grace,
+                drain_wait_seconds,
             )
-            await asyncio.wait_for(runner._active_session_done.wait(), timeout=effective_grace)
+            await asyncio.wait_for(runner._active_session_done.wait(), timeout=drain_wait_seconds)
             logger.info(
                 "Pod %s active call finished; shutting down Uvicorn cleanly",
                 runner.pod_name,
@@ -82,9 +86,10 @@ async def serve_runner(
             logger.warning(
                 "Pod %s drain grace (%.0fs) expired; force-stopping active call and shutting down",
                 runner.pod_name,
-                effective_grace,
+                drain_wait_seconds,
             )
             runner._force_stop = True
+            runner._cancel_connect_watchdog()
             if runner._cancel_event is not None:
                 runner._cancel_event.set()
             if runner._active_task is not None and not runner._active_task.done():
@@ -120,6 +125,7 @@ async def serve_runner(
             sig_name,
         )
         runner._force_stop = True
+        runner._cancel_connect_watchdog()
         if runner._cancel_event is not None:
             runner._cancel_event.set()
         if runner._active_task is not None and not runner._active_task.done():
@@ -216,9 +222,7 @@ def main() -> None:
         prewarm_fn=prewarm_fn,
         reuse_policy=ReusePolicy.COOLDOWN if args.dev else args.reuse_policy,
         auto_exit_on_complete=(
-            False
-            if args.dev
-            else os.getenv("VOICEPLANE_AUTO_EXIT", "true").lower() == "true"
+            False if args.dev else os.getenv("VOICEPLANE_AUTO_EXIT", "true").lower() == "true"
         ),
         dev_mode=args.dev,
     )

@@ -40,11 +40,43 @@ interface Props {
   agents: AgentResponse[];
   secrets?: SecretSetSummary[];
   isSystemAdmin: boolean;
+  canAdmin?: boolean;
   canOperate?: boolean;
   organizations?: OrgOption[];
   gatewayPublicUrl?: string | null;
   onSwitchOrg?: (ns: string) => void;
   onRefresh?: () => void;
+}
+
+interface SipResources {
+  trunks: SipInboundTrunkRecord[];
+  outTrunks: SipOutboundTrunkRecord[];
+  rules: SipDispatchRuleRecord[];
+}
+
+async function fetchSipResources(
+  queryNs: string | undefined,
+  canAdmin: boolean,
+  signal?: AbortSignal
+): Promise<SipResources> {
+  if (canAdmin) {
+    const [trunks, outTrunks, rules] = await Promise.all([
+      api.listSipTrunks(queryNs, signal),
+      api.listSipOutboundTrunks(queryNs, signal),
+      api.listSipDispatchRules(queryNs, signal)
+    ]);
+    return { trunks, outTrunks, rules };
+  }
+  const rules = await api.listSipDispatchRules(queryNs, signal);
+  return { trunks: [], outTrunks: [], rules };
+}
+
+function formatSipLoadError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.startsWith("404:") || raw.startsWith("501:") || /not enabled/i.test(raw)) {
+    return "LiveKit SIP bridge is not enabled (set sip.enabled=true in Helm).";
+  }
+  return `Failed to load LiveKit SIP resources: ${formatApiError(err)}`;
 }
 
 const TELEPHONY_CARRIERS: Array<{
@@ -73,6 +105,7 @@ export function Sip({
   agents,
   secrets = [],
   isSystemAdmin,
+  canAdmin = isSystemAdmin,
   canOperate = true,
   organizations = [],
   gatewayPublicUrl,
@@ -126,6 +159,7 @@ export function Sip({
   const [rulePrefix, setRulePrefix] = useState("sip-");
   const [ruleAgent, setRuleAgent] = useState("");
   const [ruleTrunkIds, setRuleTrunkIds] = useState<string[]>([]);
+  const [ruleManualTrunkIds, setRuleManualTrunkIds] = useState("");
 
   // Outbound Dial (Dialout) drawer
   const [dialDrawer, setDialDrawer] = useState(false);
@@ -149,15 +183,6 @@ export function Sip({
   } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    if (!selectedAgentKey && agents.length > 0) {
-      setSelectedAgentKey(`${agents[0].namespace}/${agents[0].name}`);
-    }
-    if (!dialAgentKey && agents.length > 0) {
-      setDialAgentKey(`${agents[0].namespace}/${agents[0].name}`);
-    }
-  }, [agents, selectedAgentKey, dialAgentKey]);
-
   const selectedAgent =
     agents.find((a) => `${a.namespace}/${a.name}` === selectedAgentKey) || agents[0] || null;
   const dialTargetAgent =
@@ -173,34 +198,39 @@ export function Sip({
     async (signal?: AbortSignal) => {
       if (!canOperate || (isAllOrgs && !isSystemAdmin)) return;
       try {
-        const [trunks, outTrunks, rules] = await Promise.all([
-          api.listSipTrunks(queryNs, signal),
-          api.listSipOutboundTrunks(queryNs, signal),
-          api.listSipDispatchRules(queryNs, signal)
-        ]);
+        const res = await fetchSipResources(queryNs, canAdmin, signal);
         if (signal?.aborted) return;
-        setSipTrunks(trunks);
-        setOutboundTrunks(outTrunks);
-        setSipRules(rules);
+        setSipTrunks(res.trunks);
+        setOutboundTrunks(res.outTrunks);
+        setSipRules(res.rules);
         setSipStatus(null);
       } catch (err) {
         if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
-        const raw = err instanceof Error ? err.message : String(err);
-        if (raw.startsWith("404:") || raw.startsWith("501:") || /not enabled/i.test(raw)) {
-          setSipStatus("LiveKit SIP bridge is not enabled (set sip.enabled=true in Helm).");
-        } else {
-          setSipStatus(`Failed to load LiveKit SIP resources: ${formatApiError(err)}`);
-        }
+        setSipStatus(formatSipLoadError(err));
       }
     },
-    [canOperate, isAllOrgs, isSystemAdmin, queryNs]
+    [canAdmin, canOperate, isAllOrgs, isSystemAdmin, queryNs]
   );
 
   useEffect(() => {
+    if (!canOperate || (isAllOrgs && !isSystemAdmin)) return;
     const controller = new AbortController();
-    void load(controller.signal);
+    void fetchSipResources(queryNs, canAdmin, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setSipTrunks(res.trunks);
+        setOutboundTrunks(res.outTrunks);
+        setSipRules(res.rules);
+        setSipStatus(null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setSipStatus(formatSipLoadError(err));
+      });
     return () => controller.abort();
-  }, [load]);
+  }, [canAdmin, canOperate, isAllOrgs, isSystemAdmin, queryNs]);
 
   async function handlePreviewWebhook(provider: TelephonyProviderName) {
     if (!selectedAgent) return;
@@ -299,10 +329,16 @@ export function Sip({
     e.preventDefault();
     setBusy(true);
     try {
+      const manualTrunks = ruleManualTrunkIds
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean);
       const selectedTrunks =
-        ruleTrunkIds.length > 0
-          ? ruleTrunkIds
-          : sipTrunks.map((t) => String(t.sip_trunk_id || t.sipTrunkId || "")).filter(Boolean);
+        canAdmin && sipTrunks.length > 0
+          ? ruleTrunkIds.length > 0
+            ? ruleTrunkIds
+            : sipTrunks.map((t) => String(t.sip_trunk_id || t.sipTrunkId || "")).filter(Boolean)
+          : manualTrunks;
       await api.createSipDispatchRule({
         name: ruleName.trim(),
         roomPrefix: rulePrefix.trim() || "sip-",
@@ -313,6 +349,7 @@ export function Sip({
       setRuleName("");
       setRuleAgent("");
       setRuleTrunkIds([]);
+      setRuleManualTrunkIds("");
       setRuleDrawer(false);
       toast.success("Created LiveKit SIP dispatch rule");
       await load();
@@ -682,28 +719,34 @@ export function Sip({
                 LiveKit SIP Trunking ({isAllOrgs ? "Cluster-Wide" : activeNs})
               </h2>
               <p className="text-xs text-slate-500">
-                Configure inbound/outbound SIP trunks and automatic LiveKit room dispatch rules.
+                {canAdmin
+                  ? "Configure inbound/outbound SIP trunks and automatic LiveKit room dispatch rules."
+                  : "Manage automatic LiveKit room dispatch rules. SIP trunk management requires Org Admin or System Admin role."}
               </p>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setTrunkDrawer(true)}
-                disabled={Boolean(sipStatus) || mutationsDisabled || isAllOrgs}
-                title={isAllOrgs ? "Select an organization first" : undefined}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Plus className="h-3.5 w-3.5" /> Inbound Trunk
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutTrunkDrawer(true)}
-                disabled={Boolean(sipStatus) || mutationsDisabled || isAllOrgs}
-                title={isAllOrgs ? "Select an organization first" : undefined}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Plus className="h-3.5 w-3.5" /> Outbound Trunk
-              </button>
+              {canAdmin && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setTrunkDrawer(true)}
+                    disabled={Boolean(sipStatus) || mutationsDisabled || isAllOrgs}
+                    title={isAllOrgs ? "Select an organization first" : undefined}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Inbound Trunk
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutTrunkDrawer(true)}
+                    disabled={Boolean(sipStatus) || mutationsDisabled || isAllOrgs}
+                    title={isAllOrgs ? "Select an organization first" : undefined}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Outbound Trunk
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => setRuleDrawer(true)}
@@ -723,9 +766,10 @@ export function Sip({
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-            {/* Inbound Trunks */}
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+          <div className={`grid grid-cols-1 gap-6 ${canAdmin ? "lg:grid-cols-3" : ""}`}>
+            {/* Inbound Trunks (Admin only) */}
+            {canAdmin && (
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
               <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
                 <Phone className="h-4 w-4 text-indigo-600" />
                 <h3 className="text-sm font-semibold text-slate-900">
@@ -790,9 +834,11 @@ export function Sip({
                 </div>
               )}
             </div>
+            )}
 
-            {/* Outbound Trunks */}
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+            {/* Outbound Trunks (Admin only) */}
+            {canAdmin && (
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
               <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
                 <PhoneOutgoing className="h-4 w-4 text-violet-600" />
                 <h3 className="text-sm font-semibold text-slate-900">
@@ -854,6 +900,7 @@ export function Sip({
                 </div>
               )}
             </div>
+            )}
 
             {/* Dispatch Rules */}
             <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
@@ -904,7 +951,8 @@ export function Sip({
             </div>
           </div>
 
-          {/* Add Inbound Trunk Drawer */}
+          {/* Add Inbound Trunk Drawer (Admin only) */}
+          {canAdmin && (
           <SlideOverDrawer
             open={trunkDrawer}
             title="Add Inbound SIP Trunk"
@@ -991,8 +1039,10 @@ export function Sip({
               </div>
             </form>
           </SlideOverDrawer>
+          )}
 
-          {/* Add Outbound Trunk Drawer */}
+          {/* Add Outbound Trunk Drawer (Admin only) */}
+          {canAdmin && (
           <SlideOverDrawer
             open={outTrunkDrawer}
             title="Add Outbound SIP Trunk"
@@ -1095,6 +1145,7 @@ export function Sip({
               </div>
             </form>
           </SlideOverDrawer>
+          )}
 
           {/* Add Dispatch Rule Drawer */}
           <SlideOverDrawer
@@ -1156,7 +1207,7 @@ export function Sip({
                   ))}
                 </select>
               </label>
-              {sipTrunks.length > 0 && (
+              {canAdmin && sipTrunks.length > 0 ? (
                 <div className="space-y-1.5 text-xs">
                   <span className="block font-semibold text-slate-800">
                     Inbound SIP Trunks{" "}
@@ -1191,6 +1242,24 @@ export function Sip({
                     })}
                   </div>
                 </div>
+              ) : (
+                <label className="block text-xs">
+                  <span className="font-semibold text-slate-800">
+                    Trunk IDs (comma-separated)
+                  </span>
+                  <input
+                    value={ruleManualTrunkIds}
+                    onChange={(e) => setRuleManualTrunkIds(e.target.value)}
+                    placeholder="ST_abc123, ST_def456"
+                    required={!isSystemAdmin}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+                  />
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    {canAdmin
+                      ? "Enter inbound SIP trunk IDs to scope this rule (optional for global admins)."
+                      : "Enter the inbound SIP trunk ID(s) provisioned for your organization by an Org Admin."}
+                  </span>
+                </label>
               )}
             </form>
           </SlideOverDrawer>

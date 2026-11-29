@@ -20,11 +20,11 @@ from pipecat.frames.frames import (
     UserAudioRawFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.runner import PipelineRunner
-from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
+from pipecat.workers.runner import WorkerRunner
 from voiceplane_common.constants import PodState, ReusePolicy, TransportType
 from voiceplane_common.models import ActivatePodRequest
 from voiceplane_runner.server import AgentRunner
@@ -142,17 +142,13 @@ async def test_stop_does_not_cancel_session_that_is_reporting_completion(
 ) -> None:
     """/stop waits for the bot to exit, not for the whole cleanup, before cancelling (POD-3)."""
     monkeypatch.setattr("voiceplane_runner.server._STOP_GRACE_SECONDS", 0.05, raising=False)
-    monkeypatch.setattr(
-        "voiceplane_runner.server._STOP_CLEANUP_WAIT_SECONDS", 0.05, raising=False
-    )
+    monkeypatch.setattr("voiceplane_runner.server._STOP_CLEANUP_WAIT_SECONDS", 0.05, raising=False)
     gw = gateway(block_on="/complete")
 
     async def bot(args: Any) -> None:
         await args.cancel_event.wait()
 
-    runner = AgentRunner(
-        bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False
-    )
+    runner = AgentRunner(bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False)
     await runner.run_prewarm()
     await runner.activate(_livekit_req("stop-in-cleanup"))
     await asyncio.sleep(0.05)
@@ -182,9 +178,7 @@ async def test_long_exit_reason_no_longer_breaks_completion(gateway) -> None:
     async def bot(args: Any) -> None:
         raise RuntimeError("boom " + "x" * 5000)
 
-    runner = AgentRunner(
-        bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False
-    )
+    runner = AgentRunner(bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False)
     await runner.run_prewarm()
     await runner.activate(_livekit_req("long-reason"))
     await asyncio.wait_for(runner._active_session_done.wait(), timeout=3.0)
@@ -203,9 +197,7 @@ async def test_session_cancelled_before_it_starts_still_releases_pod(gateway) ->
     async def bot(args: Any) -> None:  # pragma: no cover - never runs
         raise AssertionError("bot must not start")
 
-    runner = AgentRunner(
-        bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False
-    )
+    runner = AgentRunner(bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False)
     await runner.run_prewarm()
     await runner.activate(_livekit_req("cancel-before-start"))
     assert runner._active_task is not None
@@ -246,9 +238,7 @@ async def test_stale_smallwebrtc_connection_does_not_start_bot_for_new_session()
     async def bot(args: Any) -> None:
         started.append(args.session_id)
 
-    runner = AgentRunner(
-        bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False
-    )
+    runner = AgentRunner(bot_fn=bot, reuse_policy=ReusePolicy.COOLDOWN, auto_exit_on_complete=False)
     await runner.run_prewarm()
 
     captured: dict[str, Any] = {}
@@ -375,7 +365,7 @@ async def test_real_pipeline_records_tts_audio_exactly_once() -> None:
     collector = SessionTimelineCollector(session_id="e2e", pod_name="p", record_audio=True)
     tally = _tally_recorder(collector)
     out = _Out(TransportParams(audio_out_enabled=True, audio_out_sample_rate=16000))
-    task = PipelineTask(
+    worker = PipelineWorker(
         Pipeline([_Passthrough(), out]),
         params=PipelineParams(audio_out_sample_rate=16000),
         observers=[SessionTimelineObserver(collector)],
@@ -384,15 +374,16 @@ async def test_real_pipeline_records_tts_audio_exactly_once() -> None:
 
     async def feed() -> None:
         await asyncio.sleep(0.2)
-        await task.queue_frame(TTSAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await worker.queue_frame(TTSAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
         await asyncio.sleep(0.5)
-        await task.queue_frame(EndFrame())
+        await worker.queue_frame(EndFrame())
 
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
     feeder = asyncio.create_task(feed())
-    await asyncio.wait_for(PipelineRunner(handle_sigint=False).run(task), timeout=10.0)
+    await asyncio.wait_for(runner.run(), timeout=10.0)
     await feeder
     # Before the fix the TTS frame and the transport's re-chunked copies were both recorded.
     # The transport may append end-of-stream silence; the speech itself must appear once.
     assert len(pcm) <= tally["bot"] < 2 * len(pcm)
     assert tally["user"] == 0
-

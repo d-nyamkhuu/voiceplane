@@ -51,11 +51,13 @@ NetworkPolicy: the gateway and operator may reach the Kubernetes API at
 {{- end }}
 {{- else }} (none: set networkPolicy.apiServerCidrs).
 {{- end }}
+{{- end }}
 {{- $hostNet := list }}
-{{- if (index .Values "livekit-server").podHostNetwork }}{{ $hostNet = append $hostNet "livekit-server" }}{{ end }}
+{{- if and (include "voiceplane.livekitBundled" .) (index .Values "livekit-server").podHostNetwork }}{{ $hostNet = append $hostNet "livekit-server" }}{{ end }}
 {{- if and .Values.sip.enabled .Values.sip.podHostNetwork }}{{ $hostNet = append $hostNet "livekit-sip" }}{{ end }}
 {{- if and .Values.coturn.enabled .Values.coturn.hostNetwork }}{{ $hostNet = append $hostNet "coturn" }}{{ end }}
 {{- if $hostNet }}
+
 WARNING: hostNetwork is on for {{ join ", " $hostNet }}. Most CNIs do not apply NetworkPolicy to
    host-network pods: their policies here are not enforced, so restrict those nodes with
    cloud firewall / security-group rules instead.
@@ -81,11 +83,10 @@ WARNING: hostNetwork is on for {{ join ", " $hostNet }}. Most CNIs do not apply 
    as {{ $hnc }}, on that traffic's own ports (Redis, LiveKit, SIP, webhooks).
 {{- else }}
 WARNING: host-network components ({{ $hnc }}) use the node address, which the label-based
-   policies do not match: {{ if .Values.networkPolicy.enabled }}they cannot reach Valkey{{ if (index .Values "livekit-server").podHostNetwork }}, and the gateway, agents and egress cannot reach
+   policies do not match: {{ if .Values.networkPolicy.enabled }}they cannot reach Valkey{{ if and (include "voiceplane.livekitBundled" .) (index .Values "livekit-server").podHostNetwork }}, and the gateway, agents and egress cannot reach
    LiveKit{{ end }}{{ else }}agents (isolated by the gateway) cannot reach them{{ end }}.
    Turn networkPolicy.hostNetworkDiscovery back on, or set networkPolicy.hostNetworkCidrs to the node subnet plus each node's tunnel address on Calico
    or CiliumInternalIP on Cilium (see the chart README).
-{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

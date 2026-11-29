@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy.exc import IntegrityError
 from voiceplane_common.models import (
     OrgQuotaResponse,
     OrgQuotaUpdateRequest,
@@ -134,10 +135,31 @@ async def create_project(
             status_code=409,
             detail=f"Namespace '{req.namespace}' already belongs to an organization",
         )
+    if await ctx.sessions.is_registered_project_name(req.name):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Organization name '{req.name}' already exists",
+        )
     try:
         created_ns = await ctx.k8s.ensure_namespace(req.namespace)
     except (PermissionError, NamespaceTerminatingError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    async def _cleanup_new_namespace() -> None:
+        if not created_ns:
+            return
+        try:
+            if await ctx.sessions.is_registered_namespace(req.namespace):
+                return
+            await ctx.k8s.delete_tenant_namespace(
+                req.namespace,
+                protected={ctx.settings.agents_namespace, ctx.settings.control_plane_namespace},
+            )
+        except Exception:
+            logger.warning(
+                "Failed to clean up newly created namespace %s", req.namespace, exc_info=True
+            )
+
     # S3: never adopt a tenant namespace that still holds a previous tenant's agents, provider
     # Secrets or code ConfigMaps. A namespace created just now is empty. For an existing one the
     # gateway first needs its tenant RoleBinding there (the leftover listing is a namespaced
@@ -168,6 +190,7 @@ async def create_project(
     try:
         await ctx.k8s.ensure_tenant_isolation(req.namespace, ctx.settings)
     except Exception as exc:
+        await _cleanup_new_namespace()
         logger.exception("Tenant isolation provisioning failed for %s", req.namespace)
         raise HTTPException(
             status_code=502,
@@ -176,9 +199,19 @@ async def create_project(
                 f"({type(exc).__name__}); the organization was not created"
             ),
         ) from exc
-    created = await ctx.sessions.create_project(
-        name=req.name, namespace=req.namespace, description=req.description
-    )
+    try:
+        created = await ctx.sessions.create_project(
+            name=req.name, namespace=req.namespace, description=req.description
+        )
+    except IntegrityError as exc:
+        await _cleanup_new_namespace()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Organization name '{req.name}' or namespace '{req.namespace}' already exists",
+        ) from exc
+    except BaseException:
+        await _cleanup_new_namespace()
+        raise
     await record_audit(
         ctx,
         request,

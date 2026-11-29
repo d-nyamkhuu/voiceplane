@@ -21,7 +21,9 @@ import httpx
 from pipecat.frames import frames as _pf
 from pipecat.metrics import metrics as _pm
 from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.transports.base_output import BaseOutputTransport
+from pydantic import ValidationError
 from voiceplane_common.auth import sign_internal_request
 from voiceplane_common.models import SessionEventInput, SessionEventsBatchRequest
 
@@ -65,24 +67,108 @@ _LLM_USAGE_METRIC = _frame_classes("LLMUsageMetricsData", module=_pm)
 _TTS_USAGE_METRIC = _frame_classes("TTSUsageMetricsData", module=_pm)
 
 
-def _safe_json_value(value: Any, *, max_str: int = 2048) -> Any:
+_MAX_EVENT_PAYLOAD_BYTES = 16000
+_MAX_EVENT_PAYLOAD_KEYS = 64
+
+
+def _safe_json_value(
+    value: Any,
+    *,
+    max_str: int = 2048,
+    max_items: int = 32,
+    max_depth: int = 6,
+) -> Any:
     """Convert arbitrary tool arguments/results into bounded JSON-serializable values."""
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
         return value if len(value) <= max_str else value[:max_str] + "…[truncated]"
+    if max_depth <= 0:
+        try:
+            rendered = json.dumps(value, default=str)
+        except Exception:
+            rendered = repr(value)
+        return rendered if len(rendered) <= max_str else rendered[:max_str] + "…[truncated]"
     if isinstance(value, dict):
         return {
-            str(k): _safe_json_value(v, max_str=max_str)
-            for _, (k, v) in zip(range(32), value.items(), strict=False)
+            str(k): _safe_json_value(
+                v, max_str=max_str, max_items=max_items, max_depth=max_depth - 1
+            )
+            for _, (k, v) in zip(range(max_items), value.items(), strict=False)
         }
     if isinstance(value, (list, tuple)):
-        return [_safe_json_value(v, max_str=max_str) for v in value[:32]]
+        return [
+            _safe_json_value(v, max_str=max_str, max_items=max_items, max_depth=max_depth - 1)
+            for v in value[:max_items]
+        ]
     try:
         rendered = json.dumps(value, default=str)
         return rendered if len(rendered) <= max_str else rendered[:max_str] + "…[truncated]"
     except Exception:
         return repr(value)[:max_str]
+
+
+def _payload_size(value: Any) -> int:
+    return len(json.dumps(value, default=str))
+
+
+def _bound_event_payload(
+    raw_payload: dict[str, Any] | None,
+    *,
+    max_bytes: int = _MAX_EVENT_PAYLOAD_BYTES,
+) -> dict[str, Any]:
+    """Bound an event payload to SessionEventInput's <=16 KiB / <=64-key contract (L-12)."""
+    if not raw_payload:
+        return {}
+    sanitized = _safe_json_value(raw_payload)
+    if not isinstance(sanitized, dict):
+        return {}
+    if len(sanitized) <= _MAX_EVENT_PAYLOAD_KEYS and _payload_size(sanitized) <= max_bytes:
+        return sanitized
+
+    # Step 1: progressively tighten string/item/depth limits so metadata keys stay intact.
+    for max_str, max_items, max_depth in ((512, 16, 4), (128, 8, 3), (64, 4, 2)):
+        compact = _safe_json_value(
+            raw_payload, max_str=max_str, max_items=max_items, max_depth=max_depth
+        )
+        if not isinstance(compact, dict):
+            return {"_truncated": True}
+        if len(compact) > _MAX_EVENT_PAYLOAD_KEYS - 1:
+            compact = dict(list(compact.items())[: _MAX_EVENT_PAYLOAD_KEYS - 1])
+        compact["_truncated"] = True
+        if _payload_size(compact) <= max_bytes:
+            return compact
+
+    # Step 2: shrink the largest top-level values until within max_bytes.
+    out: dict[str, Any] = {}
+    for k, v in list(sanitized.items())[: _MAX_EVENT_PAYLOAD_KEYS - 1]:
+        out[k[:128]] = v
+    out["_truncated"] = True
+    by_size = sorted(
+        (k for k in out if k != "_truncated"),
+        key=lambda k: _payload_size(out[k]),
+        reverse=True,
+    )
+    for k in by_size:
+        if _payload_size(out) <= max_bytes:
+            return out
+        try:
+            rendered = json.dumps(out[k], default=str)
+        except Exception:
+            rendered = repr(out[k])
+        out[k] = rendered[:256] + "...[truncated]"
+    if _payload_size(out) <= max_bytes:
+        return out
+
+    # Step 3: hard backstop — keep smallest keys that fit alongside _truncated=True.
+    minimal: dict[str, Any] = {"_truncated": True}
+    for k, v in sorted(out.items(), key=lambda kv: _payload_size(kv[1])):
+        if k == "_truncated" or len(minimal) >= _MAX_EVENT_PAYLOAD_KEYS:
+            continue
+        candidate = {**minimal, k: v}
+        if _payload_size(candidate) <= max_bytes:
+            minimal = candidate
+    return minimal
 
 
 def _classify_stage(processor_name: str) -> str:
@@ -242,20 +328,48 @@ class SessionTimelineCollector:
         payload: dict[str, Any] | None = None,
     ) -> SessionEventInput:
         self._seq += 1
-        ev = SessionEventInput(
-            seq=self._seq,
-            timestamp=datetime.now(UTC),
-            offsetMs=self.offset_ms() if offset_ms is None else max(0, offset_ms),
-            durationMs=duration_ms,
-            turnIndex=turn_index,
-            category=category,  # type: ignore[arg-type]
-            eventType=event_type,
-            actor=actor,  # type: ignore[arg-type]
-            title=title[:256],
-            text=(text[:8192] if isinstance(text, str) else None),
-            status=status,  # type: ignore[arg-type]
-            payload=_safe_json_value(payload or {}),
-        )
+        bounded_payload = _bound_event_payload(payload)
+        safe_offset = self.offset_ms() if offset_ms is None else max(0, offset_ms)
+        safe_duration = max(0, min(duration_ms, 86_400_000)) if duration_ms is not None else None
+        safe_turn = max(0, min(turn_index, 100_000)) if turn_index is not None else None
+        safe_title = (title or event_type or "event")[:256]
+        safe_text = text[:8192] if isinstance(text, str) else None
+        try:
+            ev = SessionEventInput(
+                seq=self._seq,
+                timestamp=datetime.now(UTC),
+                offsetMs=min(safe_offset, 86_400_000),
+                durationMs=safe_duration,
+                turnIndex=safe_turn,
+                category=category,  # type: ignore[arg-type]
+                eventType=event_type[:64],
+                actor=actor,  # type: ignore[arg-type]
+                title=safe_title,
+                text=safe_text,
+                status=status,  # type: ignore[arg-type]
+                payload=bounded_payload,
+            )
+        except ValidationError:
+            logger.warning(
+                "Timeline event %s failed validation for session %s; recording minimal fallback",
+                event_type,
+                self.session_id,
+                exc_info=True,
+            )
+            ev = SessionEventInput(
+                seq=self._seq,
+                timestamp=datetime.now(UTC),
+                offsetMs=min(safe_offset, 86_400_000),
+                durationMs=safe_duration,
+                turnIndex=safe_turn,
+                category="lifecycle",
+                eventType=(event_type or "event")[:64],
+                actor="system",
+                title=safe_title,
+                text=safe_text,
+                status="error" if status == "error" else "ok",
+                payload={"_truncated": True},
+            )
         self._buffer.append(ev)
         if len(self._buffer) > MAX_BUFFERED_EVENTS:
             del self._buffer[: len(self._buffer) - MAX_BUFFERED_EVENTS]
@@ -287,9 +401,7 @@ class SessionTimelineCollector:
             return
         last_seq = batch[-1].seq
         if last_seq is not None:
-            self._buffer = [
-                ev for ev in self._buffer if ev.seq is None or ev.seq > last_seq
-            ]
+            self._buffer = [ev for ev in self._buffer if ev.seq is None or ev.seq > last_seq]
         else:
             del self._buffer[: len(batch)]
 
@@ -399,12 +511,26 @@ class SessionTimelineObserver(BaseObserver):
         frame = data.frame
         if getattr(data, "first_push", True) is False:
             return
+        # H-9: Pipecat 1.17 broadcasts speaking, interruption, and function-call frames as two
+        # distinct instances (DOWNSTREAM + UPSTREAM) linked by broadcast_sibling_id. Skip the
+        # non-downstream copy and record sibling IDs so synthetic mocks omitting direction are
+        # deduplicated too.
+        sibling_id = getattr(frame, "broadcast_sibling_id", None)
+        direction = getattr(data, "direction", None)
+        if (
+            sibling_id is not None
+            and direction is not None
+            and direction != FrameDirection.DOWNSTREAM
+        ):
+            return
         frame_id = getattr(frame, "id", None)
         if isinstance(frame_id, int):
             if frame_id in self._seen_frame_ids:
                 return
             self._seen_frame_ids[frame_id] = None
-            if len(self._seen_frame_ids) > 10000:
+            if isinstance(sibling_id, int):
+                self._seen_frame_ids[sibling_id] = None
+            while len(self._seen_frame_ids) > 10000:
                 self._seen_frame_ids.pop(next(iter(self._seen_frame_ids)))
 
         now_ms = self.collector.offset_ms()

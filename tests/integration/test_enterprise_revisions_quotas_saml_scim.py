@@ -235,9 +235,17 @@ async def test_revisions_rollback_canary_and_org_quotas(
         assert k8s.configmaps[canary_key] == bot_v1
 
         # Register one warm pod per track and test deterministic routing via X-Voiceplane-Canary
+        from voiceplane_common.crd import VoiceAgentSpec, compute_canary_revision
+
+        effective_canary_rev = compute_canary_revision(
+            VoiceAgentSpec.model_validate(can_res.json()["spec"])
+        )
+        assert effective_canary_rev is not None
         await redis.set(agent_revision_key("voiceplane-agents", "voice-bot"), rev_v2)
         await register_warm_pod("voiceplane-agents", "voice-bot", rev_v2, "pod-stable-1")
-        await register_warm_pod("voiceplane-agents", "voice-bot", rev_v1, "pod-canary-1")
+        await register_warm_pod(
+            "voiceplane-agents", "voice-bot", effective_canary_rev, "pod-canary-1"
+        )
 
         s_canary = await client.post(
             "/v1/public/voice-bot/start",
@@ -246,7 +254,7 @@ async def test_revisions_rollback_canary_and_org_quotas(
         )
         assert s_canary.status_code == 200
         assert s_canary.json()["releaseTrack"] == "canary"
-        assert s_canary.json()["revision"] == rev_v1
+        assert s_canary.json()["revision"] == effective_canary_rev
         assert s_canary.json()["podName"] == "pod-canary-1"
 
         s_stable = await client.post(

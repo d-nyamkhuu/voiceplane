@@ -43,7 +43,19 @@ spec:
       serviceAccountName: {{ include "postgresql.v1.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ $p.terminationGracePeriodSeconds }}
-      {{- with .Values.image.pullSecrets }}
+      {{- $pullSecrets := list }}
+      {{- range (dig "imagePullSecrets" list (.Values.global | default dict)) }}
+      {{- $name := . }}
+      {{- if kindIs "map" . }}{{- $name = .name }}{{- end }}
+      {{- if $name }}{{- $pullSecrets = append $pullSecrets (toString $name) }}{{- end }}
+      {{- end }}
+      {{- range (.Values.image.pullSecrets | default list) }}
+      {{- $name := . }}
+      {{- if kindIs "map" . }}{{- $name = .name }}{{- end }}
+      {{- if $name }}{{- $pullSecrets = append $pullSecrets (toString $name) }}{{- end }}
+      {{- end }}
+      {{- $pullSecrets = uniq $pullSecrets }}
+      {{- with $pullSecrets }}
       imagePullSecrets:
         {{- range . }}
         - name: {{ . }}

@@ -51,7 +51,7 @@ runs:
         username: ${{ github.actor }}
         password: ${{ inputs.registry-password }}
 
-    - name: Build & push ${{ inputs.name }} (multi-arch, SBOM, provenance)
+    - name: Build & push ${{ inputs.name }} by digest only (multi-arch, SBOM, provenance)
       id: build
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
@@ -60,19 +60,41 @@ runs:
         target: ${{ inputs.target }}
         build-args: ${{ inputs.build-args }}
         platforms: linux/amd64,linux/arm64
-        push: true
         sbom: true
         provenance: mode=max
-        tags: |
-          ${{ inputs.image-prefix }}/${{ inputs.name }}:${{ inputs.version }}
-          ${{ inputs.image-prefix }}/${{ inputs.name }}:${{ inputs.sha-tag }}
+        # Push untagged by digest so release tags are never published before Trivy passes.
+        outputs: type=image,name=${{ inputs.image-prefix }}/${{ inputs.name }},push-by-digest=true,name-canonical=true,push=true
         cache-from: type=gha,scope=release-${{ inputs.name }}
         cache-to: type=gha,mode=max,scope=release-${{ inputs.name }}
 
-    - name: Scan ${{ inputs.name }} (fail on fixable HIGH/CRITICAL before signing)
+    - name: Resolve per-architecture manifest digests for Trivy
+      id: resolve
+      shell: bash
+      env:
+        IMAGE_REPO: ${{ inputs.image-prefix }}/${{ inputs.name }}
+        BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+      run: |
+        docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE_REPO}@${BUILD_DIGEST}" \
+          | python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+        import json, sys
+
+        manifest = json.load(sys.stdin)
+        found = {}
+        for entry in manifest.get("manifests") or []:
+            plat = entry.get("platform") or {}
+            if plat.get("os") == "linux" and plat.get("architecture") in ("amd64", "arm64"):
+                found[plat["architecture"]] = entry["digest"]
+        missing = [arch for arch in ("amd64", "arm64") if arch not in found]
+        if missing:
+            raise SystemExit(f"Missing expected platform digests in index: {missing}")
+        for arch in ("amd64", "arm64"):
+            print(f"{arch}_digest={found[arch]}")
+        PY
+
+    - name: Scan ${{ inputs.name }} (linux/amd64, fail on fixable HIGH/CRITICAL before tagging)
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
-        image-ref: ${{ inputs.image-prefix }}/${{ inputs.name }}@${{ steps.build.outputs.digest }}
+        image-ref: ${{ inputs.image-prefix }}/${{ inputs.name }}@${{ steps.resolve.outputs.amd64_digest }}
         # Vulnerabilities only: the secret scanner flags example keys in third-party
         # site-packages (e.g. SDK docstrings), which would block every build.
         scanners: vuln
@@ -80,18 +102,55 @@ runs:
         ignore-unfixed: true
         exit-code: "1"
 
+    - name: Scan ${{ inputs.name }} (linux/arm64, fail on fixable HIGH/CRITICAL before tagging)
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ inputs.image-prefix }}/${{ inputs.name }}@${{ steps.resolve.outputs.arm64_digest }}
+        scanners: vuln
+        severity: HIGH,CRITICAL
+        ignore-unfixed: true
+        exit-code: "1"
+
+    - name: Publish release tags for ${{ inputs.name }} after Trivy gate passes
+      id: tag
+      shell: bash
+      env:
+        IMAGE_REPO: ${{ inputs.image-prefix }}/${{ inputs.name }}
+        BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        VERSION: ${{ inputs.version }}
+        SHA_TAG: ${{ inputs.sha-tag }}
+      run: |
+        META_FILE="$(mktemp)"
+        trap 'rm -f "${META_FILE}"' EXIT
+        docker buildx imagetools create \
+          --metadata-file "${META_FILE}" \
+          -t "${IMAGE_REPO}:${VERSION}" \
+          -t "${IMAGE_REPO}:${SHA_TAG}" \
+          "${IMAGE_REPO}@${BUILD_DIGEST}"
+        TAGGED_DIGEST="$(python3 - "${META_FILE}" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        print(data.get("containerimage.digest", ""))
+        PY
+        )"
+        if [ -z "${TAGGED_DIGEST}" ]; then
+          TAGGED_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:${VERSION}")"
+        fi
+        test -n "${TAGGED_DIGEST}" || { echo "could not resolve tagged image digest" >&2; exit 1; }
+        echo "digest=${TAGGED_DIGEST}" >> "${GITHUB_OUTPUT}"
+
     - name: Install cosign
       uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
     - name: Sign ${{ inputs.name }} by digest (keyless)
       shell: bash
       env:
-        REF: ${{ inputs.image-prefix }}/${{ inputs.name }}@${{ steps.build.outputs.digest }}
+        REF: ${{ inputs.image-prefix }}/${{ inputs.name }}@${{ steps.tag.outputs.digest }}
       run: cosign sign --yes "${REF}"
 
     - name: Attest build provenance
       uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
       with:
         subject-name: ${{ inputs.image-prefix }}/${{ inputs.name }}
-        subject-digest: ${{ steps.build.outputs.digest }}
+        subject-digest: ${{ steps.tag.outputs.digest }}
         push-to-registry: true

@@ -256,9 +256,7 @@ class GatewaySettings(BaseSettings):
 
     # SmallWebRTC / Generic WebRTC ICE / TURN servers (JSON array or dynamic credentials URL)
     # Optional internal_ice_servers_json allows separate pod-facing TURN URLs in kind/NAT setups.
-    ice_servers_json: str = Field(
-        default='[{"urls": ["stun:stun.l.google.com:19302"]}]'
-    )
+    ice_servers_json: str = Field(default='[{"urls": ["stun:stun.l.google.com:19302"]}]')
     internal_ice_servers_json: str = ""
     ice_credentials_url: str = ""
     # coturn REST API ("use-auth-secret"): the gateway mints short-lived TURN credentials
@@ -403,9 +401,7 @@ class GatewaySettings(BaseSettings):
             for problem in problems:
                 logger.warning("INSECURE CONFIGURATION (allowed): %s", problem)
             return
-        raise RuntimeError(
-            "Refusing to start with insecure configuration: " + "; ".join(problems)
-        )
+        raise RuntimeError("Refusing to start with insecure configuration: " + "; ".join(problems))
 
     def parsed_public_keys(self) -> list[str]:
         return _split_csv(self.public_api_keys)

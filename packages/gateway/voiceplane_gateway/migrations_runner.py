@@ -18,11 +18,15 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
 from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+_MIGRATION_ADVISORY_LOCK_ID = 8472910421
 
 logger = logging.getLogger("voiceplane_gateway.migrations")
 
@@ -34,17 +38,66 @@ def _build_alembic_config(connection: Connection) -> Config:
     return cfg
 
 
+def _unknown_db_revisions(connection: Connection, cfg: Config) -> list[str]:
+    """Return DB revisions stamped in ``alembic_version`` not present in local migrations (H-2)."""
+    was_in_tx = connection.in_transaction()
+    try:
+        current_heads = MigrationContext.configure(connection).get_current_heads()
+    finally:
+        # Reading alembic_version triggers SQLAlchemy 2.0 autobegin; close that read-only
+        # transaction so Alembic sees connection.in_transaction() == False (required for
+        # transaction_per_migration + autocommit_block on PostgreSQL, M-3).
+        if not was_in_tx and connection.in_transaction():
+            connection.rollback()
+    if not current_heads:
+        return []
+    script = ScriptDirectory.from_config(cfg)
+    unknown: list[str] = []
+    for rev in current_heads:
+        try:
+            if script.get_revision(rev) is None:
+                unknown.append(rev)
+        except CommandError:
+            unknown.append(rev)
+    return unknown
+
+
 def _upgrade_sync(connection: Connection) -> None:
     cfg = _build_alembic_config(connection)
+    unknown = _unknown_db_revisions(connection, cfg)
+    if unknown:
+        logger.warning(
+            "Database is stamped at revision(s) %s not found in this release's migrations "
+            "(assuming a newer additive schema from a rollout or rollback); skipping upgrade",
+            ", ".join(unknown),
+        )
+        return
     command.upgrade(cfg, "head")
 
 
 async def run_alembic_migrations(engine: AsyncEngine) -> None:
-    """Apply all pending Alembic migrations using the provided AsyncEngine."""
-    async with engine.begin() as conn:
+    """Apply all pending Alembic migrations using the provided AsyncEngine.
+
+    Uses ``engine.connect()`` (not ``engine.begin()``) with a session-level PostgreSQL
+    advisory lock so Alembic's ``transaction_per_migration=True`` and ``autocommit_block()``
+    (for ``CREATE INDEX CONCURRENTLY``) run cleanly outside any outer transaction (M-3).
+    """
+    async with engine.connect() as conn:
+        locked = False
         if engine.dialect.name == "postgresql":
-            await conn.execute(text("SELECT pg_advisory_xact_lock(8472910421)"))
-        await conn.run_sync(_upgrade_sync)
+            await conn.execute(text(f"SELECT pg_advisory_lock({_MIGRATION_ADVISORY_LOCK_ID})"))
+            await conn.commit()
+            locked = True
+        try:
+            await conn.run_sync(_upgrade_sync)
+        finally:
+            if locked:
+                if conn.in_transaction():
+                    await conn.rollback()
+                await conn.execute(
+                    text(f"SELECT pg_advisory_unlock({_MIGRATION_ADVISORY_LOCK_ID})")
+                )
+                await conn.commit()
 
 
 async def migrate_database_url(database_url: str) -> None:

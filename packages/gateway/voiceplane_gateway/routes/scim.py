@@ -30,9 +30,7 @@ SCHEMA_ERROR = "urn:ietf:params:scim:api:messages:2.0:Error"
 SCHEMA_SP_CONFIG = "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"
 SCHEMA_RESOURCE_TYPE = "urn:ietf:params:scim:schemas:core:2.0:ResourceType"
 
-_FILTER_EQ_RE = re.compile(
-    r'^\s*([a-zA-Z0-9_.]+)\s+eq\s+"([^"]*)"\s*$', re.IGNORECASE
-)
+_FILTER_EQ_RE = re.compile(r'^\s*([a-zA-Z0-9_.]+)\s+eq\s+"([^"]*)"\s*$', re.IGNORECASE)
 _ALLOWED_SCIM_ROLES = frozenset({"viewer", "operator", "admin"})
 # SCIM only manages identities an IdP owns (S9): never local break-glass or OAuth2 accounts.
 _SCIM_MANAGED_PROVIDERS = ("scim", "saml")
@@ -48,9 +46,7 @@ def _scim_response(payload: dict[str, Any], status_code: int = 200) -> JSONRespo
     return JSONResponse(content=payload, status_code=status_code, media_type=SCIM_MEDIA_TYPE)
 
 
-def _scim_error(
-    status_code: int, detail: str, scim_type: str | None = None
-) -> JSONResponse:
+def _scim_error(status_code: int, detail: str, scim_type: str | None = None) -> JSONResponse:
     body: dict[str, Any] = {
         "schemas": [SCHEMA_ERROR],
         "status": str(status_code),
@@ -296,7 +292,7 @@ _FILTERED_VALUE_PATH_RE = re.compile(r"^(emails|roles|entitlements)\[[^\]]+\](?:
 def _normalize_patch_path(raw: Any) -> str:
     path = str(raw or "").strip().lower()
     if path.startswith(_CORE_USER_PREFIX):
-        path = path[len(_CORE_USER_PREFIX):]
+        path = path[len(_CORE_USER_PREFIX) :]
     m = _FILTERED_VALUE_PATH_RE.match(path)
     if m:
         return m.group(1)
@@ -571,7 +567,7 @@ async def scim_list_users(
         if not m:
             return _scim_error(
                 400,
-                "Unsupported SCIM filter (use userName/externalId/emails.value eq \"...\")",
+                'Unsupported SCIM filter (use userName/externalId/emails.value eq "...")',
                 scim_type="invalidFilter",
             )
         attr, val = m.group(1).lower(), m.group(2).strip().lower()
@@ -585,6 +581,7 @@ async def scim_list_users(
             )
 
     # Only IdP-managed accounts inside this token's tenants are visible (S9).
+    # SCIM never exposes or modifies system_admin accounts, even for wildcard ('*') tokens (L-6).
     wildcard = "*" in principal.allowed_namespaces
     page, total = await ctx.sessions.list_users_paginated(
         email=email_filter,
@@ -593,17 +590,15 @@ async def scim_list_users(
         offset=startIndex - 1,
         limit=max(1, count),
         scope=None if wildcard else principal.allowed_namespaces,
-        exclude_roles=None if wildcard else ("system_admin",),
+        exclude_roles=("system_admin",),
         after=after,
     )
     scanned = page
-    if not wildcard:
-        # Defence in depth: the SQL scope predicate already applied exactly this rule.
-        page = [
-            u
-            for u in page
-            if u.role != "system_admin" and _in_scope(principal, u.allowedNamespaces)
-        ]
+    page = [
+        u
+        for u in page
+        if u.role != "system_admin" and (wildcard or _in_scope(principal, u.allowedNamespaces))
+    ]
     if count == 0:
         page = scanned = []
     base_url = ctx.settings.resolved_scim_base_url()

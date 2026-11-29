@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Building2,
@@ -25,10 +25,24 @@ import { ConfirmDialog, Modal } from "../components/ui";
 
 interface Props {
   isSystemAdmin: boolean;
+  canUseDefaultNs?: boolean;
   defaultNamespace: string;
   agents: AgentResponse[];
   pods: PodSummary[];
   onSwitchOrg: (ns: string) => void;
+}
+
+async function fetchOrganizationsData(signal: AbortSignal): Promise<{
+  projList: ProjectRecord[];
+  qMap: Record<string, OrgQuotaRecord>;
+}> {
+  const [projList, quotaList] = await Promise.all([
+    api.listProjects(signal),
+    api.listOrgQuotas(signal).catch(() => [] as OrgQuotaRecord[])
+  ]);
+  const qMap: Record<string, OrgQuotaRecord> = {};
+  for (const q of quotaList) qMap[q.namespace] = q;
+  return { projList, qMap };
 }
 
 function QuotaMeter({
@@ -68,6 +82,7 @@ function QuotaMeter({
 
 export function Organizations({
   isSystemAdmin,
+  canUseDefaultNs = true,
   defaultNamespace,
   agents,
   pods,
@@ -90,26 +105,59 @@ export function Organizations({
   const [qMaxAgents, setQMaxAgents] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const loadReqIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
     try {
-      const [projList, quotaList] = await Promise.all([
-        api.listProjects(),
-        api.listOrgQuotas().catch(() => [] as OrgQuotaRecord[])
-      ]);
+      const { projList, qMap } = await fetchOrganizationsData(controller.signal);
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
       setProjects(projList);
-      const qMap: Record<string, OrgQuotaRecord> = {};
-      for (const q of quotaList) qMap[q.namespace] = q;
       setQuotasByNs(qMap);
       setError(null);
     } catch (err) {
+      if (
+        reqId !== loadReqIdRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setError(formatApiError(err));
     }
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+    void fetchOrganizationsData(controller.signal)
+      .then(({ projList, qMap }) => {
+        if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
+        setProjects(projList);
+        setQuotasByNs(qMap);
+        setError(null);
+      })
+      .catch((err) => {
+        if (
+          reqId !== loadReqIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError(formatApiError(err));
+      });
+    return () => {
+      controller.abort();
+      loadReqIdRef.current += 1;
+    };
+  }, []);
 
   function openQuotaModal(ns: string, name: string) {
     const existing = quotasByNs[ns];
@@ -246,7 +294,8 @@ export function Organizations({
       )}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {/* Built-in default org card */}
+        {/* Built-in default org card (shown only when user has access to defaultNamespace) */}
+        {canUseDefaultNs && (
         <div
           className={`flex flex-col justify-between rounded-xl border bg-white p-5 shadow-2xs transition ${
             defaultActive
@@ -319,6 +368,11 @@ export function Organizations({
                   unit="m"
                 />
                 <QuotaMeter
+                  label="Monthly sessions"
+                  used={quotasByNs[defaultNamespace].usage.monthlySessions}
+                  limit={quotasByNs[defaultNamespace].maxMonthlySessions}
+                />
+                <QuotaMeter
                   label="Agents"
                   used={quotasByNs[defaultNamespace].usage.agentCount}
                   limit={quotasByNs[defaultNamespace].maxAgents}
@@ -341,6 +395,7 @@ export function Organizations({
             </button>
           </div>
         </div>
+        )}
 
         {/* Tenant organizations */}
         {projects
@@ -433,6 +488,11 @@ export function Organizations({
                         used={quotasByNs[p.namespace].usage.monthlyMinutes}
                         limit={quotasByNs[p.namespace].maxMonthlyMinutes}
                         unit="m"
+                      />
+                      <QuotaMeter
+                        label="Monthly sessions"
+                        used={quotasByNs[p.namespace].usage.monthlySessions}
+                        limit={quotasByNs[p.namespace].maxMonthlySessions}
                       />
                       <QuotaMeter
                         label="Agents"

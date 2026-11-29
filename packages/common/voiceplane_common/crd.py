@@ -88,9 +88,7 @@ class DailyTransportSpec(BaseModel):
 
 class WebSocketTransportSpec(BaseModel):
     enabled: bool = True
-    telephonyProviders: list[str] = Field(
-        default_factory=lambda: list(TELEPHONY_PROVIDERS)
-    )
+    telephonyProviders: list[str] = Field(default_factory=lambda: list(TELEPHONY_PROVIDERS))
 
 
 class SmallWebRTCTransportSpec(BaseModel):
@@ -177,7 +175,12 @@ class ObservabilitySpec(BaseModel):
 class CanarySpec(BaseModel):
     """Canary traffic-splitting configuration for gradual agent rollouts."""
 
-    revision: str = Field(..., min_length=1, max_length=32)
+    revision: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+    )
     weight: int = Field(
         default=0,
         ge=0,
@@ -342,3 +345,27 @@ def compute_revision(spec: VoiceAgentSpec) -> str:
         template_fingerprint["drainGracePeriodSeconds"] = spec.session.drainGracePeriodSeconds
     raw = json.dumps(template_fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:10]
+
+
+def compute_canary_revision(spec: VoiceAgentSpec) -> str | None:
+    """Compute the effective pod-template revision for the canary track.
+
+    Combines ``spec.canary.revision`` with ``compute_revision(build_canary_pod_spec(spec))``
+    so rotating a shared Secret (``secretDigests``), bumping ``rolloutNonce``, or changing any
+    inherited stable setting rolls canary pods alongside stable pods. When ``spec.canary.revision``
+    already matches the materialized canary pod hash, it is returned verbatim.
+    """
+    c = spec.canary
+    if c is None or c.weight <= 0:
+        return None
+    stable_rev = compute_revision(spec)
+    if c.revision == stable_rev:
+        return None
+    pod_rev = compute_revision(build_canary_pod_spec(spec))
+    if c.revision == pod_rev:
+        return pod_rev
+    raw = f"{c.revision}:{pod_rev}".encode()
+    derived = hashlib.sha256(raw).hexdigest()[:10]
+    if derived == stable_rev:
+        derived = hashlib.sha256(b"canary:" + raw).hexdigest()[:10]
+    return derived

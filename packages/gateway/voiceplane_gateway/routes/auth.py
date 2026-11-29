@@ -747,6 +747,7 @@ async def list_api_keys(
             include_revoked,
             exclude_roles=("system_admin",),
             within_namespaces=None if wildcard else principal.allowed_namespaces,
+            exclude_empty=not (wildcard and principal.role == "admin"),
             limit=limit,
             before=before,
         )

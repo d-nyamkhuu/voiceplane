@@ -21,10 +21,17 @@ interface ListState {
   hasMore: boolean;
   error: string | null;
   /**
-   * "keyset": pages with `before=`. "limit": the gateway ignored `before`
-   * (older version), so "load more" re-fetches the head with a larger `limit`.
+   * "keyset": pages with `cursor=` (when `X-Next-Cursor` is returned) or `before=`.
+   * "limit": the gateway ignored `before` (older version), so "load more" re-fetches
+   * the head with a larger `limit`.
    */
   mode: "keyset" | "limit";
+  /** True once the gateway returned an `X-Next-Cursor` header for this query. */
+  serverCursorSupported: boolean;
+  /** Opaque `X-Next-Cursor` value for the next page (when `serverCursorSupported`). */
+  nextCursor: string | null;
+  /** True once pagination reached the end of the dataset for the current tail row. */
+  endReached: boolean;
 }
 
 function emptyState(key: string): ListState {
@@ -35,7 +42,10 @@ function emptyState(key: string): ListState {
     loadingMore: false,
     hasMore: false,
     error: null,
-    mode: "keyset"
+    mode: "keyset",
+    serverCursorSupported: false,
+    nextCursor: null,
+    endReached: false
   };
 }
 
@@ -46,10 +56,10 @@ function isAbort(err: unknown, signal: AbortSignal): boolean {
 /**
  * Server-filtered, keyset-paged session list for the Sessions page.
  *
- * Sends `GET /v1/sessions?status=&search=&limit=` for the head (polled) and
- * adds `before=<startedAtMs>:<sessionId>` for "load more". Works against older
- * gateways: an ignored `search` is covered by the client-side filter, and an
- * ignored `before` switches to growing `limit`.
+ * Uses the gateway's exact microsecond `X-Next-Cursor` header + `?cursor=` query
+ * parameter when supported, falls back to `?before=<startedAtMs>:<sessionId>` for
+ * intermediate gateways, and switches to growing `?limit=` only when a legacy
+ * gateway ignores cursors altogether.
  */
 export function useSessionList({
   activeNs,
@@ -102,7 +112,14 @@ export function useSessionList({
 
   const loadHead = useCallback(
     async (background: boolean) => {
-      if (background && headBusyRef.current) return;
+      // Never overlap a background poll with an in-flight head fetch or loadMore (which may
+      // be switching paging mode or advancing the cursor).
+      if (background && (headBusyRef.current || moreBusyRef.current)) return;
+      if (!background && moreAbortRef.current) {
+        moreAbortRef.current.abort();
+        moreAbortRef.current = null;
+        moreBusyRef.current = false;
+      }
       headAbortRef.current?.abort();
       const controller = new AbortController();
       headAbortRef.current = controller;
@@ -118,29 +135,85 @@ export function useSessionList({
       );
       const limit = current.mode === "limit" || !background ? windowLimit : SESSIONS_PAGE_SIZE;
       try {
-        const head = await api.listSessions(undefined, {
+        const result = await api.listSessionsPage(undefined, {
           status: statusParam,
           search: searchParam,
           limit,
           signal: controller.signal
         });
         if (reqId !== headReqRef.current || controller.signal.aborted) return;
+        const head = result.rows;
         update((prev) => {
           const rows = mergeHeadPage(prev.rows, head, limit);
           const full = head.length >= limit;
-          const hasMore =
-            prev.mode === "limit"
-              ? full && limit < SESSIONS_MAX_LIMIT
-              : !full
-                ? false
-                : limit > SESSIONS_PAGE_SIZE || rows.length > head.length
-                  ? prev.hasMore
-                  : true;
-          return { ...prev, rows, hasMore, loading: false, error: null };
+          const keptOlder = rows.length > head.length;
+          const serverCursorSupported =
+            prev.serverCursorSupported || result.hasCursorHeader || result.nextCursor !== null;
+
+          let hasMore: boolean;
+          let nextCursor = prev.nextCursor;
+          let endReached = prev.endReached;
+
+          if (prev.mode === "limit") {
+            hasMore = full && limit < SESSIONS_MAX_LIMIT;
+            nextCursor = null;
+            endReached = !hasMore;
+          } else if (serverCursorSupported) {
+            if (keptOlder) {
+              // Older pages already loaded beyond this head window keep their tail cursor.
+              hasMore = prev.hasMore;
+            } else if (!full) {
+              nextCursor = null;
+              hasMore = false;
+              endReached = true;
+            } else {
+              nextCursor = result.nextCursor;
+              hasMore = Boolean(result.nextCursor);
+              endReached = !hasMore;
+            }
+          } else {
+            nextCursor = null;
+            if (!full) {
+              hasMore = false;
+              endReached = true;
+            } else if (keptOlder || limit > SESSIONS_PAGE_SIZE) {
+              hasMore = prev.hasMore;
+            } else if (
+              prev.endReached &&
+              prev.rows.length > 0 &&
+              head.length > 0 &&
+              head[head.length - 1].sessionId === prev.rows[prev.rows.length - 1].sessionId
+            ) {
+              // At an exact multiple of SESSIONS_PAGE_SIZE where the end was already reached
+              // and the tail hasn't moved, do not flip hasMore back to true.
+              hasMore = false;
+              endReached = true;
+            } else {
+              hasMore = true;
+              endReached = false;
+            }
+          }
+
+          return {
+            ...prev,
+            rows,
+            hasMore,
+            serverCursorSupported,
+            nextCursor,
+            endReached,
+            loading: false,
+            loadingMore: background ? prev.loadingMore : false,
+            error: null
+          };
         });
       } catch (err) {
         if (reqId !== headReqRef.current || isAbort(err, controller.signal)) return;
-        update((prev) => ({ ...prev, loading: false, error: reportError(err) }));
+        update((prev) => ({
+          ...prev,
+          loading: false,
+          loadingMore: background ? prev.loadingMore : false,
+          error: reportError(err)
+        }));
       } finally {
         if (reqId === headReqRef.current) headBusyRef.current = false;
       }
@@ -153,6 +226,12 @@ export function useSessionList({
     if (current.key !== key || moreBusyRef.current || !current.hasMore || current.rows.length === 0) {
       return;
     }
+    // Abort any in-flight head poll so a stale head response cannot clobber this page append
+    // or a legacy limit-mode switch.
+    headAbortRef.current?.abort();
+    headReqRef.current += 1;
+    headBusyRef.current = false;
+
     moreBusyRef.current = true;
     moreAbortRef.current?.abort();
     const controller = new AbortController();
@@ -162,18 +241,22 @@ export function useSessionList({
 
     const growLimit = async (loaded: number) => {
       const limit = Math.min(SESSIONS_MAX_LIMIT, loaded + SESSIONS_PAGE_SIZE);
-      const all = await api.listSessions(undefined, {
+      const result = await api.listSessionsPage(undefined, {
         status: statusParam,
         search: searchParam,
         limit,
         signal
       });
       if (signal.aborted) return;
+      const all = result.rows;
+      const hasMore = all.length >= limit && limit < SESSIONS_MAX_LIMIT;
       update((prev) => ({
         ...prev,
         mode: "limit",
         rows: all,
-        hasMore: all.length >= limit && limit < SESSIONS_MAX_LIMIT,
+        hasMore,
+        nextCursor: null,
+        endReached: !hasMore,
         error: null
       }));
     };
@@ -183,8 +266,32 @@ export function useSessionList({
         await growLimit(current.rows.length);
         return;
       }
+
+      if (current.serverCursorSupported && current.nextCursor) {
+        const result = await api.listSessionsPage(undefined, {
+          status: statusParam,
+          search: searchParam,
+          cursor: current.nextCursor,
+          limit: SESSIONS_PAGE_SIZE,
+          signal
+        });
+        if (signal.aborted) return;
+        const nextCursor = result.nextCursor;
+        const hasMore = Boolean(nextCursor);
+        update((prev) => ({
+          ...prev,
+          rows: appendPage(prev.rows, result.rows),
+          serverCursorSupported: true,
+          nextCursor,
+          hasMore,
+          endReached: !hasMore,
+          error: null
+        }));
+        return;
+      }
+
       const cursor = sessionCursor(current.rows[current.rows.length - 1]);
-      const page = await api.listSessions(undefined, {
+      const result = await api.listSessionsPage(undefined, {
         status: statusParam,
         search: searchParam,
         before: cursor,
@@ -192,14 +299,22 @@ export function useSessionList({
         signal
       });
       if (signal.aborted) return;
+      const page = result.rows;
       if (cursorWasIgnored(page, cursor, new Set(current.rows.map((r) => r.sessionId)))) {
         await growLimit(current.rows.length);
         return;
       }
+      const serverCursorSupported = result.hasCursorHeader || result.nextCursor !== null;
+      const hasMore = serverCursorSupported
+        ? Boolean(result.nextCursor)
+        : page.length >= SESSIONS_PAGE_SIZE;
       update((prev) => ({
         ...prev,
         rows: appendPage(prev.rows, page),
-        hasMore: page.length >= SESSIONS_PAGE_SIZE,
+        serverCursorSupported: prev.serverCursorSupported || serverCursorSupported,
+        nextCursor: serverCursorSupported ? result.nextCursor : null,
+        hasMore,
+        endReached: !hasMore,
         error: null
       }));
     } catch (err) {

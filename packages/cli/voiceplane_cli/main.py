@@ -16,13 +16,13 @@ from urllib.parse import quote, urlparse
 import httpx
 import typer
 import yaml
-from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 from voiceplane_common.constants import DEFAULT_AGENTS_NAMESPACE, ReusePolicy, TransportType
 from voiceplane_common.crd import ScalingSpec, VoiceAgentSpec
+from voiceplane_common.models import VoiceAgentSpecInput
 
 from voiceplane_cli.config import (
     DEFAULT_DEPLOY_CONFIG,
@@ -434,12 +434,14 @@ def _api(
     json: Any = None,
     public: bool = False,
     timeout: float = 10.0,
+    headers: dict[str, str] | None = None,
+    contains_credentials: bool = False,
 ) -> httpx.Response:
     """Call the gateway with the CLI's auth header and exit cleanly (code 1) on API errors."""
-    headers = _auth_headers(public=public)
-    if headers.get("Authorization"):
+    req_headers = dict(headers) if headers is not None else _auth_headers(public=public)
+    if contains_credentials or req_headers.get("Authorization"):
         _warn_if_insecure_remote_http(_gateway_base)
-    kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout}
+    kwargs: dict[str, Any] = {"headers": req_headers, "timeout": timeout}
     if params:
         kwargs["params"] = params
     if json is not None:
@@ -468,7 +470,10 @@ def _try_fetch_existing_agent_spec(name: str, namespace: str | None) -> dict[str
     Returns ``None`` only on HTTP 404; fails loudly on auth/5xx/network errors so transient
     failures never silently overwrite an existing agent's canary or configuration.
     """
-    kwargs: dict[str, Any] = {"headers": _auth_headers(), "timeout": 5.0}
+    headers = _auth_headers()
+    if headers.get("Authorization"):
+        _warn_if_insecure_remote_http(_gateway_base)
+    kwargs: dict[str, Any] = {"headers": headers, "timeout": 5.0}
     ns_p = _ns_params(namespace)
     if ns_p:
         kwargs["params"] = ns_p
@@ -515,14 +520,9 @@ _FETCHED_GENERATIONS: dict[str, int] = {}
 def _build_spec_allowing_empty_image(
     raw_spec: dict[str, Any], *, has_bot_code: bool
 ) -> VoiceAgentSpec:
-    try:
-        return VoiceAgentSpec.model_validate(raw_spec)
-    except ValidationError:
-        if has_bot_code and not raw_spec.get("image"):
-            spec = VoiceAgentSpec.model_validate({**raw_spec, "image": DEFAULT_RUNNER_IMAGE})
-            object.__setattr__(spec, "image", "")
-            return spec
-        raise
+    if has_bot_code and not raw_spec.get("image"):
+        return VoiceAgentSpecInput.model_validate(raw_spec)
+    return VoiceAgentSpec.model_validate(raw_spec)
 
 
 def _read_bot_file_arg(bot_file: Path) -> str:
@@ -621,7 +621,12 @@ def auth_login(
         raise typer.BadParameter("Email must not be empty")
     password = _read_credential("Password", use_stdin=password_stdin)
 
-    resp = _api("post", "/auth/login", json={"email": acct_email, "password": password})
+    resp = _api(
+        "post",
+        "/auth/login",
+        json={"email": acct_email, "password": password},
+        contains_credentials=True,
+    )
     token = _extract_session_cookie(resp)
     if not token:
         err_console.print("[red]Login succeeded but gateway did not return a session cookie.[/red]")
@@ -650,6 +655,23 @@ def _save_credential_cmd(*, public: bool, stdin: bool, verify: bool) -> None:
     global _cli_config
     label = "Public API key" if public else "Token or private API key"
     secret = _read_credential(label, use_stdin=stdin)
+
+    me_data: dict[str, Any] | None = None
+    if verify and not public:
+        # M-20: verify the candidate token directly (bypassing VOICEPLANE_PRIVATE_API_KEY)
+        # BEFORE overwriting the persisted CLI config.
+        me_data = _api(
+            "get",
+            "/auth/me",
+            headers={"Authorization": f"Bearer {secret}"},
+            contains_credentials=True,
+        ).json()
+        if isinstance(me_data, dict) and me_data.get("authenticated") is False:
+            err_console.print(
+                "[red]Credential verification failed: token is not authenticated.[/red]"
+            )
+            raise typer.Exit(1)
+
     cfg = load_cli_config()
     cfg.gateway_url = _gateway_base
     if public:
@@ -658,10 +680,6 @@ def _save_credential_cmd(*, public: bool, stdin: bool, verify: bool) -> None:
         cfg.token = secret
     cfg_path = save_cli_config(cfg)
     _cli_config = cfg
-
-    me_data: dict[str, Any] | None = None
-    if verify and not public:
-        me_data = _api("get", "/auth/me").json()
 
     kind = "public API key" if public else "token/key"
     _emit_message(
@@ -731,9 +749,12 @@ def auth_logout(
 ) -> None:
     """Revoke the active session on the gateway and clear saved local credentials."""
     global _cli_config
-    if _auth_headers():
+    headers = _auth_headers()
+    if headers:
+        if headers.get("Authorization"):
+            _warn_if_insecure_remote_http(_gateway_base)
         try:
-            httpx.post(f"{_gateway_base}/auth/logout", headers=_auth_headers(), timeout=10.0)
+            httpx.post(f"{_gateway_base}/auth/logout", headers=headers, timeout=10.0)
         except httpx.HTTPError as exc:
             err_console.print(
                 f"[yellow]Warning:[/yellow] remote logout failed "
@@ -769,9 +790,7 @@ def init(
     config_only: bool = typer.Option(
         False, "--config-only", help="Only generate voiceplane.toml without starter project files"
     ),
-    force: bool = typer.Option(
-        False, "--force", help="Overwrite an existing voiceplane.toml file"
-    ),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing voiceplane.toml file"),
 ) -> None:
     """Scaffold a Voiceplane project (`voiceplane.toml`, `bot.py`, `Dockerfile`, `.env.example`)."""
     if output.exists() and not force:
@@ -1003,7 +1022,11 @@ def deploy(
             else None
         )
         try:
-            loaded = load_deploy_toml(config_file, existing_spec=existing_spec)
+            loaded = load_deploy_toml(
+                config_file,
+                existing_spec=existing_spec,
+                allow_missing_image=bool(image or cli_bot_code is not None),
+            )
         except ValueError as exc:
             raise typer.BadParameter(str(exc), param_hint="--file") from exc
         name, spec = loaded.name, loaded.spec
@@ -1166,9 +1189,7 @@ def agent_revisions(
             (
                 r.get("revisionNumber", "-"),
                 r.get("revision", "-"),
-                "current"
-                if r.get("isCurrent")
-                else ("canary" if r.get("isCanary") else "-"),
+                "current" if r.get("isCurrent") else ("canary" if r.get("isCanary") else "-"),
                 r.get("image", "-"),
                 r.get("createdBy", "-"),
                 r.get("createdAt", "-"),
@@ -1434,11 +1455,14 @@ def agent_logs(
     params = {"tail": tail, "follow": str(follow).lower(), **_ns_params(namespace)}
     collected: list[str] = []
     stream_ndjson = _output_format == OutputFormat.JSON and follow
+    headers = _auth_headers()
+    if headers.get("Authorization"):
+        _warn_if_insecure_remote_http(_gateway_base)
     try:
         with httpx.stream(
             "GET",
             f"{_gateway_base}/v1/pods/{_seg(target_pod)}/logs",
-            headers=_auth_headers(),
+            headers=headers,
             params=params,
             timeout=httpx.Timeout(
                 connect=10.0, read=None if follow else 30.0, write=10.0, pool=10.0
@@ -1490,10 +1514,7 @@ def secrets_list(namespace: str | None = typer.Option(None, "-n", "--namespace")
     _print_table(
         "Cluster-Local Secrets",
         ("Name", "Namespace", "Type", "Keys"),
-        (
-            (s["name"], s.get("namespace", "-"), s["type"], ", ".join(s["keys"]))
-            for s in items
-        ),
+        ((s["name"], s.get("namespace", "-"), s["type"], ", ".join(s["keys"])) for s in items),
         raw_data=items,
     )
 
@@ -1533,14 +1554,32 @@ def secrets_set(
             env_path = Path(env_file)
             if not env_path.exists():
                 raise typer.BadParameter(f"File not found: {env_file}")
-            data.update(_parse_env_lines(env_path.read_text(encoding="utf-8")))
+            try:
+                data.update(_parse_env_lines(env_path.read_text(encoding="utf-8")))
+            except OSError as exc:
+                raise typer.BadParameter(
+                    f"Could not read file '{env_file}': {exc}", param_hint="--file"
+                ) from exc
     for spec in from_file or []:
         if "=" not in spec:
             raise typer.BadParameter(f"Expected KEY=PATH for --from-file, got: {spec}")
         k, path = spec.split("=", 1)
-        data[k.strip()] = Path(path).expanduser().read_text(encoding="utf-8").rstrip("\r\n")
+        key_name = k.strip()
+        if not key_name:
+            raise typer.BadParameter(
+                f"Secret key name must not be empty for --from-file: {spec}",
+                param_hint="--from-file",
+            )
+        src_path = Path(path).expanduser()
+        try:
+            data[key_name] = src_path.read_text(encoding="utf-8").rstrip("\r\n")
+        except OSError as exc:
+            raise typer.BadParameter(
+                f"Could not read file '{path}' for --from-file: {exc}",
+                param_hint="--from-file",
+            ) from exc
     for k in keys:
-        data[k] = _read_secret_value(k, allow_stdin=len(keys) == 1)
+        data[k] = _read_secret_value(k, allow_stdin=len(keys) == 1 and env_file != "-")
     if not data:
         raise typer.BadParameter("No secret values given (KEY, --from-file or --file)")
 
@@ -1600,6 +1639,8 @@ def secrets_image_pull(
         password = sys.stdin.read().rstrip("\r\n")
     else:
         password = typer.prompt("Registry password", hide_input=True)
+    if not password:
+        raise typer.BadParameter("Registry password must not be empty")
     res = _api(
         "post",
         "/v1/secrets/image-pull",

@@ -26,6 +26,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        transaction_per_migration=True,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -35,6 +36,7 @@ def _ensure_wide_alembic_version_table(connection: Connection) -> None:
     """Ensure ``alembic_version.version_num`` fits revision IDs > 32 chars on PostgreSQL."""
     if connection.dialect.name != "postgresql":
         return
+    was_in_tx = connection.in_transaction()
     connection.execute(
         text(
             "CREATE TABLE IF NOT EXISTS alembic_version ("
@@ -46,11 +48,17 @@ def _ensure_wide_alembic_version_table(connection: Connection) -> None:
     connection.execute(
         text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
     )
+    if not was_in_tx and connection.in_transaction():
+        connection.commit()
 
 
 def do_run_migrations(connection: Connection) -> None:
     _ensure_wide_alembic_version_table(connection)
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        transaction_per_migration=True,
+    )
     with context.begin_transaction():
         context.run_migrations()
 

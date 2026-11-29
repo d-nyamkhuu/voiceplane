@@ -19,6 +19,7 @@ from voiceplane_common.crd import (
     ScalingSpec,
     SessionSpec,
     VoiceAgentSpec,
+    compute_canary_revision,
     compute_revision,
 )
 
@@ -39,5 +40,6 @@ __all__ = [
     "PoolCounts",
     "ScalingSpec",
     "SessionSpec",
+    "compute_canary_revision",
     "compute_revision",
 ]

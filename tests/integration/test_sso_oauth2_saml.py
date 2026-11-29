@@ -87,9 +87,7 @@ def _handwritten_exc_c14n_response(
     open_tag = f'<{pfx}:Assertion xmlns:{pfx}="{saml.NS_SAML}" ID="_a{pfx}" Version="2.0">'
     canon = (open_tag + issuer + rest + f"</{pfx}:Assertion>").encode()
     digest = base64.b64encode((hashlib.sha1 if sha1 else hashlib.sha256)(canon).digest()).decode()
-    sig_uri = (
-        f"{_DS}rsa-sha1" if sha1 else "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
-    )
+    sig_uri = f"{_DS}rsa-sha1" if sha1 else "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
     digest_uri = f"{_DS}sha1" if sha1 else "http://www.w3.org/2001/04/xmlenc#sha256"
 
     def signed_info(decl: str) -> str:
@@ -454,23 +452,24 @@ async def test_saml_unsigned_response_in_response_to_does_not_count() -> None:
     doc = LET.fromstring(_signxml_response(ctx, key, pem, req_id=None, assertion_id="_u1"))
     doc.set("InResponseTo", "_victim")
     with pytest.raises(HTTPException) as exc:
-        await saml.validate_saml_response(
-            ctx, _b64(LET.tostring(doc)), bound_request_id="_victim"
-        )
+        await saml.validate_saml_response(ctx, _b64(LET.tostring(doc)), bound_request_id="_victim")
     assert exc.value.status_code == 401
 
 
 # Post-remediation review 2026-11-24, finding A3.
 async def test_saml_login_sets_browser_binding_cookie(hardened_gateway, asgi_client) -> None:
     _key, pem = _idp_keypair()
-    async with hardened_gateway(
-        saml_enabled=True,
-        saml_idp_entity_id=_IDP,
-        saml_idp_sso_url="https://idp.example/sso",
-        saml_idp_x509_cert=pem,
-        saml_allowed_domains="example.com",
-        cookie_secure=True,
-    ) as (app, _store), asgi_client(app) as c:
+    async with (
+        hardened_gateway(
+            saml_enabled=True,
+            saml_idp_entity_id=_IDP,
+            saml_idp_sso_url="https://idp.example/sso",
+            saml_idp_x509_cert=pem,
+            saml_allowed_domains="example.com",
+            cookie_secure=True,
+        ) as (app, _store),
+        asgi_client(app) as c,
+    ):
         r = await c.get("/auth/saml/login")
         assert r.status_code == 302
         cookie = r.headers["set-cookie"].lower()

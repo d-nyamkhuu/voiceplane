@@ -110,7 +110,7 @@ async def test_alembic_fresh_db_migrates_to_head(tmp_path: Path) -> None:
             "alembic_version",
         } <= tables
         rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert rev == "0010_scaling_usage_leases"
+        assert rev == "0011_scaling_indexes_concurrent"
     await store.close()
 
 

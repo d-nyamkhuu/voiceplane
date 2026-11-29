@@ -95,4 +95,17 @@ describe("appendPage / cursorWasIgnored", () => {
     expect(cursorWasIgnored([c], cursor, seen)).toBe(false);
     expect(cursorWasIgnored([], cursor, seen)).toBe(false);
   });
+
+  it("does not treat a same-ms cursor-row echo at a page boundary as an ignored cursor", () => {
+    const withMicros = row("b", "2026-11-27T10:00:04.123456Z");
+    const cursor = sessionCursor(withMicros);
+    const seen = new Set(["a", "b"]);
+    // Gateway widened before= by +999us and echoed only the cursor row at the end of the dataset.
+    expect(cursorWasIgnored([withMicros], cursor, seen)).toBe(false);
+    // Echoed cursor row plus an older row is also valid.
+    expect(cursorWasIgnored([withMicros, c], cursor, seen)).toBe(false);
+    // Same-ms non-cursor seen row still indicates an ignored cursor.
+    const sameMsEarlier = row("a", "2026-11-27T10:00:04.123900Z");
+    expect(cursorWasIgnored([sameMsEarlier, withMicros], cursor, seen)).toBe(true);
+  });
 });

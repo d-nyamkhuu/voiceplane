@@ -24,7 +24,12 @@ from voiceplane_common.constants import (
     code_configmap_name,
     legacy_canary_code_configmap_name,
 )
-from voiceplane_common.crd import VoiceAgentSpec, build_canary_pod_spec, compute_revision
+from voiceplane_common.crd import (
+    VoiceAgentSpec,
+    build_canary_pod_spec,
+    compute_canary_revision,
+    compute_revision,
+)
 from voiceplane_common.state import DEMAND_CHANNEL, pod_owner_key, warm_pool_key
 from voiceplane_operator import host_network as hn
 from voiceplane_operator import main
@@ -216,6 +221,10 @@ async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
     yield SimpleNamespace(core=core, custom=custom, redis=redis)
     for task in main._workers:
         task.cancel()
+    if main._periodic_reconcile_task is not None:
+        main._periodic_reconcile_task.cancel()
+        await asyncio.gather(main._periodic_reconcile_task, return_exceptions=True)
+        main._periodic_reconcile_task = None
     await asyncio.gather(*main._workers, return_exceptions=True)
     await redis.aclose()
 
@@ -237,8 +246,14 @@ async def _reconcile(spec: dict[str, Any]) -> dict[str, Any] | None:
 
 def _snap(name: str, state: PodState, rev: str, **kw: Any) -> PodSnapshot:
     return PodSnapshot(
-        name=name, namespace=NS, revision=rev, state=state, phase="Running", ready=True,
-        pod_ip="10.0.0.1", **kw,
+        name=name,
+        namespace=NS,
+        revision=rev,
+        state=state,
+        phase="Running",
+        ready=True,
+        pod_ip="10.0.0.1",
+        **kw,
     )
 
 
@@ -251,7 +266,9 @@ def test_pods_deleted_on_scale_down_are_never_resynced_into_the_warm_set(canary:
     rev = compute_revision(spec)
     pods = [_snap(f"s{i}", PodState.WARM, rev) for i in range(4)]
     if canary:
-        pods += [_snap(f"c{i}", PodState.WARM, "canary0001") for i in range(4)]
+        canary_rev = compute_canary_revision(spec)
+        assert canary_rev is not None
+        pods += [_snap(f"c{i}", PodState.WARM, canary_rev) for i in range(4)]
     plan = plan_reconciliation(spec, pods, now=1000.0)
     deleted = set(plan.pods_to_delete)
     synced = {p.name for p in plan.pods_to_sync_warm_redis}
@@ -668,8 +685,13 @@ def _cr_event(kind: str | None, generation: int, **meta: Any) -> dict[str, Any]:
     return {
         "type": kind,
         "object": {
-            "metadata": {"name": AGENT, "namespace": NS, "uid": UID, "generation": generation,
-                         **meta},
+            "metadata": {
+                "name": AGENT,
+                "namespace": NS,
+                "uid": UID,
+                "generation": generation,
+                **meta,
+            },
             "spec": _spec(),
             "status": {"currentRevision": "r1"},
         },
@@ -765,10 +787,10 @@ async def test_startup_filters_pods_server_side_and_chunks_the_initial_list(
     await asyncio.sleep(0)
     from kopf._cogs.structs import references
 
-    pods = references.Resource(group="", version="v1", plural="pods", kind="Pod",
-                               namespaced=True)
-    secrets = references.Resource(group="", version="v1", plural="secrets", kind="Secret",
-                                  namespaced=True)
+    pods = references.Resource(group="", version="v1", plural="pods", kind="Pod", namespaced=True)
+    secrets = references.Resource(
+        group="", version="v1", plural="secrets", kind="Secret", namespaced=True
+    )
     assert settings.watching.label_selectors.collect(pods) == [
         "app.kubernetes.io/managed-by=voiceplane-operator"
     ]
@@ -844,8 +866,10 @@ class FakeNet:
     async def list_node(self, **kw: Any) -> Any:
         assert kw["_request_timeout"] and kw["limit"]
         nodes = [
-            {"metadata": {"name": ip}, "status": {"addresses": [{"type": "InternalIP",
-                                                                  "address": ip}]}}
+            {
+                "metadata": {"name": ip},
+                "status": {"addresses": [{"type": "InternalIP", "address": ip}]},
+            }
             for ip in self.nodes
         ]
         return self._page(nodes, kw, as_dict=True)
@@ -855,8 +879,7 @@ class FakeNet:
 
     async def list_namespace(self, label_selector: str, **kw: Any) -> Any:
         items = [
-            SimpleNamespace(metadata=SimpleNamespace(name=n), status=None)
-            for n in self.namespaces
+            SimpleNamespace(metadata=SimpleNamespace(name=n), status=None) for n in self.namespaces
         ]
         return self._page(items, kw, as_dict=False)
 
@@ -864,8 +887,11 @@ class FakeNet:
         md = body["metadata"]
         return SimpleNamespace(
             metadata=SimpleNamespace(
-                name=md["name"], namespace=md["namespace"], labels=md.get("labels"),
-                annotations=md.get("annotations"), resource_version=md.get("resourceVersion"),
+                name=md["name"],
+                namespace=md["namespace"],
+                labels=md.get("labels"),
+                annotations=md.get("annotations"),
+                resource_version=md.get("resourceVersion"),
                 owner_references=None,
             )
         )
@@ -908,14 +934,18 @@ class FakeNet:
         self.policies.pop((namespace, name), None)
 
 
-TENANT_ONLY = {"tenant": {"podSelector": {"matchLabels": {"a": "b"}},
-                          "egress": [{"ports": [{"port": 7880}]}]}}
+TENANT_ONLY = {
+    "tenant": {"podSelector": {"matchLabels": {"a": "b"}}, "egress": [{"ports": [{"port": 7880}]}]}
+}
 
 
 def _hn(net: FakeNet, leader: Any = lambda: True, **kw: Any) -> HostNetworkPolicySync:
     sync = HostNetworkPolicySync(
-        skeletons=copy.deepcopy(TENANT_ONLY), release_namespace="voiceplane-system",
-        operator_deployment=None, is_leader=leader, **kw,
+        skeletons=copy.deepcopy(TENANT_ONLY),
+        release_namespace="voiceplane-system",
+        operator_deployment=None,
+        is_leader=leader,
+        **kw,
     )
     sync._core = sync._net = sync._custom = sync._apps = net  # type: ignore[assignment]
     return sync

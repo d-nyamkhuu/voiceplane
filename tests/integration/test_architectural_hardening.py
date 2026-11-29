@@ -146,9 +146,7 @@ async def test_recording_stored_externally_not_in_db_and_purged_with_file(
         assert not stored_file.exists()
 
 
-async def test_stale_session_reaper_closes_orphaned_pod_and_frees_org_quota(
-    redis, k8s
-) -> None:
+async def test_stale_session_reaper_closes_orphaned_pod_and_frees_org_quota(redis, k8s) -> None:
     """When a pod disappears without /complete, the reaper closes the session and frees quota."""
     app = create_gateway_app(
         settings=GatewaySettings(
@@ -368,9 +366,7 @@ async def test_pool_manager_cooldown_patches_k8s_before_redis_registration(redis
     )
     assert released is True
     assert order == ["k8s:warm"]
-    assert await redis.sismember(
-        warm_pool_key("voiceplane-agents", "bot", "rev1"), "bot-rev1-cool"
-    )
+    assert await redis.sismember(warm_pool_key("voiceplane-agents", "bot", "rev1"), "bot-rev1-cool")
 
 
 async def test_runner_shutdown_does_not_deadlock_on_second_sigterm(

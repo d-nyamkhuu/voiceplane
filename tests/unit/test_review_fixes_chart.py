@@ -198,9 +198,13 @@ def test_migrations_job_runs_only_on_upgrade_with_postgres() -> None:
     c = pod["spec"]["containers"][0]
     assert c["command"] == ["python", "-m", "voiceplane_gateway.migrations_runner"]
     assert env(c)["VOICEPLANE_DATABASE_URL"]["valueFrom"]["secretKeyRef"] == {
-        "name": "voiceplane-secrets",
+        "name": "voiceplane-migrations-db",
         "key": "databaseUrl",
     }
+    hook_secret = find(docs, "Secret", "voiceplane-migrations-db")
+    assert hook_secret["metadata"]["annotations"]["helm.sh/hook"] == "pre-upgrade"
+    assert int(hook_secret["metadata"]["annotations"]["helm.sh/hook-weight"]) < 0
+    assert "hook-failed" in hook_secret["metadata"]["annotations"]["helm.sh/hook-delete-policy"]
     assert pod["spec"]["automountServiceAccountToken"] is False
     assert "envFrom" not in c  # the gateway-env ConfigMap is still the old one at hook time
     gw_sel = find(docs, "Service", "voiceplane-gateway")["spec"]["selector"]
@@ -233,9 +237,11 @@ def test_migrations_job_reaches_the_bundled_postgres() -> None:
         "postgresql+asyncpg://voiceplane@voiceplane-postgresql."
     )
     assert e["VOICEPLANE_DATABASE_PASSWORD"]["valueFrom"]["secretKeyRef"] == {
-        "name": "voiceplane-postgresql",
+        "name": "voiceplane-migrations-db",
         "key": "password",
     }
+    hook_secret = find(docs, "Secret", "voiceplane-migrations-db")
+    assert hook_secret["metadata"]["annotations"]["helm.sh/hook"] == "pre-upgrade"
     db_np = find(docs, "NetworkPolicy", "voiceplane-gateway-migrations-db")
     assert db_np["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "postgresql"
     peer = db_np["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]

@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from kubernetes_asyncio.client.exceptions import ApiException
 from redis.asyncio import Redis
 from voiceplane_common.constants import PodState, ReusePolicy
 from voiceplane_common.crd import VoiceAgentSpec, compute_revision
@@ -230,18 +231,95 @@ class PoolManager:
                 args=[pod_name, session_id, namespace],
             )
 
-    async def recycle_if_unowned(self, namespace: str, pod_name: str) -> bool:
-        """Label a pod TERMINATED if nothing owns it and it isn't back in the warm pool.
+    async def recycle_if_unowned(
+        self,
+        namespace: str,
+        pod_name: str,
+        *,
+        agent: str | None = None,
+        revision: str | None = None,
+    ) -> bool:
+        """Label a pod TERMINATED if nothing owns it and it isn't back in the warm pool (H-6).
 
         Used to finish a release whose Redis half succeeded but whose label patch failed.
+        Checks ownership, active-set membership, and warm-pool membership (never treating a
+        lingering ``pod_meta_key`` as active ownership), verifies the pod is not already
+        ``WARM`` in Kubernetes, then deletes ``pod_meta_key`` and patches ``TERMINATED``.
         """
-        if await self.redis.exists(
-            pod_owner_key(namespace, pod_name), pod_meta_key(namespace, pod_name)
-        ):
+        if await self.redis.exists(pod_owner_key(namespace, pod_name)):
             return False
-        await self.k8s.patch_pod_state(
-            pod_name=pod_name, state=PodState.TERMINATED, namespace=namespace
-        )
+
+        agents_to_check: list[str] = []
+        warm_pairs: list[tuple[str, str]] = []
+        if agent:
+            agents_to_check.append(agent)
+            if revision:
+                warm_pairs.append((agent, revision))
+
+        meta_raw = await self.redis.get(pod_meta_key(namespace, pod_name))
+        if meta_raw:
+            with contextlib.suppress(Exception):
+                meta = json.loads(meta_raw)
+                if isinstance(meta, dict):
+                    m_agent = meta.get("agentName")
+                    m_rev = meta.get("revision")
+                    if isinstance(m_agent, str) and m_agent:
+                        if m_agent not in agents_to_check:
+                            agents_to_check.append(m_agent)
+                        if isinstance(m_rev, str) and m_rev and (m_agent, m_rev) not in warm_pairs:
+                            warm_pairs.append((m_agent, m_rev))
+
+        async def _still_in_use() -> bool:
+            if await self.redis.exists(pod_owner_key(namespace, pod_name)):
+                return True
+            for ag in agents_to_check:
+                if await self.redis.sismember(agent_active_set_key(namespace, ag), pod_name):
+                    return True
+            for ag, rev in warm_pairs:
+                if await self.redis.sismember(warm_pool_key(namespace, ag, rev), pod_name):
+                    return True
+            return False
+
+        if await _still_in_use():
+            return False
+
+        rv: str | None = None
+        if getattr(self.k8s, "connected", False):
+            read_state_rv = getattr(self.k8s, "get_pod_state_and_version", None)
+            if callable(read_state_rv):
+                found = await read_state_rv(pod_name, namespace=namespace)
+                if found is None:
+                    await self.redis.delete(pod_meta_key(namespace, pod_name))
+                    return False
+                cur_state, rv = found
+                if cur_state == PodState.WARM:
+                    return False
+            elif callable(getattr(self.k8s, "list_pods", None)):
+                pods = await self.k8s.list_pods(agent_name=agent, namespace=namespace)
+                matched = next((p for p in pods if p.name == pod_name), None)
+                if matched is not None and matched.state == PodState.WARM.value:
+                    return False
+
+        if await _still_in_use():
+            return False
+
+        await self.redis.delete(pod_meta_key(namespace, pod_name))
+        if rv is not None:
+            try:
+                await self.k8s.patch_pod_state(
+                    pod_name=pod_name,
+                    state=PodState.TERMINATED,
+                    namespace=namespace,
+                    resource_version=rv,
+                )
+            except ApiException as exc:
+                if exc.status == 409:
+                    return False
+                raise
+        else:
+            await self.k8s.patch_pod_state(
+                pod_name=pod_name, state=PodState.TERMINATED, namespace=namespace
+            )
         return True
 
     async def claim_pod(
@@ -390,9 +468,14 @@ class PoolManager:
 
         current_rev = await self.redis.get(agent_revision_key(namespace, agent))
         canary_rev = await self.redis.get(agent_canary_revision_key(namespace, agent))
-        if reuse_policy == ReusePolicy.COOLDOWN and revision and revision in (
-            current_rev,
-            canary_rev,
+        if (
+            reuse_policy == ReusePolicy.COOLDOWN
+            and revision
+            and revision
+            in (
+                current_rev,
+                canary_rev,
+            )
         ):
             meta_raw = await self.redis.get(pod_meta_key(namespace, pod_name))
             warm_ok = False

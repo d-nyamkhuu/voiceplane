@@ -112,7 +112,7 @@ export function Users({ organizations, caps, currentUserEmail }: Props) {
       authCfg: null as AuthConfig | null,
       scimTokens: [] as ScimTokenRecord[]
     },
-    [isSystemAdmin]
+    isSystemAdmin
   );
 
   async function copyValue(key: string, value: string) {

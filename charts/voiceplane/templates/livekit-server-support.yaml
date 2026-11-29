@@ -50,6 +50,9 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 automountServiceAccountToken: false
+{{- with include "voiceplane.imagePullSecrets" . }}
+{{ . }}
+{{- end }}
 ---
 {{- end }}
 {{- $svc := .Values.livekit.service | default dict }}
@@ -118,5 +121,8 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 automountServiceAccountToken: false
+{{- with include "voiceplane.imagePullSecrets" . }}
+{{ . }}
+{{- end }}
 {{- end }}
 {{- end }}

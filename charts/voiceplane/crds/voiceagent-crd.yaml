@@ -115,7 +115,7 @@ spec:
                 scaling:
                   type: object
                   x-kubernetes-validations:
-                    - rule: "!has(self.minAgents) || !has(self.maxAgents) || self.maxAgents >= self.minAgents"
+                    - rule: "!has(self.minAgents) || (has(self.maxAgents) ? self.maxAgents >= self.minAgents : 10 >= self.minAgents)"
                       message: "scaling.maxAgents must be greater than or equal to scaling.minAgents"
                   properties:
                     minAgents:
@@ -124,6 +124,7 @@ spec:
                       maximum: 100
                     maxAgents:
                       type: integer
+                      default: 10
                       minimum: 1
                       maximum: 500
                     cooldownSeconds:
@@ -181,6 +182,7 @@ spec:
                       type: string
                       minLength: 1
                       maxLength: 32
+                      pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
                     weight:
                       type: integer
                       minimum: 0

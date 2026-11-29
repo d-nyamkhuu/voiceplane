@@ -2,8 +2,9 @@ import type { SessionRecord } from "../api/client";
 
 /**
  * Pure helpers for the server-paged Sessions list. The gateway orders
- * `GET /v1/sessions` by `startedAt` descending (session id as tie-break), and
- * pages with `before=<startedAtMs>:<sessionId>` of the last row already shown.
+ * `GET /v1/sessions` by `startedAt` descending (session id as tie-break).
+ * Newer gateways return an exact microsecond cursor in `X-Next-Cursor` and
+ * accept `?cursor=`; older gateways page with `?before=<startedAtMs>:<sessionId>`.
  */
 
 const HAS_TZ = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
@@ -14,13 +15,18 @@ export function parseServerTimestampMs(iso: string): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-/** Keyset cursor for the page after `row`. */
+/** Legacy millisecond keyset cursor for the page after `row`. */
 export function sessionCursor(row: SessionRecord): string {
   return `${parseServerTimestampMs(row.startedAt)}:${row.sessionId}`;
 }
 
-function cursorMs(cursor: string): number {
-  return Number(cursor.slice(0, cursor.indexOf(":")));
+function parseLegacyCursor(cursor: string): { ms: number; sessionId: string } {
+  const sep = cursor.indexOf(":");
+  if (sep < 0) return { ms: Number(cursor), sessionId: "" };
+  return {
+    ms: Number(cursor.slice(0, sep)),
+    sessionId: cursor.slice(sep + 1)
+  };
 }
 
 /** True when `row` sorts strictly after `ref` in (startedAt desc, sessionId desc) order. */
@@ -74,8 +80,10 @@ export function appendPage(prev: SessionRecord[], page: SessionRecord[]): Sessio
 
 /**
  * Whether the gateway ignored `before` (older gateways return the first page
- * again). A cursor that was applied never yields rows newer than it, and never
- * a page made only of rows we already have.
+ * again). A cursor that was applied never yields rows newer than it. Gateways
+ * that widen millisecond `before=` cursors by +999µs echo the cursor row itself
+ * at an exact page boundary, so a same-ms echo of the cursor row alone is NOT
+ * treated as an ignored cursor.
  */
 export function cursorWasIgnored(
   page: SessionRecord[],
@@ -83,9 +91,12 @@ export function cursorWasIgnored(
   seenIds: ReadonlySet<string>
 ): boolean {
   if (page.length === 0) return false;
-  const ms = cursorMs(cursor);
-  return (
-    page.some((r) => parseServerTimestampMs(r.startedAt) > ms) ||
-    page.every((r) => seenIds.has(r.sessionId))
+  const { ms, sessionId: cursorId } = parseLegacyCursor(cursor);
+  if (page.some((r) => parseServerTimestampMs(r.startedAt) > ms)) {
+    return true;
+  }
+  const withoutCursorEcho = page.filter(
+    (r) => !(r.sessionId === cursorId && parseServerTimestampMs(r.startedAt) === ms)
   );
+  return withoutCursorEcho.length > 0 && withoutCursorEcho.every((r) => seenIds.has(r.sessionId));
 }

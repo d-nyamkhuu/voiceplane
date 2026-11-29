@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePoll } from "../hooks/usePoll";
 import { useSessionList } from "./useSessionList";
 import {
   Activity,
@@ -68,16 +69,27 @@ export function Sessions({
   const toast = useToast();
   const activeNs = getActiveNamespace();
   const [analytics, setAnalytics] = useState<SessionAnalytics | null>(null);
+  const [analyticsRefreshSeq, setAnalyticsRefreshSeq] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [recordings, setRecordings] = useState<Record<string, string>>({});
-  const [stoppedRecordingIds, setStoppedRecordingIds] = useState<Record<string, boolean>>({});
+  const [recordingOverrides, setRecordingOverrides] = useState<Record<string, string | null>>({});
   const [statusFilter, setStatusFilter] = useState<string>(initialStatusFilter || "all");
+  const [prevInitialStatusFilter, setPrevInitialStatusFilter] = useState<string | null | undefined>(
+    initialStatusFilter
+  );
+  if (initialStatusFilter !== prevInitialStatusFilter) {
+    setPrevInitialStatusFilter(initialStatusFilter);
+    if (initialStatusFilter) {
+      setStatusFilter(initialStatusFilter);
+    }
+  }
   const [query, setQuery] = useState("");
   const [stopTarget, setStopTarget] = useState<SessionRecord | null>(null);
   const [timelineSession, setTimelineSession] = useState<SessionRecord | null>(null);
   const [stopping, setStopping] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const analyticsAbortRef = useRef<AbortController | null>(null);
+  const analyticsReqIdRef = useRef(0);
 
   useEffect(() => {
     const id = setTimeout(() => setDebouncedQuery(query.trim()), SEARCH_DEBOUNCE_MS);
@@ -85,7 +97,7 @@ export function Sessions({
   }, [query]);
 
   // Status and search are applied by the gateway; the newest page is polled and
-  // older rows load on demand (keyset `before` cursor).
+  // older rows load on demand (keyset `cursor` / `before` cursor).
   const {
     rows: sessions,
     visibleRows: filtered,
@@ -105,51 +117,44 @@ export function Sessions({
     refreshSeq,
     onUnauthorized
   });
-  const onRefresh = () => void reload();
+  const onRefresh = useCallback(() => {
+    void reload();
+    setAnalyticsRefreshSeq((n) => n + 1);
+  }, [reload]);
 
   useEffect(() => {
     if (initialStatusFilter) {
-      setStatusFilter(initialStatusFilter);
       onConsumeStatusFilter?.();
     }
   }, [initialStatusFilter, onConsumeStatusFilter]);
 
-  // Initialize/persist active recording state from session metadata (`egressIds` / `activeEgressId`).
-  useEffect(() => {
-    setRecordings((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const s of sessions) {
-        if (s.status !== "active") {
-          if (next[s.sessionId]) {
-            delete next[s.sessionId];
-            changed = true;
-          }
-          continue;
-        }
-        if (stoppedRecordingIds[s.sessionId] || next[s.sessionId]) continue;
-        const meta = s.metadata || {};
-        const egressIds = Array.isArray(meta.egressIds) ? (meta.egressIds as unknown[]) : [];
-        const activeEgress =
-          typeof meta.activeEgressId === "string" && meta.activeEgressId
-            ? meta.activeEgressId
-            : egressIds.length > 0
-              ? String(egressIds[egressIds.length - 1] || "")
-              : "";
-        if (activeEgress) {
-          next[s.sessionId] = activeEgress;
-          changed = true;
-        }
+  // Derive active recording state from session metadata (`egressIds` / `activeEgressId`)
+  // merged with local start/stop overrides so UI updates immediately without syncing via effect.
+  const recordings = useMemo(() => {
+    const next: Record<string, string> = {};
+    for (const s of sessions) {
+      if (s.status !== "active") continue;
+      if (Object.prototype.hasOwnProperty.call(recordingOverrides, s.sessionId)) {
+        const override = recordingOverrides[s.sessionId];
+        if (override) next[s.sessionId] = override;
+        continue;
       }
-      return changed ? next : prev;
-    });
-  }, [sessions, stoppedRecordingIds]);
+      const meta = s.metadata || {};
+      const egressIds = Array.isArray(meta.egressIds) ? (meta.egressIds as unknown[]) : [];
+      const activeEgress =
+        typeof meta.activeEgressId === "string" && meta.activeEgressId
+          ? meta.activeEgressId
+          : egressIds.length > 0
+            ? String(egressIds[egressIds.length - 1] || "")
+            : "";
+      if (activeEgress) {
+        next[s.sessionId] = activeEgress;
+      }
+    }
+    return next;
+  }, [sessions, recordingOverrides]);
 
   const hasActiveSessions = sessions.some((s) => s.status === "active");
-  const sessionsFingerprint = sessions
-    .slice(0, 20)
-    .map((s) => `${s.sessionId}:${s.status}`)
-    .join("|");
 
   useEffect(() => {
     if (!hasActiveSessions) return;
@@ -157,15 +162,43 @@ export function Sessions({
     return () => clearInterval(id);
   }, [hasActiveSessions]);
 
-  useEffect(() => {
+  const pollAnalytics = useCallback(async () => {
+    analyticsAbortRef.current?.abort();
     const controller = new AbortController();
-    api
+    analyticsAbortRef.current = controller;
+    const reqId = ++analyticsReqIdRef.current;
+    try {
+      const res = await api.getSessionAnalytics(controller.signal);
+      if (reqId === analyticsReqIdRef.current && !controller.signal.aborted) {
+        setAnalytics(res);
+      }
+    } catch (err) {
+      if (
+        reqId !== analyticsReqIdRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      setAnalytics(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    analyticsAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyticsAbortRef.current = controller;
+    const reqId = ++analyticsReqIdRef.current;
+    void api
       .getSessionAnalytics(controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) setAnalytics(res);
+        if (reqId === analyticsReqIdRef.current && !controller.signal.aborted) {
+          setAnalytics(res);
+        }
       })
       .catch((err) => {
         if (
+          reqId !== analyticsReqIdRef.current ||
           controller.signal.aborted ||
           (err instanceof DOMException && err.name === "AbortError")
         ) {
@@ -175,8 +208,14 @@ export function Sessions({
       });
     return () => {
       controller.abort();
+      analyticsReqIdRef.current += 1;
     };
-  }, [activeNs, sessionsFingerprint]);
+  }, [activeNs, refreshSeq, analyticsRefreshSeq]);
+
+  usePoll(pollAnalytics, {
+    baseMs: Math.max(pollIntervalMs, 15_000),
+    enabled: !liveSyncPaused
+  });
 
   async function confirmStop() {
     if (!stopTarget) return;
@@ -201,23 +240,13 @@ export function Sessions({
     try {
       if (activeEgress) {
         await api.stopSessionRecording(s.sessionId, activeEgress);
-        setStoppedRecordingIds((prev) => ({ ...prev, [s.sessionId]: true }));
-        setRecordings((prev) => {
-          const copy = { ...prev };
-          delete copy[s.sessionId];
-          return copy;
-        });
+        setRecordingOverrides((prev) => ({ ...prev, [s.sessionId]: null }));
         toast.info("Recording stopped", `Egress ${activeEgress} saved.`);
         onRefresh();
       } else {
         const res = await api.startSessionRecording(s.sessionId, true);
         const egressId = String(res.egress_id || res.egressId || "active");
-        setStoppedRecordingIds((prev) => {
-          const copy = { ...prev };
-          delete copy[s.sessionId];
-          return copy;
-        });
-        setRecordings((prev) => ({ ...prev, [s.sessionId]: egressId }));
+        setRecordingOverrides((prev) => ({ ...prev, [s.sessionId]: egressId }));
         toast.success("Recording started", `Call recording (${egressId}) active.`);
         onRefresh();
       }

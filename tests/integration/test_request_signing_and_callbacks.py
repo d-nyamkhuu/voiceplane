@@ -103,8 +103,10 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
                 await client.post(
                     path,
                     content=body,
-                    headers={"X-Voiceplane-Callback-Token": good_tok,
-                             "Content-Type": "application/json"},
+                    headers={
+                        "X-Voiceplane-Callback-Token": good_tok,
+                        "Content-Type": "application/json",
+                    },
                 )
             ).status_code == 401
             # Token minted with a runner-visible/session key is rejected
@@ -210,7 +212,9 @@ async def test_runner_requires_session_token_and_command_key(asgi_client, monkey
         assert (await c.get("/docs")).status_code in (401, 404)
         assert (await c.delete("/api/whip")).status_code == 401
         runner._active_request = ActivatePodRequest(
-            sessionId="s", agentName="a", transport=TransportType.SMALLWEBRTC,
+            sessionId="s",
+            agentName="a",
+            transport=TransportType.SMALLWEBRTC,
             sessionAccessToken="right-token",
         )
         assert (

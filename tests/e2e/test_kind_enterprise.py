@@ -274,11 +274,7 @@ def _sigv4_headers(
         )
     else:
         canonical_query = ""
-    canonical_headers = (
-        f"host:{host}\n"
-        f"x-amz-content-sha256:{payload_hash}\n"
-        f"x-amz-date:{amz_date}\n"
-    )
+    canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
     signed_headers = "host;x-amz-content-sha256;x-amz-date"
     canonical_req = "\n".join(
         [
@@ -327,6 +323,7 @@ async def _s3_req(
 async def _ensure_enterprise_bot_warm(
     client: httpx.AsyncClient, hdrs: dict[str, str], agent_name: str, min_agents: int = 2
 ) -> None:
+    runner_image = f"voiceplane/runner-base:{os.environ.get('IMAGE_TAG', 'dev')}"
     deploy = await client.post(
         "/v1/agents",
         json={
@@ -334,7 +331,7 @@ async def _ensure_enterprise_bot_warm(
             "namespace": AGENTS_NS,
             "botCode": _INLINE_SIP_E2E_BOT,
             "spec": {
-                "image": "voiceplane/runner-base:dev",
+                "image": runner_image,
                 "agentProfile": "agent-1x",
                 "scaling": {"minAgents": min_agents, "maxAgents": max(4, min_agents + 1)},
                 "transports": {"default": "livekit"},
@@ -866,8 +863,12 @@ async def test_kind_livekit_egress_s3_call_recording() -> None:
             assert rec_r.status_code == 200, (
                 f"Start recording failed ({rec_r.status_code}): {rec_r.text}\n"
                 + _kubectl(
-                    "-n", "voiceplane-system", "logs", "deploy/voiceplane-livekit-egress",
-                    "--tail=80", check=False,
+                    "-n",
+                    "voiceplane-system",
+                    "logs",
+                    "deploy/voiceplane-livekit-egress",
+                    "--tail=80",
+                    check=False,
                 ).stdout
             )
             egress_id = rec_r.json().get("egress_id")
@@ -904,8 +905,12 @@ async def test_kind_livekit_egress_s3_call_recording() -> None:
             assert found_key is not None, (
                 f"No .ogg recording for session {sid} found in S3 bucket '{S3_BUCKET}'.\n"
                 + _kubectl(
-                    "-n", "voiceplane-system", "logs", "deploy/voiceplane-livekit-egress",
-                    "--tail=80", check=False,
+                    "-n",
+                    "voiceplane-system",
+                    "logs",
+                    "deploy/voiceplane-livekit-egress",
+                    "--tail=80",
+                    check=False,
                 ).stdout
             )
             obj = await _s3_req(client, "GET", f"/{S3_BUCKET}/{found_key}")

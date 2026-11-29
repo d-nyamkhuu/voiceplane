@@ -157,11 +157,7 @@ def _detect_dynamic_provider(
         config.get("CLOUDFLARE_TURN_KEY_ID") or config.get("CLOUDFLARE_TURN_TOKEN_ID")
     ) and config.get("CLOUDFLARE_TURN_API_TOKEN"):
         return "cloudflare"
-    if (
-        config.get("XIRSYS_IDENT")
-        and config.get("XIRSYS_SECRET")
-        and config.get("XIRSYS_CHANNEL")
-    ):
+    if config.get("XIRSYS_IDENT") and config.get("XIRSYS_SECRET") and config.get("XIRSYS_CHANNEL"):
         return "xirsys"
     if (
         (config.get("TWILIO_NTS_ENABLED") or "").strip().lower() == "true"
@@ -200,9 +196,7 @@ async def fetch_dynamic_ice_servers(
             app = (cfg.get("METERED_APP_NAME") or "").strip()
             api_key = (cfg.get("METERED_API_KEY") or "").strip()
             if not app or not api_key or not _SAFE_SLUG_RE.match(app):
-                raise ValueError(
-                    "Metered TURN requires valid METERED_APP_NAME and METERED_API_KEY"
-                )
+                raise ValueError("Metered TURN requires valid METERED_APP_NAME and METERED_API_KEY")
             url = f"https://{app}.metered.live/api/v1/turn/credentials?apiKey={api_key}"
 
     elif resolved == "cloudflare":
@@ -273,9 +267,7 @@ async def fetch_dynamic_ice_servers(
     )
     async with client_cm as client:
         try:
-            resp = await client.request(
-                method, url, headers=headers, json=json_body, auth=auth
-            )
+            resp = await client.request(method, url, headers=headers, json=json_body, auth=auth)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             # httpx puts the full URL in the message, and Metered's carries ?apiKey=. Re-raise
@@ -322,9 +314,7 @@ async def resolve_session_ice_servers(
     #    unless explicitly requested without static fallback)
     dynamic_servers: list[dict[str, Any]] = []
     cred_url = (
-        sw.iceCredentialsUrl
-        or cfg.get("WEBRTC_ICE_CREDENTIALS_URL")
-        or default_credentials_url
+        sw.iceCredentialsUrl or cfg.get("WEBRTC_ICE_CREDENTIALS_URL") or default_credentials_url
     )
     if _detect_dynamic_provider(sw.iceProvider, cred_url, cfg):
         try:
@@ -383,9 +373,7 @@ def _with_turn_credentials(
         return client_ice, pod_ice
     ttl = max(60, cfg.turn_credential_ttl_seconds)
     user, cred = _turn_rest_credentials(cfg.turn_shared_secret, f"c-{session_id[:12]}", ttl)
-    bot_user, bot_cred = _turn_rest_credentials(
-        cfg.turn_shared_secret, f"b-{session_id[:12]}", ttl
-    )
+    bot_user, bot_cred = _turn_rest_credentials(cfg.turn_shared_secret, f"b-{session_id[:12]}", ttl)
     client_entry = {"urls": cfg.parsed_turn_urls(), "username": user, "credential": cred}
     pod_entry = {
         "urls": cfg.parsed_internal_turn_urls(),

@@ -19,17 +19,19 @@ PYTEST="${ROOT_DIR}/.venv/bin/pytest"
 source "${ROOT_DIR}/deploy/kind/scripts/lib.sh"
 
 PF_PIDS=()
+PF_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vp-pf.XXXXXX")"
 cleanup() {
   for pid in "${PF_PIDS[@]:-}"; do
     kill "${pid}" 2>/dev/null || true
   done
+  rm -rf "${PF_LOG_DIR}"
   if [ "${CLEANUP_TEST_DEPS}" = "1" ]; then
     kubectl delete namespace voiceplane-test-deps --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
-echo "==> [1/8] Ensuring kind cluster '${CLUSTER_NAME}' exists..."
+echo "==> [1/9] Ensuring kind cluster '${CLUSTER_NAME}' exists..."
 if ! kind get clusters | grep -qx "${CLUSTER_NAME}"; then
   kind create cluster --name "${CLUSTER_NAME}" --config "${ROOT_DIR}/deploy/kind/kind-config.yaml"
 else
@@ -37,7 +39,7 @@ else
 fi
 
 if [ "${SKIP_BUILD}" != "1" ]; then
-  echo "==> [2/8] Building and loading Voiceplane images (tag=${IMAGE_TAG})..."
+  echo "==> [2/9] Building and loading Voiceplane images (tag=${IMAGE_TAG})..."
   for target in operator gateway runner-base; do
     docker build --target "${target}" -t "voiceplane/${target}:${IMAGE_TAG}" -f "${ROOT_DIR}/deploy/docker/python.Dockerfile" "${ROOT_DIR}"
   done
@@ -47,12 +49,12 @@ if [ "${SKIP_BUILD}" != "1" ]; then
     kind load docker-image "voiceplane/${img}:${IMAGE_TAG}" --name "${CLUSTER_NAME}"
   done
 else
-  echo "==> [2/8] SKIP_BUILD=1: reusing existing Voiceplane images in kind."
+  echo "==> [2/9] SKIP_BUILD=1: reusing existing Voiceplane images in kind."
 fi
 
 # Public dependency images: preloading only saves the nodes a pull, so it is best-effort (our own
 # voiceplane/* images above are single-platform and must load).
-echo "==> [3/8] Preloading enterprise dependency images into kind '${CLUSTER_NAME}' (best-effort)..."
+echo "==> [3/9] Preloading enterprise dependency images into kind '${CLUSTER_NAME}' (best-effort)..."
 ENTERPRISE_IMAGES=(
   "postgres:17.12-alpine"
   "ghcr.io/dexidp/dex:v2.41.1"
@@ -66,23 +68,23 @@ for img in "${ENTERPRISE_IMAGES[@]}"; do
   preload_public_image "${img}" "${CLUSTER_NAME}"
 done
 
-echo "==> [4/8] Deploying declarative test dependencies in namespace 'voiceplane-test-deps'..."
+echo "==> [4/9] Deploying declarative test dependencies in namespace 'voiceplane-test-deps'..."
 kubectl create namespace voiceplane-system --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f "${ROOT_DIR}/deploy/kind/enterprise/test-deps.yaml"
+sed "s|\${IMAGE_TAG}|${IMAGE_TAG}|g" "${ROOT_DIR}/deploy/kind/enterprise/test-deps.yaml" | kubectl apply -f -
 
 for dep in dex rustfs webhook-sink asterisk keycloak; do
   echo "    Waiting for deployment/${dep}..."
   kubectl -n voiceplane-test-deps rollout status "deployment/${dep}" --timeout="${ROLLOUT_TIMEOUT}"
 done
 
-echo "==> [5/8] Starting loopback port-forwards to Dex, Keycloak, RustFS, and Webhook Sink..."
-kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/dex 15556:5556 >/tmp/vp-pf-dex.log 2>&1 &
+echo "==> [5/9] Starting loopback port-forwards to Dex, Keycloak, RustFS, and Webhook Sink..."
+kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/dex 15556:5556 >"${PF_LOG_DIR}/dex.log" 2>&1 &
 PF_PIDS+=($!)
-kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/keycloak 18080:8080 >/tmp/vp-pf-kc.log 2>&1 &
+kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/keycloak 18080:8080 >"${PF_LOG_DIR}/kc.log" 2>&1 &
 PF_PIDS+=($!)
-kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/rustfs 19000:9000 >/tmp/vp-pf-s3.log 2>&1 &
+kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/rustfs 19000:9000 >"${PF_LOG_DIR}/s3.log" 2>&1 &
 PF_PIDS+=($!)
-kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/webhook-sink 18081:8080 >/tmp/vp-pf-sink.log 2>&1 &
+kubectl -n voiceplane-test-deps port-forward --address 127.0.0.1 svc/webhook-sink 18081:8080 >"${PF_LOG_DIR}/sink.log" 2>&1 &
 PF_PIDS+=($!)
 
 for port in 15556 18080 19000 18081; do
@@ -94,7 +96,7 @@ for port in 15556 18080 19000 18081; do
   done
 done
 
-echo "==> [6/8] Extracting Keycloak SAML X.509 signing cert and installing Voiceplane Enterprise Helm release..."
+echo "==> [6/9] Extracting Keycloak SAML X.509 signing cert and installing Voiceplane Enterprise Helm release..."
 KC_CERT=$(python3 - <<'PY'
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -139,12 +141,43 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 
-echo "==> [7/8] Running enterprise E2E pytest suite against http://localhost:8000..."
-VOICEPLANE_KIND_ENTERPRISE_E2E=1 "${PYTEST}" "${ROOT_DIR}/tests/e2e/test_kind_enterprise.py" -v -s
+echo "==> [7/9] Running enterprise E2E pytest suite against http://localhost:8000..."
+VOICEPLANE_KIND_ENTERPRISE_E2E=1 IMAGE_TAG="${IMAGE_TAG}" "${PYTEST}" "${ROOT_DIR}/tests/e2e/test_kind_enterprise.py" -v -s
 
 if [ "${SKIP_UI_E2E:-0}" != "1" ]; then
-  echo "==> [8/8] Running the Playwright dashboard UI suite..."
-  bash "${ROOT_DIR}/deploy/kind/scripts/kind-e2e-ui.sh"
+  echo "==> [8/9] Running the Playwright dashboard UI suite..."
+  CLUSTER_NAME="${CLUSTER_NAME}" bash "${ROOT_DIR}/deploy/kind/scripts/kind-e2e-ui.sh"
+fi
+
+if [ "${SKIP_UPGRADE_ROLLBACK_E2E:-0}" != "1" ]; then
+  echo "==> [9/9] Verifying Helm upgrade (pre-upgrade migrations hook) and helm rollback..."
+  PRE_UPGRADE_REV=$(helm history voiceplane -n voiceplane-system --max 1 -o json \
+    | python3 -c "import json, sys; print(json.load(sys.stdin)[0]['revision'])")
+  [ -n "${PRE_UPGRADE_REV}" ] || { echo "Failed to read Helm release revision" >&2; exit 1; }
+  helm upgrade voiceplane "${ROOT_DIR}/charts/voiceplane" \
+    --namespace voiceplane-system \
+    -f "${ROOT_DIR}/deploy/kind/values-kind.yaml" \
+    -f "${ROOT_DIR}/deploy/kind/values-kind-enterprise.yaml" \
+    "${API_SERVER_ARGS[@]}" \
+    --set "operator.image.tag=${IMAGE_TAG}" \
+    --set "gateway.image.tag=${IMAGE_TAG}" \
+    --set "dashboard.image.tag=${IMAGE_TAG}" \
+    --set "gateway.runnerImage.tag=${IMAGE_TAG}" \
+    --set-string "gateway.auth.saml.idpX509Cert=${KC_CERT}" \
+    --set-string "gateway.podAnnotations.voiceplane-e2e-upgrade=rev2" \
+    --wait --timeout "${HELM_TIMEOUT}"
+  kubectl -n voiceplane-system rollout status deployment/voiceplane-gateway --timeout="${ROLLOUT_TIMEOUT}"
+  curl -fsS http://localhost:8000/healthz >/dev/null
+  helm test voiceplane -n voiceplane-system
+
+  echo "    Rolling back Voiceplane release to revision ${PRE_UPGRADE_REV}..."
+  helm rollback voiceplane "${PRE_UPGRADE_REV}" \
+    --namespace voiceplane-system \
+    --wait --timeout "${HELM_TIMEOUT}"
+  kubectl -n voiceplane-system rollout status deployment/voiceplane-gateway --timeout="${ROLLOUT_TIMEOUT}"
+  curl -fsS http://localhost:8000/healthz >/dev/null
+  helm test voiceplane -n voiceplane-system
+  echo "    Upgrade + rollback verified cleanly!"
 fi
 echo ""
 echo "ALL KIND ENTERPRISE E2E CHECKS PASSED!"

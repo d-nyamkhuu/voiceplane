@@ -14,6 +14,7 @@ from voiceplane_common.crd import (
     SessionSpec,
     VoiceAgentSpec,
     build_canary_pod_spec,
+    compute_canary_revision,
     compute_revision,
 )
 from voiceplane_operator.pod_builder import PodSpecRejected, build_agent_pod_manifest
@@ -203,10 +204,12 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         ),
     )
     stable_rev = compute_revision(spec)
+    canary_rev = compute_canary_revision(spec)
+    assert canary_rev is not None
 
     # Initial warm-up splits 4 minAgents -> 3 stable + 1 canary
     init_plan = plan_reconciliation(spec=spec, pods=[], now=1000.0)
-    assert init_plan.canary_revision == "canary0001"
+    assert init_plan.canary_revision == canary_rev
     assert init_plan.pods_to_create == 3
     assert init_plan.canary_pods_to_create == 1
 
@@ -215,7 +218,7 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         PodSnapshot(
             name="canary-active",
             namespace="voiceplane-agents",
-            revision="canary0001",
+            revision=canary_rev,
             state=PodState.ACTIVE,
             phase="Running",
             ready=True,
@@ -225,7 +228,7 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         PodSnapshot(
             name="canary-warm",
             namespace="voiceplane-agents",
-            revision="canary0001",
+            revision=canary_rev,
             state=PodState.WARM,
             phase="Running",
             ready=True,
@@ -252,14 +255,13 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
     manifest = build_agent_pod_manifest(
         agent_name="voice-agent",
         namespace="voiceplane-agents",
-        revision="canary0001",
+        revision=canary_rev,
         spec=canary_pod_spec,
         owner_uid="uid-456",
     )
     assert manifest["spec"]["containers"][0]["image"] == "repo/voice-bot:v2-canary"
     assert (
-        manifest["spec"]["volumes"][0]["configMap"]["name"]
-        == "voiceplane-code--voice-agent-canary"
+        manifest["spec"]["volumes"][0]["configMap"]["name"] == "voiceplane-code--voice-agent-canary"
     )
 
     bad_spec = canary_pod_spec.model_copy(update={"codeConfigMap": "kube-root-ca.crt"})
@@ -267,7 +269,7 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         build_agent_pod_manifest(
             agent_name="voice-agent",
             namespace="voiceplane-agents",
-            revision="canary0001",
+            revision=canary_rev,
             spec=bad_spec,
         )
         raise AssertionError("Expected PodSpecRejected for unmanaged ConfigMap")
@@ -301,9 +303,7 @@ def test_operator_detects_rewritten_isolation_policy() -> None:
     )
     assert not policy_spec_enforces(expected, {**expected, "ingress": [{}]})
     assert not policy_spec_enforces(expected, {**expected, "podSelector": {"matchLabels": {}}})
-    assert not policy_spec_enforces(
-        expected, {**expected, "egress": [*expected["egress"], {}]}
-    )
+    assert not policy_spec_enforces(expected, {**expected, "egress": [*expected["egress"], {}]})
 
 
 # Post-remediation review 2026-11-24, finding E4.

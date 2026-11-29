@@ -9,7 +9,6 @@ import hmac
 import json
 import logging
 import posixpath
-import re
 import secrets
 import time
 import uuid
@@ -30,7 +29,7 @@ from voiceplane_common.auth import (
 )
 from voiceplane_common.constants import TELEPHONY_PROVIDERS as _TELEPHONY_PROVIDER_TUPLE
 from voiceplane_common.constants import ReusePolicy, TransportType
-from voiceplane_common.crd import compute_revision
+from voiceplane_common.crd import compute_canary_revision, compute_revision
 from voiceplane_common.models import (
     ActivatePodRequest,
     OutboundDialRequest,
@@ -58,6 +57,7 @@ from voiceplane_gateway.deps import Ctx, get_ctx
 from voiceplane_gateway.metrics import SESSIONS_ACTIVE, SESSIONS_STARTED
 from voiceplane_gateway.org_quota import (
     ensure_seeded,
+    org_active_sessions_key,
     release_org_session,
     reserve_org_session,
 )
@@ -84,15 +84,14 @@ from voiceplane_gateway.timeline_privacy import (
 )
 from voiceplane_gateway.transports import daily, livekit, moq, sip, smallwebrtc, websocket
 from voiceplane_gateway.transports.livekit import (
-    LIVEKIT_ROOM_NS_SEPARATOR,
+    livekit_room_for as livekit_room_for,
+)
+from voiceplane_gateway.transports.livekit import (
     livekit_room_lock_key,
     livekit_sip_dispatched_key,
     mint_livekit_token,
     resolve_agent_livekit_provisioner,
     verify_livekit_webhook_jwt,
-)
-from voiceplane_gateway.transports.livekit import (
-    livekit_room_for as livekit_room_for,
 )
 from voiceplane_gateway.transports.session import SessionStart, collect_agent_secret_config
 from voiceplane_gateway.transports.websocket import (
@@ -101,13 +100,11 @@ from voiceplane_gateway.transports.websocket import (
     http_to_ws,
     proxy_websocket_to_pod,
     read_telephony_handshake,
+    track_proxied_websocket,
 )
 from voiceplane_gateway.webhooks import emit_event
 
 logger = logging.getLogger("voiceplane_gateway.routes.public")
-
-# A Kubernetes namespace name (RFC 1123 label).
-_DNS_LABEL_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
 router = APIRouter()
 
@@ -405,7 +402,9 @@ async def _enforce_org_session_quotas(
     used_concurrent = usage.activeSessions
     if quota.max_concurrent_sessions is not None:
         if session_id is not None:
-            if usage.activeSessions:
+            if usage.activeSessions and not await ctx.redis.exists(
+                org_active_sessions_key(namespace)
+            ):
                 active = await ctx.sessions.list_sessions(
                     status="active",
                     namespace=namespace,
@@ -512,23 +511,22 @@ async def _enforce_org_session_quotas(
         )
 
 
-def _select_release_track(
-    spec: Any, canary_header: str | None = None
-) -> tuple[str | None, str]:
+def _select_release_track(spec: Any, canary_header: str | None = None) -> tuple[str | None, str]:
     """Choose (target_revision_override, release_track) based on canary weight or header."""
     canary = getattr(spec, "canary", None)
     stable_rev = compute_revision(spec)
-    if canary is None or canary.weight <= 0 or canary.revision == stable_rev:
+    canary_rev = compute_canary_revision(spec) if canary is not None else None
+    if canary is None or canary_rev is None:
         return None, "stable"
 
     override = (canary_header or "").strip().lower()
     if override in ("always", "canary", "true", "1"):
-        return canary.revision, "canary"
+        return canary_rev, "canary"
     if override in ("never", "stable", "false", "0"):
         return stable_rev, "stable"
 
     if canary.weight >= 100 or secrets.randbelow(100) < canary.weight:
-        return canary.revision, "canary"
+        return canary_rev, "canary"
     return stable_rev, "stable"
 
 
@@ -556,9 +554,7 @@ async def _start_agent_session(
     ):
         raise HTTPException(
             status_code=403,
-            detail=(
-                f"Telephony provider '{telephony_provider}' is not enabled for '{agent_name}'"
-            ),
+            detail=(f"Telephony provider '{telephony_provider}' is not enabled for '{agent_name}'"),
         )
 
     # Resolve transport: explicit flags take precedence, then transport field, then agent default
@@ -661,9 +657,7 @@ async def _start_agent_session(
                     agent=agent_name,
                     pod_name=claimed.pod_name,
                     revision=claimed.revision,
-                    reuse_policy=(
-                        ReusePolicy.NEVER if activation_sent else ReusePolicy.COOLDOWN
-                    ),
+                    reuse_policy=(ReusePolicy.NEVER if activation_sent else ReusePolicy.COOLDOWN),
                     cooldown_seconds=spec.scaling.cooldownSeconds,
                 )
             except Exception:
@@ -949,12 +943,12 @@ def _match_sip_dispatch_rule(
 ) -> tuple[str, str] | None:
     """Find the dispatch rule that created ``room_name`` and return ``(agent, namespace)``.
 
-    An exact ``sip.ruleID`` match wins. Without one, a ``room_prefix`` match is accepted only
-    when the rule carries both an agent and a namespace, and the room isn't named like another
-    tenant's gateway room (``<namespace>_...``): otherwise a tenant could pick a prefix that
-    matches someone else's rooms and get its bot minted into their calls.
+    Requires an exact ``sip.ruleID`` match: dial-out and warm-transfer SIP participants carry
+    no ``sip.ruleID`` and must never match an inbound dispatch rule by room prefix (M-10).
     """
-    prefix_match: tuple[str, str] | None = None
+    _ = room_name
+    if not rule_id:
+        return None
     for item in rules:
         if not isinstance(item, dict):
             continue
@@ -964,37 +958,12 @@ def _match_sip_dispatch_rule(
         if not agent or not ns:
             continue
         item_id = str(item.get("sip_dispatch_rule_id") or "")
-        if rule_id:
-            if item_id == rule_id:
-                return agent, ns
-            continue
-        rule_obj = item.get("rule") if isinstance(item.get("rule"), dict) else {}
-        indiv = (
-            rule_obj.get("dispatch_rule_individual")
-            if isinstance(rule_obj.get("dispatch_rule_individual"), dict)
-            else {}
-        )
-        prefix = str(indiv.get("room_prefix") or "")
-        if not prefix or not room_name.startswith(prefix):
-            continue
-        head, sep, _ = room_name.partition(LIVEKIT_ROOM_NS_SEPARATOR)
-        if sep and _DNS_LABEL_RE.fullmatch(head) and head != ns:
-            continue
-        if prefix_match is None:
-            prefix_match = (agent, ns)
-        elif prefix_match != (agent, ns):
-            # Several tenants' rules share this prefix: without sip.ruleID there's no safe pick.
-            logger.warning(
-                "SIP room %s matches dispatch rules of more than one agent; not dispatching",
-                room_name,
-            )
-            return None
-    return prefix_match
+        if item_id == rule_id:
+            return agent, ns
+    return None
 
 
-async def handle_livekit_webhook_request(
-    ctx: GatewayContext, request: Request
-) -> dict[str, Any]:
+async def handle_livekit_webhook_request(ctx: GatewayContext, request: Request) -> dict[str, Any]:
     """Authenticate a LiveKit Webhook event and bridge inbound SIP calls to VoiceAgent pods."""
     cfg = ctx.settings
     if not cfg.livekit_enabled or not cfg.livekit_api_key or not cfg.livekit_api_secret:
@@ -1025,9 +994,7 @@ async def handle_livekit_webhook_request(
         return {"received": True, "dispatched": False, "reason": "ignored_event"}
 
     room = payload.get("room") if isinstance(payload.get("room"), dict) else {}
-    participant = (
-        payload.get("participant") if isinstance(payload.get("participant"), dict) else {}
-    )
+    participant = payload.get("participant") if isinstance(payload.get("participant"), dict) else {}
     room_name = str(room.get("name") or "").strip()
     if not room_name:
         return {"received": True, "dispatched": False, "reason": "missing_room"}
@@ -1059,7 +1026,10 @@ async def handle_livekit_webhook_request(
         or ""
     ).strip()
 
-    if is_sip and not agent_name and ctx.livekit is not None:
+    sip_rule_id = str(
+        part_attrs.get("sip.ruleID") or part_attrs.get("sip.dispatchRuleID") or ""
+    ).strip()
+    if is_sip and not agent_name and sip_rule_id and ctx.livekit is not None:
         try:
             rules = await ctx.livekit.list_sip_dispatch_rules()
         except Exception as exc:
@@ -1071,9 +1041,7 @@ async def handle_livekit_webhook_request(
         matched = _match_sip_dispatch_rule(
             rules,
             room_name=room_name,
-            rule_id=str(
-                part_attrs.get("sip.ruleID") or part_attrs.get("sip.dispatchRuleID") or ""
-            ),
+            rule_id=sip_rule_id,
         )
         if matched is not None:
             # Agent and namespace always come from the same rule.
@@ -1092,6 +1060,16 @@ async def handle_livekit_webhook_request(
     spec = agent.spec
     if not spec.transports.livekit.enabled:
         return {"received": True, "dispatched": False, "reason": "livekit_disabled"}
+
+    # M-10: never dispatch a second bot into a room already owned by a gateway session
+    # (e.g. a dial-out or warm-transfer SIP participant joining an active room).
+    if await ctx.redis.exists(livekit_room_lock_key(room_name)):
+        return {
+            "received": True,
+            "dispatched": False,
+            "reason": "already_dispatched",
+            "roomName": room_name,
+        }
 
     session_id = str(uuid.uuid4())
     lock_ttl = spec.session.maxDurationSeconds + 300
@@ -1253,6 +1231,7 @@ async def handle_livekit_webhook_request(
                 "fromNumber": call_data.get("from_number"),
                 "toNumber": call_data.get("to_number"),
                 "autoRecord": record_audio,
+                "maxDurationSeconds": spec.session.maxDurationSeconds,
                 META_CAPTURE_TRANSCRIPTS: spec.observability.captureTranscripts,
                 META_CAPTURE_TOOL_PAYLOADS: spec.observability.captureToolPayloads,
             },
@@ -1341,14 +1320,11 @@ async def _resolve_outbound_sip_trunk_id(
         if isinstance(tid, str) and tid:
             trunks_by_id[tid] = _extract_sip_item_ns(item)
 
-    candidate = (
-        (explicit_trunk_id or "").strip()
-        or (
-            agent_cfg.get("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
-            or agent_cfg.get("SIP_OUTBOUND_TRUNK_ID")
-            or ""
-        ).strip()
-    )
+    candidate = (explicit_trunk_id or "").strip() or (
+        agent_cfg.get("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
+        or agent_cfg.get("SIP_OUTBOUND_TRUNK_ID")
+        or ""
+    ).strip()
     if candidate:
         if candidate not in trunks_by_id:
             if allow_unscoped:
@@ -1371,8 +1347,7 @@ async def _resolve_outbound_sip_trunk_id(
     raise HTTPException(
         status_code=400,
         detail=(
-            "Outbound LiveKit SIP dialout requires 'sipTrunkId' or a configured "
-            "SIP outbound trunk"
+            "Outbound LiveKit SIP dialout requires 'sipTrunkId' or a configured SIP outbound trunk"
         ),
     )
 
@@ -1452,9 +1427,7 @@ async def execute_outbound_dial(
                 status_code=502, detail=f"LiveKit SIP dialout failed: {exc}"
             ) from exc
 
-        call_id = str(
-            sip_part.get("sip_call_id") or sip_part.get("participant_id") or ""
-        ) or None
+        call_id = str(sip_part.get("sip_call_id") or sip_part.get("participant_id") or "") or None
         resolved_identity = str(sip_part.get("participant_identity") or part_identity)
         # ERR-2: the callee's phone is already ringing; a metadata write failure must not turn
         # that into a 500 the client retries (placing a second call).
@@ -1497,8 +1470,8 @@ async def execute_outbound_dial(
                 detail=f"Telephony provider 'twilio' is not enabled for '{agent_name}'",
             )
         api_base = (
-            agent_cfg.get("TWILIO_API_BASE_URL") or "https://api.twilio.com"
-        ).strip().rstrip("/")
+            (agent_cfg.get("TWILIO_API_BASE_URL") or "https://api.twilio.com").strip().rstrip("/")
+        )
         account_sid = (agent_cfg.get("TWILIO_ACCOUNT_SID") or "").strip()
         # Never send the platform's global TWILIO_AUTH_TOKEN to a tenant-overridden API base URL.
         platform_tw_token = (
@@ -1579,9 +1552,7 @@ async def execute_outbound_dial(
                 detail=f"Telephony provider 'telnyx' is not enabled for '{agent_name}'",
             )
         api_key = (agent_cfg.get("TELNYX_API_KEY") or "").strip()
-        connection_id = (
-            req.sipTrunkId or agent_cfg.get("TELNYX_CONNECTION_ID") or ""
-        ).strip()
+        connection_id = (req.sipTrunkId or agent_cfg.get("TELNYX_CONNECTION_ID") or "").strip()
         from_num = (
             req.fromNumber
             or agent_cfg.get("TELNYX_FROM_NUMBER")
@@ -1597,8 +1568,8 @@ async def execute_outbound_dial(
                 ),
             )
         api_base = (
-            agent_cfg.get("TELNYX_API_BASE_URL") or "https://api.telnyx.com"
-        ).strip().rstrip("/")
+            (agent_cfg.get("TELNYX_API_BASE_URL") or "https://api.telnyx.com").strip().rstrip("/")
+        )
         allow_hosts = ctx.settings.parsed_allowed_internal_hosts()
         if api_base != "https://api.telnyx.com":
             try:
@@ -1650,9 +1621,8 @@ async def execute_outbound_dial(
             ) from exc
 
         tx_data = tx_body.get("data") if isinstance(tx_body, dict) else {}
-        call_ctrl_id = (
-            (tx_data.get("call_control_id") if isinstance(tx_data, dict) else None)
-            or (tx_body.get("call_control_id") if isinstance(tx_body, dict) else None)
+        call_ctrl_id = (tx_data.get("call_control_id") if isinstance(tx_data, dict) else None) or (
+            tx_body.get("call_control_id") if isinstance(tx_body, dict) else None
         )
         out = OutboundDialResponse(
             sessionId=None,
@@ -1793,8 +1763,7 @@ async def execute_session_transfer(
                 session.namespace,
                 str(meta.get("sipTrunkId") or "") or None,
                 allow_unscoped=bool(
-                    principal
-                    and (principal.is_system_admin or "*" in principal.allowed_namespaces)
+                    principal and (principal.is_system_admin or "*" in principal.allowed_namespaces)
                 ),
             )
             try:
@@ -2086,9 +2055,7 @@ async def proxy_session_http(
 
     body = await _read_webhook_body_limited(request, 10 * 1024 * 1024)
     forward_headers = {
-        k: v
-        for k, v in request.headers.items()
-        if k.lower() not in _STRIPPED_PROXY_HEADERS
+        k: v for k, v in request.headers.items() if k.lower() not in _STRIPPED_PROXY_HEADERS
     }
     forward_headers.update(await _runner_headers(ctx, session_id))
 
@@ -2102,9 +2069,7 @@ async def proxy_session_http(
                 timeout=30.0,
             )
     except httpx.HTTPError as exc:
-        logger.warning(
-            "Session HTTP proxy failed for %s/%s: %s", agent_name, session_id, exc
-        )
+        logger.warning("Session HTTP proxy failed for %s/%s: %s", agent_name, session_id, exc)
         raise HTTPException(
             status_code=502, detail="Agent runner session proxy request failed"
         ) from exc
@@ -2171,11 +2136,14 @@ async def websocket_session_proxy(
         return
 
     await websocket.accept()
-    await proxy_websocket_to_pod(
-        websocket,
-        f"{claimed.ws_base_url}/ws/{session_id}",
-        pod_headers=await _runner_headers(ctx, session_id),
-    )
+    with track_proxied_websocket():
+        await _proxy_and_finish_on_connect_failure(
+            ctx,
+            websocket,
+            session_id,
+            f"{claimed.ws_base_url}/ws/{session_id}",
+            already_counted=True,
+        )
 
 
 @router.websocket("/ws/{provider}")
@@ -2211,86 +2179,97 @@ async def websocket_telephony_proxy(
 
     await websocket.accept()
 
-    requested_org = namespace or org
-    try:
-        resolved_agent, call_data, buffered = await read_telephony_handshake(
-            websocket,
-            provider=provider,
-            query_agent=agent,
-            query_namespace=requested_org,
-        )
-    except TelephonyHandshakeDisconnected:
-        logger.info("Telephony %s call hung up during the handshake; not starting it", provider)
-        return
-    except TimeoutError:
-        await websocket.close(code=1008, reason="Timed out waiting for telephony start event")
-        return
-    except ValueError as exc:
-        await websocket.close(code=1009, reason=str(exc))
-        return
+    # L-2: count accepted telephony WebSockets through handshake and pod cold-start so
+    # preStop drain waits for calls still being established, not only already-proxied ones.
+    with track_proxied_websocket():
+        requested_org = namespace or org
+        try:
+            resolved_agent, call_data, buffered = await read_telephony_handshake(
+                websocket,
+                provider=provider,
+                query_agent=agent,
+                query_namespace=requested_org,
+            )
+        except TelephonyHandshakeDisconnected:
+            logger.info("Telephony %s call hung up during the handshake; not starting it", provider)
+            return
+        except TimeoutError:
+            await websocket.close(code=1008, reason="Timed out waiting for telephony start event")
+            return
+        except ValueError as exc:
+            await websocket.close(code=1009, reason=str(exc))
+            return
 
-    if not resolved_agent:
-        await websocket.close(code=1008, reason="Could not determine target agent from handshake")
-        return
-
-    if auth_res.token_deferred:
-        deferred_token = _pop_handshake_token(call_data)
-        auth_res = (
-            await _consume_telephony_token(ctx, deferred_token)
-            if deferred_token
-            else _TelephonyAuthResult(ok=False)
-        )
-        if not auth_res.ok:
+        if not resolved_agent:
             await websocket.close(
-                code=1008, reason="A valid single-use telephony token is required"
+                code=1008, reason="Could not determine target agent from handshake"
             )
             return
-    else:
-        _pop_handshake_token(call_data)
 
-    # Enforce token-bound agent & organization isolation
-    if auth_res.token_agent and resolved_agent != auth_res.token_agent:
-        await websocket.close(code=1008, reason="Session token is not valid for target agent")
-        return
+        if auth_res.token_deferred:
+            deferred_token = _pop_handshake_token(call_data)
+            auth_res = (
+                await _consume_telephony_token(ctx, deferred_token)
+                if deferred_token
+                else _TelephonyAuthResult(ok=False)
+            )
+            if not auth_res.ok:
+                await websocket.close(
+                    code=1008, reason="A valid single-use telephony token is required"
+                )
+                return
+        else:
+            _pop_handshake_token(call_data)
 
-    raw_org = requested_org or call_data.get("namespace") or auth_res.token_namespace
-    try:
-        resolved_ns = await _resolve_org_to_namespace(ctx, str(raw_org) if raw_org else None)
-    except HTTPException as exc:
-        await websocket.close(code=1008, reason=str(exc.detail))
-        return
+        # Enforce token-bound agent & organization isolation
+        if auth_res.token_agent and resolved_agent != auth_res.token_agent:
+            await websocket.close(code=1008, reason="Session token is not valid for target agent")
+            return
 
-    if auth_res.token_namespace and resolved_ns != auth_res.token_namespace:
-        await websocket.close(
-            code=1008, reason="Session token is not valid for target organization"
-        )
-        return
-    if "*" not in auth_res.allowed_namespaces and resolved_ns not in auth_res.allowed_namespaces:
-        await websocket.close(
-            code=1008, reason="Credentials are not authorized for target organization"
-        )
-        return
+        raw_org = requested_org or call_data.get("namespace") or auth_res.token_namespace
+        try:
+            resolved_ns = await _resolve_org_to_namespace(ctx, str(raw_org) if raw_org else None)
+        except HTTPException as exc:
+            await websocket.close(code=1008, reason=str(exc.detail))
+            return
 
-    try:
-        start_resp, claimed = await _start_agent_session(
+        if auth_res.token_namespace and resolved_ns != auth_res.token_namespace:
+            await websocket.close(
+                code=1008, reason="Session token is not valid for target organization"
+            )
+            return
+        if (
+            "*" not in auth_res.allowed_namespaces
+            and resolved_ns not in auth_res.allowed_namespaces
+        ):
+            await websocket.close(
+                code=1008, reason="Credentials are not authorized for target organization"
+            )
+            return
+
+        try:
+            start_resp, claimed = await _start_agent_session(
+                ctx,
+                agent_name=resolved_agent,
+                req=StartSessionRequest(transport=TransportType.WEBSOCKET),
+                namespace=resolved_ns,
+                telephony_provider=provider,
+                call_data=call_data,
+            )
+        except HTTPException as exc:
+            await websocket.close(
+                code=1013 if exc.status_code == 429 else 1011, reason=str(exc.detail)
+            )
+            return
+
+        await _proxy_and_finish_on_connect_failure(
             ctx,
-            agent_name=resolved_agent,
-            req=StartSessionRequest(transport=TransportType.WEBSOCKET),
-            namespace=resolved_ns,
-            telephony_provider=provider,
-            call_data=call_data,
+            websocket,
+            start_resp.sessionId,
+            f"{claimed.ws_base_url}/ws/{start_resp.sessionId}",
+            initial_frames=buffered,
+            already_counted=True,
         )
-    except HTTPException as exc:
-        await websocket.close(code=1013 if exc.status_code == 429 else 1011, reason=str(exc.detail))
-        return
-
-    await _proxy_and_finish_on_connect_failure(
-        ctx,
-        websocket,
-        start_resp.sessionId,
-        f"{claimed.ws_base_url}/ws/{start_resp.sessionId}",
-        initial_frames=buffered,
-    )
 
 
 async def _proxy_and_finish_on_connect_failure(
@@ -2300,6 +2279,7 @@ async def _proxy_and_finish_on_connect_failure(
     pod_ws_url: str,
     *,
     initial_frames: list[str | bytes] | None = None,
+    already_counted: bool = False,
 ) -> None:
     """Proxy a call to its pod; if the pod side can't be reached, end the session now.
 
@@ -2312,6 +2292,7 @@ async def _proxy_and_finish_on_connect_failure(
             pod_ws_url,
             initial_frames=initial_frames,
             pod_headers=await _runner_headers(ctx, session_id),
+            count_active=not already_counted,
         )
     except (OSError, websockets_exceptions.WebSocketException) as exc:
         logger.warning("Pod WebSocket for session %s failed: %s", session_id, exc)
@@ -2355,9 +2336,7 @@ async def _handle_telephony_webhook(
         raise HTTPException(status_code=400, detail=f"Unsupported telephony provider: {provider}")
 
     webhook_tok_payload = (
-        verify_session_token(
-            ctx.settings.session_token_secret, token, expected_type="webhook"
-        )
+        verify_session_token(ctx.settings.session_token_secret, token, expected_type="webhook")
         if token
         else None
     )

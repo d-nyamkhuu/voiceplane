@@ -27,6 +27,9 @@ api_server_cidr_args() {
 # `ctr images import --all-platforms` (the store holds only this platform's layers). The nodes
 # then pull the image themselves, so a failure here only warns.
 preload_public_image() {
+  if [ "${SKIP_PRELOAD_PUBLIC:-0}" = "1" ]; then
+    return 0
+  fi
   local img="$1" cluster="$2"
   if ! docker image inspect "${img}" >/dev/null 2>&1; then
     if ! docker pull "${img}"; then

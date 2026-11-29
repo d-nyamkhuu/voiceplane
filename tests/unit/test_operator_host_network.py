@@ -215,9 +215,7 @@ class FakeCluster:
             )
         )
 
-    async def list_network_policy_for_all_namespaces(
-        self, label_selector: str, **_kw: Any
-    ) -> Any:
+    async def list_network_policy_for_all_namespaces(self, label_selector: str, **_kw: Any) -> Any:
         want = dict(kv.split("=") for kv in label_selector.split(","))
         items = [
             self._obj(b)
@@ -226,9 +224,7 @@ class FakeCluster:
         ]
         return SimpleNamespace(items=items)
 
-    async def read_namespaced_network_policy(
-        self, name: str, namespace: str, **_kw: Any
-    ) -> Any:
+    async def read_namespaced_network_policy(self, name: str, namespace: str, **_kw: Any) -> Any:
         if (namespace, name) not in self.policies:
             raise _api_error(404)
         return self._obj(self.policies[(namespace, name)])
@@ -257,9 +253,7 @@ class FakeCluster:
         stored["metadata"]["resourceVersion"] = str(self._rv)
         self.policies[(namespace, name)] = stored
 
-    async def delete_namespaced_network_policy(
-        self, name: str, namespace: str, **_kw: Any
-    ) -> None:
+    async def delete_namespaced_network_policy(self, name: str, namespace: str, **_kw: Any) -> None:
         self.calls.append(f"delete {namespace}/{name}")
         if self.policies.pop((namespace, name), None) is None:
             raise _api_error(404)
@@ -302,9 +296,10 @@ async def test_sync_creates_policies_in_release_and_every_tenant_namespace() -> 
     assert gw["metadata"]["labels"][LABEL_OWNER_NAMESPACE] == RELEASE_NS
     # Release-namespace policies go with the operator Deployment on uninstall.
     assert gw["metadata"]["ownerReferences"][0]["uid"] == "dep-uid"
-    assert "ownerReferences" not in cluster.policies[("tenant-a", HOST_NETWORK_TENANT_POLICY)][
-        "metadata"
-    ]
+    assert (
+        "ownerReferences"
+        not in cluster.policies[("tenant-a", HOST_NETWORK_TENANT_POLICY)]["metadata"]
+    )
 
 
 async def test_sync_follows_nodes_joining_and_leaving() -> None:

@@ -73,14 +73,16 @@ def client_session_token_key(session_id: str) -> str:
 
 async def post_runner_stop(
     ctx: GatewayContext, namespace: str, pod_name: str, base_url: str
-) -> None:
-    """Best-effort signed /stop to a runner pod."""
+) -> bool:
+    """Best-effort signed /stop to a runner pod. Returns True if acknowledged (2xx)."""
     try:
         headers = runner_command_headers(ctx, namespace, pod_name, b"", "/stop")
         async with runner_client(ctx) as client:
-            await client.post(f"{base_url}/stop", headers=headers, content=b"", timeout=10.0)
+            resp = await client.post(f"{base_url}/stop", headers=headers, content=b"", timeout=10.0)
+            return 200 <= resp.status_code < 300
     except Exception:
         logger.debug("Best-effort /stop to pod %s failed", pod_name)
+        return False
 
 
 async def post_runner_command(
@@ -139,17 +141,30 @@ def _release_retry_entry(session: SessionRecordResponse) -> str:
     )
 
 
+_REUSABLE_STATUSES = frozenset({"completed", "cancelled"})
+
+
 async def release_session_pod(
-    ctx: GatewayContext, session: SessionRecordResponse, *, retry: bool = False
+    ctx: GatewayContext,
+    session: SessionRecordResponse,
+    *,
+    retry: bool = False,
+    force_recycle: bool = False,
 ) -> None:
     """Release a finished session's pod; raises if the release could not be completed.
 
     On a ``retry`` the Redis half may already have succeeded the first time (ownership gone)
     with only the pod label patch failing; then the pod is labelled for recycling directly.
+    Unhealthy terminal statuses (``error``, ``timeout``) or an unacknowledged ``/stop`` force
+    ``ReusePolicy.NEVER`` so a hung or dirty runner is never recycled into the warm pool (H-8).
     """
-    reuse_policy, cooldown_seconds = await _reuse_settings(
-        ctx, session.agentName, session.namespace
-    )
+    sess_status = getattr(session, "status", None)
+    if force_recycle or (sess_status is not None and sess_status not in _REUSABLE_STATUSES):
+        reuse_policy, cooldown_seconds = ReusePolicy.NEVER, 300
+    else:
+        reuse_policy, cooldown_seconds = await _reuse_settings(
+            ctx, session.agentName, session.namespace
+        )
     released = await ctx.pool.release_pod(
         session_id=session.sessionId,
         namespace=session.namespace,
@@ -160,7 +175,12 @@ async def release_session_pod(
         cooldown_seconds=cooldown_seconds,
     )
     if retry and not released:
-        await ctx.pool.recycle_if_unowned(session.namespace, session.podName)
+        await ctx.pool.recycle_if_unowned(
+            session.namespace,
+            session.podName,
+            agent=session.agentName,
+            revision=session.revision,
+        )
 
 
 async def retry_pending_releases(ctx: GatewayContext, limit: int = 200) -> int:
@@ -215,7 +235,12 @@ async def finish_session(
     if updated is None:
         return None
 
-    sid = session.sessionId
+    # Use the freshly committed record (updated) rather than the caller's possibly stale
+    # snapshot for pod release, retry queuing, room cleanup, metrics, and webhooks (H-8).
+    effective = (
+        updated if hasattr(updated, "sessionId") and hasattr(updated, "podName") else session
+    )
+    sid = effective.sessionId
 
     async def step(name: str, coro: Any) -> bool:
         try:
@@ -225,28 +250,37 @@ async def finish_session(
             logger.warning("finish_session %s: %s failed: %s", sid, name, exc)
             return False
 
+    stop_ack = True
     if stop_runner:
+        stop_ack = False
 
         async def _stop() -> None:
+            nonlocal stop_ack
             claimed = await ctx.pool.get_session_pod(sid)
             if claimed is not None:
-                await post_runner_stop(ctx, claimed.namespace, claimed.pod_name, claimed.base_url)
+                stop_ack = await post_runner_stop(
+                    ctx, claimed.namespace, claimed.pod_name, claimed.base_url
+                )
 
         await step("runner stop", _stop())
 
-    if not await step("pod release", release_session_pod(ctx, session)):
+    force_recycle = (status not in _REUSABLE_STATUSES) or (stop_runner and not stop_ack)
+    if not await step(
+        "pod release",
+        release_session_pod(ctx, effective, force_recycle=force_recycle),
+    ):
         await step(
             "queue release retry",
-            ctx.redis.hset(RELEASE_RETRY_KEY, sid, _release_retry_entry(session)),
+            ctx.redis.hset(RELEASE_RETRY_KEY, sid, _release_retry_entry(effective)),
         )
     await step(
         "token cleanup",
         ctx.redis.delete(runner_access_token_key(sid), client_session_token_key(sid)),
     )
-    await step("quota slot release", release_org_session(ctx.redis, session.namespace, sid))
+    await step("quota slot release", release_org_session(ctx.redis, effective.namespace, sid))
 
     # roomName is gateway-owned metadata (runner metrics live under runnerMetrics)
-    meta = session.metadata or {}
+    meta = effective.metadata or {}
     room_name = meta.get("roomName")
     if isinstance(room_name, str) and room_name:
         await step(
@@ -260,7 +294,7 @@ async def finish_session(
 
             async def _delete_lk_room() -> None:
                 lk = await resolve_agent_livekit_provisioner(
-                    ctx, session.agentName, session.namespace
+                    ctx, effective.agentName, effective.namespace
                 )
                 if lk is not None:
                     await lk.delete_room_best_effort(room_name)
@@ -270,24 +304,24 @@ async def finish_session(
     daily_room_name = meta.get("dailyRoomName")
     if (
         (delete_livekit_room or stop_runner)
-        and session.transport == "daily"
+        and effective.transport == "daily"
         and isinstance(daily_room_name, str)
         and daily_room_name
     ):
 
         async def _delete_daily_room() -> None:
             daily_prov = await resolve_agent_daily_provisioner(
-                ctx, session.agentName, session.namespace
+                ctx, effective.agentName, effective.namespace
             )
             await daily_prov.delete_room_best_effort(daily_room_name)
 
         await step("Daily room delete", _delete_daily_room())
 
     try:
-        active_gauge = SESSIONS_ACTIVE.labels(agent=session.agentName)
+        active_gauge = SESSIONS_ACTIVE.labels(agent=effective.agentName)
         if active_gauge._value.get() > 0:
             active_gauge.dec()
-        SESSIONS_COMPLETED.labels(agent=session.agentName, status=status).inc()
+        SESSIONS_COMPLETED.labels(agent=effective.agentName, status=status).inc()
     except Exception:  # pragma: no cover - metrics never fail the finish
         logger.debug("Session metrics update failed", exc_info=True)
     evt = "session.error" if status == "error" else "session.completed"
@@ -298,13 +332,13 @@ async def finish_session(
             evt,
             {
                 "sessionId": sid,
-                "agentName": session.agentName,
+                "agentName": effective.agentName,
                 "status": status,
                 "durationMs": updated.durationMs,
                 "exitReason": exit_reason,
                 "metrics": runner_metrics or {},
             },
-            namespace=session.namespace,
+            namespace=effective.namespace,
         ),
     )
     return updated

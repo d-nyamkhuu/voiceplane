@@ -97,6 +97,7 @@ class LeaseLeaderElector:
                     )
         self._is_leader = False
         self._lease_expires_monotonic = 0.0
+        self._reported_leader = False
         if self._coord_api is not None and hasattr(self._coord_api, "api_client"):
             with contextlib.suppress(Exception):
                 await self._coord_api.api_client.close()
@@ -139,6 +140,7 @@ class LeaseLeaderElector:
         except ApiException as exc:
             if exc.status != 404:
                 raise
+            was_leader = self.is_leader
             body = client.V1Lease(
                 metadata=client.V1ObjectMeta(name=self.lease_name, namespace=self.namespace),
                 spec=client.V1LeaseSpec(
@@ -150,13 +152,14 @@ class LeaseLeaderElector:
             )
             try:
                 await asyncio.wait_for(
-                    self._coord_api.create_namespaced_lease(
-                        namespace=self.namespace, body=body
-                    ),
+                    self._coord_api.create_namespaced_lease(namespace=self.namespace, body=body),
                     timeout=_LEASE_API_TIMEOUT_SECONDS,
                 )
                 self._is_leader = True
                 self._lease_expires_monotonic = t_before_rpc + self.lease_duration_seconds
+                if not was_leader:
+                    # L-10: ensure _notify() fires on_change(True) after a local lease lapse.
+                    self._reported_leader = False
                 logger.info("Acquired operator Lease %s/%s", self.namespace, self.lease_name)
                 return True
             except ApiException as create_exc:
@@ -166,19 +169,20 @@ class LeaseLeaderElector:
                     return False
                 raise
 
+        t_after_read = time.monotonic()
         spec = lease.spec or client.V1LeaseSpec()
         holder = spec.holder_identity
         renew_time = spec.renew_time
         duration = spec.lease_duration_seconds or self.lease_duration_seconds
 
-        # RES-6: expiry is judged only by local monotonic time since this replica last saw the
-        # lease change (like client-go). The holder's renew_time is a value from another node's
-        # clock; comparing it with ours would let a standby whose clock runs ahead take over a
-        # live lease. A fresh standby therefore waits one full lease duration before taking over.
+        # RES-6 / L-11: expiry is judged only by local monotonic time since this replica last saw
+        # the lease change (like client-go). Record the observation timestamp AFTER the read
+        # returns so slow RPC latency cannot shave time off the standby wait, and compare against
+        # t_before_rpc (the earliest instant the latest read could reflect).
         lease_key = (holder, renew_time)
         if lease_key != self._observed_lease_key:
             self._observed_lease_key = lease_key
-            self._observed_at_monotonic = t_before_rpc
+            self._observed_at_monotonic = t_after_read
 
         monotonic_expired = (t_before_rpc - self._observed_at_monotonic) > duration
         expired = not holder or monotonic_expired
@@ -201,8 +205,11 @@ class LeaseLeaderElector:
                 self._is_leader = True
                 self._lease_expires_monotonic = t_before_rpc + self.lease_duration_seconds
                 self._observed_lease_key = (self.identity, now)
-                self._observed_at_monotonic = t_before_rpc
+                self._observed_at_monotonic = time.monotonic()
                 if not was_leader:
+                    # L-10: if leadership lapsed locally while _reported_leader stayed True,
+                    # reset _reported_leader so _notify() triggers the catch-up reconcile pass.
+                    self._reported_leader = False
                     logger.info("Became operator leader (%s)", self.identity)
                 return True
             except ApiException as replace_exc:

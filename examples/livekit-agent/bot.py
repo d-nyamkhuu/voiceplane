@@ -40,6 +40,8 @@ def _safe_hold_seconds(body: dict[str, Any], default: float) -> float:
         val = float(body.get("holdSeconds", default))
     except (TypeError, ValueError):
         return float(default)
+    if not math.isfinite(val):
+        return float(default)
     return max(1.0, min(val, 14400.0))
 
 
@@ -210,8 +212,8 @@ async def _run_pipecat_livekit_pipeline(runner_args: LiveKitRunnerArguments) -> 
         async def watch_cancel() -> None:
             cancel_task = asyncio.create_task(runner_args.cancel_event.wait())
             ended_task = asyncio.create_task(call_ended.wait())
-            idle_timeout = float(
-                runner_args.body.get("holdSeconds", runner_args.idle_timeout_seconds or 300)
+            idle_timeout = _safe_hold_seconds(
+                runner_args.body, runner_args.idle_timeout_seconds or 300
             )
 
             async def watch_idle_no_join() -> None:
@@ -290,7 +292,7 @@ async def _run_livekit_rtc_agent(args: LiveKitRunnerArguments) -> None:
     """Join LiveKit over WebRTC, greet with audio, subscribe to caller mic, and echo speech back."""
     rtc = _PREWARMED_MODELS.get("livekit_rtc")
     if rtc is None:
-        hold = float(args.body.get("holdSeconds", 120))
+        hold = _safe_hold_seconds(args.body, 120)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(args.cancel_event.wait(), timeout=hold)
         return
@@ -534,7 +536,7 @@ async def _run_livekit_rtc_agent(args: LiveKitRunnerArguments) -> None:
 
     audio_task = asyncio.create_task(stream_audio_loop())
     default_hold = float(min(args.idle_timeout_seconds or 180, 180))
-    hold = float(args.body.get("holdSeconds", default_hold))
+    hold = _safe_hold_seconds(args.body, default_hold)
     cancel_waiter = asyncio.create_task(args.cancel_event.wait())
     ended_waiter = asyncio.create_task(call_ended.wait())
     try:

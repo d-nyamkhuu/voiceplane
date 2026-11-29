@@ -40,12 +40,11 @@ def test_sec1_prefix_cannot_target_another_tenants_gateway_rooms() -> None:
     assert _match_sip_dispatch_rule(rules, room_name="acme_support", rule_id="") is None
 
 
-def test_sec1_prefix_on_own_namespace_rooms_is_allowed() -> None:
+def test_sec1_prefix_without_rule_id_is_rejected() -> None:
+    # M-10: dial-out and warm-transfer SIP participants lack sip.ruleID and join same-tenant
+    # rooms, so even same-namespace prefix fallback without sip.ruleID is refused.
     rules = [_rule("SDR_a", "acme", "bot-a", "acme")]
-    assert _match_sip_dispatch_rule(rules, room_name="acme_+1555_x", rule_id="") == (
-        "bot-a",
-        "acme",
-    )
+    assert _match_sip_dispatch_rule(rules, room_name="acme_+1555_x", rule_id="") is None
 
 
 def test_sec1_ambiguous_prefix_across_tenants_is_refused() -> None:

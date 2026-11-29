@@ -69,14 +69,15 @@ async function instrument(
           Object.defineProperty(this, "onopen", {
             configurable: true,
             get: () => desc.get!.call(this),
-            set: (fn: ((ev: Event) => void) | null) =>
+            set: (fn: ((ev: Event) => void) | null) => {
               desc.set!.call(
                 this,
                 fn
                   ? (ev: Event) =>
                       setTimeout(() => fn.call(this, ev), delayOpen)
                   : null,
-              ),
+              );
+            },
           });
         }
       }

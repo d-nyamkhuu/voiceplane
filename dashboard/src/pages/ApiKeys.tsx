@@ -326,22 +326,28 @@ export function ApiKeys({ organizations, caps, gatewayPublicUrl }: Props) {
         secretValue={createdKey?.key || ""}
         snippets={
           createdKey
-            ? [
-                {
-                  label: "cURL",
-                  code:
-                    createdKey.keyType === "public"
-                      ? `curl -X POST "${origin}/v1/public/<agent-name>/start?namespace=${encodeURIComponent(createdKey.allowedNamespaces?.[0] || activeNs)}" \\\n  -H "Authorization: Bearer ${createdKey.key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"transport": "livekit", "createLiveKitRoom": true}'`
-                      : `curl "${origin}/v1/agents?namespace=${encodeURIComponent(createdKey.allowedNamespaces?.[0] || activeNs)}" \\\n  -H "Authorization: Bearer ${createdKey.key}"`
-                },
-                {
-                  label: "CLI / Env",
-                  code:
-                    createdKey.keyType === "public"
-                      ? `export VOICEPLANE_URL="${origin}"\nexport VOICEPLANE_PUBLIC_API_KEY="${createdKey.key}"\nvoiceplane agent start <agent-name>`
-                      : `export VOICEPLANE_URL="${origin}"\nexport VOICEPLANE_PRIVATE_API_KEY="${createdKey.key}"\nvoiceplane agent list`
-                }
-              ]
+            ? (() => {
+                const concreteNs =
+                  createdKey.allowedNamespaces?.find((ns) => ns && ns !== "*") ||
+                  (activeNs && activeNs !== "*" ? activeNs : null);
+                const nsQuery = concreteNs ? `?namespace=${encodeURIComponent(concreteNs)}` : "";
+                return [
+                  {
+                    label: "cURL",
+                    code:
+                      createdKey.keyType === "public"
+                        ? `curl -X POST "${origin}/v1/public/<agent-name>/start${nsQuery}" \\\n  -H "Authorization: Bearer ${createdKey.key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"transport": "livekit", "createLiveKitRoom": true}'`
+                        : `curl "${origin}/v1/agents${nsQuery}" \\\n  -H "Authorization: Bearer ${createdKey.key}"`
+                  },
+                  {
+                    label: "CLI / Env",
+                    code:
+                      createdKey.keyType === "public"
+                        ? `export VOICEPLANE_URL="${origin}"\nexport VOICEPLANE_PUBLIC_API_KEY="${createdKey.key}"\nvoiceplane agent start <agent-name>`
+                        : `export VOICEPLANE_URL="${origin}"\nexport VOICEPLANE_PRIVATE_API_KEY="${createdKey.key}"\nvoiceplane agent list`
+                  }
+                ];
+              })()
             : undefined
         }
         onClose={() => setCreatedKey(null)}

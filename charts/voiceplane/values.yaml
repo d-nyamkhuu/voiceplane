@@ -173,11 +173,12 @@ gateway:
   # Ignored with autoscaling.enabled (the HPA owns the replica count) and with SQLite (always 1).
   replicas: 1
   # How long a gateway pod may take to stop. This bounds how long live proxied WebSocket and
-  # telephony calls survive a rollout, scale-down or node drain: on SIGTERM the gateway (with
-  # more than one replica, through its preStop hook) stops taking new sessions, waits for the
-  # proxied calls to end for up to this period minus 15 s (VOICEPLANE_SHUTDOWN_DRAIN_SECONDS, at
-  # least 5 s), then closes what is left. Raise it towards your longest call (calls may run up
-  # to 4 h); LiveKit and Daily media do not go through the gateway and are not affected.
+  # telephony calls survive a rollout, scale-down or node drain: on SIGTERM the gateway (whenever
+  # backed by PostgreSQL rather than SQLite, through its preStop hook) stops taking new sessions,
+  # waits for the proxied calls to end for up to this period minus 15 s
+  # (VOICEPLANE_SHUTDOWN_DRAIN_SECONDS, at least 5 s), then closes what is left. Raise it towards
+  # your longest call (calls may run up to 4 h); LiveKit and Daily media do not go through the
+  # gateway and are not affected.
   terminationGracePeriodSeconds: 600
   # Deployment strategy. Empty = Recreate with SQLite (one pod on a ReadWriteOnce volume), else
   # RollingUpdate with maxSurge 25% and maxUnavailable 0, so no draining pod is removed before its
@@ -213,12 +214,16 @@ gateway:
     failureThreshold: 90
   # Run the database migrations in a Helm pre-upgrade hook Job (python -m
   # voiceplane_gateway.migrations_runner with the new gateway image) before the new gateway pods
-  # start, instead of inside the first pod's startup budget. Only with an external or bundled
-  # PostgreSQL (never SQLite), only on helm upgrade (on a fresh install, and when the bundled
-  # PostgreSQL or the databaseUrl Secret key does not exist yet, the gateway migrates at startup
-  # as before), and only when Helm runs the upgrade: renders without cluster access (helm template,
-  # Argo CD, Flux) never include it, and the gateway migrates at startup. helm upgrade --timeout
-  # (5m by default) must be at least activeDeadlineSeconds, or Helm gives up first.
+  # start, instead of inside the first pod's startup budget. Rendered whenever .Release.IsUpgrade
+  # is true (helm upgrade, or helm template --is-upgrade) with an external or bundled PostgreSQL
+  # (never SQLite). Chart-managed DB credentials (gateway.databaseUrl or bundled PostgreSQL without
+  # existingSecret) are passed via a temporary hook-owned Secret so rotated credentials take effect
+  # during the hook. With cluster access, the Job is skipped on the upgrade that first enables
+  # bundled PostgreSQL (before its StatefulSet exists) or when gateway.databaseFromSecret is true
+  # and the Secret lacks databaseUrl. Standard helm template (without --is-upgrade, e.g. Argo CD /
+  # Flux) leaves .Release.IsUpgrade false so the Job is omitted and the gateway migrates at
+  # startup. helm upgrade --timeout (5m by default) must be at least activeDeadlineSeconds, or Helm
+  # gives up first.
   migrationsJob:
     enabled: true
     activeDeadlineSeconds: 600

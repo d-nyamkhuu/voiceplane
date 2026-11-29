@@ -32,8 +32,28 @@ if used >= tonumber(ARGV[2]) then
   return {0, used}
 end
 redis.call('ZADD', KEYS[1], ARGV[5], ARGV[1])
-redis.call('EXPIREAT', KEYS[1], math.floor(tonumber(ARGV[5])) + 60)
+local target_exp = math.floor(tonumber(ARGV[5])) + 60
+local desired_ttl = target_exp - math.floor(tonumber(ARGV[4]))
+if desired_ttl < 1 then desired_ttl = 1 end
+local cur_ttl = redis.call('TTL', KEYS[1])
+if cur_ttl < 0 or desired_ttl > cur_ttl then
+  redis.call('EXPIREAT', KEYS[1], target_exp)
+end
 return {1, used + 1}
+"""
+
+# Monotonically extend a key's expiry without shrinking an existing longer TTL (M-5).
+# KEYS[1] = key; ARGV = now, target_exp
+_EXTEND_EXPIREAT_LUA = """
+local target_exp = math.floor(tonumber(ARGV[2]))
+local desired_ttl = target_exp - math.floor(tonumber(ARGV[1]))
+if desired_ttl < 1 then desired_ttl = 1 end
+local cur_ttl = redis.call('TTL', KEYS[1])
+if cur_ttl < 0 or desired_ttl > cur_ttl then
+  redis.call('EXPIREAT', KEYS[1], target_exp)
+  return 1
+end
+return 0
 """
 
 
@@ -81,9 +101,10 @@ async def ensure_seeded(
     key = org_active_sessions_key(namespace)
     if await redis.exists(key) or not active_session_ids:
         return
-    expires = time.time() + max(60, ttl_seconds)
+    now = time.time()
+    expires = now + max(60, ttl_seconds)
     await redis.zadd(key, {sid: expires for sid in active_session_ids}, nx=True)
-    await redis.expireat(key, int(expires) + 60)
+    await redis.eval(_EXTEND_EXPIREAT_LUA, 1, key, str(now), str(int(expires) + 60))
 
 
 async def release_org_session(redis: Redis, namespace: str, session_id: str) -> None:
