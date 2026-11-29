@@ -1,5 +1,13 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
-import { ADMIN_EMAIL, apiFromPage, failOnPageErrors, openSection, uniqueName } from "./support";
+import {
+  ADMIN_EMAIL,
+  apiFromPage,
+  ensureAgent,
+  failOnPageErrors,
+  openSection,
+  uniqueName
+} from "./support";
 
 const NS = "voiceplane-agents";
 
@@ -30,23 +38,29 @@ test("switching to All Organizations is read-only, and switching back restores a
 }) => {
   const errors = failOnPageErrors(page);
   await page.goto("/");
-  await openSection(page, "Agents & Pools");
-  await expect(page.getByRole("button", { name: "Deploy Agent" })).toBeVisible();
+  const agent = await ensureAgent(page, NS);
+  try {
+    await openSection(page, "Agents & Pools");
+    const deployBtn = page.getByRole("button", { name: "Deploy Agent" }).first();
+    await expect(deployBtn).toBeVisible();
 
-  const switcher = page.getByLabel("Select Organization");
-  await switcher.selectOption("*");
-  await expect(page.getByText("Cluster-wide view enabled")).toBeVisible();
-  await expect(page).toHaveURL(/[?&]org=(\*|%2A)/);
-  await expect(page.getByRole("row").filter({ hasText: "example-livekit-agent" })).toBeVisible();
-  // New deployments need a concrete organization; existing agents stay manageable.
-  await expect(page.getByText(/Cluster-wide read-only view/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Deploy Agent" })).toBeDisabled();
-  // Every tenant's data loads (one unreadable namespace once turned this into a 500).
-  await expect(page.getByText(/Gateway notice/)).toHaveCount(0);
+    const switcher = page.getByLabel("Select Organization");
+    await switcher.selectOption("*");
+    await expect(page.getByText("Cluster-wide view enabled")).toBeVisible();
+    await expect(page).toHaveURL(/[?&]org=(\*|%2A)/);
+    await expect(page.getByRole("row").filter({ hasText: agent.name })).toBeVisible();
+    // New deployments need a concrete organization; existing agents stay manageable.
+    await expect(page.getByText(/Cluster-wide read-only view/)).toBeVisible();
+    await expect(deployBtn).toBeDisabled();
+    // Every tenant's data loads (one unreadable namespace once turned this into a 500).
+    await expect(page.getByText(/Gateway notice/)).toHaveCount(0);
 
-  await switcher.selectOption(NS);
-  await expect(page.getByText(`Switched to ${NS}`)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Deploy Agent" })).toBeEnabled();
+    await switcher.selectOption(NS);
+    await expect(page.getByText(`Switched to ${NS}`)).toBeVisible();
+    await expect(deployBtn).toBeEnabled();
+  } finally {
+    await agent.cleanup();
+  }
   expect(errors).toEqual([]);
 });
 
@@ -181,5 +195,40 @@ test("a server-side refusal is shown in the dialog, which stays open", async ({ 
   await expect(create).toBeVisible();
   const projects = await apiFromPage<Array<{ namespace: string }>>(page, "GET", "/v1/projects");
   expect(projects.json?.some((p) => p.namespace === "kube-system")).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("audit logs export downloads valid JSON and CSV files", async ({ page }) => {
+  const errors = failOnPageErrors(page);
+  await page.goto("/audit");
+  await expect(page.getByRole("heading", { level: 1, name: "Audit Logs" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Export JSON" })).toBeVisible();
+
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Export JSON" }).click()
+  ]);
+  expect(jsonDownload.suggestedFilename()).toBe("voiceplane-audit-logs.json");
+  const jsonPath = await jsonDownload.path();
+  expect(jsonPath).toBeTruthy();
+  const parsed = JSON.parse(readFileSync(jsonPath!, "utf-8")) as Array<{
+    action?: string;
+    actorEmail?: string;
+  }>;
+  expect(Array.isArray(parsed)).toBe(true);
+  expect(parsed.length).toBeGreaterThan(0);
+  expect(parsed[0].action).toBeTruthy();
+
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Export CSV" }).click()
+  ]);
+  expect(csvDownload.suggestedFilename()).toBe("voiceplane-audit-logs.csv");
+  const csvPath = await csvDownload.path();
+  expect(csvPath).toBeTruthy();
+  const csvLines = readFileSync(csvPath!, "utf-8").trim().split(/\r?\n/);
+  expect(csvLines.length).toBeGreaterThan(1);
+  expect(csvLines[0].toLowerCase()).toContain("action");
+
   expect(errors).toEqual([]);
 });

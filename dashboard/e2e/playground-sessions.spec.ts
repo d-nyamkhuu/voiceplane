@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { ADMIN_STATE } from "../playwright.config";
 import { QUICK_EXIT_BOT, TONE_BOT } from "./bots";
-import { apiFromPage, failOnPageErrors, uniqueName } from "./support";
+import { apiFromPage, failOnPageErrors, RUNNER_IMAGE, uniqueName } from "./support";
 
 const NS = "voiceplane-agents";
 const AGENT = uniqueName("ui-tone");
@@ -92,7 +92,7 @@ test.beforeAll(async ({ browser }) => {
       namespace: NS,
       botCode: code,
       spec: {
-        image: "voiceplane/runner-base:dev",
+        image: RUNNER_IMAGE,
         agentProfile: "agent-1x",
         scaling: { minAgents: 1, maxAgents: 3, reusePolicy: "Never" },
         transports: { default: "livekit" },

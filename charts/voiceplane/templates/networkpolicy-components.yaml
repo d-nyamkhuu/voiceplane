@@ -182,7 +182,7 @@ spec:
 ---
 # 11. LiveKit Egress (egress subchart; headless Chrome, sandbox off): no ingress; egress only to
 #     LiveKit, Redis and HTTPS (S3/GCS, composite templates) on the public internet. Never the API
-#     server or metadata.
+#     server; metadata only on GKE Workload Identity for GCS (no static credentials).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -213,6 +213,10 @@ spec:
     - to:
         - ipBlock:
             cidr: {{ . | quote }}
+    {{- end }}
+    {{- if include "voiceplane.egressUsesGkeMetadata" . }}
+    # GKE Workload Identity for GCS recordings: the GKE metadata server only (ports per GKE docs).
+    {{- include "voiceplane.gkeMetadataEgressRules" . | nindent 4 }}
     {{- end }}
 {{- end }}
 {{- if .Values.coturn.enabled }}

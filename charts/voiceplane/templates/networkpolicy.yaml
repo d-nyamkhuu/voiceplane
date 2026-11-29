@@ -113,20 +113,7 @@ spec:
     {{- if include "voiceplane.gatewayUsesGkeMetadata" . }}
     # GKE Workload Identity for GCS recordings: the GKE metadata server only (ports per GKE docs;
     # the gateway's SSRF guard still refuses link-local addresses for tenant-supplied URLs).
-    - to:
-        - ipBlock:
-            cidr: 169.254.169.252/32
-      ports:
-        - protocol: TCP
-          port: 987
-        - protocol: TCP
-          port: 988
-    - to:
-        - ipBlock:
-            cidr: 169.254.169.254/32
-      ports:
-        - protocol: TCP
-          port: 80
+    {{- include "voiceplane.gkeMetadataEgressRules" . | nindent 4 }}
     {{- end }}
 ---
 # 3. Operator default-deny egress.

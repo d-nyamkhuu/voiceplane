@@ -33,8 +33,10 @@ async function requireIdp(idp: { host: string; port: number }, name: string) {
   test.skip(!up, `${name} is not reachable on ${idp.host}:${idp.port}`);
 }
 
+const UI_HOST = new URL(process.env.VOICEPLANE_UI_URL ?? "http://localhost:8000").host;
+
 async function expectSignedInAs(page: Page, email: string) {
-  await expect(page).toHaveURL(/localhost:8000\/?/);
+  await expect(page).toHaveURL(new RegExp(`${UI_HOST.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?`));
   await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible({
     timeout: 20_000
   });

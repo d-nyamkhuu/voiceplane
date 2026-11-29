@@ -217,6 +217,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "gateway") | nindent 4 }}
+  {{- with .Values.gateway.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   type: {{ .Values.gateway.service.type }}
   {{- if and .Values.gateway.service.externalTrafficPolicy (or (eq .Values.gateway.service.type "NodePort") (eq .Values.gateway.service.type "LoadBalancer")) }}

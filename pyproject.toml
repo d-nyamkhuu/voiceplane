@@ -54,6 +54,7 @@ testpaths = ["tests"]
 markers = [
   "e2e: Kubernetes kind enterprise end-to-end tests (opt-in via make kind-e2e-enterprise)",
   "postgres: needs a PostgreSQL server (testcontainers, or VOICEPLANE_TEST_POSTGRES_URL)",
+  "valkey: needs a Valkey/Redis server (testcontainers, or VOICEPLANE_TEST_VALKEY_URL)",
 ]
 pythonpath = [
   "packages/common",

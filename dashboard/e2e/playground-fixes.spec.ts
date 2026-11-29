@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { ADMIN_STATE } from "../playwright.config";
 import { WS_SINK_BOT } from "./bots";
-import { apiFromPage, failOnPageErrors, uniqueName } from "./support";
+import { apiFromPage, failOnPageErrors, RUNNER_IMAGE, uniqueName } from "./support";
 
 // Browser checks for the 2026-11-27 Playground fixes:
 //   UI-2  a second mic enable (or a hang-up) while getUserMedia is pending never leaks a live
@@ -150,7 +150,7 @@ test.beforeAll(async ({ browser }) => {
     namespace: NS,
     botCode: WS_SINK_BOT,
     spec: {
-      image: "voiceplane/runner-base:dev",
+      image: RUNNER_IMAGE,
       agentProfile: "agent-1x",
       scaling: { minAgents: 1, maxAgents: 3, reusePolicy: "Never" },
       transports: { default: "websocket" },

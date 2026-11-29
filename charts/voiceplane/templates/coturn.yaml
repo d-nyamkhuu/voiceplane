@@ -164,6 +164,8 @@ spec:
             defaultMode: 0440
         {{- end }}
 ---
+{{- $turnSplit := .Values.coturn.service.splitProtocols | default false }}
+{{- $turnType := .Values.coturn.service.type | default "ClusterIP" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -171,8 +173,12 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}
+  {{- with .Values.coturn.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
-  type: {{ .Values.coturn.service.type | default "ClusterIP" }}
+  type: {{ $turnType }}
   selector:
     {{- include "voiceplane.selectorLabels" (list . "coturn") | nindent 4 }}
   ports:
@@ -180,14 +186,61 @@ spec:
       port: {{ .Values.coturn.service.port | default 3478 }}
       targetPort: 3478
       protocol: UDP
-      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.service.nodePort }}
+      {{- if and (eq $turnType "NodePort") .Values.coturn.service.nodePort }}
       nodePort: {{ .Values.coturn.service.nodePort }}
       {{- end }}
+    {{- if not $turnSplit }}
     - name: turn-tcp
       port: {{ .Values.coturn.service.port | default 3478 }}
       targetPort: 3478
       protocol: TCP
-      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.service.nodePort }}
+      {{- if and (eq $turnType "NodePort") .Values.coturn.service.nodePort }}
+      nodePort: {{ .Values.coturn.service.nodePort }}
+      {{- end }}
+    {{- end }}
+    {{- if .Values.coturn.tls.enabled }}
+    {{- if not $turnSplit }}
+    - name: turns-tcp
+      port: {{ .Values.coturn.tls.port | default 5349 }}
+      targetPort: {{ .Values.coturn.tls.port | default 5349 }}
+      protocol: TCP
+      {{- if and (eq $turnType "NodePort") .Values.coturn.tls.nodePort }}
+      nodePort: {{ .Values.coturn.tls.nodePort }}
+      {{- end }}
+    {{- end }}
+    - name: turns-udp
+      port: {{ .Values.coturn.tls.port | default 5349 }}
+      targetPort: {{ .Values.coturn.tls.port | default 5349 }}
+      protocol: UDP
+      {{- if and (eq $turnType "NodePort") .Values.coturn.tls.nodePort }}
+      nodePort: {{ .Values.coturn.tls.nodePort }}
+      {{- end }}
+    {{- end }}
+{{- if $turnSplit }}
+{{- $turnTcpAnnotations := merge (deepCopy (.Values.coturn.service.tcpAnnotations | default dict)) (.Values.coturn.service.annotations | default dict) }}
+---
+# Separate TCP-only TURN Service for clouds whose LoadBalancer rejects mixed TCP+UDP (e.g. GKE).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.name" (list . "coturn-tcp") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "coturn") | nindent 4 }}
+  {{- with $turnTcpAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $turnType }}
+  selector:
+    {{- include "voiceplane.selectorLabels" (list . "coturn") | nindent 4 }}
+  ports:
+    - name: turn-tcp
+      port: {{ .Values.coturn.service.port | default 3478 }}
+      targetPort: 3478
+      protocol: TCP
+      {{- if and (eq $turnType "NodePort") .Values.coturn.service.nodePort }}
       nodePort: {{ .Values.coturn.service.nodePort }}
       {{- end }}
     {{- if .Values.coturn.tls.enabled }}
@@ -195,15 +248,9 @@ spec:
       port: {{ .Values.coturn.tls.port | default 5349 }}
       targetPort: {{ .Values.coturn.tls.port | default 5349 }}
       protocol: TCP
-      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.tls.nodePort }}
-      nodePort: {{ .Values.coturn.tls.nodePort }}
-      {{- end }}
-    - name: turns-udp
-      port: {{ .Values.coturn.tls.port | default 5349 }}
-      targetPort: {{ .Values.coturn.tls.port | default 5349 }}
-      protocol: UDP
-      {{- if and (eq (.Values.coturn.service.type | default "ClusterIP") "NodePort") .Values.coturn.tls.nodePort }}
+      {{- if and (eq $turnType "NodePort") .Values.coturn.tls.nodePort }}
       nodePort: {{ .Values.coturn.tls.nodePort }}
       {{- end }}
     {{- end }}
+{{- end }}
 {{- end }}

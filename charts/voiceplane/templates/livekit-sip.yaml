@@ -122,6 +122,7 @@ spec:
           emptyDir:
             sizeLimit: 64Mi
 ---
+{{- $sipSplit := $s.service.splitProtocols | default false }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -141,7 +142,7 @@ spec:
   selector:
     {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 4 }}
   ports:
-    {{- range list "udp" "tcp" }}
+    {{- range (ternary (list "udp") (list "udp" "tcp") $sipSplit) }}
     - name: sip-{{ . }}
       port: {{ int $p.sip }}
       targetPort: sip-{{ . }}
@@ -150,6 +151,37 @@ spec:
       nodePort: {{ $s.service.nodePort }}
       {{- end }}
     {{- end }}
+{{- if $sipSplit }}
+{{- $sipTcpAnnotations := merge (deepCopy ($s.service.tcpAnnotations | default dict)) ($s.service.annotations | default dict) }}
+---
+# Separate TCP-only SIP Service for clouds whose LoadBalancer rejects mixed TCP+UDP (e.g. GKE).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.name" (list . "livekit-sip-tcp") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit-sip") | nindent 4 }}
+  {{- with $sipTcpAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $s.service.type }}
+  {{- if and $s.service.externalTrafficPolicy (has $s.service.type (list "NodePort" "LoadBalancer")) }}
+  externalTrafficPolicy: {{ $s.service.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    {{- include "voiceplane.selectorLabels" (list . "livekit-sip") | nindent 4 }}
+  ports:
+    - name: sip-tcp
+      port: {{ int $p.sip }}
+      targetPort: sip-tcp
+      protocol: TCP
+      {{- if and (eq $s.service.type "NodePort") $s.service.nodePort }}
+      nodePort: {{ $s.service.nodePort }}
+      {{- end }}
+{{- end }}
 {{- if $p.metrics }}
 ---
 # Cluster-internal metrics Service (the SIP Service above may be a public LoadBalancer).

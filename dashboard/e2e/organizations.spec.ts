@@ -75,3 +75,53 @@ test("create an organization, add a secret in it, delete it, and re-register the
   }
   expect(errors).toEqual([]);
 });
+
+interface OrgQuotaJson {
+  namespace: string;
+  maxConcurrentSessions: number | null;
+  maxMonthlyMinutes: number | null;
+  maxMonthlySessions: number | null;
+  maxAgents: number | null;
+}
+
+test("edit organization usage quotas through the quotas modal and persist caps", async ({ page }) => {
+  const errors = failOnPageErrors(page);
+  const ns = "voiceplane-agents";
+  await page.goto("/organizations");
+  await expect(page.getByRole("heading", { level: 1, name: "Organizations" })).toBeVisible();
+
+  const before = (await apiFromPage<OrgQuotaJson>(page, "GET", `/v1/quotas/${ns}`)).json;
+
+  try {
+    const defaultCard = page
+      .locator("div.rounded-xl")
+      .filter({ hasText: ns })
+      .filter({ has: page.getByRole("button", { name: "Edit" }) })
+      .first();
+    await defaultCard.getByRole("button", { name: "Edit" }).click();
+
+    const modal = page.getByRole("dialog", { name: "Usage Quotas · default" });
+    await expect(modal).toBeVisible();
+    await modal.getByLabel("Max Concurrent Sessions").fill("15");
+    await modal.getByLabel("Max Agents").fill("8");
+    await modal.getByLabel("Monthly Call Minutes").fill("600");
+    await modal.getByLabel("Monthly Sessions").fill("250");
+    await modal.getByRole("button", { name: "Save Quotas" }).click();
+    await expect(modal).toBeHidden({ timeout: 20_000 });
+    await expect(page.getByText("Updated quotas for 'default'")).toBeVisible();
+
+    const updated = (await apiFromPage<OrgQuotaJson>(page, "GET", `/v1/quotas/${ns}`)).json;
+    expect(updated?.maxConcurrentSessions).toBe(15);
+    expect(updated?.maxAgents).toBe(8);
+    expect(updated?.maxMonthlyMinutes).toBe(600);
+    expect(updated?.maxMonthlySessions).toBe(250);
+  } finally {
+    await apiFromPage(page, "PUT", `/v1/quotas/${ns}`, {
+      maxConcurrentSessions: before?.maxConcurrentSessions ?? null,
+      maxMonthlyMinutes: before?.maxMonthlyMinutes ?? null,
+      maxMonthlySessions: before?.maxMonthlySessions ?? null,
+      maxAgents: before?.maxAgents ?? null
+    });
+  }
+  expect(errors).toEqual([]);
+});

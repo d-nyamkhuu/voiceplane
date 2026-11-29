@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { apiFromPage, failOnPageErrors, openSection, uniqueName } from "./support";
+import { apiFromPage, failOnPageErrors, openSection, RUNNER_IMAGE, uniqueName } from "./support";
 
 const NS = "voiceplane-agents";
 
@@ -92,6 +92,69 @@ test("image pull secret: create a registry credential, then delete it", async ({
   } finally {
     if ((await listSecrets(page)).some((s) => s.name === name)) {
       await apiFromPage(page, "DELETE", `/v1/secrets/${name}?namespace=${NS}`);
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
+test("AI provider preset: configure OpenAI secret set and bind it to an agent", async ({ page }) => {
+  const errors = failOnPageErrors(page);
+  const secretName = uniqueName("ui-prov");
+  const agentName = uniqueName("ui-prov-bot");
+  await page.goto("/secrets");
+
+  const deployed = await apiFromPage(page, "POST", "/v1/agents", {
+    name: agentName,
+    namespace: NS,
+    botCode: "async def bot(runner_args):\n    pass\n",
+    spec: {
+      image: RUNNER_IMAGE,
+      scaling: { minAgents: 0, maxAgents: 1 },
+      transports: { default: "livekit" }
+    }
+  });
+  expect(deployed.status).toBe(200);
+
+  try {
+    await page.reload();
+    await expect(page.getByRole("heading", { level: 1, name: "AI Providers & Secrets" })).toBeVisible();
+
+    const search = page.getByPlaceholder(/Search \d+ AI providers/);
+    await search.fill("OpenAI");
+    const openAiCard = page
+      .locator("div.rounded-xl")
+      .filter({ hasText: "OPENAI_API_KEY" })
+      .filter({ has: page.getByRole("button", { name: /^(Set Up|Configure)$/ }) })
+      .first();
+    await expect(openAiCard).toBeVisible();
+    await openAiCard.getByRole("button", { name: /^(Set Up|Configure)$/ }).click();
+
+    const drawer = page.getByRole("dialog", { name: /Configure OpenAI/ });
+    await expect(drawer).toBeVisible();
+
+    const targetSelect = drawer.getByLabel("Target Secret Set");
+    if (await targetSelect.isVisible().catch(() => false)) {
+      await targetSelect.selectOption("__new__");
+    }
+    await drawer.getByPlaceholder("ai-provider-secrets").fill(secretName);
+    await drawer.locator('input[type="password"]').first().fill("sk-test-openai-preset-123");
+    await drawer.getByLabel("Bind to Agent").selectOption(agentName);
+    await drawer.getByRole("button", { name: "Save Secret" }).click();
+    await expect(drawer).toBeHidden({ timeout: 20_000 });
+
+    const created = (await listSecrets(page)).find((s) => s.name === secretName);
+    expect(created?.keys).toContain("OPENAI_API_KEY");
+
+    const agentRes = await apiFromPage<{ spec: { secretRefs?: string[] } }>(
+      page,
+      "GET",
+      `/v1/agents/${encodeURIComponent(agentName)}?namespace=${NS}`
+    );
+    expect(agentRes.json?.spec.secretRefs ?? []).toContain(secretName);
+  } finally {
+    await apiFromPage(page, "DELETE", `/v1/agents/${encodeURIComponent(agentName)}?namespace=${NS}`);
+    if ((await listSecrets(page)).some((s) => s.name === secretName)) {
+      await apiFromPage(page, "DELETE", `/v1/secrets/${secretName}?namespace=${NS}`);
     }
   }
   expect(errors).toEqual([]);

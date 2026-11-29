@@ -443,6 +443,9 @@
                 "LoadBalancer"
               ]
             },
+            "annotations": {
+              "type": "object"
+            },
             "port": {
               "type": "integer",
               "minimum": 0
@@ -1002,6 +1005,9 @@
                 "LoadBalancer"
               ]
             },
+            "annotations": {
+              "type": "object"
+            },
             "port": {
               "type": "integer",
               "minimum": 0
@@ -1152,6 +1158,12 @@
               ]
             },
             "annotations": {
+              "type": "object"
+            },
+            "splitProtocols": {
+              "type": "boolean"
+            },
+            "udpAnnotations": {
               "type": "object"
             },
             "externalTrafficPolicy": {
@@ -1380,6 +1392,15 @@
                 "LoadBalancer"
               ]
             },
+            "annotations": {
+              "type": "object"
+            },
+            "splitProtocols": {
+              "type": "boolean"
+            },
+            "tcpAnnotations": {
+              "type": "object"
+            },
             "port": {
               "type": "integer",
               "minimum": 0
@@ -1487,6 +1508,12 @@
               ]
             },
             "annotations": {
+              "type": "object"
+            },
+            "splitProtocols": {
+              "type": "boolean"
+            },
+            "tcpAnnotations": {
               "type": "object"
             },
             "nodePort": {
@@ -1704,6 +1731,9 @@
                   "type": "string"
                 }
               }
+            },
+            "extraPodLabels": {
+              "type": "array"
             },
             "nodeLocalCidrs": {
               "type": "array"

@@ -722,6 +722,38 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/* True when LiveKit Egress uploads to GCS through GKE Workload Identity / ADC (no static credentials). */}}
+{{- define "voiceplane.egressUsesGkeMetadata" -}}
+{{- if include "voiceplane.egressEnabled" . -}}
+{{- $cfg := .Values.egress.egress | default dict -}}
+{{- $gcp := (dig "storage" "gcp" nil $cfg) | default (dig "gcp" nil $cfg) -}}
+{{- $hasGcpBucket := and (kindIs "map" $gcp) (ne (toString ($gcp.bucket | default "")) "") -}}
+{{- $hasGcpStaticCreds := and (kindIs "map" $gcp) (or (ne (toString ($gcp.credentials_json | default "")) "") (ne (toString ($gcp.credentials | default "")) "")) -}}
+{{- $hasGkeSaAnnotation := ne (toString (dig "serviceAccount" "annotations" "iam.gke.io/gcp-service-account" "" .Values.egress)) "" -}}
+{{- if and (or $hasGcpBucket $hasGkeSaAnnotation) (not $hasGcpStaticCreds) -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* GKE Workload Identity metadata server egress rules (exact ports per GKE NetworkPolicy guidance). */}}
+{{- define "voiceplane.gkeMetadataEgressRules" -}}
+- to:
+    - ipBlock:
+        cidr: 169.254.169.252/32
+  ports:
+    - protocol: TCP
+      port: 987
+    - protocol: TCP
+      port: 988
+- to:
+    - ipBlock:
+        cidr: 169.254.169.254/32
+  ports:
+    - protocol: TCP
+      port: 80
+{{- end -}}
+
 {{/* LIVEKIT_API_KEY / LIVEKIT_API_SECRET env entries (livekit.existingSecret or the chart Secret). */}}
 {{- define "voiceplane.livekitKeyEnv" -}}
 - name: LIVEKIT_API_KEY
@@ -934,6 +966,14 @@ denied-peer-ip list. Space-separated; split with splitList " ".
       podSelector:
         matchLabels:
           {{- toYaml .Values.networkPolicy.dns.podLabels | nindent 10 }}
+    {{- range .Values.networkPolicy.dns.extraPodLabels }}
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $.Values.networkPolicy.dns.namespace | quote }}
+      podSelector:
+        matchLabels:
+          {{- toYaml . | nindent 10 }}
+    {{- end }}
     {{- range .Values.networkPolicy.dns.nodeLocalCidrs }}
     - ipBlock:
         cidr: {{ . | quote }}

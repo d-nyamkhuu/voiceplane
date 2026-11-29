@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { QUICK_EXIT_BOT } from "./bots";
-import { apiFromPage, failOnPageErrors, uniqueName } from "./support";
+import { apiFromPage, failOnPageErrors, RUNNER_IMAGE, uniqueName } from "./support";
 
 const NS = "voiceplane-agents";
 
@@ -25,7 +25,7 @@ async function deploy(page: Page, name: string, release: string) {
     namespace: NS,
     botCode: `${QUICK_EXIT_BOT}\n# release ${release}\n`,
     spec: {
-      image: "voiceplane/runner-base:dev",
+      image: RUNNER_IMAGE,
       scaling: { minAgents: 0, maxAgents: 2 },
       env: [{ name: "RELEASE", value: release }],
       transports: { default: "livekit" }

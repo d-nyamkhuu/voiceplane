@@ -247,6 +247,7 @@ gateway:
   metricsPort: 9090
   service:
     type: ClusterIP
+    annotations: {}
     port: 8000
     nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
     # Preserves external client IP on NodePort / LoadBalancer (ignored on ClusterIP)
@@ -490,6 +491,7 @@ dashboard:
   service:
     # Use an HTTPRoute/Ingress (with TLS) to expose the dashboard; deploy/kind overrides to NodePort.
     type: ClusterIP
+    annotations: {}
     port: 80
     nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
     # Preserves external client IP without kube-proxy SNAT on NodePort / LoadBalancer
@@ -630,6 +632,11 @@ livekit:
   service:
     type: ClusterIP
     annotations: {}
+    # Set true on clouds whose LoadBalancer rejects mixed TCP+UDP Services (e.g. GKE): keeps TCP
+    # (7880/7881) on <release>-livekit and puts UDP mux (7882) on <release>-livekit-udp.
+    splitProtocols: false
+    # Extra annotations merged onto <release>-livekit-udp when splitProtocols is true.
+    udpAnnotations: {}
     externalTrafficPolicy: Local
     # Empty = allocated by Kubernetes (deploy/kind pins them to its port mappings).
     wsNodePort: null
@@ -781,6 +788,11 @@ coturn:
       memory: 256Mi
   service:
     type: ClusterIP # Use LoadBalancer, NodePort, or hostNetwork for external WebRTC clients
+    annotations: {}
+    # Set true on clouds whose LoadBalancer rejects mixed TCP+UDP Services (e.g. GKE): keeps UDP
+    # on <release>-coturn and puts TCP on <release>-coturn-tcp.
+    splitProtocols: false
+    tcpAnnotations: {}
     port: 3478
     nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
 
@@ -821,6 +833,10 @@ sip:
     sip_port: 5060
     rtp_port: 10000-10100
     use_external_ip: true
+    # Optional CIDR matching the host NIC to bind when podHostNetwork is true with multiple
+    # interfaces (e.g. "10.128.0.0/20" on GKE with Workload Identity and use_external_ip: false,
+    # where GKE's link-local metadata interface 169.254.169.252 would otherwise be picked).
+    # local_net: ""
     # HTTP health endpoint (GET / = 200 OK, 429 above max_cpu_utilization, 503 starting or
     # draining), used by the readiness probe. 0 = none (readiness falls back to TCP on the SIP
     # port). With podHostNetwork it binds on the node.
@@ -841,6 +857,10 @@ sip:
     # SIP signaling only (UDP + TCP on sip.sip_port).
     type: LoadBalancer
     annotations: {}
+    # Set true on clouds whose LoadBalancer rejects mixed TCP+UDP Services (e.g. GKE): keeps UDP
+    # on <release>-livekit-sip and puts TCP on <release>-livekit-sip-tcp.
+    splitProtocols: false
+    tcpAnnotations: {}
     nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
     # Local (LoadBalancer / NodePort): traffic only goes to nodes running the bridge, without
     # kube-proxy SNAT, so the bridge sees the carrier's own address (trunk allowed_addresses /
@@ -999,8 +1019,13 @@ networkPolicy:
     namespace: kube-system
     podLabels:
       k8s-app: kube-dns
+    # Additional DNS pod selectors in dns.namespace (port 53 UDP/TCP only). Includes
+    # node-local-dns by default so GKE Dataplane V2 (Cilium LRP -> k8s-app=node-local-dns)
+    # works out of the box.
+    extraPodLabels:
+      - k8s-app: node-local-dns
     # Optional NodeLocal DNSCache / VPC DNS resolver CIDRs (e.g. ["169.254.20.10/32"] on GKE/EKS)
-    # allowed on port 53 UDP/TCP alongside kube-dns pods.
+    # allowed on port 53 UDP/TCP alongside the DNS pods above.
     nodeLocalCidrs: []
   # Extra CIDRs to exclude from the public-internet egress rule (e.g. your node/LB public IPs).
   extraDeniedCidrs: []

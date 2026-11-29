@@ -2,6 +2,8 @@ import { expect, type Page } from "@playwright/test";
 
 export const ADMIN_EMAIL = process.env.VOICEPLANE_ADMIN_EMAIL ?? "admin@voiceplane.local";
 
+export const RUNNER_IMAGE = process.env.VOICEPLANE_RUNNER_IMAGE || "voiceplane/runner-base:dev";
+
 export function adminPassword(): string {
   const pw = process.env.VOICEPLANE_ADMIN_PASSWORD;
   if (!pw) {
@@ -68,4 +70,49 @@ export function failOnPageErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on("pageerror", (err) => errors.push(err.message));
   return errors;
+}
+
+/**
+ * Ensure at least one agent exists in `namespace` so UI tests that inspect the Agents table,
+ * SIP carrier URLs, or agent dropdowns work against fresh clusters without a pre-deployed
+ * `example-livekit-agent`. Reuses an existing agent (preferring `example-livekit-agent`);
+ * otherwise creates a zero-pod (`minAgents: 0`) `ui-e2e-*` agent using the Gateway's default
+ * runner image and returns a `cleanup()` callback to remove it.
+ */
+export async function ensureAgent(
+  page: Page,
+  namespace: string = "voiceplane-agents"
+): Promise<{ name: string; cleanup: () => Promise<void> }> {
+  const existing = await apiFromPage<Array<{ name: string }>>(
+    page,
+    "GET",
+    `/v1/agents?namespace=${encodeURIComponent(namespace)}`
+  );
+  const agents = existing.json ?? [];
+  const preferred = agents.find((a) => a.name === "example-livekit-agent") ?? agents[0];
+  if (preferred) {
+    return { name: preferred.name, cleanup: async () => {} };
+  }
+
+  const name = uniqueName("ui-e2e");
+  const created = await apiFromPage(page, "POST", "/v1/agents", {
+    name,
+    namespace,
+    botCode: "async def bot(runner_args):\n    pass\n",
+    spec: {
+      scaling: { minAgents: 0, maxAgents: 1 },
+      transports: { default: "livekit" }
+    }
+  });
+  expect(created.status).toBe(200);
+  return {
+    name,
+    cleanup: async () => {
+      await apiFromPage(
+        page,
+        "DELETE",
+        `/v1/agents/${encodeURIComponent(name)}?namespace=${encodeURIComponent(namespace)}`
+      );
+    }
+  };
 }

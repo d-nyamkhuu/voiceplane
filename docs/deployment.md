@@ -190,6 +190,7 @@ livekit:
   clientUrl: "wss://livekit.example.com"
   service:
     type: LoadBalancer # exposure Service: 7880/TCP, 7881/TCP and the 7882/UDP single-port mux
+    splitProtocols: false # set true on GKE (GCP NLB rejects mixed TCP+UDP on one LoadBalancer)
 
 livekit-server:
   livekit:
@@ -199,7 +200,7 @@ livekit-server:
       udp_port: 7882
 ```
 
-This avoids opening wide ephemeral NodePort ranges on cloud load balancers while supporting hundreds of concurrent calls per SFU pod.
+This avoids opening wide ephemeral NodePort ranges on cloud load balancers while supporting hundreds of concurrent calls per SFU pod. On **GKE**, set `livekit.service.splitProtocols: true` (GCP's External Passthrough Network Load Balancer rejects mixed TCP+UDP Services): the chart then keeps TCP (`7880`, `7881`) on `<release>-livekit` and creates a separate UDP-only `<release>-livekit-udp` Service for `7882/UDP` (accepting extra `livekit.service.udpAnnotations`). The same `splitProtocols: true` option is available on `sip.service` (`<release>-livekit-sip` UDP + `<release>-livekit-sip-tcp` TCP) and `coturn.service` (`<release>-coturn` UDP + `<release>-coturn-tcp` TCP).
 
 ### Mode B: `hostNetwork: true` on Dedicated Media Nodes *(SIP / Coturn / Multi-Node LiveKit)*
 When running **LiveKit SIP** (which requires a contiguous RTP UDP range such as `10000-20000/UDP`), **Coturn** TURN relays, or multi-node high-throughput **LiveKit** SFU pools, schedule media pods onto nodes with public Elastic/Static IPs using `hostNetwork: true` (`dnsPolicy: ClusterFirstWithHostNet` is set automatically):
@@ -270,6 +271,10 @@ Private destinations must be listed explicitly:
 Any pod you add to the release namespace yourself needs its own NetworkPolicy, or set `networkPolicy.defaultDeny: false`. `helm test` pods get their own policy, and so does the pre-upgrade migrations Job (a hook NetworkPolicy created just before it).
 
 `networkPolicy.apiServerCidrs` is required with `productionGuard`. The chart does not freeze render-time discovered API-server IPs into the gateway and operator policies, because a control-plane IP rotation (EKS, GKE, AKS) would then cut both off until the next upgrade. List the stable ranges: the control-plane endpoint subnet, or the private endpoint's CIDR, plus the `default/kubernetes` Service IP. If it is missing, the render fails and prints the addresses it discovered.
+
+**GKE Dataplane V2 notes** (tested on 3-node GKE `v1.36` with Dataplane V2 + Workload Identity):
+- **DNS:** GKE Dataplane V2 intercepts `kube-dns` queries via Cilium Local Redirect Policy and forwards them to `k8s-app: node-local-dns` pods in `kube-system`. The chart permits both `k8s-app: kube-dns` and `k8s-app: node-local-dns` (via `networkPolicy.dns.extraPodLabels`) on port 53 UDP/TCP out of the box.
+- **`ipBlock` and in-cluster peers:** `networkPolicy.hostNetworkDiscovery` (`ipBlock` for node `InternalIP`s) works across nodes on GKE Dataplane V2. However, GKE's managed Cilium ignores `ipBlock` rules for in-cluster pod IPs, so if you need the gateway or SIP bridge to talk to workloads in another in-cluster namespace (such as an internal IdP or PBX pod), add a `NetworkPolicy` with a `namespaceSelector` / `podSelector` rather than listing the pod CIDR in `*AllowedEgressCidrs`.
 
 ---
 
@@ -442,7 +447,7 @@ Setting `platform.mirrorRegistry` rewrites this chart's images (Gateway, Operato
 ### LiveKit SIP Trunking (`sip.enabled: true`)
 Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `10000-10100` (`sip.sip.sip_port` / `sip.sip.rtp_port`; `sip.sip` takes any other option of livekit/sip's `config.yaml`) for inbound/outbound PSTN calls (Twilio, Telnyx, Asterisk, FreeSWITCH). Manage inbound trunks, outbound trunks, dispatch rules, and outbound dialouts via the Dashboard (`SIP & Telephony`) or `/v1/sip/trunks`, `/v1/sip/outbound-trunks`, `/v1/sip/dispatch-rules`, and `/v1/agents/{name}/dialout` (`operator`+ for active namespace, `system_admin` cluster-wide).
 
-The SIP Service (`sip.service`, `LoadBalancer` by default, with `annotations` for your cloud's UDP load balancer) carries SIP signaling only, with `externalTrafficPolicy: Local` so the bridge sees the carrier's own address (trunk IP allow-lists depend on it). RTP goes to the pod itself, so a carrier or PBX outside the cluster needs `sip.podHostNetwork: true` (or routable pod IPs). Tested with an external Asterisk behind MetalLB on kind: in the pod network the call dropped after about 8 seconds because the carrier's ACK went to the pod IP; with `sip.sip.nat_1_to_1_ip` set to the LoadBalancer address the call stayed up but the carrier's audio never reached the bridge. On the host network the call carried audio both ways and hung up cleanly. A rollout drains active calls for up to `sip.terminationGracePeriodSeconds` (3600). With `podHostNetwork` and one replica the chart uses `Recreate`; with more it rolls one pod at a time (`maxSurge: 0`), because a new pod cannot bind the node's SIP port while the old one drains. Set `sip.deploymentStrategy` to override. Readiness follows the bridge's health endpoint (`sip.sip.health_port`): above `max_cpu_utilization` (0.9 by default) it answers 429, and while draining 503, so the pod leaves the Service and new inbound INVITEs go to other replicas. With a single replica inbound calls fail until the load drops; LiveKit already refuses outbound calls to a loaded bridge (`503` from `CreateSIPParticipant`) whatever the probe. Liveness only checks the SIP port over TCP, so Kubernetes never restarts a busy or draining bridge. Override either with `sip.readinessProbe` / `sip.livenessProbe`, but never point liveness at the health endpoint.
+The SIP Service (`sip.service`, `LoadBalancer` by default, with `annotations` for your cloud's UDP load balancer; set `sip.service.splitProtocols: true` on GKE so UDP and TCP get separate single-protocol LoadBalancers) carries SIP signaling only, with `externalTrafficPolicy: Local` so the bridge sees the carrier's own address (trunk IP allow-lists depend on it). RTP goes to the pod itself, so a carrier or PBX outside the cluster needs `sip.podHostNetwork: true` (or routable pod IPs). On **GKE with Workload Identity** enabled, every node carries a fixed link-local metadata interface (`169.254.169.252/32`); when running `sip.podHostNetwork: true` with `sip.sip.use_external_ip: false` (private/VPC PBXs), set `sip.sip.local_net` to your node subnet (for example `"10.128.0.0/20"`) so `livekit/sip` binds the node's VPC IP instead of `169.254.169.252`. Tested with an external Asterisk behind MetalLB on kind: in the pod network the call dropped after about 8 seconds because the carrier's ACK went to the pod IP; with `sip.sip.nat_1_to_1_ip` set to the LoadBalancer address the call stayed up but the carrier's audio never reached the bridge. On the host network the call carried audio both ways and hung up cleanly. A rollout drains active calls for up to `sip.terminationGracePeriodSeconds` (3600). With `podHostNetwork` and one replica the chart uses `Recreate`; with more it rolls one pod at a time (`maxSurge: 0`), because a new pod cannot bind the node's SIP port while the old one drains. Set `sip.deploymentStrategy` to override. Readiness follows the bridge's health endpoint (`sip.sip.health_port`): above `max_cpu_utilization` (0.9 by default) it answers 429, and while draining 503, so the pod leaves the Service and new inbound INVITEs go to other replicas. With a single replica inbound calls fail until the load drops; LiveKit already refuses outbound calls to a loaded bridge (`503` from `CreateSIPParticipant`) whatever the probe. Liveness only checks the SIP port over TCP, so Kubernetes never restarts a busy or draining bridge. Override either with `sip.readinessProbe` / `sip.livenessProbe`, but never point liveness at the health endpoint.
 
 ### Opt-In Call Recording (`spec.observability.autoRecord` & `egress.enabled: true`)
 Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in recording modes:
@@ -461,7 +466,7 @@ Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in r
          prefix: recordings
          existingSecret: recordings-s3-creds   # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
    ```
-2. **Cloud Bucket Archival via LiveKit Egress (`egress.enabled: true`):** Streams LiveKit room recordings directly to S3 or GCS through the [official egress chart](https://github.com/livekit/livekit-helm). Prefer IRSA / Workload Identity through `egress.serviceAccount.annotations` (this chart renders that ServiceAccount, without a mounted token). Static keys (`access_key` / `secret`, `credentials_json`) would sit in the egress ConfigMap:
+2. **Cloud Bucket Archival via LiveKit Egress (`egress.enabled: true`):** Streams LiveKit room recordings directly to S3 or GCS through the [official egress chart](https://github.com/livekit/livekit-helm). Prefer IRSA / Workload Identity through `egress.serviceAccount.annotations` (this chart renders that ServiceAccount, without a mounted token; when configured for GCS without static credentials, the chart's egress NetworkPolicy allows only the GKE metadata server ports `169.254.169.252:987-988` and `169.254.169.254:80`). Static keys (`access_key` / `secret`, `credentials_json`) would sit in the egress ConfigMap:
 
 ```yaml
 egress:
@@ -509,3 +514,19 @@ Deploys `coturn` configured with `use-auth-secret` (REST API ephemeral credentia
 - **Credential rotation:** Valkey and livekit-server read their credentials only at start-up, so the chart puts a digest of them on their pods and `helm upgrade` restarts them when one changes (a short Redis outage for the standalone Valkey). The first upgrade to this chart version restarts both once. See the [chart README](../charts/voiceplane/README.md#rotating-credentials).
 - **Grafana Dashboard:** Automatically provisioned as a ConfigMap (`grafana_dashboard: "1"`) when `observability.grafanaDashboard.enabled: true`.
 - **OpenTelemetry:** Set `observability.defaultOtlpEndpoint` to inject `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME=voiceplane-<agent>` into agent pods.
+
+---
+
+## Local Cloud E2E Verification (GKE & EKS)
+
+To run a full 3-node enterprise E2E suite (with `productionGuard: true`, digest-pinned registry images, keyless GCS Workload Identity or S3 IRSA recordings for both Gateway and LiveKit Egress, Dataplane V2 / VPC CNI isolation, cross-node `hostNetwork` SIP, Playwright UI against the external LoadBalancer, and `helm upgrade` / `rollback`) on demand from your local machine:
+
+```bash
+# GKE (requires: gcloud, gke-gcloud-auth-plugin, kubectl, helm, docker)
+make gke-e2e
+
+# AWS EKS (requires: aws, eksctl, kubectl, helm, docker)
+make eks-e2e
+```
+
+Both scripts push images before creating the cluster and tear down all cloud resources automatically on exit (pass `KEEP_CLUSTER=1` to keep the cluster for debugging, then run `make gke-e2e-down` or `make eks-e2e-down`; set `SKIP_UI_E2E=1` or `SKIP_UPGRADE_ROLLBACK_E2E=1` for faster runs).

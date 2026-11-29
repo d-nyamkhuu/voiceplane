@@ -58,6 +58,7 @@ automountServiceAccountToken: false
 {{- $svc := .Values.livekit.service | default dict }}
 {{- if has (toString $svc.type) (list "NodePort" "LoadBalancer") }}
 {{- $p := include "voiceplane.livekitPorts" . | fromJson }}
+{{- $split := $svc.splitProtocols | default false }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -94,7 +95,7 @@ spec:
       nodePort: {{ $svc.rtcTcpNodePort }}
       {{- end }}
     {{- end }}
-    {{- if gt (int $p.udp) 0 }}
+    {{- if and (not $split) (gt (int $p.udp) 0) }}
     - name: rtc-udp
       port: {{ $p.udp }}
       targetPort: {{ $p.udp }}
@@ -103,6 +104,38 @@ spec:
       nodePort: {{ $svc.rtcUdpNodePort }}
       {{- end }}
     {{- end }}
+{{- if and $split (gt (int $p.udp) 0) }}
+{{- $udpAnnotations := merge (deepCopy ($svc.udpAnnotations | default dict)) ($svc.annotations | default dict) }}
+---
+# Separate UDP-only Service for clouds whose LoadBalancer rejects mixed TCP+UDP (e.g. GKE).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voiceplane.name" (list . "livekit-udp") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voiceplane.componentLabels" (list . "livekit") | nindent 4 }}
+  {{- with $udpAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $svc.type }}
+  {{- with $svc.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    app.kubernetes.io/name: {{ include "voiceplane.subName" (list . "livekit-server") | quote }}
+  ports:
+    - name: rtc-udp
+      port: {{ $p.udp }}
+      targetPort: {{ $p.udp }}
+      protocol: UDP
+      {{- if and (eq $svc.type "NodePort") $svc.rtcUdpNodePort }}
+      nodePort: {{ $svc.rtcUdpNodePort }}
+      {{- end }}
+{{- end }}
 ---
 {{- end }}
 {{- end }}

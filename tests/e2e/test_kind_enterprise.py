@@ -920,3 +920,110 @@ async def test_kind_livekit_egress_s3_call_recording() -> None:
         finally:
             await client.delete(f"/v1/agents/{agent_name}?namespace={AGENTS_NS}", headers=hdrs)
             await client.delete(f"/v1/api-keys/{pub_id}", headers=hdrs)
+
+
+# ---------------------------------------------------------------------------
+# 6. Non-LiveKit Transports (WebSocket Proxy, Twilio Media Streams, SmallWebRTC)
+# ---------------------------------------------------------------------------
+
+
+def _kind_runner_image() -> str:
+    return f"voiceplane/runner-base:{os.environ.get('IMAGE_TAG', 'dev')}"
+
+
+async def test_kind_websocket_proxy_transport() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_websocket_proxy_transport(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+    )
+
+
+async def test_kind_twilio_media_streams_transport() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_twilio_media_streams_transport(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+    )
+
+
+async def test_kind_smallwebrtc_signaling_and_turn() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_smallwebrtc_signaling_and_turn(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        release_ns="voiceplane-system",
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Failure-Injection & Zero-Downtime Lifecycle (PDB, Crash, Cooldown, HA, Drain)
+# ---------------------------------------------------------------------------
+
+
+async def test_kind_active_call_pdb_eviction_protection() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_active_call_pdb_eviction_protection(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+    )
+
+
+async def test_kind_abrupt_pod_crash_recovery() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_abrupt_pod_crash_recovery(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+        sink_url=SINK_URL,
+        test_deps_ns=TEST_DEPS_NS,
+    )
+
+
+async def test_kind_cooldown_pod_reuse() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_cooldown_pod_reuse(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+    )
+
+
+async def test_kind_operator_leader_failover() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_operator_leader_failover(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        release_ns="voiceplane-system",
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+    )
+
+
+async def test_kind_gateway_rolling_update_preserves_live_ws() -> None:
+    from e2e import cluster_lifecycle_helpers as lifecycle
+
+    await lifecycle.verify_gateway_rolling_update_preserves_live_ws(
+        gateway_url=GATEWAY_URL,
+        agents_ns=AGENTS_NS,
+        release_ns="voiceplane-system",
+        runner_image=_kind_runner_image(),
+        admin_password=_admin_password(),
+    )

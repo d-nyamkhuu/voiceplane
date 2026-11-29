@@ -1,5 +1,12 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { apiFromPage, failOnPageErrors, loginThroughForm, openSection, uniqueName } from "./support";
+import {
+  apiFromPage,
+  failOnPageErrors,
+  loginThroughForm,
+  openSection,
+  RUNNER_IMAGE,
+  uniqueName
+} from "./support";
 
 const NS = "voiceplane-agents";
 
@@ -215,7 +222,7 @@ test("a viewer gets a read-only dashboard", async ({ page, browser }) => {
     const write = await apiFromPage(viewer, "POST", "/v1/agents", {
       name: uniqueName("ui-denied"),
       namespace: NS,
-      spec: { image: "voiceplane/runner-base:dev" }
+      spec: { image: RUNNER_IMAGE }
     });
     expect(write.status).toBe(403);
     expect(errors).toEqual([]);

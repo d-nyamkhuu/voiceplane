@@ -320,12 +320,24 @@ def test_s3_recordings_can_use_workload_identity_or_static_keys() -> None:
     assert token == {"name": "rec-keys", "key": "AWS_SESSION_TOKEN", "optional": True}
 
 
-def _gateway_egress_metadata_rules(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    egress = find(docs, "NetworkPolicy", "voiceplane-gateway-egress")["spec"]["egress"]
+def _egress_metadata_rules(docs: list[dict[str, Any]], policy_name: str) -> list[dict[str, Any]]:
+    egress = find(docs, "NetworkPolicy", policy_name)["spec"]["egress"]
     return [
         r for r in egress
         if any(t.get("ipBlock", {}).get("cidr", "").startswith("169.254.") for t in r["to"])
     ]  # fmt: skip
+
+
+def _gateway_egress_metadata_rules(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return _egress_metadata_rules(docs, "voiceplane-gateway-egress")
+
+
+_GKE_METADATA_RULES = [
+    {"to": [{"ipBlock": {"cidr": "169.254.169.252/32"}}],
+     "ports": [{"protocol": "TCP", "port": 987}, {"protocol": "TCP", "port": 988}]},
+    {"to": [{"ipBlock": {"cidr": "169.254.169.254/32"}}],
+     "ports": [{"protocol": "TCP", "port": 80}]},
+]  # fmt: skip
 
 
 def test_gcs_recordings_with_gke_workload_identity() -> None:
@@ -341,15 +353,124 @@ def test_gcs_recordings_with_gke_workload_identity() -> None:
     sa = find(docs, "ServiceAccount", "voiceplane-gateway")
     assert sa["metadata"]["annotations"] == {"iam.gke.io/gcp-service-account": gsa}
     # Exactly the GKE metadata server ports, nothing else in link-local space.
-    assert _gateway_egress_metadata_rules(docs) == [
-        {"to": [{"ipBlock": {"cidr": "169.254.169.252/32"}}],
-         "ports": [{"protocol": "TCP", "port": 987}, {"protocol": "TCP", "port": 988}]},
-        {"to": [{"ipBlock": {"cidr": "169.254.169.254/32"}}],
-         "ports": [{"protocol": "TCP", "port": 80}]},
-    ]  # fmt: skip
+    assert _gateway_egress_metadata_rules(docs) == _GKE_METADATA_RULES
     # Several replicas share the bucket: the per-pod filesystem guard does not apply.
     render(*gcs, "gateway.replicas=2",
            "gateway.databaseUrl=postgresql+asyncpg://vp:" + "x" * 32 + "@db:5432/vp")  # fmt: skip
+
+
+def test_livekit_egress_gcs_workload_identity_opens_only_gke_metadata() -> None:
+    lk_secret = "lk-egress-secret-0123456789abcdef"
+    redis_pw = "redis-egress-pass-0123456789abcdef"
+    base = (
+        "egress.enabled=true",
+        f"livekit.apiSecret={lk_secret}",
+        f"egress.egress.api_secret={lk_secret}",
+        f"redis.password={redis_pw}",
+        "livekit-server.livekit.redis.address=voiceplane-valkey:6379",
+        f"livekit-server.livekit.redis.password={redis_pw}",
+        "egress.egress.redis.address=voiceplane-valkey:6379",
+        f"egress.egress.redis.password={redis_pw}",
+    )
+    # Default / S3 egress never opens the metadata server.
+    assert _egress_metadata_rules(render(*base), "voiceplane-livekit-egress") == []
+    assert (
+        _egress_metadata_rules(
+            render(*base, "egress.egress.storage.s3.bucket=rec"), "voiceplane-livekit-egress"
+        )
+        == []
+    )
+    # GCS storage without static credentials opens exactly the GKE metadata server ports.
+    docs = render(*base, "egress.egress.storage.gcp.bucket=rec")
+    assert _egress_metadata_rules(docs, "voiceplane-livekit-egress") == _GKE_METADATA_RULES
+    # Legacy top-level gcp.bucket and Workload Identity SA annotation work the same way.
+    docs_legacy = render(*base, "egress.egress.gcp.bucket=rec")
+    assert _egress_metadata_rules(docs_legacy, "voiceplane-livekit-egress") == _GKE_METADATA_RULES
+    gsa = "egress@proj.iam.gserviceaccount.com"
+    docs_sa = render(
+        *base, f"egress.serviceAccount.annotations.iam\\.gke\\.io/gcp-service-account={gsa}"
+    )
+    assert _egress_metadata_rules(docs_sa, "voiceplane-livekit-egress") == _GKE_METADATA_RULES
+    # Static credentials_json / credentials keep the metadata server blocked.
+    docs_key = render(
+        *base,
+        "egress.egress.storage.gcp.bucket=rec",
+        "egress.egress.storage.gcp.credentials_json={}",
+    )
+    assert _egress_metadata_rules(docs_key, "voiceplane-livekit-egress") == []
+    docs_key_alt = render(
+        *base,
+        "egress.egress.gcp.bucket=rec",
+        "egress.egress.gcp.credentials={}",
+    )
+    assert _egress_metadata_rules(docs_key_alt, "voiceplane-livekit-egress") == []
+
+
+def test_dns_policy_allows_gke_node_local_dns_pods_by_default() -> None:
+    docs = render()
+    egress = find(docs, "NetworkPolicy", "voiceplane-gateway-egress")["spec"]["egress"]
+    dns = next(r for r in egress if any(p["port"] == 53 for p in r.get("ports", [])))
+    selectors = [p["podSelector"]["matchLabels"] for p in dns["to"] if "podSelector" in p]
+    assert selectors == [{"k8s-app": "kube-dns"}, {"k8s-app": "node-local-dns"}]
+
+
+def test_split_protocols_renders_single_protocol_loadbalancers_for_gke() -> None:
+    lk_secret = "lk-split-secret-0123456789abcdef"
+    redis_pw = "redis-split-pass-0123456789abcdef"
+    docs = render(
+        "livekit.service.type=LoadBalancer",
+        "livekit.service.splitProtocols=true",
+        "livekit.service.annotations.shared=yes",
+        "livekit.service.udpAnnotations.proto=udp",
+        "sip.enabled=true",
+        "sip.service.type=LoadBalancer",
+        "sip.service.splitProtocols=true",
+        "sip.service.annotations.shared=yes",
+        "sip.service.tcpAnnotations.proto=tcp",
+        "coturn.enabled=true",
+        "coturn.sharedSecret=turn-split-secret-0123456789abcdef",
+        "coturn.tls.enabled=true",
+        "coturn.tls.secretName=coturn-tls",
+        "coturn.service.type=LoadBalancer",
+        "coturn.service.splitProtocols=true",
+        "coturn.service.annotations.shared=yes",
+        "coturn.service.tcpAnnotations.proto=tcp",
+        f"livekit.apiSecret={lk_secret}",
+        f"redis.password={redis_pw}",
+        "livekit-server.livekit.redis.address=voiceplane-valkey:6379",
+        f"livekit-server.livekit.redis.password={redis_pw}",
+    )
+
+    lk_tcp = find(docs, "Service", "voiceplane-livekit")
+    lk_udp = find(docs, "Service", "voiceplane-livekit-udp")
+    assert {p["protocol"] for p in lk_tcp["spec"]["ports"]} == {"TCP"}
+    assert {p["protocol"] for p in lk_udp["spec"]["ports"]} == {"UDP"}
+    assert lk_udp["metadata"]["annotations"] == {"shared": "yes", "proto": "udp"}
+
+    sip_udp = find(docs, "Service", "voiceplane-livekit-sip")
+    sip_tcp = find(docs, "Service", "voiceplane-livekit-sip-tcp")
+    assert {p["protocol"] for p in sip_udp["spec"]["ports"]} == {"UDP"}
+    assert {p["protocol"] for p in sip_tcp["spec"]["ports"]} == {"TCP"}
+    assert sip_tcp["metadata"]["annotations"] == {"shared": "yes", "proto": "tcp"}
+
+    turn_udp = find(docs, "Service", "voiceplane-coturn")
+    turn_tcp = find(docs, "Service", "voiceplane-coturn-tcp")
+    assert {p["protocol"] for p in turn_udp["spec"]["ports"]} == {"UDP"}
+    assert {p["protocol"] for p in turn_tcp["spec"]["ports"]} == {"TCP"}
+    assert turn_tcp["metadata"]["annotations"] == {"shared": "yes", "proto": "tcp"}
+
+
+def test_dashboard_and_gateway_services_render_annotations() -> None:
+    docs = render(
+        "dashboard.service.type=LoadBalancer",
+        "dashboard.service.annotations.aws-lb=nlb",
+        "gateway.service.type=LoadBalancer",
+        "gateway.service.annotations.aws-lb=internal",
+    )
+    dash = find(docs, "Service", "voiceplane-dashboard")
+    gw = find(docs, "Service", "voiceplane-gateway")
+    assert dash["metadata"]["annotations"] == {"aws-lb": "nlb"}
+    assert gw["metadata"]["annotations"] == {"aws-lb": "internal"}
 
 
 def test_gcs_recordings_with_a_service_account_key_never_open_the_metadata_server() -> None:

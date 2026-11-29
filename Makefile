@@ -6,7 +6,7 @@ PYTEST := $(VENV)/bin/pytest
 CLUSTER_NAME ?= voiceplane
 IMAGE_TAG ?= dev
 
-.PHONY: install test test-unit test-integration lint dashboard-build helm-deps-check helm-lint docker-build kind-up kind-e2e kind-e2e-enterprise kind-e2e-ui kind-down clean
+.PHONY: install test test-unit test-integration lint dashboard-build helm-deps-check helm-lint docker-build kind-up kind-e2e kind-e2e-enterprise kind-e2e-ui kind-down gke-e2e gke-e2e-down eks-e2e eks-e2e-down clean
 
 # uv workspace (root pyproject.toml + uv.lock): every package editable, plus the dev group.
 install:
@@ -108,6 +108,21 @@ kind-e2e-ui:
 
 kind-down:
 	kind delete cluster --name $(CLUSTER_NAME)
+
+# Manual local cloud E2E runs (build & push images, create 3-node cluster + GCS/S3 bucket,
+# run enterprise + keyless storage + Playwright UI + upgrade/rollback suites, then tear down).
+# Pass KEEP_CLUSTER=1 to inspect after a run; tear down later with make gke-e2e-down / eks-e2e-down.
+gke-e2e:
+	bash deploy/cloud/gke-e2e.sh
+
+gke-e2e-down:
+	TEARDOWN_ONLY=1 bash deploy/cloud/gke-e2e.sh
+
+eks-e2e:
+	bash deploy/cloud/eks-e2e.sh
+
+eks-e2e-down:
+	TEARDOWN_ONLY=1 bash deploy/cloud/eks-e2e.sh
 
 clean:
 	rm -rf $(VENV) .pytest_cache .ruff_cache dashboard/dist
