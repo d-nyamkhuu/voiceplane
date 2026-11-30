@@ -21,6 +21,7 @@ nav = [
   { "Reference" = [
     { "CLI & voiceplane.toml" = "cli.md" },
     { "API & CRD" = "api-and-crd.md" },
+    { "Helm values" = "reference/helm-values.md" },
   ] },
   { "Design notes" = [
     { "Pool state in Kubernetes" = "design/pool-state-in-kubernetes.md" },

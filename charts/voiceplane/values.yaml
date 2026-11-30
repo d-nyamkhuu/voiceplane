@@ -1,6 +1,7 @@
 # Overrides for the resource names. fullnameOverride replaces the release-name prefix of every
 # resource; nameOverride replaces "voiceplane" in the app.kubernetes.io/name label.
 nameOverride: ""
+# Replaces the release-name prefix of every resource name.
 fullnameOverride: ""
 
 # Values shared with the subcharts (valkey, postgresql, livekit-server, egress) through Helm's
@@ -12,6 +13,8 @@ global:
 
 # Platform-wide settings of this chart (formerly under global; the old global.* keys are refused).
 platform:
+  # Namespace this release creates (unless createAgentsNamespace is false) and labels for agent
+  # pods. Each release needs its own; reserved namespaces such as kube-system are refused.
   agentsNamespace: voiceplane-agents
   # Create (and label) the Helm agents namespace. If false, label it yourself with
   #   voiceplane.io/tenant=true and pod-security.kubernetes.io/enforce=restricted
@@ -128,6 +131,7 @@ agents:
   allowedServiceAccounts: []
   # Toleration / nodeSelector keys tenant agent specs may set. Empty = none.
   allowedTolerationKeys: []
+  # nodeSelector keys tenant agent specs may set. Empty = none.
   allowedNodeSelectorKeys: []
   # Force imagePullPolicy: Always on agent pods (VOICEPLANE_FORCE_IMAGE_PULL_ALWAYS) so tenants
   # cannot run another tenant's cached private image. When false, a spec's imagePullPolicy is used,
@@ -141,7 +145,10 @@ agents:
   forceImagePullAlways: true
 
 operator:
+  # Operator pods. More than one requires operator.leaderElection.
   replicas: 1
+  # Elect one active operator through a Lease, so operator.replicas > 1 and rolling upgrades never
+  # run two reconcilers at once.
   leaderElection: false
   image:
     repository: voiceplane/operator
@@ -192,8 +199,11 @@ gateway:
   # the Deployment then leaves spec.replicas to the HPA. Scale-down drains pods like a rollout.
   autoscaling:
     enabled: false
+    # Lowest replica count the HPA may set.
     minReplicas: 2
+    # Highest replica count the HPA may set.
     maxReplicas: 10
+    # Average CPU utilisation (% of requests) the HPA aims for.
     targetCPUUtilizationPercentage: 70
     # Optional HPA spec.behavior (scaleUp / scaleDown policies).
     behavior: {}
@@ -256,6 +266,8 @@ gateway:
     nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
     # Preserves external client IP on NodePort / LoadBalancer (ignored on ClusterIP)
     externalTrafficPolicy: Local
+  # Address browsers use to reach the dashboard and API (VOICEPLANE_PUBLIC_URL). The SSO redirect
+  # URIs and the CORS default derive from it.
   publicUrl: "http://localhost:8000"
   corsOrigins: "" # Defaults to gateway.publicUrl (never wildcard with credentials)
   # CIDRs of reverse proxies allowed to supply X-Forwarded-For (in addition to the dashboard
@@ -271,19 +283,28 @@ gateway:
   # gateway.proxySharedSecret must then stay empty. The Redis, LiveKit and TURN credentials have
   # their own existingSecret settings under redis, livekit and coturn.
   existingSecret: ""
+  # Comma-separated static public API keys (pk_...), scoped by gateway.staticKeyNamespaces. Prefer
+  # keys created in the dashboard or gateway.existingSecret.
   publicApiKeys: ""
+  # Comma-separated static private API keys (sk_...), scoped by gateway.staticKeyNamespaces. Prefer
+  # keys created in the dashboard or gateway.existingSecret.
   privateApiKeys: ""
   # Comma-separated namespaces the static env public/private keys and the telephony shared secret
   # may act in (VOICEPLANE_STATIC_KEY_NAMESPACES). Empty = only platform.agentsNamespace.
   staticKeyNamespaces: ""
   # Empty = generated (randAlphaNum 48) and kept stable across upgrades.
   sessionTokenSecret: ""
+  # Master secret from which the per-pod HMAC keys between the gateway and agent pods are derived
+  # (>= 32 chars). Empty = generated.
   internalAuthSecret: ""
   telephonyAuthSecret: "" # Optional shared secret for /ws/{provider} telephony ingress
   # Shared secret the dashboard nginx sends as X-Voiceplane-Proxy-Secret so the gateway trusts its
   # X-Forwarded-For. Empty = generated.
   proxySharedSecret: ""
+  # Login attempts allowed per client IP per minute.
   rateLimitLoginRpm: 20
+  # Session starts allowed per minute for each caller (user or API key, per client IP) on each
+  # agent.
   rateLimitStartRpm: 120
   # Interactive OpenAPI docs (/docs, /redoc, /openapi.json). null = enabled only when
   # auth.mode=optional and disabled in enforced production installs; true/false overrides.
@@ -293,23 +314,42 @@ gateway:
     jwtSecret: "" # Empty = generated
     # Secure cookies also work on http://localhost (browsers treat localhost as a secure context).
     cookieSecure: true
+    # Allow email and password sign-in, and create the bootstrap admin (gateway.auth.adminEmail).
+    # Turn off once SSO is set up.
     localEnabled: true
+    # Email of the bootstrap admin account (system_admin).
     adminEmail: "admin@voiceplane.local"
     # Empty = generated. Read it with:
     #   kubectl -n <ns> get secret <release>-secrets -o jsonpath='{.data.adminPassword}' | base64 -d
     adminPassword: ""
+    # Display name of the bootstrap admin account.
     adminName: "Cluster Admin"
+    # OpenID Connect / OAuth2 single sign-on. Set issuerUrl for discovery, or the three endpoint
+    # URLs for a plain OAuth2 provider.
     oauth2:
+      # Enable OIDC / OAuth2 sign-in.
       enabled: false
+      # Provider name shown on the dashboard sign-in page.
       providerName: "SSO"
+      # OIDC issuer URL. Unless all three endpoint URLs below are set, they are discovered from its
+      # /.well-known/openid-configuration.
       issuerUrl: ""
+      # Authorization endpoint. Set all three endpoint URLs for a provider without OIDC discovery.
       authorizeUrl: ""
+      # Token endpoint.
       tokenUrl: ""
+      # Userinfo endpoint.
       userinfoUrl: ""
+      # OAuth2 client ID registered with the provider.
       clientId: ""
+      # OAuth2 client secret. Prefer oauth2ClientSecret in gateway.existingSecret.
       clientSecret: ""
+      # Callback URL registered with the provider. Empty = <publicUrl>/auth/oauth2/callback.
       redirectUri: ""
+      # Space-separated scopes requested at sign-in.
       scopes: "openid email profile"
+      # Comma-separated email domains allowed to sign in. Empty = any domain; an account is then
+      # admitted only through adminEmails, groupRoleMapJson or allowOpenRegistration.
       allowedDomains: ""
       defaultRole: "viewer"
       # Comma-separated emails that receive the cluster-wide system_admin role on OAuth login.
@@ -317,42 +357,81 @@ gateway:
       # Allow any identity the provider authenticates to self-register. Required to enable
       # OAuth without allowedDomains or groupRoleMapJson.
       allowOpenRegistration: false
+      # ID token / userinfo claim that lists the user's groups.
       groupsClaim: "groups"
+      # JSON map from IdP group to role, e.g. {"voice-admins":"admin","voice-devs":"operator"}. The
+      # highest role among the user's groups wins.
       groupRoleMapJson: "{}"
+      # JSON map from IdP group to the project namespaces its members join, e.g.
+      # {"team-sales":["team-sales"]}.
       groupNamespaceMapJson: "{}"
+    # SAML 2.0 single sign-on. The IdP needs the SP entity ID (metadata URL) and ACS URL, which
+    # default to <publicUrl>/auth/saml/metadata and <publicUrl>/auth/saml/acs.
     saml:
+      # Enable SAML sign-in. Requires idpEntityId, idpSsoUrl and idpX509Cert.
       enabled: false
+      # Provider name shown on the dashboard sign-in page.
       providerName: "Enterprise SSO"
+      # Service-provider entity ID. Empty = <publicUrl>/auth/saml/metadata.
       spEntityId: ""
+      # Assertion Consumer Service URL. Empty = <publicUrl>/auth/saml/acs.
       acsUrl: ""
+      # Entity ID of the identity provider.
       idpEntityId: ""
+      # Single sign-on URL of the identity provider.
       idpSsoUrl: ""
+      # Pinned IdP signing certificate (PEM or base64).
       idpX509Cert: ""
+      # Assertion attribute holding the user's email.
       attributeEmail: "email"
+      # Assertion attribute holding the display name.
       attributeName: "name"
+      # Assertion attribute holding the user's groups.
       attributeGroups: "groups"
+      # Comma-separated email domains allowed to sign in. Empty = any domain; an account is then
+      # admitted only through adminEmails, groupRoleMapJson or allowOpenRegistration.
       allowedDomains: ""
       defaultRole: "viewer"
+      # Comma-separated emails that receive the cluster-wide system_admin role on SAML sign-in.
       adminEmails: ""
+      # Allow any identity the IdP authenticates to self-register. Required to enable SAML without
+      # allowedDomains, groupRoleMapJson or adminEmails.
       allowOpenRegistration: false
+      # JSON map from IdP group to role. The highest role among the user's groups wins.
       groupRoleMapJson: "{}"
+      # JSON map from IdP group to the project namespaces its members join.
       groupNamespaceMapJson: "{}"
+      # Clock skew tolerated when checking assertion validity times.
       clockSkewSeconds: 120
+    # SCIM 2.0 user provisioning at <publicUrl>/scim/v2. Tokens can be created in the dashboard;
+    # bearerToken adds a static one.
     scim:
+      # Serve the SCIM 2.0 endpoints.
       enabled: true
+      # Optional static SCIM bearer token (>= 32 chars). Prefer scimBearerToken in
+      # gateway.existingSecret.
       bearerToken: ""
       defaultRole: "viewer"
+      # Namespace provisioned users join when the request names none. Empty =
+      # platform.agentsNamespace.
       defaultNamespace: ""
   # External database URL (e.g. postgresql+asyncpg://...). Stored in the gateway Secret.
   # Empty = SQLite on the gateway PVC (sqlite+aiosqlite:////data/voiceplane.db).
   databaseUrl: ""
   # Read databaseUrl from gateway.existingSecret instead of using the PVC SQLite database.
   databaseFromSecret: false
+  # PersistentVolumeClaim for the SQLite database and filesystem recordings (only rendered with
+  # SQLite). existingClaim reuses a PVC you created.
   persistence:
+    # Create a PVC for the SQLite database (otherwise an emptyDir, lost on restart).
     enabled: true
+    # Size of the PVC.
     size: 1Gi
+    # StorageClass of the PVC. Empty = the cluster default.
     storageClass: ""
+    # Use this existing PVC instead of creating one.
     existingClaim: ""
+    # Access modes of the PVC.
     accessModes:
       - ReadWriteOnce
   # External call recording storage (audio files are never stored as BLOBs in the OLTP DB).
@@ -361,14 +440,18 @@ gateway:
   # replica reads and writes the same object store (productionGuard enforces this).
   recordingStorage:
     backend: "filesystem" # "filesystem", "s3" or "gcs"
+    # Directory for the filesystem backend.
     dir: "/data/recordings"
     # Accept recordings on a non-durable or per-replica filesystem anyway (only when call
     # recording is not used, or on a throwaway cluster).
     allowEphemeral: false
     s3:
+      # Bucket for call recordings.
       bucket: ""
+      # Bucket region.
       region: "us-east-1"
       endpoint: "" # S3-compatible endpoint (MinIO, RustFS, Ceph, R2...); empty = AWS S3
+      # Key prefix for recording objects.
       prefix: "recordings"
       # Secret with keys AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (and optionally
       # AWS_SESSION_TOKEN). Empty = the standard AWS credential chain: IRSA (annotate
@@ -376,7 +459,9 @@ gateway:
       # gateway.extraEnv, or the instance role. The gateway refuses to start without credentials.
       existingSecret: ""
     gcs:
+      # Bucket for call recordings.
       bucket: ""
+      # Object name prefix for recordings.
       prefix: "recordings"
       endpoint: "" # empty = https://storage.googleapis.com (set for an emulator / Private Service Connect)
       # Secret holding a service-account JSON key (key credentialsKey). Empty = GKE Workload
@@ -384,8 +469,11 @@ gateway:
       # iam.gke.io/gcp-service-account) to roles/storage.objectUser on the bucket. The chart then
       # lets the gateway reach the GKE metadata server (169.254.169.252:987-988, 169.254.169.254:80).
       existingSecret: ""
+      # Key in existingSecret that holds the service-account JSON.
       credentialsKey: "credentials.json"
+  # Daily REST API key, for creating Daily rooms. Prefer dailyApiKey in gateway.existingSecret.
   dailyApiKey: ""
+  # Daily REST API base URL.
   dailyApiUrl: "https://api.daily.co/v1"
   # Image the gateway uses for agents deployed with uploaded bot code and no image
   # (VOICEPLANE_DEFAULT_RUNNER_IMAGE). Resolved like the other first-party images:
@@ -414,14 +502,19 @@ gateway:
     # Pod-facing turn: URLs (VOICEPLANE_INTERNAL_TURN_URLS). Empty with coturn.enabled defaults to
     # the coturn Service DNS name.
     internalUrls: []
+    # Lifetime of the TURN credentials the gateway mints per session.
     credentialTtlSeconds: 3600
   # Optional SIP Direct (Pipecat SIPTransport / baresip) defaults
   sipDefaultDomain: ""
+  # Default SIP user for SIP Direct sessions.
   sipDefaultUser: "voiceplane"
+  # Default SIP transport for SIP Direct sessions (udp, tcp or tls).
   sipDefaultTransport: "udp"
   # Optional Media over QUIC (MOQ / WebTransport) relay URLs
   moqRelayUrl: ""
+  # MOQ relay URL agent pods use (defaults to moqRelayUrl).
   moqInternalRelayUrl: ""
+  # Verify the MOQ relay's TLS certificate.
   moqVerifySsl: true
   httpRoute:
     # Recommended Kubernetes Gateway API routing (gateway.networking.k8s.io/v1).
@@ -439,6 +532,7 @@ gateway:
       # Optional Gateway API timeouts for REST/SPA rules (/v1, /auth, /scim, /healthz, /).
       # Leave empty ("") to inherit Gateway defaults (recommended if streaming /v1/pods/*/logs).
       request: ""
+      # Gateway API backendRequest timeout for the same rules.
       backendRequest: ""
       # WebSocket (/ws) uses "0s" (disabled/infinite per Gateway API spec) so active sessions aren't dropped.
       websocketRequest: "0s"
@@ -545,6 +639,7 @@ redis:
   # Valkey also point valkey.auth.usersExistingSecret and valkey.auth.aclUsers.default.passwordKey
   # at it. redis.password must then stay empty.
   existingSecret: ""
+  # Key in redis.existingSecret that holds the password.
   existingSecretPasswordKey: "password"
 
 # Bundled Valkey: the official chart (https://valkey.io/valkey-helm/). Everything under this key is
@@ -625,8 +720,11 @@ livekit:
   # Pre-created Secret holding the API key and secret instead (letters, digits, _ and - only;
   # secret >= 32 chars). apiSecret must then stay empty.
   existingSecret: ""
+  # Key in livekit.existingSecret that holds the API key.
   existingSecretApiKeyKey: "apiKey"
+  # Key in livekit.existingSecret that holds the API secret.
   existingSecretApiSecretKey: "apiSecret"
+  # LiveKit URL browsers and SDK clients connect to (ws:// or wss://).
   clientUrl: "ws://localhost:7880"
   # Cluster-internal URL override (Mode C external LiveKit). Empty = the livekit-server Service.
   internalUrl: ""
@@ -648,7 +746,9 @@ livekit:
     externalTrafficPolicy: Local
     # Empty = allocated by Kubernetes (deploy/kind pins them to its port mappings).
     wsNodePort: null
+    # Fixed NodePort for RTC over TCP (type NodePort). Empty = allocated by Kubernetes.
     rtcTcpNodePort: null
+    # Fixed NodePort for the RTC UDP mux (type NodePort). Empty = allocated by Kubernetes.
     rtcUdpNodePort: null
   httpRoute:
     # Optional Gateway API HTTPRoute for LiveKit WebSocket signaling.
@@ -765,21 +865,29 @@ coturn:
   # Pre-created Secret holding the shared secret instead (>= 32 chars); sharedSecret must then
   # stay empty.
   existingSecret: ""
+  # Key in coturn.existingSecret that holds the shared secret.
   existingSecretSharedSecretKey: "sharedSecret"
+  # TURN realm.
   realm: "voiceplane.local"
+  # Public IP coturn advertises in relay candidates (its external-ip setting), for nodes behind NAT.
+  # Empty = not set.
   externalIp: ""
   # Relay port range (min-port/max-port); also used by the agent NetworkPolicy.
   minPort: 49152
+  # Upper end of the relay port range.
   maxPort: 65535
   # Per-user and total allocation quotas (0 = unlimited)
   userQuota: 10
+  # Maximum concurrent relay allocations on the server.
   totalQuota: 500
   # Disable TCP relay allocations (RFC 6062). WebRTC only needs UDP relays.
   noTcpRelay: true
   # Optional TURNS / DTLS certificate (Secret containing tls.crt and tls.key).
   tls:
     enabled: false
+    # TLS Secret (tls.crt and tls.key) for TURNS. Required when tls.enabled.
     secretName: ""
+    # TURNS (TLS / DTLS) port.
     port: 5349
     nodePort: null # Empty = allocated by Kubernetes (only used with type NodePort)
   # When true, peers in coturn.allowedPeerCidrs are allowed despite the private-range denies.
@@ -838,8 +946,11 @@ sip:
   # (max_cpu_utilization: 0.8) in a values file or with --set-json: --set passes them as strings,
   # which the bridge rejects at start-up.
   sip:
+    # SIP signaling port (UDP and TCP).
     sip_port: 5060
+    # RTP media port range the bridge uses for calls.
     rtp_port: 10000-10100
+    # Advertise the node's external IP in SDP (LiveKit SIP's use_external_ip).
     use_external_ip: true
     # Optional CIDR matching the host NIC to bind when podHostNetwork is true with multiple
     # interfaces (e.g. "10.128.0.0/20" on GKE with Workload Identity and use_external_ip: false,
@@ -852,6 +963,7 @@ sip:
     # Prometheus metrics on the cluster-internal <release>-livekit-sip-metrics Service (scraped
     # by observability.serviceMonitor). 0 = no metrics. With podHostNetwork it binds on the node.
     prometheus_port: 9090
+    # Bridge log level.
     logging:
       level: info
   # Probe overrides (empty = the chart's). Default readiness is GET / on health_port, so a
@@ -996,17 +1108,23 @@ postgresql:
       storageClass: ""
 
 observability:
+  # Default OTLP endpoint for agent pods whose VoiceAgent spec sets no observability.otlpEndpoint.
+  # Empty = none.
   defaultOtlpEndpoint: ""
   serviceMonitor:
     enabled: false
     # Extra labels, e.g. {release: kube-prometheus-stack} for that stack's serviceMonitorSelector.
     labels: {}
+    # Scrape interval.
     interval: 15s
+    # Scrape timeout. Empty = Prometheus' default.
     scrapeTimeout: ""
   prometheusRule:
     enabled: false
     # Extra labels, e.g. {release: kube-prometheus-stack} for that stack's ruleSelector.
     labels: {}
+  # ConfigMap with the Voiceplane Grafana dashboard, labelled grafana_dashboard: "1" for the Grafana
+  # dashboard sidecar.
   grafanaDashboard:
     enabled: true
 
@@ -1021,9 +1139,11 @@ networkPolicy:
   # Port the agent runner listens on (gateway -> agent ingress). Agents overriding
   # spec.runnerPort need that port listed in extraRunnerPorts.
   runnerPort: 8080
+  # Additional runner ports agents may listen on (see runnerPort).
   extraRunnerPorts: []
   # Cluster DNS pods agents/gateway/operator may query (port 53 UDP/TCP only).
   dns:
+    # Namespace of the cluster DNS pods.
     namespace: kube-system
     podLabels:
       k8s-app: kube-dns
@@ -1063,6 +1183,7 @@ networkPolicy:
   # gateway then cannot reach the API and crash-loops. Every *AllowedEgressCidrs list that names in-cluster pod or Service ranges
   # likewise needs policyCIDRMatchMode to include pods.
   apiServerCidrs: []
+  # Ports of the Kubernetes API server for the egress rule.
   apiServerPorts: [443, 6443]
   # Extra private CIDRs the gateway may reach (on-prem LLM/STT endpoints, webhooks, external DB).
   gatewayAllowedEgressCidrs: []
@@ -1098,6 +1219,7 @@ networkPolicy:
     # ignores node addresses in NetworkPolicy. Anything else running on a node's own network
     # can then reach those ports too (Redis keeps its password).
     enabled: true
+    # How often the operator re-reads node addresses.
     resyncSeconds: 15
   # Static node CIDRs, added to every rule above alongside (or instead of, with
   # hostNetworkDiscovery.enabled=false) the discovered addresses. Rendered by Helm, so it also
@@ -1125,6 +1247,7 @@ pdb:
   # 10% (at least one pod), so a node-pool upgrade evicts the gateway a few pods at a time.
   # Set one of the two, never both (e.g. gatewayMinAvailable: 1 for the former default).
   gatewayMaxUnavailable: null
+  # Gateway PDB minAvailable (instead of gatewayMaxUnavailable).
   gatewayMinAvailable: null
   # PDB with maxUnavailable 0 over active and draining agent pods in platform.agentsNamespace:
   # a node drain (cluster upgrade, autoscaler scale-down) waits until every call on the node

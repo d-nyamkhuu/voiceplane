@@ -331,3 +331,52 @@ body {
     font-size: 2em;
   }
 }
+
+/* Helm values reference: fixed columns so descriptions get the room, keys wrap at dots. */
+.md-typeset .vp-values .md-typeset__table,
+.md-typeset .vp-values table:not([class]) {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+.md-typeset .vp-values th:nth-child(1) { width: 30%; }
+.md-typeset .vp-values th:nth-child(2) { width: 18%; }
+
+.md-typeset .vp-values td {
+  padding: 0.7em 0.9em;
+  font-size: 0.95em;
+}
+
+.md-typeset .vp-values td:first-child code {
+  white-space: normal;
+  word-break: normal;
+  font-weight: 600;
+}
+
+.md-typeset .vp-values td:nth-child(2) code {
+  word-break: break-word;
+}
+
+.md-typeset .vp-values .vp-type {
+  font-size: 0.85em;
+  color: var(--vp-muted);
+}
+
+/* Row anchors clear the sticky header. */
+.md-typeset .vp-values span[id] {
+  scroll-margin-top: 4rem;
+}
+
+@media screen and (max-width: 44.984375em) {
+  .md-typeset .vp-values table:not([class]),
+  .md-typeset .vp-values tbody,
+  .md-typeset .vp-values tr,
+  .md-typeset .vp-values td {
+    display: block;
+    width: 100%;
+  }
+  .md-typeset .vp-values thead { display: none; }
+  .md-typeset .vp-values tr { border-top: 1px solid var(--vp-border); padding: 0.4em 0; }
+  .md-typeset .vp-values table:not([class]) td { border: 0; padding: 0.2em 0.6em; }
+}

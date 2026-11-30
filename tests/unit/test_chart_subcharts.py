@@ -281,6 +281,15 @@ def test_values_schema_is_generated_from_values_yaml() -> None:
     assert res.returncode == 0, res.stderr
 
 
+def test_helm_values_docs_are_generated_from_values_yaml() -> None:
+    import subprocess
+    import sys
+
+    script = CHART_DIR.parents[1] / "scripts" / "gen_values_docs.py"
+    res = subprocess.run([sys.executable, str(script), "--check"], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
 def test_values_schema_rejects_typos_and_unknown_enums() -> None:
     render_error("gatway.replicas=2", message="Additional property gatway is not allowed")
     render_error("gateway.service.type=Nodeport", message="gateway.service.type must be one of")
