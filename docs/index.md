@@ -1,5 +1,5 @@
 ---
-title: Voiceplane
+title: Real-time voice AI agents on your own Kubernetes
 hide:
   - toc
 ---
