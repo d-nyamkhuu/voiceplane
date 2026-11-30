@@ -23,7 +23,6 @@ from cryptography.x509.oid import NameOID
 from lxml import etree as LET
 from signxml import XMLSigner, methods
 from voiceplane_common.constants import canary_code_configmap_name
-from voiceplane_common.state import agent_revision_key
 from voiceplane_gateway.saml import NS_SAML, NS_SAMLP
 
 
@@ -241,7 +240,6 @@ async def test_revisions_rollback_canary_and_org_quotas(
             VoiceAgentSpec.model_validate(can_res.json()["spec"])
         )
         assert effective_canary_rev is not None
-        await redis.set(agent_revision_key("voiceplane-agents", "voice-bot"), rev_v2)
         await register_warm_pod("voiceplane-agents", "voice-bot", rev_v2, "pod-stable-1")
         await register_warm_pod(
             "voiceplane-agents", "voice-bot", effective_canary_rev, "pod-canary-1"

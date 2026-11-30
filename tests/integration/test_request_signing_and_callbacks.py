@@ -183,15 +183,22 @@ async def test_completion_is_single_shot_and_isolated(store, redis, k8s) -> None
     assert first.metadata["runnerMetrics"]["roomName"] == "victim-room"
     assert await store.complete_session("s1", status="error") is None
 
+    from voiceplane_common.constants import LABEL_SESSION_ID, LABEL_STATE, PodState
+    from voiceplane_gateway.pod_cache import PodCache
     from voiceplane_gateway.pool_manager import PoolManager
 
-    pool = PoolManager(redis=redis, k8s=k8s)
-    await redis.set("voiceplane:podowner:ns:pod-1", "session-B")
+    pool = PoolManager(k8s, PodCache(k8s))
+    k8s.add_pod(
+        "ns", "pod-1", agent="bot", revision="r1", state=PodState.ACTIVE, session_id="session-B"
+    )
     released = await pool.release_pod(
         session_id="session-A", namespace="ns", agent="bot", pod_name="pod-1", revision="r1"
     )
+    # A stale completion cannot release a pod another session now holds.
     assert released is False
-    assert await redis.get("voiceplane:podowner:ns:pod-1") == "session-B"
+    labels = k8s.pod_labels("ns", "pod-1")
+    assert labels[LABEL_SESSION_ID] == "session-B"
+    assert labels[LABEL_STATE] == PodState.ACTIVE.value
 
 
 # Combined security review 2026-11-24, finding M3.

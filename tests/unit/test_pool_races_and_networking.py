@@ -1,17 +1,11 @@
-"""Unit tests for warm-pool race fixes, active_set GC, canary cold-start, and Helm media modes."""
+"""Unit tests for code ConfigMap names, canary cold-start, and Helm media modes."""
 
 from __future__ import annotations
 
-import time
-
-import fakeredis.aioredis
 from helm_render import API_CIDR, container, find, render, render_error, strong_secret
 from voiceplane_common.constants import canary_code_configmap_name, code_configmap_name
-from voiceplane_common.crd import CanarySpec, ScalingSpec, VoiceAgentSpec, compute_revision
-from voiceplane_common.state import agent_active_set_key, warm_pool_key
-from voiceplane_gateway.pool_manager import PoolManager
+from voiceplane_common.crd import CanarySpec, ScalingSpec, VoiceAgentSpec
 from voiceplane_operator.reconciler import plan_reconciliation
-from voiceplane_operator.redis_sync import OperatorRedisSync
 
 
 def test_long_agent_code_configmap_names_never_collide() -> None:
@@ -32,84 +26,9 @@ def test_long_agent_code_configmap_names_never_collide() -> None:
     assert len(can_a) <= 63 and len(can_b) <= 63
 
 
-async def test_operator_sync_never_readds_claimed_pod_to_warm_pool(k8s) -> None:
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    try:
-        op_sync = OperatorRedisSync(redis)
-        pool = PoolManager(redis=redis, k8s=k8s)
-        spec = VoiceAgentSpec(image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0")
-        rev = compute_revision(spec)
-        ns, agent, pod = "voiceplane-agents", "support", "support-abc-001"
-
-        await op_sync.set_current_revision(ns, agent, rev)
-        registered = await op_sync.register_warm_pod(
-            namespace=ns,
-            agent=agent,
-            revision=rev,
-            pod_name=pod,
-            pod_ip="10.244.0.15",
-            runner_port=8080,
-        )
-        assert registered is True
-
-        # Gateway atomically claims pod-1 before Operator finishes syncing stale K8s snapshot
-        claimed = await pool.claim_pod(ns, agent, spec, session_id="sess-1")
-        assert claimed.pod_name == pod
-        assert await op_sync.is_pod_claimed(ns, agent, pod) is True
-
-        # Stale Operator sync MUST refuse to put claimed pod back into warm_pool_key
-        re_added = await op_sync.register_warm_pod(
-            namespace=ns,
-            agent=agent,
-            revision=rev,
-            pod_name=pod,
-            pod_ip="10.244.0.15",
-            runner_port=8080,
-        )
-        assert re_added is False
-        assert await redis.smembers(warm_pool_key(ns, agent, rev)) == set()
-    finally:
-        await redis.aclose()
-
-
-async def test_active_set_reconciliation_preserves_inflight_and_evicts_crashed_pods(k8s) -> None:
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    try:
-        op_sync = OperatorRedisSync(redis)
-        pool = PoolManager(redis=redis, k8s=k8s)
-        spec = VoiceAgentSpec(
-            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
-            scaling=ScalingSpec(minAgents=0, maxAgents=1),
-        )
-        rev = compute_revision(spec)
-        ns, agent = "voiceplane-agents", "capped-agent"
-        await op_sync.set_current_revision(ns, agent, rev)
-        await op_sync.register_warm_pod(ns, agent, rev, "pod-crashed", "10.244.0.20", 8080)
-
-        now = time.time()
-        await pool.claim_pod(ns, agent, spec, session_id="sess-crash")
-        assert await redis.scard(agent_active_set_key(ns, agent)) == 1
-
-        # Within 15s grace window, even if K8s snapshot hasn't observed ACTIVE label yet, keep it
-        evicted_early = await op_sync.reconcile_active_set(
-            ns, agent, live_active_or_draining_pods=set(), now=now + 2.0, grace_seconds=15.0
-        )
-        assert evicted_early == []
-        assert await redis.scard(agent_active_set_key(ns, agent)) == 1
-
-        # Past grace window with pod gone/crashed from K8s, evict leaked slot so agent isn't bricked
-        evicted_late = await op_sync.reconcile_active_set(
-            ns, agent, live_active_or_draining_pods=set(), now=now + 25.0, grace_seconds=15.0
-        )
-        assert evicted_late == ["pod-crashed"]
-        assert await redis.scard(agent_active_set_key(ns, agent)) == 0
-
-        # New warm pod can now be claimed without 429 PoolSaturatedError
-        await op_sync.register_warm_pod(ns, agent, rev, "pod-fresh", "10.244.0.21", 8080)
-        claimed = await pool.claim_pod(ns, agent, spec, session_id="sess-ok")
-        assert claimed.pod_name == "pod-fresh"
-    finally:
-        await redis.aclose()
+# The Redis warm-set / active_set race tests that lived here are gone with that state: the
+# equivalent invariants (a claimed pod is never re-exposed, crashed pods free their slot) are
+# covered against pod labels in test_pool_state_in_kubernetes.py.
 
 
 def test_canary_scale_from_zero_cold_start_spawns_canary_pod() -> None:
@@ -146,7 +65,7 @@ def test_helm_webrtc_modes_and_control_plane_guards() -> None:
     # Operator has secrets checksum; PDB protects both active and draining pods
     op_dep = find(docs, "Deployment", "voiceplane-operator")
     assert "checksum/secrets" in op_dep["spec"]["template"]["metadata"]["annotations"]
-    pdb = find(docs, "PodDisruptionBudget", "voiceplane-active-agents")["spec"]
+    pdb = find(docs, "PodDisruptionBudget", "voiceplane-active-calls-pdb")["spec"]
     expr = pdb["selector"]["matchExpressions"][0]
     assert set(expr["values"]) == {"active", "draining"}
 

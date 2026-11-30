@@ -21,6 +21,7 @@ dev = [
   "fakeredis[lua]>=2.26",
   "ruff>=0.8",
   "testcontainers[postgres]>=4.10",
+  "jsonpatch>=1.33",  # InMemoryK8s applies pod JSON Patches like the API server
 ]
 
 [tool.uv.workspace]

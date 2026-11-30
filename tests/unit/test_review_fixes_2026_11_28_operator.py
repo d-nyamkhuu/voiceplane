@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
-import fakeredis.aioredis
 import kopf
 import pytest
 from kubernetes_asyncio.client.exceptions import ApiException
@@ -20,7 +19,6 @@ from voiceplane_common.constants import (
     LABEL_STATE,
     LABEL_TENANT_NAMESPACE,
     PodState,
-    ReusePolicy,
 )
 from voiceplane_common.crd import (
     CanarySpec,
@@ -29,12 +27,6 @@ from voiceplane_common.crd import (
     VoiceAgentSpec,
     compute_canary_revision,
     compute_revision,
-)
-from voiceplane_common.state import (
-    agent_active_set_key,
-    agent_canary_revision_key,
-    agent_revision_key,
-    warm_pool_key,
 )
 from voiceplane_operator import host_network as hn
 from voiceplane_operator import main
@@ -45,7 +37,6 @@ from voiceplane_operator.host_network import (
 )
 from voiceplane_operator.leader import LeaseLeaderElector
 from voiceplane_operator.reconciler import PodSnapshot, plan_reconciliation
-from voiceplane_operator.redis_sync import OperatorRedisSync
 
 NS = "tenant-a"
 AGENT = "bot"
@@ -176,12 +167,10 @@ class FakeCustom:
 
 @pytest.fixture
 async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     core, custom = FakeCore(), FakeCustom()
     monkeypatch.setattr(main, "_core_v1", core)
     monkeypatch.setattr(main, "_custom_api", custom)
-    monkeypatch.setattr(main, "_redis", redis)
-    monkeypatch.setattr(main, "_redis_sync", OperatorRedisSync(redis))
+    monkeypatch.setattr(main, "_demand_poller", None)
     monkeypatch.setattr(main, "_leader_elector", None)
     monkeypatch.setattr(main, "_host_network", None)
     monkeypatch.setattr(main, "_queue", None)
@@ -201,7 +190,7 @@ async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
     for name in ("_dirty", "_queued", "_deleted_agents"):
         monkeypatch.setattr(main, name, set())
     monkeypatch.setattr(main, "_workers", [])
-    yield SimpleNamespace(core=core, custom=custom, redis=redis)
+    yield SimpleNamespace(core=core, custom=custom)
     for task in (main._demand_task, main._periodic_reconcile_task, main._host_network_task):
         if task is not None:
             task.cancel()
@@ -209,7 +198,6 @@ async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
     for task in main._workers:
         task.cancel()
     await asyncio.gather(*main._workers, return_exceptions=True)
-    await redis.aclose()
 
 
 # ------------------------------------------------------------------------- M-12
@@ -253,7 +241,6 @@ async def test_m12_canary_pods_roll_when_inherited_stable_settings_change(op: An
     assert "canary-warm-old" in op.core.deleted
     assert "stable-warm-old" in op.core.deleted
     assert op.core.pods["canary-active-old"].labels[LABEL_STATE] == PodState.DRAINING.value
-    assert await op.redis.get(agent_canary_revision_key(NS, AGENT)) == new_canary_rev
     created_revs = {p["metadata"]["labels"]["voiceplane.io/revision"] for p in op.core.created}
     assert new_canary_rev in created_revs
     assert new_stable_rev in created_revs
@@ -265,7 +252,7 @@ async def test_m12_canary_pods_roll_when_inherited_stable_settings_change(op: An
 async def test_m13_deleting_active_and_draining_pods_count_against_max_agents_and_bound_grace(
     op: Any,
 ) -> None:
-    """Deleting ACTIVE/DRAINING pods stay in occupied & Redis active set; expired drain deletes
+    """Deleting ACTIVE/DRAINING pods stay in occupied; expired drain deletes
     use a short gracePeriodSeconds instead of running a second full drainGracePeriodSeconds."""
     spec = VoiceAgentSpec(
         image=IMAGE,
@@ -325,8 +312,6 @@ async def test_m13_deleting_active_and_draining_pods_count_against_max_agents_an
             drain_started_at=100.0,
         )
     )
-    await op.redis.sadd(agent_active_set_key(NS, AGENT), "p-expired")
-    await main._redis_sync.mark_active_hydrated(NS, AGENT)
 
     status = await main.reconcile_agent(
         name=AGENT, namespace=NS, spec_dict=spec.model_dump(mode="json"), uid=UID
@@ -339,9 +324,8 @@ async def test_m13_deleting_active_and_draining_pods_count_against_max_agents_an
     assert 1 <= delete_opts.grace_period_seconds <= 15
     assert delete_opts.grace_period_seconds < spec.session.drainGracePeriodSeconds
     assert op.core.created == [], "no replacement spawned above maxAgents before pod exits"
-    assert await op.redis.sismember(agent_active_set_key(NS, AGENT), "p-expired")
 
-    # 3. On the next pass while the pod is still deleting=True & Running, Redis keeps it too.
+    # 3. On the next pass while the pod is still deleting=True & Running, it still counts.
     op.core.add(
         FakePod(
             "p-expired",
@@ -356,16 +340,14 @@ async def test_m13_deleting_active_and_draining_pods_count_against_max_agents_an
         name=AGENT, namespace=NS, spec_dict=spec.model_dump(mode="json"), uid=UID
     )
     assert op.core.created == []
-    assert await op.redis.sismember(agent_active_set_key(NS, AGENT), "p-expired")
 
-    # 4. Once the pod disappears, capacity frees up and Redis active set evicts it.
+    # 4. Once the pod disappears, capacity frees up.
     op.core.pods.clear()
     await main.reconcile_agent(
         name=AGENT, namespace=NS, spec_dict=spec.model_dump(mode="json"), uid=UID
     )
     assert len(op.core.created) == 1
     assert op.core.created[0]["metadata"]["labels"]["voiceplane.io/revision"] == rev
-    assert not await op.redis.sismember(agent_active_set_key(NS, AGENT), "p-expired")
 
 
 # ------------------------------------------------------------------------- M-14
@@ -552,7 +534,6 @@ async def test_m16_on_agent_deleted_serializes_with_in_flight_reconcile_and_drop
     op: Any,
 ) -> None:
     spec_dict = {"image": IMAGE, "scaling": {"minAgents": 1}}
-    rev = compute_revision(VoiceAgentSpec.model_validate(spec_dict))
     key = (NS, AGENT)
     main._agents[key] = main._AgentRef(spec=spec_dict, uid=UID, generation=1)
     main._dirty.add(key)
@@ -580,12 +561,10 @@ async def test_m16_on_agent_deleted_serializes_with_in_flight_reconcile_and_drop
     resume_list.set()
     await asyncio.wait_for(asyncio.gather(reconcile_task, delete_task), timeout=3.0)
 
-    # Lock removed (no leak), no Redis keys resurrected, no pods created, gauge series removed.
+    # Lock removed (no leak), no pods created, gauge series removed.
     assert key not in main._reconcile_locks
     assert key in main._deleted_agents
     assert op.core.created == []
-    assert not await op.redis.exists(agent_revision_key(NS, AGENT))
-    assert not await op.redis.exists(warm_pool_key(NS, AGENT, rev))
     # Verify POOL_GAUGE has no residual series for this deleted agent.
     samples = [
         s
@@ -667,34 +646,8 @@ async def test_m17_no_kopf_finalizer_handlers_and_leader_only_periodic_task(
 # ------------------------------------------------------------------------- M-18
 
 
-async def test_m18_operator_prunes_ghost_warm_pods_even_when_no_warm_pods_remain(op: Any) -> None:
-    spec_dict = {"image": IMAGE, "scaling": {"minAgents": 0, "maxAgents": 5}}
-    rev = compute_revision(VoiceAgentSpec.model_validate(spec_dict))
-
-    # Ghost warm pod left in Redis after out-of-band pod deletion (0 live warm pods in K8s).
-    await op.redis.sadd(warm_pool_key(NS, AGENT, rev), "ghost-pod-1", "ghost-pod-2")
-    await main.reconcile_agent(name=AGENT, namespace=NS, spec_dict=spec_dict, uid=UID)
-    assert await op.redis.smembers(warm_pool_key(NS, AGENT, rev)) == set()
-
-    # With a mix of live warm, newly promoted pending, Cooldown active, and ghost pods:
-    cd_spec = {
-        "image": IMAGE,
-        "scaling": {"minAgents": 2, "maxAgents": 5, "reusePolicy": ReusePolicy.COOLDOWN.value},
-    }
-    cd_rev = compute_revision(VoiceAgentSpec.model_validate(cd_spec))
-    op.core.add(FakePod("live-warm", PodState.WARM, cd_rev))
-    op.core.add(FakePod("newly-ready", PodState.PENDING, cd_rev))
-    op.core.add(FakePod("cooldown-active", PodState.ACTIVE, cd_rev, session_id="s-cd"))
-    await op.redis.sadd(
-        warm_pool_key(NS, AGENT, cd_rev),
-        "live-warm",
-        "cooldown-active",  # e.g., returned to WARM right after LIST
-        "ghost-pod-3",
-    )
-    await main.reconcile_agent(name=AGENT, namespace=NS, spec_dict=cd_spec, uid=UID)
-    remaining = await op.redis.smembers(warm_pool_key(NS, AGENT, cd_rev))
-    assert "ghost-pod-3" not in remaining
-    assert {"live-warm", "newly-ready", "cooldown-active"} <= remaining
+# M-18 (pruning ghost Redis warm-set members) is gone with the Redis warm set: a pod that is
+# deleted out of band simply disappears from every Gateway's watch cache.
 
 
 # -------------------------------------------------------------------------- L-9

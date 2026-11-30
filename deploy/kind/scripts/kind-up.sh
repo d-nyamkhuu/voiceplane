@@ -41,6 +41,7 @@ helm upgrade --install voiceplane "${ROOT_DIR}/charts/voiceplane" \
   --set "dashboard.image.tag=${IMAGE_TAG}" \
   --set "gateway.runnerImage.tag=${IMAGE_TAG}" \
   --wait --timeout 180s
+wait_agent_quota_counted
 
 echo ""
 echo "voiceplane is UP!"

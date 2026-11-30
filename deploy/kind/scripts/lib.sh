@@ -42,3 +42,18 @@ preload_public_image() {
   fi
   return 0
 }
+
+# On a fresh cluster the VoiceAgent CRD is brand new: the API server refuses VoiceAgents with
+# "status unknown for quota" until the quota controller has counted them once (it resyncs
+# about every 5 minutes). Waits up to 6 minutes; a cluster without the quota returns at once.
+wait_agent_quota_counted() {
+  local used
+  kubectl -n voiceplane-agents get resourcequota voiceplane-tenant-quota >/dev/null 2>&1 || return 0
+  for _ in $(seq 1 72); do
+    used=$(kubectl -n voiceplane-agents get resourcequota voiceplane-tenant-quota \
+      -o jsonpath='{.status.used.count/voiceagents\.voiceplane\.io}' 2>/dev/null || true)
+    [ -n "${used}" ] && return 0
+    sleep 5
+  done
+  echo "WARNING: the tenant ResourceQuota has not counted VoiceAgents yet; creates may get 403." >&2
+}

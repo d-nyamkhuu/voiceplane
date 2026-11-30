@@ -545,7 +545,7 @@ async def verify_active_call_pdb_eviction_protection(
 ) -> None:
     """Verify pdb.activeAgents rejects Kubernetes Eviction (429) while a call is active."""
     pdb_check = await _kubectl_async(
-        "-n", agents_ns, "get", "pdb", "voiceplane-active-agents", check=False
+        "-n", agents_ns, "get", "pdb", "voiceplane-active-calls-pdb", check=False
     )
     if pdb_check.returncode != 0:
         pytest.skip("pdb.activeAgents is not enabled in this cluster")

@@ -9,7 +9,11 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import ValidationError
-from voiceplane_common.auth import verify_callback_token, verify_internal_request
+from voiceplane_common.auth import (
+    pool_demand_key,
+    verify_callback_token,
+    verify_internal_request,
+)
 from voiceplane_common.models import (
     SessionCompletionRequest,
     SessionEventsBatchRequest,
@@ -302,3 +306,30 @@ async def _store_recording(
 async def internal_livekit_webhook(request: Request) -> dict[str, Any]:
     """Cluster-internal LiveKit SIP webhook endpoint."""
     return await handle_livekit_webhook_request(get_ctx(request), request)
+
+
+@router.get("/pool/demand")
+async def pool_demand(request: Request) -> dict[str, Any]:
+    """Cold-start waiters on this replica, polled by the leader Operator.
+
+    Demand stays out of the API server (as in KEDA's HTTP add-on and Knative's activator):
+    each Gateway replica counts its own waiting session starts, and a crashed replica's
+    demand disappears with its requests. Signed with a key derived for this purpose only;
+    a replayed poll just reads the counts again, so no nonce store is needed.
+    """
+    ctx = get_ctx(request)
+    secret = ctx.settings.internal_auth_secret
+    if not secret:
+        raise HTTPException(status_code=503, detail="Internal authentication is not configured")
+    if not verify_internal_request(
+        secret=pool_demand_key(secret),
+        body=b"",
+        timestamp_header=request.headers.get("X-Voiceplane-Timestamp"),
+        signature_header=request.headers.get("X-Voiceplane-Signature"),
+        method="GET",
+        path=request.url.path,
+        nonce_header=request.headers.get("X-Voiceplane-Nonce"),
+        version_header=request.headers.get("X-Voiceplane-Sig-Version"),
+    ):
+        raise HTTPException(status_code=401, detail="Internal authentication required")
+    return {"demand": ctx.pool.demand_snapshot()}

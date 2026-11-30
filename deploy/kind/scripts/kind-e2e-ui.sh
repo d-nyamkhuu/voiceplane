@@ -3,8 +3,10 @@
 # Voiceplane release. By default it targets the kind cluster that `make kind-e2e-enterprise`
 # brings up on http://localhost:8000 and reads the bootstrap admin password from its Secret.
 #
-# Playwright runs inside the official image matching the pinned @playwright/test version, so the
-# host needs only Docker (Playwright's own browser builds do not support every host distro).
+# Playwright runs inside the official image matching the locked @playwright/test version, so the
+# host needs only Docker, kind, kubectl and python3: no Node.js (Playwright's own browser builds
+# do not support every host distro). The dashboard's npm dependencies are installed inside that
+# container too when they are missing.
 # Set PLAYWRIGHT_LOCAL=1 to use locally installed browsers instead (`npx playwright install`).
 set -euo pipefail
 
@@ -22,13 +24,10 @@ export VOICEPLANE_ADMIN_PASSWORD
 
 export VOICEPLANE_SINK_URL="${VOICEPLANE_SINK_URL:-http://127.0.0.1:18081}"
 
-if [ ! -d "${DASHBOARD_DIR}/node_modules/@playwright/test" ]; then
-  (cd "${DASHBOARD_DIR}" && npm ci --ignore-scripts)
-fi
-
 echo "==> Running dashboard UI e2e against ${VOICEPLANE_UI_URL}"
 if [ "${PLAYWRIGHT_LOCAL:-0}" = "1" ]; then
   cd "${DASHBOARD_DIR}"
+  [ -d node_modules/@playwright/test ] || npm ci --ignore-scripts
   exec bash e2e/container-entry.sh "$@"
 fi
 
@@ -40,7 +39,8 @@ trap 'rm -f "${KIND_KUBECONFIG}"' EXIT
 kind get kubeconfig --name "${CLUSTER_NAME}" > "${KIND_KUBECONFIG}"
 KUBECTL_BIN="$(command -v kubectl)"
 
-PW_VERSION="$(node -p "require('${DASHBOARD_DIR}/node_modules/@playwright/test/package.json').version")"
+# The image tag must match the locked @playwright/test version (read without Node.js).
+PW_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["packages"]["node_modules/@playwright/test"]["version"])' "${DASHBOARD_DIR}/package-lock.json")"
 # --network host: the kind port mapping listens on the host's 127.0.0.1.
 docker run --rm --init --ipc=host --network host \
   -u "$(id -u):$(id -g)" -e HOME=/tmp -e CI="${CI:-}" \
@@ -49,4 +49,5 @@ docker run --rm --init --ipc=host --network host \
   -v "${KIND_KUBECONFIG}:/kind/kubeconfig:ro" -v "${KUBECTL_BIN}:/usr/local/bin/kubectl:ro" \
   -v "${DASHBOARD_DIR}:/work" -w /work \
   "mcr.microsoft.com/playwright:v${PW_VERSION}-noble" \
-  bash e2e/container-entry.sh "$@"
+  bash -c '[ -d node_modules/@playwright/test ] || npm ci --ignore-scripts --no-audit --no-fund
+           exec bash e2e/container-entry.sh "$@"' container-entry "$@"

@@ -47,6 +47,11 @@ rules:
   - apiGroups: ["voiceplane.io"]
     resources: ["voiceagents"]
     verbs: ["get", "list", "watch"]
+  # Read-only, cluster-wide: the warm-pool watch cache (label-filtered to managed agent pods;
+  # see docs/design/pool-state-in-kubernetes.md). Pod patches stay per tenant namespace.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["rolebindings"]
     verbs: ["get", "list", "create"]

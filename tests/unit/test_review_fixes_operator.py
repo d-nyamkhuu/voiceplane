@@ -8,12 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
-import fakeredis.aioredis
 import kopf
 import pytest
 from kubernetes_asyncio.client.exceptions import ApiException
@@ -30,13 +28,11 @@ from voiceplane_common.crd import (
     compute_canary_revision,
     compute_revision,
 )
-from voiceplane_common.state import DEMAND_CHANNEL, pod_owner_key, warm_pool_key
 from voiceplane_operator import host_network as hn
 from voiceplane_operator import main
 from voiceplane_operator.host_network import HostNetworkPolicySync
 from voiceplane_operator.pod_builder import build_agent_pod_manifest
 from voiceplane_operator.reconciler import PodSnapshot, plan_reconciliation
-from voiceplane_operator.redis_sync import OperatorRedisSync
 
 NS = "tenant-a"
 AGENT = "bot"
@@ -78,6 +74,7 @@ class FakePod:
         self.reason = reason
         self.metadata = SimpleNamespace(
             name=name,
+            uid=f"uid-{name}",
             resource_version=rv,
             owner_references=[SimpleNamespace(uid=UID, kind="VoiceAgent")],
         )
@@ -158,8 +155,9 @@ class FakeCore:
         if pod is None:
             raise _api_error(404)
         pre = getattr(body, "preconditions", None)
-        if pre is not None and pre.resource_version != pod.metadata.resource_version:
+        if pre is not None and pre.uid is not None and pre.uid != pod.metadata.uid:
             raise _api_error(409)
+        assert pre is None or pre.resource_version is None, "pod deletes never pin the RV"
         del self.pods[name]
         self.events.append(f"delete {name}")
 
@@ -189,6 +187,20 @@ class FakeCustom:
         self.status_patches.append(kw["body"]["status"])
 
 
+class FakeDemand:
+    """Stands in for GatewayDemandPoller: (agent, stable, canary) demand per agent."""
+
+    def __init__(self) -> None:
+        self.by_agent: dict[tuple[str, str], tuple[int, int, int]] = {}
+
+    def demands(self, namespace: str, agent: str, *_revs: Any) -> tuple[int, int, int]:
+        return self.by_agent.get((namespace, agent), (0, 0, 0))
+
+    async def refresh(self) -> None:
+        self.refreshes = getattr(self, "refreshes", 0) + 1
+        self.by_agent.update(getattr(self, "after_refresh", {}))
+
+
 class Leader:
     def __init__(self) -> None:
         self.is_leader = True
@@ -196,12 +208,10 @@ class Leader:
 
 @pytest.fixture
 async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    core, custom = FakeCore(), FakeCustom()
+    core, custom, demand = FakeCore(), FakeCustom(), FakeDemand()
     monkeypatch.setattr(main, "_core_v1", core)
     monkeypatch.setattr(main, "_custom_api", custom)
-    monkeypatch.setattr(main, "_redis", redis)
-    monkeypatch.setattr(main, "_redis_sync", OperatorRedisSync(redis))
+    monkeypatch.setattr(main, "_demand_poller", demand)
     monkeypatch.setattr(main, "_leader_elector", None)
     monkeypatch.setattr(main, "_host_network", None)
     monkeypatch.setattr(main, "_queue", None)
@@ -218,7 +228,7 @@ async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
     for name in ("_dirty", "_queued", "_deleted_agents"):
         monkeypatch.setattr(main, name, set())
     monkeypatch.setattr(main, "_workers", [])
-    yield SimpleNamespace(core=core, custom=custom, redis=redis)
+    yield SimpleNamespace(core=core, custom=custom, demand=demand)
     for task in main._workers:
         task.cancel()
     if main._periodic_reconcile_task is not None:
@@ -226,7 +236,6 @@ async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
         await asyncio.gather(main._periodic_reconcile_task, return_exceptions=True)
         main._periodic_reconcile_task = None
     await asyncio.gather(*main._workers, return_exceptions=True)
-    await redis.aclose()
 
 
 def _spec(**kw: Any) -> dict[str, Any]:
@@ -258,7 +267,7 @@ def _snap(name: str, state: PodState, rev: str, **kw: Any) -> PodSnapshot:
 
 
 @pytest.mark.parametrize("canary", [False, True])
-def test_pods_deleted_on_scale_down_are_never_resynced_into_the_warm_set(canary: bool) -> None:
+def test_pods_deleted_on_scale_down_are_only_the_excess_warm_pods(canary: bool) -> None:
     raw = _spec(scaling={"minAgents": 1, "maxAgents": 10})
     if canary:
         raw["canary"] = {"revision": "canary0001", "weight": 50, "image": "x:2"}
@@ -271,11 +280,10 @@ def test_pods_deleted_on_scale_down_are_never_resynced_into_the_warm_set(canary:
         pods += [_snap(f"c{i}", PodState.WARM, canary_rev) for i in range(4)]
     plan = plan_reconciliation(spec, pods, now=1000.0)
     deleted = set(plan.pods_to_delete)
-    synced = {p.name for p in plan.pods_to_sync_warm_redis}
     assert deleted, "the excess warm pods are scaled down"
-    assert deleted.isdisjoint(synced)
     assert deleted.isdisjoint({p.name for p in plan.pods_to_mark_warm})
-    assert synced | deleted == {p.name for p in pods}
+    assert deleted < {p.name for p in pods}
+    assert plan.counts.warm + len(deleted) == len(pods)
 
 
 # ------------------------------------------------------------------------- POD-9
@@ -351,20 +359,13 @@ def test_pod_builder_accepts_new_and_legacy_canary_configmaps() -> None:
 # -------------------------------------------------------------------- POD-2 / 13
 
 
-async def test_pod_is_labelled_warm_before_it_is_registered_and_published(op: Any) -> None:
+async def test_ready_pending_pod_is_promoted_by_labelling_it_warm(op: Any) -> None:
+    # The label is the pool's only record: once it says WARM, Gateways can claim the pod.
     spec = _spec(scaling={"minAgents": 1})
     op.core.add(FakePod("p1", PodState.PENDING, _rev(spec)))
-    seen_label_at_register: list[str] = []
-    original = main._redis_sync.register_warm_pod
-
-    async def spy(**kw: Any) -> bool:
-        seen_label_at_register.append(op.core.pods[kw["pod_name"]].labels[LABEL_STATE])
-        return await original(**kw)
-
-    main._redis_sync.register_warm_pod = spy  # type: ignore[method-assign]
     await _reconcile(spec)
-    assert seen_label_at_register == ["warm"]
-    assert await op.redis.sismember(warm_pool_key(NS, AGENT, _rev(spec)), "p1")
+    assert op.core.pods["p1"].labels[LABEL_STATE] == "warm"
+    assert "patch p1 -> warm" in op.core.events
 
 
 async def test_pod_claimed_before_the_warm_patch_is_left_alone(op: Any) -> None:
@@ -374,7 +375,6 @@ async def test_pod_claimed_before_the_warm_patch_is_left_alone(op: Any) -> None:
     pod.labels[LABEL_STATE] = "active"  # ... but a gateway already moved it
     await _reconcile(spec)
     assert pod.labels[LABEL_STATE] == "active"
-    assert not await op.redis.sismember(warm_pool_key(NS, AGENT, _rev(spec)), "p1")
 
 
 async def test_draining_patch_is_conditional_on_the_pod_still_being_active(op: Any) -> None:
@@ -406,40 +406,52 @@ async def test_one_pods_api_error_does_not_abort_the_pass(op: Any) -> None:
     assert status is not None and status["counts"]["pending"] == 2
 
 
-async def test_scale_down_delete_skips_a_pod_changed_since_the_list(op: Any) -> None:
+async def test_scale_down_retires_a_warm_pod_before_deleting_it(op: Any) -> None:
+    spec = _spec(scaling={"minAgents": 0})
+    op.core.add(FakePod("w1", PodState.WARM, _rev(spec)))
+    await _reconcile(spec)
+    # Flipped WARM -> TERMINATED first (no Gateway can claim it after that), then deleted.
+    assert op.core.events.index("patch w1 -> terminated") < op.core.events.index("delete w1")
+    assert "w1" not in op.core.pods
+
+
+async def test_scale_down_leaves_a_pod_claimed_since_the_list(op: Any) -> None:
+    spec = _spec(scaling={"minAgents": 0})
+    pod = op.core.add(FakePod("w1", PodState.WARM, _rev(spec)))
+    op.core.listed = [copy.deepcopy(pod)]  # the LIST still says WARM ...
+    pod.labels[LABEL_STATE] = "active"  # ... but a Gateway claimed it since
+    await _reconcile(spec)
+    assert "w1" in op.core.pods and pod.labels[LABEL_STATE] == "active"
+    assert not any(e.startswith("delete w1") for e in op.core.events)
+
+
+async def test_kubelet_status_writes_never_block_a_delete(op: Any) -> None:
+    # Pods' resourceVersions move on every kubelet status write; deletes must not pin them.
     spec = _spec(scaling={"minAgents": 0})
     pod = op.core.add(FakePod("w1", PodState.WARM, _rev(spec), rv="5"))
     op.core.listed = [copy.deepcopy(pod)]
-    pod.metadata.resource_version = "6"  # touched after the LIST
-    await _reconcile(spec)
-    assert "w1" in op.core.pods
-    op.core.listed = None
+    pod.metadata.resource_version = "6"
     await _reconcile(spec)
     assert "w1" not in op.core.pods
 
 
-# ---------------------------------------------------------------------- OPR-2 sync
-
-
-async def test_warm_sync_only_registers_pods_missing_from_the_redis_set(op: Any) -> None:
-    spec = _spec(scaling={"minAgents": 3})
-    rev = _rev(spec)
-    for i in range(3):
-        op.core.add(FakePod(f"w{i}", PodState.WARM, rev))
-    await op.redis.sadd(warm_pool_key(NS, AGENT, rev), "w0", "w1")
-    calls: list[str] = []
-    original = main._redis_sync.register_warm_pod
-
-    async def spy(**kw: Any) -> bool:
-        calls.append(kw["pod_name"])
-        return await original(**kw)
-
-    main._redis_sync.register_warm_pod = spy  # type: ignore[method-assign]
+async def test_cold_start_demand_from_the_gateways_creates_pods(op: Any) -> None:
+    spec = _spec(scaling={"minAgents": 0, "maxAgents": 5})
+    op.demand.by_agent[(NS, AGENT)] = (2, 2, 0)
     await _reconcile(spec)
-    assert calls == ["w2"]
-    calls.clear()
+    assert len(op.core.created) == 2
+
+
+async def test_a_served_waiter_in_a_stale_snapshot_starts_no_extra_pod(op: Any) -> None:
+    # The claim that served the only waiter triggers this pass; the last poll still shows it.
+    spec = _spec(scaling={"minAgents": 0, "maxAgents": 5})
+    pod = op.core.add(FakePod("cold-1", PodState.ACTIVE, _rev(spec)))
+    pod.labels["voiceplane.io/session-id"] = "s1"
+    op.demand.by_agent[(NS, AGENT)] = (1, 1, 0)
+    op.demand.after_refresh = {(NS, AGENT): (0, 0, 0)}
     await _reconcile(spec)
-    assert calls == []
+    assert op.demand.refreshes == 1
+    assert op.core.created == []
 
 
 # ------------------------------------------------------------------------- OPR-4
@@ -573,26 +585,6 @@ async def test_every_kubernetes_call_in_a_pass_carries_a_timeout(op: Any) -> Non
     assert all(kw.get("_request_timeout") for kw in op.core.kwargs_seen)
 
 
-async def test_redis_client_gets_socket_timeouts_and_health_checks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, Any] = {}
-
-    def fake_from_url(url: str, **kw: Any) -> Any:
-        captured.update(kw)
-        return fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    monkeypatch.setattr(main.config, "load_incluster_config", lambda: None)
-    monkeypatch.setattr(main.Redis, "from_url", staticmethod(fake_from_url))
-    for name in ("_core_v1", "_custom_api", "_redis", "_redis_sync", "_networking_v1"):
-        monkeypatch.setattr(main, name, None)
-    await main._init_clients()
-    assert captured["socket_timeout"] > 0
-    assert captured["socket_connect_timeout"] > 0
-    assert captured["health_check_interval"] > 0
-    await main._redis.aclose()
-
-
 async def test_reconcile_pass_is_time_bounded(op: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main.operator_config, "reconcile_timeout_seconds", 0.05)
 
@@ -605,24 +597,6 @@ async def test_reconcile_pass_is_time_bounded(op: Any, monkeypatch: pytest.Monke
     with pytest.raises(TimeoutError):
         await main._run_reconcile(NS, AGENT)
     assert not main._agent_lock(NS, AGENT).locked()
-
-
-# ----------------------------------------------------------------- POD-12
-
-
-async def test_active_set_is_rehydrated_only_when_redis_lost_its_state(op: Any) -> None:
-    spec = _spec()
-    pod = op.core.add(FakePod("a1", PodState.ACTIVE, _rev(spec)))
-    pod.labels["voiceplane.io/session-id"] = "sess-1"
-    await _reconcile(spec)  # first sight (or wiped Redis): rebuilt from the LIST
-    assert await op.redis.get(pod_owner_key(NS, "a1")) == "sess-1"
-    # The gateway released it; a stale LIST still shows it ACTIVE.
-    await op.redis.delete(pod_owner_key(NS, "a1"))
-    await _reconcile(spec)
-    assert await op.redis.get(pod_owner_key(NS, "a1")) is None
-    await op.redis.flushall()  # Redis wiped -> rebuilt again
-    await _reconcile(spec)
-    assert await op.redis.get(pod_owner_key(NS, "a1")) == "sess-1"
 
 
 # ------------------------------------------------------------ OPR-2 / 3 / 6 scheduler
@@ -656,29 +630,33 @@ async def test_events_during_a_pass_collapse_into_exactly_one_follow_up(
     assert calls == 2
 
 
-async def test_demand_message_only_marks_the_agent_dirty(
+async def test_demand_change_only_marks_the_agent_dirty(
     op: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from voiceplane_operator.demand_poller import GatewayDemandPoller
+
     async def must_not_run(*_a: Any, **_kw: Any) -> None:
-        raise AssertionError("the listener must not reconcile inline")
+        raise AssertionError("the poller must not reconcile inline")
 
     monkeypatch.setattr(main, "_run_reconcile", must_not_run)
-    task = asyncio.create_task(main._demand_listener_loop())
-    try:
-        for _ in range(100):
-            if await op.redis.publish(
-                DEMAND_CHANNEL, json.dumps({"agent": AGENT, "namespace": NS})
-            ):
-                break
-            await asyncio.sleep(0.01)
-        for _ in range(100):
-            if (NS, AGENT) in main._dirty:
-                break
-            await asyncio.sleep(0.01)
-        assert (NS, AGENT) in main._dirty
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    poller = GatewayDemandPoller(
+        op.core,
+        namespace="voiceplane-system",
+        label_selector="app.kubernetes.io/component=gateway",
+        port=8000,
+        internal_auth_secret="x" * 32,
+        on_change=main._request_reconcile,
+    )
+    poller._by_gateway["gw-1"] = (asyncio.get_running_loop().time(), {(NS, AGENT, "r1"): 1})
+    op.core.listed = []  # no gateway pods to poll this time; the cached answer still counts
+
+    async def no_poll(*_a: Any, **_kw: Any) -> dict[Any, int]:
+        return {}
+
+    monkeypatch.setattr(poller, "_poll_gateway", no_poll)
+    await poller.poll_once(session=None)  # type: ignore[arg-type]
+    assert (NS, AGENT) in main._dirty
+    assert poller.demands(NS, AGENT, "r1", None) == (1, 1, 0)
 
 
 def _cr_event(kind: str | None, generation: int, **meta: Any) -> dict[str, Any]:
@@ -709,10 +687,8 @@ async def test_voiceagent_watch_feeds_the_cache_and_only_spec_changes_queue_work
     await main.on_agent_event(event=_cr_event("MODIFIED", 2))  # spec change
     assert (NS, AGENT) in main._dirty
     main._dirty.clear()
-    await op.redis.set("voiceplane:operator:hydrated:tenant-a:bot", "1")
     await main.on_agent_event(event=_cr_event("DELETED", 2))
     assert (NS, AGENT) not in main._agents and (NS, AGENT) in main._deleted_agents
-    assert not await op.redis.exists("voiceplane:operator:hydrated:tenant-a:bot")
     # Late pod events of the deleted agent cost no GET.
     assert await main._agent_ref(NS, AGENT) is None
 
@@ -721,12 +697,11 @@ async def test_late_deleted_event_of_a_previous_object_keeps_the_recreated_agent
     op: Any,
 ) -> None:
     await main.on_agent_event(event=_cr_event(None, 1))  # the re-created agent (uid UID)
-    await op.redis.set("voiceplane:operator:hydrated:tenant-a:bot", "1")
     old = _cr_event("DELETED", 7)
     old["object"]["metadata"]["uid"] = "previous-uid"
     await main.on_agent_event(event=old)
     assert main._agents[(NS, AGENT)].uid == UID
-    assert await op.redis.exists("voiceplane:operator:hydrated:tenant-a:bot")
+    assert (NS, AGENT) not in main._deleted_agents
 
 
 async def test_standby_caches_but_never_queues(op: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -779,7 +754,8 @@ async def test_startup_filters_pods_server_side_and_chunks_the_initial_list(
 
     monkeypatch.setattr(main, "start_http_server", lambda _port: None)
     monkeypatch.setattr(main, "_init_clients", nothing)
-    monkeypatch.setattr(main, "_demand_listener_loop", nothing)
+    monkeypatch.setattr(main, "_core_v1", SimpleNamespace())
+    monkeypatch.setattr(main.GatewayDemandPoller, "run", lambda _self: nothing())
     monkeypatch.setattr(main.operator_config, "leader_election", False)
     monkeypatch.setattr(main.operator_config, "host_network_policies", None)
     settings = kopf.OperatorSettings()

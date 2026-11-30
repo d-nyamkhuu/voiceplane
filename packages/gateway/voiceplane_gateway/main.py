@@ -33,6 +33,7 @@ from voiceplane_gateway.k8s_client import (
     SecretRollError,
 )
 from voiceplane_gateway.log_redaction import install_query_string_redaction
+from voiceplane_gateway.pod_cache import PodCache
 from voiceplane_gateway.pool_manager import ColdStartCapacityError, PoolManager
 from voiceplane_gateway.recording_storage import RecordingStorage, build_recording_storage
 from voiceplane_gateway.routes import (
@@ -45,7 +46,11 @@ from voiceplane_gateway.routes import (
     public,
     scim,
 )
-from voiceplane_gateway.session_lifecycle import finish_session, retry_pending_releases
+from voiceplane_gateway.session_lifecycle import (
+    finish_session,
+    finish_session_of_lost_pod,
+    release_stale_session_pods,
+)
 from voiceplane_gateway.transports import websocket as websocket_transport
 from voiceplane_gateway.transports.daily import DailyProvisioner
 from voiceplane_gateway.transports.livekit import LiveKitProvisioner
@@ -352,10 +357,24 @@ async def _reap_orphaned_sessions_loop(ctx: GatewayContext, *, startup_jitter: b
             acquired = await ctx.redis.set(_REAPER_LOCK_KEY, "1", nx=True, ex=max(10, interval - 5))
             if acquired:
                 await reap_orphaned_sessions_once(ctx)
-                await retry_pending_releases(ctx)
+                await release_stale_session_pods(
+                    ctx, grace_seconds=max(10, ctx.settings.session_reaper_grace_seconds)
+                )
         except Exception:
             logger.warning("Orphaned session reaper pass failed", exc_info=True)
         await asyncio.sleep(interval)
+
+
+def _session_pod_lookup(db: SessionStore) -> Any:
+    """(namespace, podName) of a session from its DB record, for pod-cache misses."""
+
+    async def lookup(session_id: str) -> tuple[str, str] | None:
+        record = await db.get_session(session_id)
+        if record is None or not record.podName:
+            return None
+        return record.namespace, record.podName
+
+    return lookup
 
 
 def create_gateway_app(
@@ -433,12 +452,17 @@ def create_gateway_app(
                     bootstrap_password,
                 )
 
+        # The warm pool's only record is the pod labels; this replica watches them.
+        pod_cache = PodCache(k8s)
         app.state.ctx = GatewayContext(
             settings=cfg,
             redis=redis,
             k8s=k8s,
             pool=PoolManager(
-                redis=redis, k8s=k8s, max_cold_start_waiters=cfg.max_cold_start_waiters
+                k8s=k8s,
+                cache=pod_cache,
+                session_pod_lookup=_session_pod_lookup(db),
+                max_cold_start_waiters=cfg.max_cold_start_waiters,
             ),
             sessions=db,
             recordings=recordings,
@@ -455,6 +479,25 @@ def create_gateway_app(
             daily=DailyProvisioner(api_key=cfg.daily_api_key, api_url=cfg.daily_api_url),
             runner_http=new_runner_http_client(),
         )
+        lost_pod_tasks: set[asyncio.Task[Any]] = set()
+
+        def _on_call_pod_lost(pod: Any, reason: str) -> None:
+            task = asyncio.create_task(
+                finish_session_of_lost_pod(app.state.ctx, pod, reason),
+                name=f"voiceplane-lost-pod-{pod.name}",
+            )
+            lost_pod_tasks.add(task)
+
+            def _done(t: asyncio.Task[Any]) -> None:
+                lost_pod_tasks.discard(t)
+                if not t.cancelled() and t.exception() is not None:
+                    logger.warning(
+                        "Ending the session of lost pod %s failed: %s", pod.name, t.exception()
+                    )
+
+            task.add_done_callback(_done)
+
+        pod_cache.on_call_pod_lost = _on_call_pod_lost
         has_retention = any(
             (
                 cfg.session_event_retention_days > 0,
@@ -481,8 +524,10 @@ def create_gateway_app(
             if owns_k8s
             else None
         )
-        ready_listener = asyncio.create_task(
-            app.state.ctx.pool.run_ready_listener(), name="voiceplane-pod-ready-listener"
+        pod_cache_task = (
+            asyncio.create_task(pod_cache.run(), name="voiceplane-pod-cache")
+            if k8s.connected
+            else None
         )
         reaper_task = (
             asyncio.create_task(
@@ -503,7 +548,7 @@ def create_gateway_app(
             usage_reconcile_task,
             retention_task,
             rbac_task,
-            ready_listener,
+            pod_cache_task,
         ):
             if bg_task is not None:
                 bg_task.cancel()
@@ -677,6 +722,10 @@ def create_gateway_app(
                 _probe("database", ctx.sessions.ping),
             )
         )
+        pool = getattr(ctx, "pool", None)
+        if pool is not None and getattr(pool.k8s, "connected", False):
+            # Claims wait (bounded) for the first LIST; reported, like Redis and Postgres.
+            checks["podCache"] = "ok" if pool.cache.synced else "syncing"
         degraded = any(v != "ok" for v in checks.values())
         return JSONResponse(
             status_code=200,

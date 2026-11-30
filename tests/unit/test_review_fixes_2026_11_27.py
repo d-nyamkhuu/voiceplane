@@ -64,74 +64,88 @@ def test_sec1_room_prefix_rejects_namespace_separator() -> None:
 
 
 # ---------- POD-1: claim never succeeds on an unpatched or vanished pod ----------
+# (Now: the claim is one conditional patch on the pod; see docs/design/pool-state-in-kubernetes.md.)
 
 
-async def _register(redis, ns: str, agent: str, rev: str, pod: str) -> None:
-    from voiceplane_operator.redis_sync import OperatorRedisSync
-
-    sync = OperatorRedisSync(redis)
-    await sync.set_current_revision(ns, agent, rev)
-    assert await sync.register_warm_pod(
-        namespace=ns, agent=agent, revision=rev, pod_name=pod, pod_ip="10.0.0.1", runner_port=8080
-    )
-
-
-async def test_pod1_claim_skips_ghost_warm_pod_and_takes_next(redis, k8s) -> None:
+async def test_pod1_claim_skips_a_vanished_warm_pod_and_takes_next(k8s, make_pool) -> None:
     from voiceplane_common.crd import VoiceAgentSpec, compute_revision
-    from voiceplane_common.state import pod_meta_key
-    from voiceplane_gateway.pool_manager import PoolManager
 
     spec = VoiceAgentSpec(image="img:1")
     rev = compute_revision(spec)
     ns, agent = "voiceplane-agents", "bot"
-    await _register(redis, ns, agent, rev, "bot-ghost")
-    await _register(redis, ns, agent, rev, "bot-live")
-    k8s.gone_pods.add("bot-ghost")
-    pool = PoolManager(redis=redis, k8s=k8s)
-    # The warm set is unordered: whichever comes first, the live pod is what gets claimed.
+    k8s.add_pod(ns, "bot-ghost", agent=agent, revision=rev)
+    k8s.add_pod(ns, "bot-live", agent=agent, revision=rev)
+    pool = await make_pool()
+    k8s.gone_pods.add("bot-ghost")  # deleted behind the cache's back: the patch gets a 404
     claimed = await pool.claim_pod(ns, agent, spec, "sess-1")
     assert claimed.pod_name == "bot-live"
-    # A pool with only the ghost left: it is dropped, and nothing is claimed.
-    if await redis.exists(pod_meta_key(ns, "bot-ghost")):
-        assert await pool._claim(ns, agent, spec, "sess-2", rev, "warm", 0.0) is None
-    assert not await redis.exists(pod_meta_key(ns, "bot-ghost"))
+    assert k8s.pod_labels(ns, "bot-live")["voiceplane.io/session-id"] == "sess-1"
 
 
-async def test_pod1_failed_active_patch_rolls_back_and_raises(redis, k8s) -> None:
+async def test_pod1_claim_with_unknown_outcome_is_decided_by_reading_the_pod(
+    k8s, make_pool
+) -> None:
     from unittest.mock import AsyncMock
 
     from kubernetes_asyncio.client.exceptions import ApiException
     from voiceplane_common.crd import VoiceAgentSpec, compute_revision
-    from voiceplane_common.state import active_session_key, agent_active_set_key
-    from voiceplane_gateway.pool_manager import PoolManager
 
     spec = VoiceAgentSpec(image="img:1")
     rev = compute_revision(spec)
     ns, agent = "voiceplane-agents", "bot"
-    await _register(redis, ns, agent, rev, "bot-1")
-    k8s.patch_pod_state = AsyncMock(side_effect=ApiException(status=429))
-    with pytest.raises(ApiException):
-        await PoolManager(redis=redis, k8s=k8s).claim_pod(ns, agent, spec, "sess-1")
-    assert not await redis.exists(active_session_key("sess-1"))
-    assert await redis.scard(agent_active_set_key(ns, agent)) == 0
+    k8s.add_pod(ns, "bot-1", agent=agent, revision=rev)
+    pool = await make_pool()
+    candidate = pool.cache.get(ns, "bot-1")
+
+    # The patch never reached the server: the pod stays WARM and nothing is claimed.
+    real_patch = k8s.json_patch_pod
+    k8s.json_patch_pod = AsyncMock(side_effect=ApiException(status=429))
+    assert await pool._claim_one(candidate, "sess-1") is None
+    assert k8s.pod_labels(ns, "bot-1")["voiceplane.io/state"] == "warm"
+
+    # The patch was applied but the response was lost: reading back finds our session.
+    async def applied_then_lost(name, namespace, ops):
+        await real_patch(name, namespace, ops)
+        raise TimeoutError("response lost")
+
+    k8s.json_patch_pod = applied_then_lost
+    claimed = await pool._claim_one(candidate, "sess-1")
+    assert claimed is not None and claimed.session_id == "sess-1"
 
 
-async def test_pod1_patch_pod_state_raises_non_404() -> None:
+async def test_pod1_json_patch_pod_maps_api_errors() -> None:
     from unittest.mock import AsyncMock, MagicMock
 
     from kubernetes_asyncio.client.exceptions import ApiException
-    from voiceplane_common.constants import PodState
-    from voiceplane_gateway.k8s_client import K8sControlPlane
+    from voiceplane_gateway.k8s_client import K8sControlPlane, PodPatchRejected
 
     cp = K8sControlPlane.__new__(K8sControlPlane)
     cp.default_namespace = "ns"
     cp._core = MagicMock()
+    cp._custom = MagicMock()
     cp.connected = True
     cp._core.patch_namespaced_pod = AsyncMock(side_effect=ApiException(status=404))
-    assert await cp.patch_pod_state("p", PodState.ACTIVE, session_id="s") is False
+    assert await cp.json_patch_pod("p", "ns", []) is None
+
+    lost = ApiException(status=422)
+    lost.body = (
+        '{"message": "testing value /metadata/labels/voiceplane.io~1state failed: test failed"}'
+    )
+    cp._core.patch_namespaced_pod = AsyncMock(side_effect=lost)
+    with pytest.raises(PodPatchRejected) as rejected:
+        await cp.json_patch_pod("p", "ns", [])
+    assert rejected.value.lost_race is True
+
+    broken = ApiException(status=422)
+    broken.body = '{"message": "add operation does not apply: doc is missing path"}'
+    cp._core.patch_namespaced_pod = AsyncMock(side_effect=broken)
+    with pytest.raises(PodPatchRejected) as rejected:
+        await cp.json_patch_pod("p", "ns", [])
+    assert rejected.value.lost_race is False
+
     cp._core.patch_namespaced_pod = AsyncMock(side_effect=ApiException(status=500))
     with pytest.raises(ApiException):
-        await cp.patch_pod_state("p", PodState.ACTIVE, session_id="s")
+        await cp.json_patch_pod("p", "ns", [])
 
 
 # ---------- SEC-2: CSRF cookie detection uses the auth parser ----------
@@ -296,14 +310,14 @@ def test_ops1_drain_returns_once_no_websockets_remain(tmp_path, monkeypatch) -> 
     assert drain.is_draining()
 
 
-# ---------- POD-5: finish_session isolates steps and queues failed releases ----------
+# ---------- POD-5: finish_session isolates steps; the reaper retries a failed release ----------
 
 
-async def test_pod5_failed_release_is_queued_and_other_steps_still_run(redis) -> None:
+async def test_pod5_failed_release_does_not_stop_the_other_steps(redis) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from voiceplane_gateway.session_lifecycle import RELEASE_RETRY_KEY, finish_session
+    from voiceplane_gateway.session_lifecycle import finish_session
 
     session = SimpleNamespace(
         sessionId="s1",
@@ -317,7 +331,7 @@ async def test_pod5_failed_release_is_queued_and_other_steps_still_run(redis) ->
     sessions = SimpleNamespace(
         complete_session=AsyncMock(return_value=SimpleNamespace(durationMs=10))
     )
-    pool = SimpleNamespace(release_pod=AsyncMock(side_effect=RuntimeError("redis blip")))
+    pool = SimpleNamespace(release_pod=AsyncMock(side_effect=RuntimeError("api blip")))
     k8s = SimpleNamespace(connected=False)
     ctx = SimpleNamespace(redis=redis, sessions=sessions, pool=pool, k8s=k8s)
     await redis.set("voiceplane:runner-token:s1", "x")
@@ -331,7 +345,10 @@ async def test_pod5_failed_release_is_queued_and_other_steps_still_run(redis) ->
     finally:
         lifecycle.emit_event = orig  # type: ignore[assignment]
     assert out is not None
-    assert await redis.hexists(RELEASE_RETRY_KEY, "s1")
+    pool.release_pod.assert_awaited_once()
+    # Nothing is queued in Redis: the pod still carries the finished session's label, and the
+    # reaper's release_stale_session_pods pass releases it (tested in test_pool_state_*).
+    assert await redis.keys("voiceplane:release-retry*") == []
     assert not await redis.exists("voiceplane:runner-token:s1")
     lifecycle_emit.assert_awaited_once()
 

@@ -104,7 +104,9 @@ def test_external_redis_deploys_no_bundled_valkey() -> None:
 
 def test_external_redis_url_stays_credential_free_and_the_password_is_a_secret_ref() -> None:
     docs = render(*EXTERNAL, "redis.username=voiceplane")
-    for dep, prefix in (("voiceplane-gateway", "VOICEPLANE_"), ("voiceplane-operator", "")):
+    # The operator keeps no state in Redis and gets no Redis settings at all.
+    assert not [k for k in env(container(docs, "voiceplane-operator")) if "REDIS" in k]
+    for dep, prefix in (("voiceplane-gateway", "VOICEPLANE_"),):
         e = env(container(docs, dep))
         assert e[f"{prefix}REDIS_URL"]["value"] == "rediss://valkey.example.internal:6380/2"
         assert e[f"{prefix}REDIS_USERNAME"]["value"] == "voiceplane"
@@ -207,7 +209,7 @@ def test_each_component_reads_its_credential_from_its_own_secret_and_key() -> No
         refs[("voiceplane-dashboard", "VOICEPLANE_PROXY_SHARED_SECRET")]
         == expected["VOICEPLANE_PROXY_SHARED_SECRET"]
     )
-    assert refs[("voiceplane-operator", "REDIS_PASSWORD")] == ("vp-redis", "auth-token")
+    assert ("voiceplane-operator", "REDIS_PASSWORD") not in refs
     assert refs[("voiceplane-livekit-sip", "REDIS_PASSWORD")] == ("vp-redis", "auth-token")
     assert refs[("voiceplane-livekit-sip", "LIVEKIT_API_SECRET")] == ("vp-livekit", "secret")
     assert refs[("voiceplane-coturn", "TURN_SHARED_SECRET")] == ("vp-turn", "sharedSecret")
@@ -243,7 +245,7 @@ def test_components_without_their_own_secret_keep_the_chart_managed_credential()
 
 def test_an_external_redis_secret_always_sends_a_password() -> None:
     docs = render(*EXTERNAL, "redis.existingSecret=vp-redis", base=GUARD_OFF)
-    assert env(container(docs, "voiceplane-operator"))["REDIS_PASSWORD"]["valueFrom"][
+    assert env(container(docs, "voiceplane-gateway"))["VOICEPLANE_REDIS_PASSWORD"]["valueFrom"][
         "secretKeyRef"
     ] == {"name": "vp-redis", "key": "password"}
 

@@ -6,7 +6,7 @@ An open-source, 100% self-hosted Kubernetes control plane and data plane for dep
 
 ## Highlights
 
-- **Sub-200ms Warm Pod Pools & Model Pre-Warming:** Keep idle pods booted with `pipecat-ai` + Silero VAD/turn models pre-loaded via `prewarm()`, claim atomically via Redis Lua, replenish automatically, or scale to zero (`minAgents: 0`).
+- **Sub-200ms Warm Pod Pools & Model Pre-Warming:** Keep idle pods booted with `pipecat-ai` + Silero VAD/turn models pre-loaded via `prewarm()`, claim atomically with conditional pod-label patches (no external pool state), replenish automatically, or scale to zero (`minAgents: 0`).
 - **Pod-per-Session Isolation & Zero-Downtime Rolling Draining:** Custom Kubernetes Operator (`kopf` + `kubernetes-asyncio`) manages `VoiceAgent` (`voiceagents.voiceplane.io/v1alpha1`) pods across an explicit FSM (`pending → warm → active → draining → terminated`). Rolling updates recycle warm pods immediately while letting live calls finish cleanly.
 - **Pipecat Client Data-Plane Compatibility:** Drop-in `POST /v1/public/{agent}/start`, per-session HTTP proxy `/v1/public/{agent}/sessions/{id}/{path}`, WebSockets (`/ws/session/{id}`, `/ws/{provider}`), SmallWebRTC/WHIP, and native LiveKit room/JWT provisioning.
 - **Outbound Dialing, Call Transfers & Transport-Agnostic Recording:** Trigger outbound PSTN/SIP calls (`POST /v1/agents/{name}/dialout` across LiveKit SIP, Twilio, Telnyx, and baresip), execute live cold/warm call transfers (`/v1/sessions/{id}/transfer`) and DTMF injection, and capture opt-in WAV/Egress call recordings (`spec.observability.autoRecord`) with embedded playback in the Call Session Viewer.
@@ -69,7 +69,7 @@ make kind-e2e
 # IdPs and webhook sink itself); `SKIP_UI_E2E=1` skips it, `make kind-e2e-ui` reruns it alone.
 # `VOICEPLANE_UI_TOUR=1 make kind-e2e-ui` also saves desktop + mobile screenshots of every page
 # and the key dialogs to dashboard/e2e/.screenshots/ for a visual review. In GitHub Actions the
-# same suites run on release tags, nightly on `main`, and on a manual "Run workflow" of CI (not on every PR).
+# same suites run only for releases (`v*` tags, via release.yml), never on pushes or PRs.
 make kind-e2e-enterprise
 ```
 

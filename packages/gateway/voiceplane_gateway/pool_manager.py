@@ -1,45 +1,51 @@
-"""Atomic Redis warm-pod claiming, cold-start wakeup waiting, and pod release."""
+"""Warm-pod claiming, cold-start waiting and pod release on Kubernetes pod labels.
+
+The pod's ``voiceplane.io/state`` label is the pool's only record
+(docs/design/pool-state-in-kubernetes.md). Reads come from this replica's watch cache
+(:mod:`voiceplane_gateway.pod_cache`); every write is a JSON Patch that first ``test``s the
+state (and, for a session's own pod, the session label), so concurrent Gateway replicas and
+the Operator can never both win the same transition.
+
+Cold-start demand is counted here, in memory, per ``(namespace, agent, revision)`` and served
+to the Operator at ``GET /internal/pool/demand``; the Operator polls it (KEDA HTTP add-on
+pattern) instead of reading counters from Redis.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from kubernetes_asyncio.client.exceptions import ApiException
-from redis.asyncio import Redis
-from voiceplane_common.constants import PodState, ReusePolicy
-from voiceplane_common.crd import VoiceAgentSpec, compute_revision
-from voiceplane_common.state import (
-    CLAIM_WARM_POD_LUA,
-    DECR_DEMAND_FLOOR_LUA,
-    DEMAND_CHANNEL,
-    POD_READY_CHANNEL_PREFIX,
-    REGISTER_WARM_POD_LUA,
-    RELEASE_POD_LUA,
-    active_session_key,
-    agent_active_set_key,
-    agent_canary_revision_key,
-    agent_revision_key,
-    demand_counter_key,
-    pod_meta_key,
-    pod_owner_key,
-    pod_ready_channel,
-    revision_demand_counter_key,
-    warm_pool_key,
+from voiceplane_common.constants import (
+    ANNOTATION_COOLDOWN_UNTIL,
+    ANNOTATION_SESSION_STARTED_AT,
+    LABEL_SESSION_ID,
+    PodState,
+    ReusePolicy,
 )
+from voiceplane_common.crd import VoiceAgentSpec, compute_canary_revision, compute_revision
+from voiceplane_common.podstate import SAFE_TO_EVICT_ANNOTATION, transition_ops
 
-from voiceplane_gateway.k8s_client import K8sControlPlane
-from voiceplane_gateway.metrics import POD_CLAIM_DURATION, REJECTED_429
+from voiceplane_gateway.k8s_client import K8sControlPlane, PodPatchRejected
+from voiceplane_gateway.metrics import (
+    COLD_START_WAITERS,
+    POD_CLAIM_CONFLICTS,
+    POD_CLAIM_DURATION,
+    REJECTED_429,
+)
+from voiceplane_gateway.pod_cache import CachedPod, PodCache
 
 logger = logging.getLogger("voiceplane_gateway.pool")
 
-# Ghost warm entries (pods deleted behind Redis's back) skipped per claim before giving up.
-_MAX_GHOST_SKIPS = 3
+# Upper bound on how long a waiter sleeps between cache checks when no change event fires.
+_WAIT_POLL_SECONDS = 1.0
+
+DemandKey = tuple[str, str, str]  # (namespace, agent, revision)
 
 
 class PoolSaturatedError(Exception):
@@ -48,6 +54,10 @@ class PoolSaturatedError(Exception):
 
 class ColdStartCapacityError(Exception):
     """Too many cold-start waiters on this replica already (HTTP 503 with Retry-After)."""
+
+
+class PoolNotReadyError(ColdStartCapacityError):
+    """The pod watch cache has not finished its first list yet (HTTP 503 with Retry-After)."""
 
 
 class ColdStartTimeoutError(Exception):
@@ -72,255 +82,159 @@ class ClaimedPod:
     def ws_base_url(self) -> str:
         return f"ws://{self.pod_ip}:{self.runner_port}"
 
-
-class PoolManager:
-    """Coordinates sub-10ms warm pod claiming and cold-start wakeups with the Operator."""
-
-    def __init__(
-        self, redis: Redis, k8s: K8sControlPlane, *, max_cold_start_waiters: int = 500
-    ) -> None:
-        self.redis = redis
-        self.k8s = k8s
-        self.max_cold_start_waiters = max_cold_start_waiters
-        self._cold_waiters = 0
-        # One pod-ready subscription per replica (run_ready_listener) fans out to in-process
-        # events, instead of every cold-start waiter holding its own Redis connection.
-        self._ready_events: dict[str, set[asyncio.Event]] = {}
-        self._claim_script = self.redis.register_script(CLAIM_WARM_POD_LUA)
-        self._release_script = self.redis.register_script(RELEASE_POD_LUA)
-        self._register_script = self.redis.register_script(REGISTER_WARM_POD_LUA)
-        self._decr_demand_script = self.redis.register_script(DECR_DEMAND_FLOOR_LUA)
-
-    async def _try_claim_once(
-        self,
-        namespace: str,
-        agent: str,
-        revision: str,
-        session_id: str,
-        max_agents: int,
-        session_ttl: int,
-    ) -> tuple[str, dict[str, Any] | None]:
-        res = await self._claim_script(
-            keys=[
-                warm_pool_key(namespace, agent, revision),
-                active_session_key(session_id),
-                agent_active_set_key(namespace, agent),
-            ],
-            args=[
-                session_id,
-                str(session_ttl),
-                str(max_agents),
-                namespace,
-                agent,
-                revision,
-                str(int(time.time())),
-            ],
-        )
-        status = res[0]
-        if status == "OK":
-            meta = json.loads(res[2])
-            return "OK", meta
-        return status, None
-
-    async def _claim(
-        self,
-        namespace: str,
-        agent: str,
-        spec: VoiceAgentSpec,
-        session_id: str,
-        revision: str,
-        claim_type: str,
-        started: float,
-    ) -> ClaimedPod | None:
-        """One claim attempt: the claimed pod (marked ACTIVE), or ``None`` if none is warm.
-
-        Raises :class:`PoolSaturatedError` when the agent is at ``maxAgents``.
-        """
-        for _ in range(_MAX_GHOST_SKIPS + 1):
-            status, meta = await self._try_claim_once(
-                namespace=namespace,
-                agent=agent,
-                revision=revision,
-                session_id=session_id,
-                max_agents=spec.scaling.maxAgents,
-                session_ttl=spec.session.maxDurationSeconds + 120,
-            )
-            if status == "FULL":
-                REJECTED_429.labels(agent=agent).inc()
-                raise PoolSaturatedError(
-                    f"Agent '{agent}' reached maxAgents ({spec.scaling.maxAgents})"
-                )
-            if status != "OK" or meta is None:
-                return None
-            try:
-                exists = await self.k8s.patch_pod_state(
-                    pod_name=meta["podName"],
-                    state=PodState.ACTIVE,
-                    namespace=namespace,
-                    session_id=session_id,
-                )
-            except BaseException:
-                # Roll back Redis ownership/active_set so a failed patch never leaks a
-                # maxAgents slot, and never leaves a claimed pod still labelled warm.
-                await self._rollback_claim(namespace, agent, meta["podName"], session_id)
-                raise
-            if exists:
-                break
-            # A warm-set entry for a pod that is already gone: drop it and try the next one.
-            logger.warning(
-                "Warm pod %s/%s no longer exists; dropping it from the pool",
-                namespace,
-                meta["podName"],
-            )
-            await self._rollback_claim(namespace, agent, meta["podName"], session_id)
-            with contextlib.suppress(Exception):
-                await self.redis.delete(pod_meta_key(namespace, meta["podName"]))
-        else:
-            return None
-        POD_CLAIM_DURATION.labels(agent=agent, claim_type=claim_type).observe(
-            time.perf_counter() - started
-        )
-        return ClaimedPod(
-            pod_name=meta["podName"],
-            namespace=namespace,
-            agent_name=agent,
-            revision=meta.get("revision", revision),
-            pod_ip=meta["podIp"],
-            runner_port=int(meta.get("runnerPort", spec.runnerPort)),
+    @classmethod
+    def from_cached(cls, pod: CachedPod, claim_type: str = "warm") -> ClaimedPod:
+        return cls(
+            pod_name=pod.name,
+            namespace=pod.namespace,
+            agent_name=pod.agent,
+            revision=pod.revision,
+            pod_ip=pod.pod_ip or "",
+            runner_port=pod.runner_port,
             claim_type=claim_type,
         )
 
-    async def run_ready_listener(self) -> None:
-        """Subscribe once to every agent's pod-ready channel and wake matching waiters.
 
-        Waiters also poll the claim script every 0.5 s, so a dropped subscription only costs
-        latency; the loop resubscribes after an error.
-        """
-        while True:
-            pubsub = self.redis.pubsub()
-            try:
-                await pubsub.psubscribe(f"{POD_READY_CHANNEL_PREFIX}:*")
-                while True:
-                    msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                    if not msg or msg.get("type") not in ("pmessage", "message"):
-                        continue
-                    channel = msg.get("channel")
-                    if isinstance(channel, bytes):
-                        channel = channel.decode()
-                    for event in self._ready_events.get(str(channel), ()):
-                        event.set()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Pod-ready listener failed; resubscribing: %s", exc)
-                await asyncio.sleep(1.0)
-            finally:
-                with contextlib.suppress(Exception):
-                    await pubsub.aclose()
+SessionPodLookup = Callable[[str], Awaitable[tuple[str, str] | None]]
 
-    async def _rollback_claim(
-        self, namespace: str, agent: str, pod_name: str, session_id: str
-    ) -> None:
-        with contextlib.suppress(Exception):
-            await self._release_script(
-                keys=[
-                    active_session_key(session_id),
-                    agent_active_set_key(namespace, agent),
-                    pod_owner_key(namespace, pod_name),
-                ],
-                args=[pod_name, session_id, namespace],
-            )
 
-    async def recycle_if_unowned(
+class PoolManager:
+    """Claims and releases agent pods with conditional label patches."""
+
+    def __init__(
         self,
-        namespace: str,
-        pod_name: str,
+        k8s: K8sControlPlane,
+        cache: PodCache,
         *,
-        agent: str | None = None,
-        revision: str | None = None,
-    ) -> bool:
-        """Label a pod TERMINATED if nothing owns it and it isn't back in the warm pool (H-6).
+        session_pod_lookup: SessionPodLookup | None = None,
+        max_cold_start_waiters: int = 500,
+        cache_sync_timeout_seconds: float = 10.0,
+    ) -> None:
+        self.k8s = k8s
+        self.cache = cache
+        self.session_pod_lookup = session_pod_lookup
+        self.max_cold_start_waiters = max_cold_start_waiters
+        self.cache_sync_timeout_seconds = cache_sync_timeout_seconds
+        self._cold_waiters = 0
+        self._demand: dict[DemandKey, int] = {}
 
-        Used to finish a release whose Redis half succeeded but whose label patch failed.
-        Checks ownership, active-set membership, and warm-pool membership (never treating a
-        lingering ``pod_meta_key`` as active ownership), verifies the pod is not already
-        ``WARM`` in Kubernetes, then deletes ``pod_meta_key`` and patches ``TERMINATED``.
-        """
-        if await self.redis.exists(pod_owner_key(namespace, pod_name)):
-            return False
+    # ------------------------------------------------------------- demand
 
-        agents_to_check: list[str] = []
-        warm_pairs: list[tuple[str, str]] = []
-        if agent:
-            agents_to_check.append(agent)
-            if revision:
-                warm_pairs.append((agent, revision))
+    def demand_snapshot(self) -> list[dict[str, Any]]:
+        """Cold-start waiters on this replica, for the Operator's demand poll."""
+        return [
+            {"namespace": ns, "agent": agent, "revision": rev, "waiters": n}
+            for (ns, agent, rev), n in sorted(self._demand.items())
+            if n > 0
+        ]
 
-        meta_raw = await self.redis.get(pod_meta_key(namespace, pod_name))
-        if meta_raw:
-            with contextlib.suppress(Exception):
-                meta = json.loads(meta_raw)
-                if isinstance(meta, dict):
-                    m_agent = meta.get("agentName")
-                    m_rev = meta.get("revision")
-                    if isinstance(m_agent, str) and m_agent:
-                        if m_agent not in agents_to_check:
-                            agents_to_check.append(m_agent)
-                        if isinstance(m_rev, str) and m_rev and (m_agent, m_rev) not in warm_pairs:
-                            warm_pairs.append((m_agent, m_rev))
-
-        async def _still_in_use() -> bool:
-            if await self.redis.exists(pod_owner_key(namespace, pod_name)):
-                return True
-            for ag in agents_to_check:
-                if await self.redis.sismember(agent_active_set_key(namespace, ag), pod_name):
-                    return True
-            for ag, rev in warm_pairs:
-                if await self.redis.sismember(warm_pool_key(namespace, ag, rev), pod_name):
-                    return True
-            return False
-
-        if await _still_in_use():
-            return False
-
-        rv: str | None = None
-        if getattr(self.k8s, "connected", False):
-            read_state_rv = getattr(self.k8s, "get_pod_state_and_version", None)
-            if callable(read_state_rv):
-                found = await read_state_rv(pod_name, namespace=namespace)
-                if found is None:
-                    await self.redis.delete(pod_meta_key(namespace, pod_name))
-                    return False
-                cur_state, rv = found
-                if cur_state == PodState.WARM:
-                    return False
-            elif callable(getattr(self.k8s, "list_pods", None)):
-                pods = await self.k8s.list_pods(agent_name=agent, namespace=namespace)
-                matched = next((p for p in pods if p.name == pod_name), None)
-                if matched is not None and matched.state == PodState.WARM.value:
-                    return False
-
-        if await _still_in_use():
-            return False
-
-        await self.redis.delete(pod_meta_key(namespace, pod_name))
-        if rv is not None:
-            try:
-                await self.k8s.patch_pod_state(
-                    pod_name=pod_name,
-                    state=PodState.TERMINATED,
-                    namespace=namespace,
-                    resource_version=rv,
-                )
-            except ApiException as exc:
-                if exc.status == 409:
-                    return False
-                raise
+    def _add_demand(self, key: DemandKey, delta: int) -> None:
+        n = self._demand.get(key, 0) + delta
+        if n > 0:
+            self._demand[key] = n
         else:
-            await self.k8s.patch_pod_state(
-                pod_name=pod_name, state=PodState.TERMINATED, namespace=namespace
+            self._demand.pop(key, None)
+        ns, agent, _ = key
+        total = sum(v for (n_ns, n_ag, _), v in self._demand.items() if (n_ns, n_ag) == (ns, agent))
+        COLD_START_WAITERS.labels(namespace=ns, agent=agent).set(total)
+
+    # -------------------------------------------------------------- claim
+
+    async def _ensure_synced(self) -> None:
+        if not await self.cache.wait_synced(self.cache_sync_timeout_seconds):
+            raise PoolNotReadyError("Pod cache is still syncing; retry shortly")
+
+    def _check_saturation(self, namespace: str, agent: str, spec: VoiceAgentSpec) -> None:
+        if self.cache.occupied(namespace, agent) >= spec.scaling.maxAgents:
+            REJECTED_429.labels(agent=agent).inc()
+            raise PoolSaturatedError(
+                f"Agent '{agent}' reached maxAgents ({spec.scaling.maxAgents})"
             )
-        return True
+
+    async def _abandon_claim(self, pod: CachedPod, session_id: str) -> None:
+        """Undo a claim on a pod that turned out unusable (deleting / not Ready)."""
+        ops = transition_ops(
+            PodState.ACTIVE,
+            PodState.TERMINATED,
+            expect_session=session_id,
+            remove_labels=(LABEL_SESSION_ID,),
+            set_annotations={SAFE_TO_EVICT_ANNOTATION: "true"},
+        )
+        with contextlib.suppress(Exception):
+            raw = await self.k8s.json_patch_pod(pod.name, pod.namespace, ops)
+            if raw is not None:
+                self.cache.observe(raw)
+
+    async def _claim_one(self, pod: CachedPod, session_id: str) -> CachedPod | None:
+        """Try to flip one warm pod to ACTIVE for ``session_id``; the claimed pod or None."""
+        ops = transition_ops(
+            PodState.WARM,
+            PodState.ACTIVE,
+            expect_revision=pod.revision,
+            set_labels={LABEL_SESSION_ID: session_id},
+            set_annotations={
+                ANNOTATION_SESSION_STARTED_AT: str(time.time()),
+                SAFE_TO_EVICT_ANNOTATION: "false",
+            },
+        )
+        try:
+            raw = await self.k8s.json_patch_pod(pod.name, pod.namespace, ops)
+        except PodPatchRejected as exc:
+            # A 422 is a failed `test` (another writer won) or a broken patch; the message is
+            # not a contract, so look at the pod: if what we tested no longer holds, we lost.
+            fresh = await self._fresh(pod.namespace, pod.name)
+            if fresh is None:
+                POD_CLAIM_CONFLICTS.labels(reason="gone").inc()
+            elif fresh.state != PodState.WARM.value or fresh.revision != pod.revision:
+                POD_CLAIM_CONFLICTS.labels(reason="lost_race").inc()
+            else:
+                POD_CLAIM_CONFLICTS.labels(reason="invalid_patch").inc()
+                logger.error("Claim patch for %s/%s is invalid: %s", pod.namespace, pod.name, exc)
+            return None
+        except Exception as exc:  # noqa: BLE001 - unknown outcome: read back and decide
+            logger.warning(
+                "Claim of %s/%s had an unknown outcome (%s); reading it back",
+                pod.namespace,
+                pod.name,
+                exc,
+            )
+            raw = await self.k8s.read_pod_raw(pod.name, pod.namespace)
+            if raw is None:
+                return None
+            current = CachedPod.from_raw(raw)
+            if current.session_id != session_id:
+                self.cache.observe(raw)
+                return None
+        if raw is None:
+            POD_CLAIM_CONFLICTS.labels(reason="gone").inc()
+            return None
+        claimed = self.cache.observe(raw) or CachedPod.from_raw(raw)
+        # The label test cannot see a pod being deleted by someone else (node drain,
+        # eviction, kubectl): check the pod we actually got.
+        if claimed.deleting or not claimed.ready or not claimed.pod_ip:
+            POD_CLAIM_CONFLICTS.labels(reason="terminating").inc()
+            logger.info("Claimed pod %s/%s is not usable; giving it up", pod.namespace, pod.name)
+            await self._abandon_claim(claimed, session_id)
+            return None
+        return claimed
+
+    async def _claim_warm(
+        self, namespace: str, agent: str, revision: str, session_id: str
+    ) -> CachedPod | None:
+        for pod in self.cache.warm_candidates(namespace, agent, revision):
+            claimed = await self._claim_one(pod, session_id)
+            if claimed is not None:
+                return claimed
+        return None
+
+    async def _current_spec(
+        self, namespace: str, agent: str, fallback: VoiceAgentSpec
+    ) -> VoiceAgentSpec:
+        with contextlib.suppress(Exception):
+            fresh = await self.k8s.get_agent_cached(agent, namespace=namespace)
+            if fresh is not None:
+                return fresh.spec
+        return fallback
 
     async def claim_pod(
         self,
@@ -330,109 +244,111 @@ class PoolManager:
         session_id: str,
         target_revision: str | None = None,
     ) -> ClaimedPod:
-        """Atomically claim a pre-warmed pod, or trigger and wait for a cold-start pod."""
+        """Claim a warm pod, or record cold-start demand and wait for one to become warm."""
         t0 = time.perf_counter()
-        revision = (
-            target_revision
-            or await self.redis.get(agent_revision_key(namespace, agent))
-            or compute_revision(spec)
-        )
+        await self._ensure_synced()
+        revision = target_revision or compute_revision(spec)
 
-        # Fast path: claim from warm pool (<10ms)
-        claimed = await self._claim(namespace, agent, spec, session_id, revision, "warm", t0)
+        self._check_saturation(namespace, agent, spec)
+        claimed = await self._claim_warm(namespace, agent, revision, session_id)
         if claimed is not None:
-            return claimed
+            POD_CLAIM_DURATION.labels(agent=agent, claim_type="warm").observe(
+                time.perf_counter() - t0
+            )
+            return ClaimedPod.from_cached(claimed, "warm")
 
-        # Cold-start path: signal Operator and wait for a pod to become WARM
         logger.info(
-            "No warm pods for %s/%s (rev=%s); triggering cold-start demand",
-            namespace,
-            agent,
-            revision,
+            "No warm pods for %s/%s (rev=%s); waiting for a cold start", namespace, agent, revision
         )
         if self._cold_waiters >= self.max_cold_start_waiters:
             raise ColdStartCapacityError(
                 f"Too many sessions are waiting for a cold start on this replica "
                 f"({self._cold_waiters}); retry shortly"
             )
-        demand_key = demand_counter_key(namespace, agent)
-        rev_demand_key = revision_demand_counter_key(namespace, agent, revision)
-        demand_ttl = spec.scaling.coldStartTimeoutSeconds + 30
-        demand_inc = False
-        rev_demand_inc = False
-        channel = pod_ready_channel(namespace, agent)
-        ready = asyncio.Event()
-        self._ready_events.setdefault(channel, set()).add(ready)
+        deadline = time.monotonic() + spec.scaling.coldStartTimeoutSeconds
+        demand_key: DemandKey = (namespace, agent, revision)
         self._cold_waiters += 1
+        self._add_demand(demand_key, 1)
         try:
-            await self.redis.incr(demand_key)
-            demand_inc = True
-            await self.redis.expire(demand_key, demand_ttl)
-            await self.redis.incr(rev_demand_key)
-            rev_demand_inc = True
-            await self.redis.expire(rev_demand_key, demand_ttl)
-            await self.redis.publish(
-                DEMAND_CHANNEL,
-                json.dumps(
-                    {
-                        "namespace": namespace,
-                        "agent": agent,
-                        "sessionId": session_id,
-                        "revision": revision,
-                    }
-                ),
-            )
-
-            deadline = time.monotonic() + spec.scaling.coldStartTimeoutSeconds
             while time.monotonic() < deadline:
-                # Re-check revision in case an update occurred during cold start (unless pinned)
-                current_rev = (
-                    target_revision
-                    or await self.redis.get(agent_revision_key(namespace, agent))
-                    or revision
-                )
-                claimed = await self._claim(
-                    namespace, agent, spec, session_id, current_rev, "cold", t0
-                )
+                # Take the change event before looking, so a pod turning warm in between
+                # still wakes this waiter.
+                changed = self.cache.change_event(namespace, agent)
+                if target_revision is None:
+                    # Follow a rollout that happens while this call waits.
+                    current = await self._current_spec(namespace, agent, spec)
+                    new_rev = compute_revision(current)
+                    if new_rev != revision:
+                        self._add_demand(demand_key, -1)
+                        revision, spec = new_rev, current
+                        demand_key = (namespace, agent, revision)
+                        self._add_demand(demand_key, 1)
+                self._check_saturation(namespace, agent, spec)
+                claimed = await self._claim_warm(namespace, agent, revision, session_id)
                 if claimed is not None:
-                    return claimed
-
-                remaining = max(0.05, min(0.5, deadline - time.monotonic()))
-                ready.clear()
+                    POD_CLAIM_DURATION.labels(agent=agent, claim_type="cold").observe(
+                        time.perf_counter() - t0
+                    )
+                    return ClaimedPod.from_cached(claimed, "cold")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(ready.wait(), timeout=remaining)
-
+                    await asyncio.wait_for(
+                        changed.wait(), timeout=min(_WAIT_POLL_SECONDS, remaining)
+                    )
             raise ColdStartTimeoutError(
                 f"Timed out waiting {spec.scaling.coldStartTimeoutSeconds}s for agent '{agent}' pod"
             )
         finally:
             self._cold_waiters -= 1
-            events = self._ready_events.get(channel)
-            if events is not None:
-                events.discard(ready)
-                if not events:
-                    self._ready_events.pop(channel, None)
-            if demand_inc:
-                with contextlib.suppress(Exception):
-                    await self._decr_demand_script(keys=[demand_key])
-            if rev_demand_inc:
-                with contextlib.suppress(Exception):
-                    await self._decr_demand_script(keys=[rev_demand_key])
+            self._add_demand(demand_key, -1)
+
+    # ------------------------------------------------------------ lookups
 
     async def get_session_pod(self, session_id: str) -> ClaimedPod | None:
-        raw = await self.redis.get(active_session_key(session_id))
-        if not raw:
+        """The pod currently carrying ``session_id`` (ACTIVE or DRAINING), or None.
+
+        Served from the watch cache. On a miss (another replica claimed the pod and this
+        replica's watch has not caught up yet) the pod named in the session record is read
+        once from the API server.
+        """
+        pod = self.cache.by_session(session_id)
+        if pod is not None and pod.state in (PodState.ACTIVE.value, PodState.DRAINING.value):
+            return ClaimedPod.from_cached(pod)
+        if pod is not None or self.session_pod_lookup is None or not self.k8s.connected:
             return None
-        meta = json.loads(raw)
-        return ClaimedPod(
-            pod_name=meta["podName"],
-            namespace=meta["namespace"],
-            agent_name=meta["agentName"],
-            revision=meta["revision"],
-            pod_ip=meta["podIp"],
-            runner_port=int(meta.get("runnerPort", 8080)),
-            claim_type="warm",
-        )
+        located = await self.session_pod_lookup(session_id)
+        if located is None:
+            return None
+        namespace, pod_name = located
+        raw = await self.k8s.read_pod_raw(pod_name, namespace)
+        if raw is None:
+            return None
+        fresh = self.cache.observe(raw) or CachedPod.from_raw(raw)
+        if fresh.session_id != session_id or fresh.state not in (
+            PodState.ACTIVE.value,
+            PodState.DRAINING.value,
+        ):
+            return None
+        return ClaimedPod.from_cached(fresh)
+
+    # ------------------------------------------------------------ release
+
+    async def _reusable_revisions(self, namespace: str, agent: str) -> set[str]:
+        with contextlib.suppress(Exception):
+            current = await self.k8s.get_agent_cached(agent, namespace=namespace)
+            if current is not None:
+                revs = {compute_revision(current.spec)}
+                canary = compute_canary_revision(current.spec)
+                if canary:
+                    revs.add(canary)
+                return revs
+        return set()
+
+    async def _fresh(self, namespace: str, pod_name: str) -> CachedPod | None:
+        raw = await self.k8s.read_pod_raw(pod_name, namespace)
+        return (self.cache.observe(raw) or CachedPod.from_raw(raw)) if raw is not None else None
 
     async def release_pod(
         self,
@@ -444,75 +360,76 @@ class PoolManager:
         reuse_policy: ReusePolicy = ReusePolicy.NEVER,
         cooldown_seconds: int = 300,
     ) -> bool:
-        """Release session ownership and recycle the pod or return it to the warm pool.
+        """End ``session_id``'s hold on its pod: recycle it, or return it warm for reuse.
 
         Returns ``False`` (and leaves the pod alone) when ``session_id`` no longer owns
-        ``pod_name`` -- e.g. a delayed callback after Cooldown reuse handed it to another call.
+        ``pod_name``, e.g. a delayed callback after Cooldown reuse handed it to another
+        call: the patch ``test``s the session label, so it cannot free someone else's pod.
+        A pod that no longer exists counts as released.
         """
-        released = await self._release_script(
-            keys=[
-                active_session_key(session_id),
-                agent_active_set_key(namespace, agent),
-                pod_owner_key(namespace, pod_name),
-            ],
-            args=[pod_name, session_id, namespace],
-        )
-        if not int(released or 0):
-            logger.warning(
-                "Ignoring release of pod %s/%s by session %s: no longer its owner",
-                namespace,
-                pod_name,
-                session_id,
-            )
-            return False
-
-        current_rev = await self.redis.get(agent_revision_key(namespace, agent))
-        canary_rev = await self.redis.get(agent_canary_revision_key(namespace, agent))
-        if (
-            reuse_policy == ReusePolicy.COOLDOWN
-            and revision
-            and revision
-            in (
-                current_rev,
-                canary_rev,
-            )
-        ):
-            meta_raw = await self.redis.get(pod_meta_key(namespace, pod_name))
-            warm_ok = False
-            if meta_raw:
-                # Patch K8s state to WARM *before* exposing the pod in Redis so a concurrent
-                # claim on another replica can never have its ACTIVE label overwritten back to WARM.
-                try:
-                    warm_ok = await self.k8s.patch_pod_state(
-                        pod_name=pod_name,
-                        state=PodState.WARM,
-                        namespace=namespace,
-                        cooldown_until=time.time() + cooldown_seconds,
-                    )
-                except Exception as exc:
-                    # Never re-expose a pod whose label still says ACTIVE: recycle it instead.
-                    logger.warning(
-                        "Could not mark pod %s/%s warm for reuse; recycling it: %s",
-                        namespace,
-                        pod_name,
-                        exc,
-                    )
-            if warm_ok:
-                await self._register_script(
-                    keys=[
-                        warm_pool_key(namespace, agent, revision),
-                        pod_meta_key(namespace, pod_name),
-                        pod_owner_key(namespace, pod_name),
-                        agent_active_set_key(namespace, agent),
-                    ],
-                    args=[pod_name, meta_raw],
-                )
+        if not self.k8s.connected:
+            return True
+        pod = self.cache.get(namespace, pod_name)
+        if pod is None or pod.session_id != session_id:
+            # The cache may lag this replica's peers; decide on the live object.
+            pod = await self._fresh(namespace, pod_name)
+            if pod is None:
                 return True
-
-        await self.redis.delete(pod_meta_key(namespace, pod_name))
-        await self.k8s.patch_pod_state(
-            pod_name=pod_name,
-            state=PodState.TERMINATED,
-            namespace=namespace,
-        )
-        return True
+        for _attempt in range(3):
+            if pod.session_id != session_id:
+                logger.warning(
+                    "Ignoring release of pod %s/%s by session %s: no longer its owner",
+                    namespace,
+                    pod_name,
+                    session_id,
+                )
+                return False
+            if pod.state not in (PodState.ACTIVE.value, PodState.DRAINING.value):
+                return False
+            expected = PodState(pod.state)
+            reuse = (
+                reuse_policy == ReusePolicy.COOLDOWN
+                and expected == PodState.ACTIVE
+                and not pod.deleting
+                and bool(revision)
+                and revision in await self._reusable_revisions(namespace, agent)
+            )
+            if reuse:
+                ops = transition_ops(
+                    expected,
+                    PodState.WARM,
+                    expect_session=session_id,
+                    remove_labels=(LABEL_SESSION_ID,),
+                    set_annotations={
+                        ANNOTATION_COOLDOWN_UNTIL: str(time.time() + cooldown_seconds),
+                        SAFE_TO_EVICT_ANNOTATION: "true",
+                    },
+                )
+            else:
+                ops = transition_ops(
+                    expected,
+                    PodState.TERMINATED,
+                    expect_session=session_id,
+                    remove_labels=(LABEL_SESSION_ID,),
+                    set_annotations={SAFE_TO_EVICT_ANNOTATION: "true"},
+                )
+            try:
+                raw = await self.k8s.json_patch_pod(pod_name, namespace, ops)
+            except PodPatchRejected as exc:
+                refreshed = await self._fresh(namespace, pod_name)
+                if refreshed is None:
+                    return True
+                if refreshed.session_id == session_id and refreshed.state == expected.value:
+                    # Everything we tested still holds: the patch itself is broken.
+                    POD_CLAIM_CONFLICTS.labels(reason="invalid_patch").inc()
+                    logger.error("Release patch for %s/%s is invalid: %s", namespace, pod_name, exc)
+                    raise
+                # Someone moved the pod meanwhile (e.g. the Operator marked it DRAINING):
+                # retry against its real state (or stop if it is no longer ours).
+                POD_CLAIM_CONFLICTS.labels(reason="lost_race").inc()
+                pod = refreshed
+                continue
+            if raw is not None:
+                self.cache.observe(raw)
+            return True
+        raise RuntimeError(f"Release of pod {namespace}/{pod_name} kept conflicting")

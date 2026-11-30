@@ -132,14 +132,7 @@ helm upgrade --install voiceplane "${ROOT_DIR}/charts/voiceplane" \
   --set-string "gateway.auth.saml.idpX509Cert=${KC_CERT}" \
   --wait --timeout "${HELM_TIMEOUT}"
 
-# On a fresh cluster the VoiceAgent CRD is brand new: the API server refuses VoiceAgents with
-# "status unknown for quota" until the quota controller has counted them once.
-for _ in $(seq 1 60); do
-  used=$(kubectl -n voiceplane-agents get resourcequota voiceplane-tenant-quota \
-    -o jsonpath='{.status.used.count/voiceagents\.voiceplane\.io}' 2>/dev/null || true)
-  [ -n "${used}" ] && break
-  sleep 5
-done
+wait_agent_quota_counted
 
 echo "==> [7/9] Running enterprise E2E pytest suite against http://localhost:8000..."
 VOICEPLANE_KIND_ENTERPRISE_E2E=1 IMAGE_TAG="${IMAGE_TAG}" "${PYTEST}" "${ROOT_DIR}/tests/e2e/test_kind_enterprise.py" -v -s

@@ -1027,3 +1027,194 @@ async def test_kind_gateway_rolling_update_preserves_live_ws() -> None:
         runner_image=_kind_runner_image(),
         admin_password=_admin_password(),
     )
+
+
+# ---------------------------------------------------------------------------
+# 8. Warm-pool claims across Gateway replicas (docs/design/pool-state-in-kubernetes.md)
+# ---------------------------------------------------------------------------
+
+
+def _start_gateway_port_forwards() -> tuple[list[subprocess.Popen[bytes]], list[str]]:
+    """One local port per Ready Gateway pod, so a test can address each replica directly.
+
+    Waits for any Gateway rollout (an earlier test rolls it) to finish first: a port-forward
+    to a replica that is about to be replaced would drop mid-request.
+    """
+    _kubectl(
+        "-n",
+        "voiceplane-system",
+        "rollout",
+        "status",
+        "deployment/voiceplane-gateway",
+        "--timeout=300s",
+    )
+    jp = (
+        "jsonpath={range .items[*]}{.metadata.name}:{.metadata.deletionTimestamp}:"
+        "{.status.conditions[?(@.type=='Ready')].status}{'\\n'}{end}"
+    )
+    rows = _kubectl(
+        "-n",
+        "voiceplane-system",
+        "get",
+        "pods",
+        "-l",
+        "app.kubernetes.io/component=gateway",
+        "-o",
+        jp,
+    ).stdout.splitlines()
+    # name:deletionTimestamp:Ready -- skip replicas already shutting down.
+    names = sorted(r.split(":")[0] for r in rows if r.endswith("::True"))
+    assert len(names) >= 2, f"Need 2 Ready Gateway replicas, got {rows}"
+    procs: list[subprocess.Popen[bytes]] = []
+    urls: list[str] = []
+    for i, name in enumerate(names[:2]):
+        port = 18600 + i
+        procs.append(
+            subprocess.Popen(
+                [
+                    "kubectl",
+                    "-n",
+                    "voiceplane-system",
+                    "port-forward",
+                    f"pod/{name}",
+                    f"{port}:8000",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        )
+        urls.append(f"http://127.0.0.1:{port}")
+    return procs, urls
+
+
+async def _wait_healthy(urls: list[str]) -> None:
+    async with httpx.AsyncClient(timeout=3.0) as probe:
+        for url in urls:
+            for _ in range(30):
+                try:
+                    if (await probe.get(f"{url}/healthz")).status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(1.0)
+            else:
+                raise AssertionError(f"port-forward to {url} never answered")
+
+
+async def test_kind_concurrent_claims_across_gateway_replicas() -> None:
+    """Both replicas claim from the same pod labels: every session gets its own pod.
+
+    Three concurrent starts (alternating replicas) against two warm pods: two win warm pods
+    with the JSON Patch ``test`` on the state label, the third loses a race and waits for a
+    cold pod. (Three, not more: a single-node kind cluster has CPU for only a few agent pods,
+    and a start that waits for capacity outlives the others' calls.)
+    Each session is then proxied through the *other* replica, which must find the pod by
+    its session label (watch cache or the single-read fallback).
+    """
+    # Unique per run: a held call from an earlier run of the same agent still counts
+    # against maxAgents until it ends.
+    agent = f"e2e-claim-race-{os.urandom(3).hex()}"
+    image = f"voiceplane/example-livekit-agent:{os.environ.get('IMAGE_TAG', 'dev')}"
+    procs, urls = _start_gateway_port_forwards()
+    try:
+        await _wait_healthy(urls)
+        async with httpx.AsyncClient(base_url=GATEWAY_URL, timeout=30.0) as client:
+            hdrs = await _admin_headers(client)
+            key_r = await client.post(
+                "/v1/api-keys",
+                json={
+                    "name": "kind-claim-race-pub",
+                    "keyType": "public",
+                    "role": "operator",
+                    "allowedNamespaces": [AGENTS_NS],
+                },
+                headers=hdrs,
+            )
+            assert key_r.status_code == 200, key_r.text
+            key_id = key_r.json()["id"]
+            pub = {"Authorization": f"Bearer {key_r.json()['key']}"}
+            try:
+                deploy = await client.post(
+                    "/v1/agents",
+                    json={
+                        "name": agent,
+                        "namespace": AGENTS_NS,
+                        "spec": {
+                            "image": image,
+                            "agentProfile": "agent-1x",
+                            "scaling": {
+                                "minAgents": 2,
+                                "maxAgents": 3,
+                                "coldStartTimeoutSeconds": 150,
+                            },
+                            "transports": {"default": "livekit"},
+                        },
+                    },
+                    headers=hdrs,
+                )
+                assert deploy.status_code == 200, deploy.text
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 180.0
+                while loop.time() < deadline:
+                    warm = _kubectl(
+                        "-n",
+                        AGENTS_NS,
+                        "get",
+                        "pods",
+                        "-l",
+                        f"voiceplane.io/agent={agent},voiceplane.io/state=warm",
+                        "-o",
+                        "jsonpath={.items[*].metadata.name}",
+                    ).stdout.split()
+                    if len(warm) >= 2:
+                        break
+                    await asyncio.sleep(2.0)
+                else:
+                    raise AssertionError(f"{agent} never reached 2 warm pods")
+
+                async def start(url: str) -> dict[str, Any]:
+                    async with httpx.AsyncClient(base_url=url, timeout=170.0) as c:
+                        r = await c.post(
+                            f"/v1/public/{agent}/start?namespace={AGENTS_NS}",
+                            json={"createLiveKitRoom": True, "body": {"holdSeconds": 120}},
+                            headers=pub,
+                        )
+                    assert r.status_code == 200, f"{url}: {r.status_code} {r.text}"
+                    return {**r.json(), "via": url}
+
+                started = await asyncio.gather(*(start(urls[i % 2]) for i in range(3)))
+                pods = [s["podName"] for s in started]
+                assert len(set(pods)) == 3, f"Two sessions share a pod: {started}"
+                for s in started:
+                    label = _kubectl(
+                        "-n",
+                        AGENTS_NS,
+                        "get",
+                        "pod",
+                        s["podName"],
+                        "-o",
+                        "jsonpath={.metadata.labels['voiceplane\\.io/session-id']}",
+                    ).stdout.strip()
+                    assert label == s["sessionId"], f"{s['podName']} carries session {label!r}"
+
+                for s in started:
+                    other = urls[1] if s["via"] == urls[0] else urls[0]
+                    async with httpx.AsyncClient(base_url=other, timeout=15.0) as c:
+                        ping = await c.get(
+                            f"/v1/public/{agent}/sessions/{s['sessionId']}/ping"
+                            f"?namespace={AGENTS_NS}",
+                            headers=pub,
+                        )
+                    assert ping.status_code == 200, f"proxy via {other}: {ping.text}"
+                    assert ping.json().get("pong") is True
+
+                for s in started:
+                    await client.post(
+                        f"/v1/sessions/{s['sessionId']}/stop?namespace={AGENTS_NS}", headers=hdrs
+                    )
+            finally:
+                await client.delete(f"/v1/agents/{agent}?namespace={AGENTS_NS}", headers=hdrs)
+                await client.delete(f"/v1/api-keys/{key_id}", headers=hdrs)
+    finally:
+        for p in procs:
+            p.terminate()

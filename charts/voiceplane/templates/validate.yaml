@@ -85,7 +85,7 @@ silently ignoring them (helm upgrade --reuse-values re-applies the previous char
 {{- end }}
 
 {{- /* Redis: the bundled Valkey subchart or redis.externalUrl, never both; the URL never carries
-credentials (it is rendered as plain env into the gateway and operator Deployments). */ -}}
+credentials (it is rendered as plain env into the gateway Deployment). */ -}}
 {{- if and .Values.valkey.enabled .Values.redis.externalUrl }}
 {{- fail "redis.externalUrl is set but valkey.enabled=true would still deploy the bundled Valkey: set valkey.enabled=false to use the external Redis" }}
 {{- end }}
@@ -98,7 +98,7 @@ credentials (it is rendered as plain env into the gateway and operator Deploymen
 {{- fail (printf "redis.externalUrl must start with redis:// or rediss:// (got %q)" .) }}
 {{- end }}
 {{- if contains "@" (. | trimPrefix "redis://" | trimPrefix "rediss://" | splitList "/" | first) }}
-{{- fail "redis.externalUrl must not contain credentials: it is rendered in plain text into the gateway and operator Deployments. Put the password in redis.password (stored in the chart Secret) or in redis.existingSecret, and an ACL user in redis.username" }}
+{{- fail "redis.externalUrl must not contain credentials: it is rendered in plain text into the gateway Deployment. Put the password in redis.password (stored in the chart Secret) or in redis.existingSecret, and an ACL user in redis.username" }}
 {{- end }}
 {{- end }}
 

@@ -15,9 +15,7 @@ from urllib.parse import urlencode
 
 import jwt
 import pytest
-from voiceplane_common.crd import ScalingSpec, VoiceAgentSpec
-from voiceplane_common.state import warm_pool_key
-from voiceplane_gateway.pool_manager import PoolManager
+from voiceplane_common.crd import VoiceAgentSpec
 
 LK_KEY = "lk-reject-key-123"
 LK_SECRET = "lk-reject-secret-32-chars-minimum!!"
@@ -92,8 +90,11 @@ async def gateway(gateway_app, asgi_client, register_warm_pod, k8s, redis, monke
         await register_warm_pod(
             "voiceplane-agents", "rej-bot", agent.revision, "rej-pod-1", current=True
         )
-        pool = warm_pool_key("voiceplane-agents", "rej-bot", agent.revision)
-        yield client, pool
+
+        def pod_state() -> str:
+            return k8s.pod_labels("voiceplane-agents", "rej-pod-1")["voiceplane.io/state"]
+
+        yield client, pod_state
 
 
 @pytest.mark.parametrize("case", sorted(_LIVEKIT_REJECTIONS))
@@ -105,7 +106,7 @@ async def test_livekit_webhook_rejections_never_claim_a_pod(case: str, gateway, 
         headers["Authorization"] = token
     r = await client.post("/v1/public/webhooks/livekit", content=body, headers=headers)
     assert r.status_code == 401, (case, r.text)
-    assert await redis.smembers(pool) == {"rej-pod-1"}
+    assert pool() == "warm"
 
 
 async def test_livekit_webhook_valid_signature_does_claim(gateway, redis) -> None:
@@ -117,7 +118,7 @@ async def test_livekit_webhook_valid_signature_does_claim(gateway, redis) -> Non
         headers={"Authorization": _lk_jwt(), "Content-Type": "application/json"},
     )
     assert r.status_code == 200 and r.json()["dispatched"] is True, r.text
-    assert await redis.smembers(pool) == set()
+    assert pool() == "active"
 
 
 def _twilio_signature(url: str, params: dict[str, str], token: str = TWILIO_TOKEN) -> str:
@@ -143,7 +144,7 @@ async def test_twilio_http_webhook_rejects_bad_signatures(case: str, gateway, re
         headers["X-Twilio-Signature"] = sig
     r = await client.post(path, content=urlencode(sent), headers=headers)
     assert r.status_code == 401, (case, r.text)
-    assert await redis.smembers(pool) == {"rej-pod-1"}
+    assert pool() == "warm"
 
     # Control: the genuine signature is accepted (TwiML comes back).
     if case == "forged":
@@ -153,18 +154,22 @@ async def test_twilio_http_webhook_rejects_bad_signatures(case: str, gateway, re
         assert "<Stream" in ok.text
 
 
-async def test_concurrent_claimers_never_share_a_warm_pod(redis, k8s, register_warm_pod) -> None:
-    spec = VoiceAgentSpec(image="repo/bot:v1", scaling=ScalingSpec(maxAgents=50))
+async def test_concurrent_claimers_on_two_replicas_never_share_a_warm_pod(k8s, make_pool) -> None:
+    """Two Gateway replicas (two watch caches) race 25 claims for 3 warm pods: the JSON
+    Patch ``test`` on the state label lets exactly one claim win each pod."""
     for i in range(3):
-        await register_warm_pod("voiceplane-agents", "race-bot", "rev1", f"race-pod-{i}")
-    pool = PoolManager(redis, k8s)
+        k8s.add_pod("voiceplane-agents", f"race-pod-{i}", agent="race-bot", revision="rev1")
+    replicas = [await make_pool(), await make_pool()]
 
     async def claim(n: int) -> Any:
-        return await pool._claim(
-            "voiceplane-agents", "race-bot", spec, f"sess-{n}", "rev1", "warm", time.perf_counter()
-        )
+        pool = replicas[n % 2]
+        return await pool._claim_warm("voiceplane-agents", "race-bot", "rev1", f"sess-{n}")
 
     results = await asyncio.gather(*(claim(n) for n in range(25)))
     winners = [r for r in results if r is not None]
-    assert sorted(w.pod_name for w in winners) == ["race-pod-0", "race-pod-1", "race-pod-2"]
-    assert await redis.smembers(warm_pool_key("voiceplane-agents", "race-bot", "rev1")) == set()
+    assert sorted(w.name for w in winners) == ["race-pod-0", "race-pod-1", "race-pod-2"]
+    owners = {
+        k8s.pod_labels("voiceplane-agents", f"race-pod-{i}")["voiceplane.io/session-id"]
+        for i in range(3)
+    }
+    assert owners == {w.session_id for w in winners} and len(owners) == 3

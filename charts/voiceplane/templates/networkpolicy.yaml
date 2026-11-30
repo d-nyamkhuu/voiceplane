@@ -133,7 +133,14 @@ spec:
   egress:
     {{- include "voiceplane.dnsEgressRule" . | nindent 4 }}
     {{- include "voiceplane.apiServerEgressRule" . | nindent 4 }}
-    {{- include "voiceplane.redisEgressRule" . | nindent 4 }}
+    # Gateway replicas: the cold-start demand poll (GET /internal/pool/demand).
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "voiceplane.selectorLabels" (list . "gateway") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8000
     {{- range .Values.networkPolicy.operatorAllowedEgressCidrs }}
     - to:
         - ipBlock:
@@ -164,7 +171,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: ["gateway", "operator", "livekit-sip"]
+                values: ["gateway", "livekit-sip"]
         {{- if include "voiceplane.livekitBundled" . }}
         - podSelector:
             {{- include "voiceplane.livekitPodSelector" . | nindent 12 }}
@@ -251,7 +258,8 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: ["dashboard", "gateway", "helm-test"]
+                # operator: the cold-start demand poll.
+                values: ["dashboard", "gateway", "operator", "helm-test"]
         {{- if include "voiceplane.livekitBundled" . }}
         # LiveKit server webhooks.
         - podSelector:

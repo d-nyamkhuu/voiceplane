@@ -12,14 +12,12 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-from kubernetes_asyncio import client, config
+from kubernetes_asyncio import client, config, watch
 from kubernetes_asyncio.client.exceptions import ApiException
 from voiceplane_common import constants
 from voiceplane_common.constants import (
     AGENT_ACTIVE_PDB_NAME,
     AGENT_NETWORK_POLICY_NAME,
-    ANNOTATION_COOLDOWN_UNTIL,
-    ANNOTATION_SESSION_STARTED_AT,
     CRD_API_VERSION,
     CRD_GROUP,
     CRD_KIND,
@@ -39,6 +37,7 @@ from voiceplane_common.constants import (
 from voiceplane_common.crd import PoolCounts, VoiceAgentSpec, compute_revision
 from voiceplane_common.k8s import ignore_404
 from voiceplane_common.models import AgentResponse, PodSummary, SecretSetSummary
+from voiceplane_common.podstate import is_test_failure
 
 if TYPE_CHECKING:
     from voiceplane_gateway.context import GatewayContext
@@ -83,6 +82,57 @@ class _TimeoutApiClient(client.ApiClient):
 
 class AgentNotFoundError(LookupError):
     """A field-scoped VoiceAgent update targeted an agent that doesn't exist."""
+
+
+class PodPatchRejected(Exception):
+    """A pod JSON Patch was rejected with 422.
+
+    ``lost_race`` is the server message's hint that a ``test`` op no longer held. It is only
+    a hint (the text is not an API contract): callers decide by re-reading the pod.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.lost_race = is_test_failure(422, message)
+
+
+def _api_error_message(exc: ApiException) -> str:
+    """The API server's Status message plus its ``details.causes`` messages.
+
+    For a rejected JSON Patch the top-level message is generic ("the server rejected our
+    request due to an error in our request"); the json-patch error text is in the causes.
+    """
+    body = getattr(exc, "body", None)
+    if body:
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                parts = [str(parsed.get("message") or "")]
+                causes = (parsed.get("details") or {}).get("causes") or []
+                parts += [str(c.get("message") or "") for c in causes if isinstance(c, dict)]
+                text = "; ".join(p for p in parts if p)
+                if text:
+                    return text
+        return str(body)
+    return str(getattr(exc, "reason", "") or exc)
+
+
+async def _read_json_response(resp: Any) -> Any:
+    """Body of a ``_preload_content=False`` response, raising ApiException on non-2xx.
+
+    kubernetes_asyncio only raises for error statuses when it preloads the content itself,
+    so a raw response must be checked here: a 403 or 422 must never be parsed as a pod.
+    """
+    try:
+        body = await resp.read()
+    finally:
+        resp.release()
+    status = int(getattr(resp, "status", 200) or 200)
+    if not 200 <= status <= 299:
+        exc = ApiException(status=status, reason=str(getattr(resp, "reason", "") or ""))
+        exc.body = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
+        raise exc
+    return json.loads(body)
 
 
 async def _retry_on_conflict(what: str, write: Callable[[], Awaitable[Any]]) -> Any:
@@ -618,84 +668,100 @@ class K8sControlPlane:
             )
         return summaries
 
-    async def get_pod_state_and_version(
-        self, pod_name: str, namespace: str | None = None
-    ) -> tuple[PodState | None, str | None] | None:
-        """Read a pod's ``voiceplane.io/state`` label and ``resourceVersion``.
+    # ---------- Managed pods: the warm pool (watch cache + conditional patches) ----------
 
-        Returns ``None`` when the pod does not exist (404). Raises non-404 API errors.
+    _MANAGED_SELECTOR = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+    # Server-side watch timeout; the client timeout must outlast it (and the 30 s default
+    # of _TimeoutApiClient would cut every watch short).
+    _WATCH_TIMEOUT_SECONDS = 300
+
+    async def list_managed_pods(self) -> tuple[list[dict[str, Any]], str]:
+        """Every operator-managed pod cluster-wide as raw (camelCase) dicts, plus list RV.
+
+        Paginated; the first page's resourceVersion is the consistent snapshot the
+        follow-up watch resumes from.
         """
-        if not self.connected:
-            return (None, None)
-        ns = namespace or self.default_namespace
-        if self._core is None:
-            pods = await self.list_pods(namespace=ns)
-            matched = next((p for p in pods if p.name == pod_name), None)
-            if matched is None:
-                return None
-            with contextlib.suppress(ValueError):
-                return (PodState(matched.state), None)
-            return (None, None)
+        core, _ = self._require_connected()
+        items: list[dict[str, Any]] = []
+        list_rv = ""
+        cont: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "label_selector": self._MANAGED_SELECTOR,
+                "limit": 500,
+                "_preload_content": False,
+            }
+            if cont:
+                kwargs["_continue"] = cont
+            resp = await core.list_pod_for_all_namespaces(**kwargs)
+            page = await _read_json_response(resp)
+            meta = page.get("metadata") or {}
+            if not list_rv:
+                list_rv = str(meta.get("resourceVersion") or "")
+            items.extend(page.get("items") or [])
+            cont = meta.get("continue") or None
+            if not cont:
+                break
+        return items, list_rv
+
+    async def watch_managed_pods(self, resource_version: str) -> AsyncIterator[dict[str, Any]]:
+        """Watch managed pods from ``resource_version``; yields ``{"type", "object"}``.
+
+        Raises ``ApiException(410)`` when the version has expired; returns when the server
+        ends the watch after ``_WATCH_TIMEOUT_SECONDS``.
+        """
+        core, _ = self._require_connected()
+        w = watch.Watch()
         try:
-            pod = await self._core.read_namespaced_pod(name=pod_name, namespace=ns)
+            async for event in w.stream(
+                core.list_pod_for_all_namespaces,
+                label_selector=self._MANAGED_SELECTOR,
+                resource_version=resource_version,
+                allow_watch_bookmarks=True,
+                timeout_seconds=self._WATCH_TIMEOUT_SECONDS,
+                _request_timeout=self._WATCH_TIMEOUT_SECONDS + 30,
+            ):
+                yield {"type": event.get("type"), "object": event.get("raw_object") or {}}
+        finally:
+            await w.close()
+
+    async def json_patch_pod(
+        self, pod_name: str, namespace: str, ops: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """Apply a JSON Patch to a pod; returns the updated raw pod, or None if it is gone.
+
+        A rejected patch raises :class:`PodPatchRejected`; a failed ``test`` (a lost race)
+        is told apart from a broken patch by :attr:`PodPatchRejected.lost_race`.
+        """
+        core, _ = self._require_connected()
+        try:
+            resp = await core.patch_namespaced_pod(
+                name=pod_name,
+                namespace=namespace,
+                body=ops,
+                _content_type="application/json-patch+json",
+                _preload_content=False,
+            )
+            return await _read_json_response(resp)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            if exc.status == 422:
+                raise PodPatchRejected(_api_error_message(exc)) from exc
+            raise
+
+    async def read_pod_raw(self, pod_name: str, namespace: str) -> dict[str, Any] | None:
+        """GET one pod as a raw dict (None if it does not exist)."""
+        core, _ = self._require_connected()
+        try:
+            resp = await core.read_namespaced_pod(
+                name=pod_name, namespace=namespace, _preload_content=False
+            )
+            return await _read_json_response(resp)
         except ApiException as exc:
             if exc.status == 404:
                 return None
             raise
-        meta = pod.metadata
-        labels = (meta.labels or {}) if meta else {}
-        rv = meta.resource_version if meta else None
-        raw = labels.get(LABEL_STATE)
-        state: PodState | None = None
-        if raw:
-            with contextlib.suppress(ValueError):
-                state = PodState(raw)
-        return state, rv
-
-    async def patch_pod_state(
-        self,
-        pod_name: str,
-        state: PodState,
-        namespace: str | None = None,
-        session_id: str | None = None,
-        cooldown_until: float | None = None,
-        resource_version: str | None = None,
-    ) -> bool:
-        """Patch a pod's state label. Returns ``False`` if the pod no longer exists.
-
-        Any other API error is raised: callers decide whether a failed state change is fatal
-        (the claim path rolls back) or best-effort, instead of having it silently ignored.
-        """
-        if not self.connected or self._core is None:
-            return True
-        ns = namespace or self.default_namespace
-        labels: dict[str, str | None] = {LABEL_STATE: state.value}
-        annotations: dict[str, str | None] = {}
-        if state == PodState.ACTIVE and session_id:
-            labels[LABEL_SESSION_ID] = session_id
-            annotations[ANNOTATION_SESSION_STARTED_AT] = str(time.time())
-            annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
-        elif state == PodState.DRAINING:
-            annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
-        elif state in (PodState.WARM, PodState.TERMINATED):
-            labels[LABEL_SESSION_ID] = None
-            annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "true"
-        if cooldown_until is not None:
-            annotations[ANNOTATION_COOLDOWN_UNTIL] = str(cooldown_until)
-
-        metadata: dict[str, Any] = {"labels": labels}
-        if annotations:
-            metadata["annotations"] = annotations
-        if resource_version:
-            metadata["resourceVersion"] = resource_version
-        body: dict[str, Any] = {"metadata": metadata}
-        try:
-            await self._core.patch_namespaced_pod(name=pod_name, namespace=ns, body=body)
-        except ApiException as exc:
-            if exc.status == 404:
-                return False
-            raise
-        return True
 
     async def stream_pod_logs(
         self,
@@ -1479,6 +1545,11 @@ class K8sControlPlane:
                 await self._policy.create_namespaced_pod_disruption_budget(
                     namespace=namespace, body=body
                 )
+                return
+            # In the chart's agents namespace Helm owns the same-named PDB: leave it (and its
+            # Helm metadata) alone unless its spec drifted, as for the NetworkPolicy.
+            current_spec = self._api_client.sanitize_for_serialization(current.spec)
+            if current_spec == body["spec"]:
                 return
             if current.metadata and current.metadata.resource_version:
                 body["metadata"]["resourceVersion"] = current.metadata.resource_version

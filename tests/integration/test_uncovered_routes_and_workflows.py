@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import jwt
-from voiceplane_common.constants import TransportType
+from voiceplane_common.constants import PodState, TransportType
 from voiceplane_common.crd import (
     SipTransportSpec,
     TransportsSpec,
@@ -19,7 +19,6 @@ from voiceplane_common.crd import (
     WebSocketTransportSpec,
 )
 from voiceplane_common.models import PodSummary
-from voiceplane_common.state import active_session_key
 from voiceplane_gateway.session_lifecycle import client_session_token_key
 from voiceplane_gateway.webhooks import deliver_single_webhook
 
@@ -89,7 +88,7 @@ async def test_overview_and_scim_discovery_endpoints(gateway_app, asgi_client, l
 
 
 async def test_session_transfer_cold_warm_direct_sip_and_public_token(
-    gateway_app, asgi_client, login, redis, monkeypatch
+    gateway_app, asgi_client, login, redis, k8s, monkeypatch
 ) -> None:
     app = gateway_app(
         **_base_settings(
@@ -237,19 +236,17 @@ async def test_session_transfer_cold_warm_direct_sip_and_public_token(
             transport=TransportType.SIP.value,
             metadata={},
         )
-        await redis.set(
-            active_session_key("sess-sip-1"),
-            json.dumps(
-                {
-                    "podName": "sip-pod-1",
-                    "namespace": "voiceplane-agents",
-                    "agentName": "sip-bot",
-                    "revision": "rev1",
-                    "podIp": "10.0.0.55",
-                    "runnerPort": 8080,
-                }
-            ),
+        k8s.add_pod(
+            "voiceplane-agents",
+            "sip-pod-1",
+            agent="sip-bot",
+            revision="rev1",
+            state=PodState.ACTIVE,
+            session_id="sess-sip-1",
+            pod_ip="10.0.0.55",
+            runner_port=8080,
         )
+        await k8s.settle()
         direct = await client.post(
             "/v1/sessions/sess-sip-1/transfer",
             json={"transferTo": "sip:support@pbx.example", "mode": "cold"},
@@ -289,7 +286,7 @@ async def test_session_transfer_cold_warm_direct_sip_and_public_token(
 
 
 async def test_gateway_session_dtmf_route_and_inactive_rejection(
-    gateway_app, asgi_client, login, redis, monkeypatch
+    gateway_app, asgi_client, login, redis, k8s, monkeypatch
 ) -> None:
     app = gateway_app(**_base_settings())
     sent_cmds: list[tuple[str, dict[str, Any]]] = []
@@ -313,19 +310,17 @@ async def test_gateway_session_dtmf_route_and_inactive_rejection(
             transport=TransportType.LIVEKIT.value,
             metadata={},
         )
-        await redis.set(
-            active_session_key("sess-dtmf-1"),
-            json.dumps(
-                {
-                    "podName": "ivr-pod-1",
-                    "namespace": "voiceplane-agents",
-                    "agentName": "ivr-bot",
-                    "revision": "rev1",
-                    "podIp": "10.0.0.77",
-                    "runnerPort": 8080,
-                }
-            ),
+        k8s.add_pod(
+            "voiceplane-agents",
+            "ivr-pod-1",
+            agent="ivr-bot",
+            revision="rev1",
+            state=PodState.ACTIVE,
+            session_id="sess-dtmf-1",
+            pod_ip="10.0.0.77",
+            runner_port=8080,
         )
+        await k8s.settle()
 
         res = await client.post(
             "/v1/sessions/sess-dtmf-1/dtmf",

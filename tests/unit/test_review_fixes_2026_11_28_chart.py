@@ -672,8 +672,11 @@ def test_valkey_haproxy_custom_port_is_permitted_in_network_policies() -> None:
         base=(*GUARD_OFF, *API_CIDR),
     )
 
-    # Gateway & operator egress policies allow HAProxy port 6380 (and backend port 6379)
-    for np_name in ("voiceplane-gateway-egress", "voiceplane-operator-egress"):
+    # The operator keeps no state in Redis, so its egress policy has no Valkey rule at all.
+    op_np = find(docs, "NetworkPolicy", "voiceplane-operator-egress")
+    assert "valkey" not in str(op_np["spec"]["egress"])
+    # Gateway egress allows HAProxy port 6380 (and backend port 6379)
+    for np_name in ("voiceplane-gateway-egress",):
         np = find(docs, "NetworkPolicy", np_name)
         valkey_rules = [
             r

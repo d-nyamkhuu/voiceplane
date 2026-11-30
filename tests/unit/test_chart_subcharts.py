@@ -227,7 +227,9 @@ def test_secret_checksums_roll_the_pods_that_read_them() -> None:
     before = checksums()
     assert before == checksums()  # stable for the same inputs
     after = checksums(f"redis.password={strong_secret()}")
-    assert all(before[k] != after[k] for k in before), (before, after)
+    # Only the gateway reads Redis; the operator keeps no pool state there (and is not rolled).
+    assert before["voiceplane-gateway"] != after["voiceplane-gateway"], (before, after)
+    assert before["voiceplane-operator"] == after["voiceplane-operator"], (before, after)
 
 
 # ---------------------------------------------------------------- helm test

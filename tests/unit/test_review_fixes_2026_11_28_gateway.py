@@ -35,12 +35,6 @@ from voiceplane_common.crd import (
     compute_revision,
 )
 from voiceplane_common.models import PodSummary, SessionRecordResponse
-from voiceplane_common.state import (
-    agent_active_set_key,
-    pod_meta_key,
-    pod_owner_key,
-    warm_pool_key,
-)
 from voiceplane_gateway.auth_service import Principal, can_manage_scoped_resource
 from voiceplane_gateway.k8s_client import AgentSpecConflictError, K8sControlPlane
 from voiceplane_gateway.main import (
@@ -52,7 +46,6 @@ from voiceplane_gateway.org_quota import (
     org_active_sessions_key,
     reserve_org_session,
 )
-from voiceplane_gateway.pool_manager import PoolManager
 from voiceplane_gateway.routes.private import _parse_session_cursor
 from voiceplane_gateway.routes.public import (
     _enforce_org_session_quotas,
@@ -61,10 +54,9 @@ from voiceplane_gateway.routes.public import (
     websocket_telephony_proxy,
 )
 from voiceplane_gateway.session_lifecycle import (
-    RELEASE_RETRY_KEY,
     finish_session,
     release_session_pod,
-    retry_pending_releases,
+    release_stale_session_pods,
 )
 from voiceplane_gateway.transports import websocket as ws_transport
 from voiceplane_gateway.transports.daily import DailyProvisioner, resolve_agent_daily_provisioner
@@ -303,122 +295,72 @@ def test_h5_drain_keeps_waiting_when_readyz_returns_none(
     assert time.monotonic() - t0 >= 0.04
 
 
-# ---------- H-6: RELEASE_POD_LUA unowned no-op & recycle_if_unowned ----------
+# ---------- H-6: a stale release is a no-op; the reaper releases a pod a failed release left ----
 
 
-async def test_h6_duplicate_release_does_not_kill_warm_pod_and_recycle_if_unowned_works(
-    redis, k8s, register_warm_pod
+async def test_h6_duplicate_or_stale_release_never_touches_someone_elses_pod(
+    k8s, make_pool
 ) -> None:
-    ns, agent, rev, pod = "acme", "bot", "rev1", "bot-pod-1"
-    await register_warm_pod(ns, agent, rev, pod, current=True)
-    k8s.pods[pod] = PodSummary(
-        name=pod,
-        namespace=ns,
-        agentName=agent,
-        revision=rev,
-        state=PodState.WARM.value,
-        podIp="10.0.0.2",
-        ready=True,
-        phase="Running",
+    ns, agent, rev = "acme", "bot", "rev1"
+    k8s.add_pod(ns, "warm-pod", agent=agent, revision=rev)
+    k8s.add_pod(
+        ns, "busy-pod", agent=agent, revision=rev, state=PodState.ACTIVE, session_id="sess-b"
     )
-    pool = PoolManager(redis=redis, k8s=k8s)
-
-    # Pod is WARM (no owner, not in active_set): duplicate release_pod must return False & leave it
-    released = await pool.release_pod(
-        session_id="stale-sess",
-        namespace=ns,
-        agent=agent,
-        pod_name=pod,
-        revision=rev,
-        reuse_policy=ReusePolicy.NEVER,
-    )
-    assert released is False
-    assert k8s.pods[pod].state == PodState.WARM.value
-    assert await redis.exists(pod_meta_key(ns, pod))
-    assert await redis.sismember(warm_pool_key(ns, agent, rev), pod)
-
-    # recycle_if_unowned must also refuse to terminate a pod that is in warm_pool_key
-    assert await pool.recycle_if_unowned(ns, pod, agent=agent, revision=rev) is False
-    assert k8s.pods[pod].state == PodState.WARM.value
-
-    # Now simulate a pod whose Redis release cleared owner/active_set, NOT in warm_pool_key,
-    # STILL labelled ACTIVE in K8s, and STILL having a stale pod_meta_key (H-6 bug #3)
-    await redis.srem(warm_pool_key(ns, agent, rev), pod)
-    k8s.pods[pod].state = PodState.ACTIVE.value
-    assert await redis.exists(pod_meta_key(ns, pod))
-
-    recycled = await pool.recycle_if_unowned(ns, pod, agent=agent, revision=rev)
-    assert recycled is True
-    assert not await redis.exists(pod_meta_key(ns, pod))
-    assert k8s.pods[pod].state == PodState.TERMINATED.value
-
-    # If a pod is still owned OR in active_set, recycle_if_unowned returns False
-    k8s.pods[pod].state = PodState.ACTIVE.value
-    await redis.set(pod_owner_key(ns, pod), "sess-c")
-    assert await pool.recycle_if_unowned(ns, pod, agent=agent, revision=rev) is False
-    await redis.delete(pod_owner_key(ns, pod))
-    await redis.sadd(agent_active_set_key(ns, agent), pod)
-    assert await pool.recycle_if_unowned(ns, pod, agent=agent, revision=rev) is False
-    await redis.srem(agent_active_set_key(ns, agent), pod)
-
-    # If K8s state is already WARM (even if not in warm_pool_key), recycle_if_unowned leaves it
-    k8s.pods[pod].state = PodState.WARM.value
-    assert await pool.recycle_if_unowned(ns, pod, agent=agent, revision=rev) is False
-    assert k8s.pods[pod].state == PodState.WARM.value
+    pool = await make_pool()
+    for pod in ("warm-pod", "busy-pod"):
+        released = await pool.release_pod(
+            session_id="stale-sess",
+            namespace=ns,
+            agent=agent,
+            pod_name=pod,
+            revision=rev,
+            reuse_policy=ReusePolicy.NEVER,
+        )
+        assert released is False, pod
+    assert k8s.pod_labels(ns, "warm-pod")["voiceplane.io/state"] == PodState.WARM.value
+    assert k8s.pod_labels(ns, "busy-pod")["voiceplane.io/session-id"] == "sess-b"
+    # The owner itself releases it; a repeat of that release is then a no-op.
+    assert await pool.release_pod("sess-b", ns, agent, "busy-pod", rev) is True
+    assert k8s.pod_labels(ns, "busy-pod")["voiceplane.io/state"] == PodState.TERMINATED.value
+    assert "voiceplane.io/session-id" not in k8s.pod_labels(ns, "busy-pod")
+    assert await pool.release_pod("sess-b", ns, agent, "busy-pod", rev) is False
 
 
-async def test_h6_retry_pending_releases_recycles_orphaned_pod_with_lingering_meta(
-    redis, k8s, tmp_path: Path
+async def test_h6_reaper_releases_a_pod_still_labelled_with_a_finished_session(
+    redis, k8s, make_pool, tmp_path: Path
 ) -> None:
     from voiceplane_gateway.db import SessionStore
 
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'retry.db'}")
     await store.init_db()
     try:
-        ns, agent, rev, pod = "acme", "bot", "rev1", "bot-pod-orphan"
-        await store.create_session(
-            session_id="s-orphan",
-            agent_name=agent,
-            namespace=ns,
-            pod_name=pod,
-            revision=rev,
-            transport="websocket",
-        )
+        ns, agent, rev = "acme", "bot", "rev1"
+        for sid, pod in (("s-orphan", "pod-orphan"), ("s-live", "pod-live")):
+            await store.create_session(
+                session_id=sid,
+                agent_name=agent,
+                namespace=ns,
+                pod_name=pod,
+                revision=rev,
+                transport="websocket",
+            )
+            k8s.add_pod(ns, pod, agent=agent, revision=rev, state=PodState.ACTIVE, session_id=sid)
+            k8s.update_pod(
+                ns,
+                pod,
+                lambda raw: raw["metadata"]["annotations"].update(
+                    {"voiceplane.io/session-started-at": str(time.time() - 600)}
+                ),
+            )
+        # The release after this failed (API blip), so the pod still carries the session.
         await store.complete_session("s-orphan", status="error", exit_reason="crash")
-        k8s.pods[pod] = PodSummary(
-            name=pod,
-            namespace=ns,
-            agentName=agent,
-            revision=rev,
-            state=PodState.ACTIVE.value,
-            podIp="10.0.0.3",
-            ready=True,
-            phase="Running",
-        )
-        # Lingering pod_meta_key with no owner and not in warm_pool_key
-        await redis.set(
-            pod_meta_key(ns, pod), json.dumps({"podName": pod, "agentName": agent, "revision": rev})
-        )
-        await redis.hset(
-            RELEASE_RETRY_KEY,
-            "s-orphan",
-            json.dumps(
-                {
-                    "sessionId": "s-orphan",
-                    "namespace": ns,
-                    "agentName": agent,
-                    "podName": pod,
-                    "revision": rev,
-                }
-            ),
-        )
-        pool = PoolManager(redis=redis, k8s=k8s)
+        pool = await make_pool()
         ctx = SimpleNamespace(redis=redis, k8s=k8s, pool=pool, sessions=store)
-        done = await retry_pending_releases(ctx)  # type: ignore[arg-type]
-        assert done == 1
-        assert not await redis.hexists(RELEASE_RETRY_KEY, "s-orphan")
-        assert not await redis.exists(pod_meta_key(ns, pod))
-        assert k8s.pods[pod].state == PodState.TERMINATED.value
+        assert await release_stale_session_pods(ctx, grace_seconds=90) == 1  # type: ignore[arg-type]
+        assert k8s.pod_labels(ns, "pod-orphan")["voiceplane.io/state"] == "terminated"
+        assert k8s.pod_labels(ns, "pod-live")["voiceplane.io/state"] == "active"
+        await k8s.settle()
+        assert await release_stale_session_pods(ctx, grace_seconds=90) == 0  # type: ignore[arg-type]
     finally:
         await store.close()
 
@@ -438,7 +380,7 @@ async def test_h8_reaper_stops_timed_out_runner_and_forces_recycle_and_uses_upda
         ),
         namespace="acme",
     )
-    pool = SimpleNamespace(release_pod=AsyncMock(return_value=True), recycle_if_unowned=AsyncMock())
+    pool = SimpleNamespace(release_pod=AsyncMock(return_value=True))
     ctx = SimpleNamespace(redis=redis, k8s=k8s, pool=pool)
     timed_out = SessionRecordResponse(
         sessionId="s-to",

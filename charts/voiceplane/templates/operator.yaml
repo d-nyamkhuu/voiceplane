@@ -18,7 +18,7 @@ spec:
       {{- include "voiceplane.selectorLabels" (list . "operator") | nindent 6 }}
   template:
     metadata:
-      {{- include "voiceplane.podMetadata" (dict "ctx" . "component" "operator" "values" .Values.operator "secrets" (list "redisPassword" "app:internalAuthSecret")) | nindent 6 }}
+      {{- include "voiceplane.podMetadata" (dict "ctx" . "component" "operator" "values" .Values.operator "secrets" (list "app:internalAuthSecret")) | nindent 6 }}
     spec:
       serviceAccountName: {{ include "voiceplane.operatorSaName" . }}
       {{- include "voiceplane.podScheduling" (dict "ctx" . "values" .Values.operator "component" "operator" "replicas" .Values.operator.replicas) | nindent 6 }}
@@ -37,7 +37,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- include "voiceplane.redisClientEnv" (list . "") | nindent 12 }}
+            # Cold-start demand is polled from these Gateway pods (no Redis in the operator).
+            - name: VOICEPLANE_GATEWAY_POD_SELECTOR
+              value: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component=gateway" .Release.Name | quote }}
+            - name: VOICEPLANE_GATEWAY_PORT
+              value: "8000"
             - name: OPERATOR_METRICS_PORT
               value: {{ .Values.operator.metricsPort | quote }}
             - name: ENABLE_LEADER_ELECTION

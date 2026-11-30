@@ -260,6 +260,11 @@ def runner_callback_key(master_secret: str, namespace: str, pod_name: str) -> st
     return derive_key(master_secret, "voiceplane-runner-callback-v1", namespace, pod_name)
 
 
+def pool_demand_key(master_secret: str) -> str:
+    """Key the Operator signs its ``GET /internal/pool/demand`` polls with."""
+    return derive_key(master_secret, "pool-demand")
+
+
 def callback_token_key(master_secret: str) -> str:
     """Key for minting session-bound callback tokens; never given to any runner."""
     return derive_key(master_secret, "voiceplane-callback-token-v1")

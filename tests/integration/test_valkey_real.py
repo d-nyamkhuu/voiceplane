@@ -1,9 +1,8 @@
 """Real Valkey 8.1 integration tests (testcontainers, zero fakeredis).
 
 Exercises production Lua scripts, ACL authentication, atomic rate limiting,
-JWT/session revocation TTLs, SAML GETDEL + SET NX replay caches, and concurrent
-warm-pool claim / Pub/Sub cold-start races against a real ``valkey/valkey:8.1-alpine``
-container.
+JWT/session revocation TTLs and SAML GETDEL + SET NX replay caches against a real
+``valkey/valkey:8.1-alpine`` container.
 
 Overrides:
 - ``VOICEPLANE_TEST_VALKEY_URL``: point at an existing Valkey/Redis server instead of
@@ -35,14 +34,6 @@ from fastapi import HTTPException
 from lxml import etree as LET
 from redis.exceptions import AuthenticationError
 from signxml import XMLSigner, methods
-from voiceplane_common.constants import PodState, ReusePolicy
-from voiceplane_common.crd import ScalingSpec, VoiceAgentSpec
-from voiceplane_common.models import PodSummary
-from voiceplane_common.state import (
-    agent_active_set_key,
-    pod_owner_key,
-    warm_pool_key,
-)
 from voiceplane_gateway import saml
 from voiceplane_gateway.auth_service import (
     _revoked_jwt_key,
@@ -54,9 +45,7 @@ from voiceplane_gateway.auth_service import (
 from voiceplane_gateway.config import GatewaySettings
 from voiceplane_gateway.db import SessionStore
 from voiceplane_gateway.main import create_gateway_app
-from voiceplane_gateway.pool_manager import PoolManager, PoolSaturatedError
 from voiceplane_gateway.rate_limit import enforce_rate_limit
-from voiceplane_operator.redis_sync import OperatorRedisSync
 
 pytestmark = [pytest.mark.valkey]
 
@@ -455,174 +444,6 @@ async def test_valkey_saml_getdel_and_replay_race(real_valkey: aioredis.Redis) -
     assert len(losers) == 4, outcomes
 
 
-# ---------------------------------------------------------------------------
-# 5. Concurrent warm-pool claims, Lua ownership guards, and Pub/Sub cold start
-# ---------------------------------------------------------------------------
-
-
-async def test_valkey_concurrent_warm_pool_claims_and_release(
-    real_valkey: aioredis.Redis, k8s: Any
-) -> None:
-    ns = "voiceplane-agents"
-    agent = "valkey-pool-bot"
-    rev = "rev-valkey-1"
-    pool_size = 5
-    spec = VoiceAgentSpec(
-        image="voiceplane/runner-base:dev",
-        scaling=ScalingSpec(
-            minAgents=pool_size,
-            maxAgents=pool_size,
-            reusePolicy=ReusePolicy.NEVER,
-            coldStartTimeoutSeconds=5,
-        ),
-    )
-
-    op_sync = OperatorRedisSync(real_valkey)
-    await op_sync.set_current_revision(ns, agent, rev)
-    for idx in range(pool_size):
-        pod_name = f"{agent}-{rev}-{idx}"
-        k8s.pods[pod_name] = PodSummary(
-            name=pod_name,
-            namespace=ns,
-            agentName=agent,
-            revision=rev,
-            state=PodState.WARM.value,
-            podIp=f"10.244.0.{10 + idx}",
-            ready=True,
-            phase="Running",
-        )
-        registered = await op_sync.register_warm_pod(
-            ns, agent, rev, pod_name, f"10.244.0.{10 + idx}", 8080
-        )
-        assert registered is True
-
-    pool = PoolManager(real_valkey, k8s)
-
-    # 20 concurrent claim_pod calls against 5 warm pods (maxAgents=5):
-    # strictly 5 unique winners, 15 PoolSaturatedError, zero duplicate pod assignments.
-    async def _claim(i: int) -> tuple[str, str]:
-        try:
-            claimed = await pool.claim_pod(ns, agent, spec, session_id=f"sess-race-{i}")
-            return "claimed", claimed.pod_name
-        except PoolSaturatedError:
-            return "full", ""
-
-    results = await asyncio.gather(*(_claim(i) for i in range(20)))
-    claimed_pods = [pod for status, pod in results if status == "claimed"]
-    full_count = sum(1 for status, _ in results if status == "full")
-
-    assert len(claimed_pods) == pool_size, results
-    assert len(set(claimed_pods)) == pool_size, f"Duplicate pod claim detected: {claimed_pods}"
-    assert full_count == 15
-
-    # Valkey active set and warm pool match exactly
-    assert await real_valkey.scard(agent_active_set_key(ns, agent)) == pool_size
-    assert await real_valkey.scard(warm_pool_key(ns, agent, rev)) == 0
-
-    # Operator REGISTER_WARM_POD_LUA must refuse to re-register an owned active pod
-    re_reg = await op_sync.register_warm_pod(ns, agent, rev, claimed_pods[0], "10.244.0.10", 8080)
-    assert re_reg is False
-    assert await real_valkey.exists(pod_owner_key(ns, claimed_pods[0])) == 1
-
-    # Releasing one pod with a wrong session_id must be rejected atomically by RELEASE_POD_LUA
-    owner_sid = await real_valkey.get(pod_owner_key(ns, claimed_pods[0]))
-    assert owner_sid is not None
-    wrong_release = await pool.release_pod(
-        session_id="sess-wrong-owner",
-        namespace=ns,
-        agent=agent,
-        pod_name=claimed_pods[0],
-        revision=rev,
-        reuse_policy=ReusePolicy.NEVER,
-    )
-    assert wrong_release is False
-    assert await real_valkey.scard(agent_active_set_key(ns, agent)) == pool_size
-
-    # Releasing pod[0] with ReusePolicy.NEVER frees its active-set slot and owner key
-    ok_never = await pool.release_pod(
-        session_id=owner_sid,
-        namespace=ns,
-        agent=agent,
-        pod_name=claimed_pods[0],
-        revision=rev,
-        reuse_policy=ReusePolicy.NEVER,
-    )
-    assert ok_never is True
-    assert await real_valkey.scard(agent_active_set_key(ns, agent)) == pool_size - 1
-    assert await real_valkey.exists(pod_owner_key(ns, claimed_pods[0])) == 0
-
-    # Releasing pod[1] with ReusePolicy.COOLDOWN returns it to the warm pool for immediate reuse
-    owner_sid_1 = await real_valkey.get(pod_owner_key(ns, claimed_pods[1]))
-    assert owner_sid_1 is not None
-    ok_cool = await pool.release_pod(
-        session_id=owner_sid_1,
-        namespace=ns,
-        agent=agent,
-        pod_name=claimed_pods[1],
-        revision=rev,
-        reuse_policy=ReusePolicy.COOLDOWN,
-        cooldown_seconds=60,
-    )
-    assert ok_cool is True
-    assert await real_valkey.sismember(warm_pool_key(ns, agent, rev), claimed_pods[1]) == 1
-
-    reused = await pool.claim_pod(ns, agent, spec, session_id="sess-reused-after-cooldown")
-    assert reused.pod_name == claimed_pods[1]
-    assert reused.claim_type == "warm"
-
-
-async def test_valkey_pubsub_cold_start_wakeup(real_valkey: aioredis.Redis, k8s: Any) -> None:
-    """Verify PoolManager cold-start waiter wakes immediately via real Valkey Pub/Sub."""
-    ns = "voiceplane-agents"
-    agent = "valkey-cold-bot"
-    rev = "rev-cold-1"
-    pod_name = f"{agent}-{rev}-0"
-    spec = VoiceAgentSpec(
-        image="voiceplane/runner-base:dev",
-        scaling=ScalingSpec(
-            minAgents=0,
-            maxAgents=2,
-            reusePolicy=ReusePolicy.NEVER,
-            coldStartTimeoutSeconds=10,
-        ),
-    )
-
-    op_sync = OperatorRedisSync(real_valkey)
-    await op_sync.set_current_revision(ns, agent, rev)
-    pool = PoolManager(real_valkey, k8s)
-
-    listener_task = asyncio.create_task(pool.run_ready_listener())
-    try:
-        # Let psubscribe settle before launching cold-start claim
-        await asyncio.sleep(0.2)
-
-        async def _operator_provisions_pod() -> None:
-            await asyncio.sleep(0.35)
-            k8s.pods[pod_name] = PodSummary(
-                name=pod_name,
-                namespace=ns,
-                agentName=agent,
-                revision=rev,
-                state=PodState.WARM.value,
-                podIp="10.244.0.99",
-                ready=True,
-                phase="Running",
-            )
-            ok = await op_sync.register_warm_pod(
-                ns, agent, rev, pod_name, "10.244.0.99", 8080, publish_ready=True
-            )
-            assert ok is True
-
-        t0 = time.perf_counter()
-        claimed, _ = await asyncio.gather(
-            pool.claim_pod(ns, agent, spec, session_id="sess-cold-pubsub"),
-            _operator_provisions_pod(),
-        )
-        elapsed = time.perf_counter() - t0
-        assert claimed.pod_name == pod_name
-        assert claimed.claim_type == "cold"
-        assert elapsed < 3.0, f"Pub/Sub wakeup took too long ({elapsed:.2f}s)"
-    finally:
-        listener_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await listener_task
+# Warm-pool claims and cold-start wakeups no longer touch Redis (the pod labels are the pool's
+# only record); their race tests run against the Kubernetes fake in tests/integration and
+# tests/unit/test_pool_state_in_kubernetes.py.

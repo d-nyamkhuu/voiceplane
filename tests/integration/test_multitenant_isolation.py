@@ -3,13 +3,12 @@ escalation, project deletion revoking grants, and per-tenant LiveKit room names.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+from voiceplane_common.constants import PodState
 from voiceplane_common.crd import VoiceAgentSpec
-from voiceplane_common.state import active_session_key
 
 
 class _FakeLiveKit:
@@ -603,32 +602,28 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
             assert (await client.get("/v1/sip/trunks", headers=op_hdr)).status_code == 403
 
             # H-2: Session proxy blocks internal runner control endpoints & cross-tenant access
-            await redis.set(
-                active_session_key("sess-sales-1"),
-                json.dumps(
-                    {
-                        "podName": "sales-pod-1",
-                        "namespace": "team-sales",
-                        "agentName": "sales-bot",
-                        "revision": "rev1",
-                        "podIp": "127.0.0.1",
-                        "runnerPort": 9999,
-                    }
-                ),
+            k8s.add_pod(
+                "team-sales",
+                "sales-pod-1",
+                agent="sales-bot",
+                revision="rev1",
+                state=PodState.ACTIVE,
+                session_id="sess-sales-1",
+                pod_ip="127.0.0.1",
+                runner_port=9999,
             )
-            await redis.set(
-                active_session_key("sess-hr-1"),
-                json.dumps(
-                    {
-                        "podName": "hr-pod-1",
-                        "namespace": "team-hr",
-                        "agentName": "hr-bot",
-                        "revision": "rev1",
-                        "podIp": "127.0.0.1",
-                        "runnerPort": 9999,
-                    }
-                ),
+            await k8s.settle()
+            k8s.add_pod(
+                "team-hr",
+                "hr-pod-1",
+                agent="hr-bot",
+                revision="rev1",
+                state=PodState.ACTIVE,
+                session_id="sess-hr-1",
+                pod_ip="127.0.0.1",
+                runner_port=9999,
             )
+            await k8s.settle()
             for forbidden_path in ("stop", "activate", "status", "healthz/live", "%2e%2e/stop"):
                 pr = await client.post(
                     f"/v1/public/sales-bot/sessions/sess-sales-1/{forbidden_path}",

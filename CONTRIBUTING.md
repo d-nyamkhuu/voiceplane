@@ -6,7 +6,7 @@ Thank you for contributing to Voiceplane. This repository is a `uv` Python monor
 
 ```text
 packages/
-  common/     # voiceplane-common: CRD models, constants, compute profiles, auth/HMAC, Redis Lua
+  common/     # voiceplane-common: CRD models, constants, compute profiles, auth/HMAC, pod-state transitions
   gateway/    # voiceplane-gateway: FastAPI control plane, data plane, DB/Alembic migrations
   operator/   # voiceplane-operator: Kopf Kubernetes controller & reconciler
   runner/     # voiceplane-runner: In-pod FastAPI runner shim, WAV recorder & `--dev` playground

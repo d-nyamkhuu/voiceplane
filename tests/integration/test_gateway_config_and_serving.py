@@ -73,7 +73,7 @@ async def test_gateway_readyz_reports_healthy_and_degraded(
         assert ok.status_code == 200
         assert ok.json() == {
             "status": "ready",
-            "checks": {"redis": "ok", "database": "ok"},
+            "checks": {"redis": "ok", "database": "ok", "podCache": "ok"},
             "activeWebsockets": 0,
         }
 

@@ -24,7 +24,10 @@ spec:
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "voiceplane.name" (list . "active-agents") }}
+  # Same name the gateway uses in every tenant namespace (AGENT_ACTIVE_PDB_NAME), so the two
+  # converge on one object here. A pod covered by two PDBs cannot be evicted at all: the
+  # eviction API refuses it instead of answering 429 ("more than one PodDisruptionBudget").
+  name: voiceplane-active-calls-pdb
   namespace: {{ .Values.platform.agentsNamespace }}
   labels:
     {{- include "voiceplane.labels" . | nindent 4 }}

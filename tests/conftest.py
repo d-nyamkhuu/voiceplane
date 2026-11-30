@@ -14,7 +14,9 @@ imported directly: ``tests/`` is put on ``sys.path`` here for every test directo
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import copy
 import json
 import socket
 import sys
@@ -26,17 +28,27 @@ from typing import Any
 
 import fakeredis.aioredis
 import httpx
+import jsonpatch
+import jsonpointer
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from voiceplane_common.constants import PodState
+from voiceplane_common.constants import (
+    ANNOTATION_POD_PORT,
+    LABEL_AGENT,
+    LABEL_MANAGED_BY,
+    LABEL_REVISION,
+    LABEL_SESSION_ID,
+    LABEL_STATE,
+    MANAGED_BY_VALUE,
+    PodState,
+)
 from voiceplane_common.crd import PoolCounts, VoiceAgentSpec, compute_revision
 from voiceplane_common.models import AgentResponse, PodSummary, SecretSetSummary
-from voiceplane_common.state import agent_revision_key, pod_meta_key, warm_pool_key
 from voiceplane_gateway.auth_service import SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME
 from voiceplane_gateway.config import GatewaySettings
 from voiceplane_gateway.db import SessionStore
-from voiceplane_gateway.k8s_client import K8sControlPlane
+from voiceplane_gateway.k8s_client import K8sControlPlane, PodPatchRejected
 from voiceplane_gateway.main import create_gateway_app
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
@@ -54,6 +66,11 @@ class InMemoryK8s(K8sControlPlane):
     All state is keyed by ``(namespace, name)`` except ``pods`` (keyed by pod name, with the
     namespace on the ``PodSummary``). Secrets hold decoded data; ``secret_types`` overrides a
     Secret's type (default ``Opaque``). Every ConfigMap and Secret counts as managed.
+
+    Managed agent pods live in ``raw_pods`` as API-shaped dicts (see :meth:`add_pod`): they are
+    listed and watched like the API server does for the Gateway's pod cache, and patched with a
+    real JSON Patch implementation, so a failed ``test`` is a lost race and a malformed patch
+    fails the same way it would against a cluster. ``pods`` mirrors them as ``PodSummary``.
     """
 
     def __init__(self, default_namespace: str = "voiceplane-agents") -> None:
@@ -76,6 +93,10 @@ class InMemoryK8s(K8sControlPlane):
         self.created_namespaces: set[str] = set()
         self.terminating_namespaces: set[str] = set()
         self.network_policies: set[str] = set()
+        self.raw_pods: dict[Key, dict[str, Any]] = {}
+        self._rv = 1000
+        self._pod_events: list[tuple[int, dict[str, Any]]] = []
+        self._pod_event_signal = asyncio.Event()
 
     def _key(self, name: str, namespace: str | None) -> Key:
         return (namespace or self.default_namespace, name)
@@ -205,27 +226,150 @@ class InMemoryK8s(K8sControlPlane):
             if ns in ("*", p.namespace) and (not agent_name or p.agentName == agent_name)
         ]
 
-    async def patch_pod_state(
+    # ---------- Managed pods (the warm pool) ----------
+
+    def _emit(self, etype: str, raw: dict[str, Any]) -> None:
+        self._pod_events.append((self._rv, {"type": etype, "object": copy.deepcopy(raw)}))
+        signal, self._pod_event_signal = self._pod_event_signal, asyncio.Event()
+        signal.set()
+
+    def _bump(self, raw: dict[str, Any]) -> None:
+        self._rv += 1
+        raw["metadata"]["resourceVersion"] = str(self._rv)
+
+    def _mirror(self, raw: dict[str, Any]) -> None:
+        meta = raw["metadata"]
+        labels = meta.get("labels") or {}
+        status = raw.get("status") or {}
+        self.pods[meta["name"]] = PodSummary(
+            name=meta["name"],
+            namespace=meta["namespace"],
+            agentName=labels.get(LABEL_AGENT, ""),
+            revision=labels.get(LABEL_REVISION, ""),
+            state=labels.get(LABEL_STATE, PodState.PENDING.value),
+            podIp=status.get("podIP"),
+            sessionId=labels.get(LABEL_SESSION_ID),
+            ready=any(
+                c.get("type") == "Ready" and c.get("status") == "True"
+                for c in status.get("conditions") or []
+            ),
+            phase=status.get("phase") or "Pending",
+            createdAt="",
+            terminating=bool(meta.get("deletionTimestamp")),
+        )
+
+    def add_pod(
         self,
-        pod_name: str,
-        state: PodState,
-        namespace: str | None = None,
+        namespace: str,
+        name: str,
+        *,
+        agent: str,
+        revision: str,
+        state: PodState = PodState.WARM,
+        pod_ip: str = "10.1.0.5",
+        runner_port: int = 8080,
+        ready: bool = True,
+        phase: str = "Running",
         session_id: str | None = None,
-        cooldown_until: float | None = None,
-    ) -> bool:
-        ns = namespace or self.default_namespace
-        self.patched_pods.append((ns, pod_name, state, session_id))
-        if pod_name in self.gone_pods:
-            return False  # the API server's 404
-        pod = self.pods.get(pod_name)
-        if pod is None or pod.namespace != ns:
-            return True
-        pod.state = state.value
-        if state == PodState.ACTIVE and session_id:
-            pod.sessionId = session_id
-        elif state in (PodState.WARM, PodState.TERMINATED):
-            pod.sessionId = None
-        return True
+    ) -> dict[str, Any]:
+        """Create (or replace) a managed agent pod shaped like the operator creates them."""
+        labels = {
+            LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+            LABEL_AGENT: agent,
+            LABEL_REVISION: revision,
+            LABEL_STATE: state.value,
+        }
+        if session_id:
+            labels[LABEL_SESSION_ID] = session_id
+        raw: dict[str, Any] = {
+            "metadata": {
+                "name": name,
+                "namespace": namespace,
+                "uid": f"uid-{namespace}-{name}",
+                "labels": labels,
+                "annotations": {ANNOTATION_POD_PORT: str(runner_port)},
+            },
+            "status": {
+                "phase": phase,
+                "podIP": pod_ip,
+                "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+            },
+        }
+        self._bump(raw)
+        existed = (namespace, name) in self.raw_pods
+        self.raw_pods[(namespace, name)] = raw
+        self.gone_pods.discard(name)
+        self._mirror(raw)
+        self._emit("MODIFIED" if existed else "ADDED", raw)
+        return copy.deepcopy(raw)
+
+    def update_pod(
+        self, namespace: str, name: str, mutate: Callable[[dict[str, Any]], None]
+    ) -> None:
+        """Change a pod out of band (kubelet status, a node drain setting deletionTimestamp...)."""
+        raw = self.raw_pods[(namespace, name)]
+        mutate(raw)
+        self._bump(raw)
+        self._mirror(raw)
+        self._emit("MODIFIED", raw)
+
+    def delete_pod(self, namespace: str, name: str) -> None:
+        raw = self.raw_pods.pop((namespace, name), None)
+        self.pods.pop(name, None)
+        self.gone_pods.add(name)
+        if raw is not None:
+            self._bump(raw)
+            self._emit("DELETED", raw)
+
+    async def settle(self) -> None:
+        """Let running pod caches consume the watch events emitted so far."""
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    def pod_labels(self, namespace: str, name: str) -> dict[str, str]:
+        return dict(self.raw_pods[(namespace, name)]["metadata"]["labels"])
+
+    async def list_managed_pods(self) -> tuple[list[dict[str, Any]], str]:
+        return [copy.deepcopy(p) for p in self.raw_pods.values()], str(self._rv)
+
+    async def watch_managed_pods(self, resource_version: str) -> AsyncIterator[dict[str, Any]]:
+        since = int(resource_version or 0)
+        while True:
+            signal = self._pod_event_signal
+            pending = [e for rv, e in self._pod_events if rv > since]
+            for event in pending:
+                since = int(event["object"]["metadata"]["resourceVersion"])
+                yield copy.deepcopy(event)
+            if not pending:
+                await signal.wait()
+
+    async def json_patch_pod(
+        self, pod_name: str, namespace: str, ops: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        key = (namespace, pod_name)
+        if pod_name in self.gone_pods or key not in self.raw_pods:
+            return None
+        try:
+            patched = jsonpatch.apply_patch(copy.deepcopy(self.raw_pods[key]), ops)
+        except (jsonpatch.JsonPatchException, jsonpointer.JsonPointerException) as exc:
+            # The API server's 422 for any JSON Patch error carries only a generic message
+            # (the json-patch text is in details.causes), so callers must not rely on it.
+            raise PodPatchRejected(
+                "the server rejected our request due to an error in our request"
+            ) from exc
+        self._bump(patched)
+        self.raw_pods[key] = patched
+        labels = patched["metadata"]["labels"]
+        self.patched_pods.append(
+            (namespace, pod_name, PodState(labels[LABEL_STATE]), labels.get(LABEL_SESSION_ID))
+        )
+        self._mirror(patched)
+        self._emit("MODIFIED", patched)
+        return copy.deepcopy(patched)
+
+    async def read_pod_raw(self, pod_name: str, namespace: str) -> dict[str, Any] | None:
+        raw = self.raw_pods.get((namespace, pod_name))
+        return copy.deepcopy(raw) if raw is not None and pod_name not in self.gone_pods else None
 
     async def stream_pod_logs(
         self,
@@ -510,13 +654,12 @@ async def admin_headers(
 
 
 @pytest.fixture
-def register_warm_pod(
-    redis: fakeredis.aioredis.FakeRedis,
-) -> Callable[..., Awaitable[None]]:
+def register_warm_pod(k8s: InMemoryK8s) -> Callable[..., Awaitable[None]]:
     """``await register_warm_pod(namespace, agent, revision, pod, *, pod_ip, runner_port,
-    current=False)``: publish a warm pod in Redis the way the operator does.
+    current=False)``: create a WARM, Ready agent pod the way the operator leaves it.
 
-    ``current=True`` also marks ``revision`` as the agent's current revision.
+    ``current`` is accepted for older call sites and ignored: the Gateway derives the
+    revision to claim from the agent spec, so pass ``agent.revision`` for a claimable pod.
     """
 
     async def register(
@@ -529,24 +672,37 @@ def register_warm_pod(
         runner_port: int = 8080,
         current: bool = False,
     ) -> None:
-        if current:
-            await redis.set(agent_revision_key(namespace, agent), revision)
-        await redis.sadd(warm_pool_key(namespace, agent, revision), pod)
-        await redis.set(
-            pod_meta_key(namespace, pod),
-            json.dumps(
-                {
-                    "podName": pod,
-                    "namespace": namespace,
-                    "agentName": agent,
-                    "revision": revision,
-                    "podIp": pod_ip,
-                    "runnerPort": runner_port,
-                }
-            ),
+        del current
+        k8s.add_pod(
+            namespace, pod, agent=agent, revision=revision, pod_ip=pod_ip, runner_port=runner_port
         )
+        # Let the running Gateway's pod cache (if any) see the new pod.
+        for _ in range(3):
+            await asyncio.sleep(0)
 
     return register
+
+
+@pytest.fixture
+async def make_pool(k8s: InMemoryK8s) -> AsyncIterator[Callable[..., Awaitable[Any]]]:
+    """``await make_pool(**PoolManager kwargs)``: a PoolManager over ``k8s`` whose pod cache
+    is running (list+watch) and synced. Call ``await k8s.settle()`` after changing pods."""
+    from voiceplane_gateway.pod_cache import PodCache
+    from voiceplane_gateway.pool_manager import PoolManager
+
+    tasks: list[asyncio.Task[None]] = []
+
+    async def make(**kwargs: Any) -> PoolManager:
+        cache = PodCache(k8s)
+        tasks.append(asyncio.create_task(cache.run()))
+        assert await cache.wait_synced(5.0)
+        return PoolManager(k8s, cache, **kwargs)
+
+    yield make
+    for task in tasks:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 # ---------- Live uvicorn servers ----------

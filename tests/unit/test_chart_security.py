@@ -255,7 +255,9 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     assert verbs(gw, "voiceagents") == {"get", "list", "watch"}
     assert verbs(gw, "rolebindings") == {"get", "list", "create"}
     assert verbs(gw, "networkpolicies") == {"get", "list"}
-    assert verbs(gw, "secrets") == verbs(gw, "pods") == verbs(gw, "configmaps") == set()
+    assert verbs(gw, "secrets") == verbs(gw, "configmaps") == set()
+    # Read-only cluster-wide pod access for the warm-pool watch cache; patches stay per tenant.
+    assert verbs(gw, "pods") == {"get", "list", "watch"}
     bind = next(r for r in roles[gw]["rules"] if "clusterroles" in r["resources"])
     assert bind["verbs"] == ["bind"]
     assert bind["resourceNames"] == [
@@ -811,7 +813,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
 
     # PDB: default gateway.replicas=1 omits gateway PDB; replicas=2 renders it
     pdbs_single = [d for d in docs if d.get("kind") == "PodDisruptionBudget"]
-    assert [p["metadata"]["name"] for p in pdbs_single] == ["sec-active-agents"]
+    assert [p["metadata"]["name"] for p in pdbs_single] == ["voiceplane-active-calls-pdb"]
     assert pdbs_single[0]["spec"]["unhealthyPodEvictionPolicy"] == "AlwaysAllow"
 
     pdbs_ha = render(
@@ -823,7 +825,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
     )
     assert {p["metadata"]["name"] for p in pdbs_ha} == {
         "voiceplane-gateway",
-        "voiceplane-active-agents",
+        "voiceplane-active-calls-pdb",
     }
 
 
@@ -845,7 +847,7 @@ def test_helm_redis_isolation_coturn_peer_denials_and_secret_configs() -> None:
     assert {
         "matchLabels": {"app.kubernetes.io/instance": "voiceplane"},
         "matchExpressions": [{"key": "app.kubernetes.io/component", "operator": "In",
-                              "values": ["gateway", "operator", "livekit-sip"]}],
+                              "values": ["gateway", "livekit-sip"]}],
     } in peers  # fmt: skip
     peers = [p.get("matchLabels") for p in peers]
     assert {

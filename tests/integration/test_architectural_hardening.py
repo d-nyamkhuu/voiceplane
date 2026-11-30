@@ -20,25 +20,16 @@ from voiceplane_common.auth import (
     sign_internal_request,
 )
 from voiceplane_common.constants import PodState, ReusePolicy, TransportType
-from voiceplane_common.crd import ScalingSpec, VoiceAgentSpec
+from voiceplane_common.crd import ScalingSpec, VoiceAgentSpec, compute_revision
 from voiceplane_common.models import ActivatePodRequest, PodSummary
-from voiceplane_common.state import (
-    active_session_key,
-    agent_active_set_key,
-    pod_meta_key,
-    pod_owner_key,
-    warm_pool_key,
-)
 from voiceplane_gateway.config import GatewaySettings
 from voiceplane_gateway.main import (
     create_gateway_app,
     reap_orphaned_sessions_once,
     run_retention_sweep_once,
 )
-from voiceplane_gateway.pool_manager import PoolManager
+from voiceplane_gateway.pool_manager import PoolSaturatedError
 from voiceplane_gateway.recording_storage import LocalFilesystemRecordingStorage
-from voiceplane_operator.reconciler import PodSnapshot
-from voiceplane_operator.redis_sync import OperatorRedisSync
 from voiceplane_runner import cli as runner_cli
 from voiceplane_runner.server import AgentRunner, create_runner_app
 
@@ -267,106 +258,64 @@ async def test_retention_sweep_prunes_operational_tables_and_revisions(redis, k8
         assert [r.revision for r in remaining] == ["rev3", "rev2"]
 
 
-async def test_redis_sync_rehydrates_active_pods_after_redis_wipe(redis) -> None:
-    """After a Redis restart, reconcile_active_set restores active_set and session routing."""
-    sync = OperatorRedisSync(redis)
-    snap = PodSnapshot(
-        name="bot-rev1-abc",
-        namespace="voiceplane-agents",
-        revision="rev1",
-        state=PodState.ACTIVE,
-        phase="Running",
-        ready=True,
-        pod_ip="10.244.0.42",
-        runner_port=8080,
-        session_id="sess-survive-1",
-    )
-    # Redis is completely empty (simulating a restart)
-    assert await redis.scard(agent_active_set_key("voiceplane-agents", "bot")) == 0
-
-    evicted = await sync.reconcile_active_set(
-        namespace="voiceplane-agents",
-        agent="bot",
-        live_active_or_draining_pods={snap.name},
-        now=time.time(),
-        live_pod_snapshots=[snap],
-    )
-    assert evicted == []
-    assert await redis.sismember(agent_active_set_key("voiceplane-agents", "bot"), snap.name)
-    assert await redis.get(pod_owner_key("voiceplane-agents", snap.name)) == "sess-survive-1"
-    assert await redis.get(active_session_key("sess-survive-1")) is not None
-
-    # cleanup_agent also deletes per-pod metadata keys
-    await sync.cleanup_agent("voiceplane-agents", "bot", "rev1")
-    assert await redis.get(pod_meta_key("voiceplane-agents", snap.name)) is None
-
-
-async def test_pool_manager_rolls_back_active_set_on_patch_failure(redis, k8s) -> None:
-    """If k8s.patch_pod_state raises after Lua claim, Redis active_set is rolled back cleanly."""
-    sync = OperatorRedisSync(redis)
-    await sync.register_warm_pod(
-        namespace="voiceplane-agents",
-        agent="bot",
-        revision="rev1",
-        pod_name="bot-rev1-111",
-        pod_ip="10.0.0.10",
-        runner_port=8080,
-    )
-    k8s.patch_pod_state = AsyncMock(side_effect=RuntimeError("apiserver unavailable"))
-    pool = PoolManager(redis=redis, k8s=k8s)
+async def test_pool_state_survives_a_redis_wipe(redis, k8s, make_pool) -> None:
+    """Pool state is the pod labels: losing Redis loses no claim, slot or session route."""
     spec = VoiceAgentSpec(image="img:1", scaling=ScalingSpec(minAgents=1, maxAgents=1))
+    rev = compute_revision(spec)
+    k8s.add_pod("voiceplane-agents", "bot-1", agent="bot", revision=rev, pod_ip="10.244.0.42")
+    pool = await make_pool()
+    claimed = await pool.claim_pod("voiceplane-agents", "bot", spec, "sess-survive-1")
+    await redis.flushall()
+    routed = await pool.get_session_pod("sess-survive-1")
+    assert routed is not None and routed.pod_name == claimed.pod_name
+    assert routed.pod_ip == "10.244.0.42"
+    assert pool.cache.occupied("voiceplane-agents", "bot") == 1
+    with pytest.raises(PoolSaturatedError):
+        await pool.claim_pod("voiceplane-agents", "bot", spec, "sess-2")
 
-    with pytest.raises(RuntimeError, match="apiserver unavailable"):
-        await pool.claim_pod(
-            "voiceplane-agents", "bot", spec, "sess-fail-1", target_revision="rev1"
-        )
 
-    assert await redis.scard(agent_active_set_key("voiceplane-agents", "bot")) == 0
-    assert await redis.get(pod_owner_key("voiceplane-agents", "bot-rev1-111")) is None
+async def test_a_failed_claim_patch_leaves_no_claim_behind(k8s, make_pool) -> None:
+    """A claim patch that errors before it applies leaves the pod WARM and unclaimed."""
+    spec = VoiceAgentSpec(image="img:1", scaling=ScalingSpec(minAgents=1, maxAgents=1))
+    rev = compute_revision(spec)
+    k8s.add_pod("voiceplane-agents", "bot-rev1-111", agent="bot", revision=rev)
+    pool = await make_pool()
+    k8s.json_patch_pod = AsyncMock(side_effect=RuntimeError("apiserver unavailable"))
+    candidate = pool.cache.get("voiceplane-agents", "bot-rev1-111")
+    assert await pool._claim_one(candidate, "sess-fail-1") is None
+    labels = k8s.pod_labels("voiceplane-agents", "bot-rev1-111")
+    assert labels["voiceplane.io/state"] == "warm"
+    assert "voiceplane.io/session-id" not in labels
+    assert pool.cache.occupied("voiceplane-agents", "bot") == 0
 
 
-async def test_pool_manager_cooldown_patches_k8s_before_redis_registration(redis, k8s) -> None:
-    """Cooldown release patches K8s state to WARM before re-exposing the pod in Redis."""
-    order: list[str] = []
-    sync = OperatorRedisSync(redis)
-    await sync.set_current_revision("voiceplane-agents", "bot", "rev1")
-    await sync.register_warm_pod(
-        namespace="voiceplane-agents",
-        agent="bot",
-        revision="rev1",
-        pod_name="bot-rev1-cool",
-        pod_ip="10.0.0.11",
-        runner_port=8080,
-    )
-    pool = PoolManager(redis=redis, k8s=k8s)
+async def test_cooldown_release_returns_the_pod_warm_and_claimable(k8s, make_pool) -> None:
+    """Cooldown release flips ACTIVE -> WARM in one conditional patch; the next call gets it."""
     spec = VoiceAgentSpec(
         image="img:1",
         scaling=ScalingSpec(minAgents=1, maxAgents=2, reusePolicy=ReusePolicy.COOLDOWN),
     )
-    await pool.claim_pod("voiceplane-agents", "bot", spec, "sess-cool-1", target_revision="rev1")
-
-    async def record_patch(**kwargs: Any) -> bool:
-        # At the moment K8s is patched to WARM, the pod must NOT yet be in Redis warm pool.
-        in_warm = await redis.sismember(
-            warm_pool_key("voiceplane-agents", "bot", "rev1"), "bot-rev1-cool"
-        )
-        assert not in_warm
-        order.append(f"k8s:{kwargs['state'].value}")
-        return True
-
-    k8s.patch_pod_state = AsyncMock(side_effect=record_patch)
+    rev = compute_revision(spec)
+    await k8s.upsert_agent("bot", spec)
+    k8s.add_pod("voiceplane-agents", "bot-rev1-cool", agent="bot", revision=rev)
+    pool = await make_pool()
+    await pool.claim_pod("voiceplane-agents", "bot", spec, "sess-cool-1")
     released = await pool.release_pod(
         session_id="sess-cool-1",
         namespace="voiceplane-agents",
         agent="bot",
         pod_name="bot-rev1-cool",
-        revision="rev1",
+        revision=rev,
         reuse_policy=ReusePolicy.COOLDOWN,
         cooldown_seconds=120,
     )
     assert released is True
-    assert order == ["k8s:warm"]
-    assert await redis.sismember(warm_pool_key("voiceplane-agents", "bot", "rev1"), "bot-rev1-cool")
+    raw = k8s.raw_pods[("voiceplane-agents", "bot-rev1-cool")]
+    assert raw["metadata"]["labels"]["voiceplane.io/state"] == "warm"
+    assert "voiceplane.io/session-id" not in raw["metadata"]["labels"]
+    assert float(raw["metadata"]["annotations"]["voiceplane.io/cooldown-until"]) > time.time()
+    again = await pool.claim_pod("voiceplane-agents", "bot", spec, "sess-cool-2")
+    assert again.pod_name == "bot-rev1-cool"
 
 
 async def test_runner_shutdown_does_not_deadlock_on_second_sigterm(

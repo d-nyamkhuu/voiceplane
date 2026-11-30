@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+import time
 from typing import Any
 
 import httpx
@@ -125,22 +126,6 @@ async def _reuse_settings(
     return reuse_policy, cooldown_seconds
 
 
-RELEASE_RETRY_KEY = "voiceplane:release-retry"
-
-
-def _release_retry_entry(session: SessionRecordResponse) -> str:
-    return json.dumps(
-        {
-            "sessionId": session.sessionId,
-            "namespace": session.namespace,
-            "agentName": session.agentName,
-            "podName": session.podName,
-            "revision": session.revision,
-        },
-        separators=(",", ":"),
-    )
-
-
 _REUSABLE_STATUSES = frozenset({"completed", "cancelled"})
 
 
@@ -148,15 +133,15 @@ async def release_session_pod(
     ctx: GatewayContext,
     session: SessionRecordResponse,
     *,
-    retry: bool = False,
     force_recycle: bool = False,
 ) -> None:
     """Release a finished session's pod; raises if the release could not be completed.
 
-    On a ``retry`` the Redis half may already have succeeded the first time (ownership gone)
-    with only the pod label patch failing; then the pod is labelled for recycling directly.
     Unhealthy terminal statuses (``error``, ``timeout``) or an unacknowledged ``/stop`` force
     ``ReusePolicy.NEVER`` so a hung or dirty runner is never recycled into the warm pool (H-8).
+    A release that fails here is not queued: the reaper later finds the pod still labelled
+    with a finished session and releases it then (level-triggered, see
+    :func:`release_stale_session_pods`).
     """
     sess_status = getattr(session, "status", None)
     if force_recycle or (sess_status is not None and sess_status not in _REUSABLE_STATUSES):
@@ -165,7 +150,7 @@ async def release_session_pod(
         reuse_policy, cooldown_seconds = await _reuse_settings(
             ctx, session.agentName, session.namespace
         )
-    released = await ctx.pool.release_pod(
+    await ctx.pool.release_pod(
         session_id=session.sessionId,
         namespace=session.namespace,
         agent=session.agentName,
@@ -174,36 +159,83 @@ async def release_session_pod(
         reuse_policy=reuse_policy,
         cooldown_seconds=cooldown_seconds,
     )
-    if retry and not released:
-        await ctx.pool.recycle_if_unowned(
-            session.namespace,
-            session.podName,
-            agent=session.agentName,
-            revision=session.revision,
-        )
 
 
-async def retry_pending_releases(ctx: GatewayContext, limit: int = 200) -> int:
-    """Retry pod releases that failed after their session was already marked finished.
+async def release_stale_session_pods(ctx: GatewayContext, *, grace_seconds: float = 90.0) -> int:
+    """Release pods still labelled with a session that is no longer active.
 
-    Called by the reaper. A release is idempotent (owner compare-and-delete in Lua), so a
-    retry that races another replica's retry is harmless. Returns how many were completed.
+    The reaper's pod-side pass. Every pool write is conditional on the session label, so a
+    release that failed after its session row was finished leaves the pod ACTIVE or DRAINING
+    with that session's id; this finds those pods in the watch cache and releases them.
+    Sessions younger than ``grace_seconds`` are skipped, so a claim whose row is still being
+    written is never mistaken for an orphan. Returns how many pods were released.
     """
-    entries = await ctx.redis.hgetall(RELEASE_RETRY_KEY)
-    done = 0
-    for session_id, raw in list(entries.items())[:limit]:
+    cache = getattr(ctx.pool, "cache", None)
+    if cache is None or not cache.synced:
+        return 0
+    now = time.time()
+    released = 0
+    for pod in cache.pods():
+        if not pod.session_id or not pod.occupies_slot:
+            continue
+        started = pod.session_started_at
+        if started is None or now - started < grace_seconds:
+            continue
+        session = await ctx.sessions.get_session(pod.session_id)
+        if session is not None and session.status == "active":
+            continue
         try:
-            data = json.loads(raw)
-            session = await ctx.sessions.get_session(str(session_id))
             if session is not None:
-                await release_session_pod(ctx, session, retry=True)
+                await release_session_pod(ctx, session, force_recycle=True)
             else:
-                logger.info("Dropping release retry for unknown session %s", data)
-            await ctx.redis.hdel(RELEASE_RETRY_KEY, session_id)
-            done += 1
+                await ctx.pool.release_pod(
+                    session_id=pod.session_id,
+                    namespace=pod.namespace,
+                    agent=pod.agent,
+                    pod_name=pod.name,
+                    revision=pod.revision,
+                )
+            released += 1
+            logger.warning(
+                "Released pod %s/%s held by finished or unknown session %s",
+                pod.namespace,
+                pod.name,
+                pod.session_id,
+            )
         except Exception as exc:
-            logger.warning("Pod release retry for session %s failed: %s", session_id, exc)
-    return done
+            logger.warning("Could not release stale pod %s/%s: %s", pod.namespace, pod.name, exc)
+    return released
+
+
+async def finish_session_of_lost_pod(ctx: GatewayContext, pod: Any, reason: str) -> bool:
+    """End the session of a pod that was deleted or exited mid-call.
+
+    Fed by the pod watch (``PodCache.on_call_pod_lost``), so a crashed or force-deleted
+    pod's call ends within a watch event instead of at the reaper's next pass (which waits
+    ``session_reaper_grace_seconds`` and stays as the backstop). Every Gateway replica sees
+    the event; :func:`finish_session` lets exactly one of them finish the session.
+    """
+    session = await ctx.sessions.get_session(pod.session_id)
+    if session is None or session.status != "active":
+        return False
+    if session.podName != pod.name or session.namespace != pod.namespace:
+        return False
+    closed = await finish_session(
+        ctx,
+        session,
+        status="error",
+        exit_reason=f"pod_{reason}",
+        delete_livekit_room=True,
+    )
+    if closed is not None:
+        logger.warning(
+            "Ended session %s: its pod %s/%s was %s mid-call",
+            session.sessionId,
+            pod.namespace,
+            pod.name,
+            reason,
+        )
+    return closed is not None
 
 
 async def finish_session(
@@ -265,14 +297,8 @@ async def finish_session(
         await step("runner stop", _stop())
 
     force_recycle = (status not in _REUSABLE_STATUSES) or (stop_runner and not stop_ack)
-    if not await step(
-        "pod release",
-        release_session_pod(ctx, effective, force_recycle=force_recycle),
-    ):
-        await step(
-            "queue release retry",
-            ctx.redis.hset(RELEASE_RETRY_KEY, sid, _release_retry_entry(effective)),
-        )
+    # A failed release is retried by the reaper (release_stale_session_pods).
+    await step("pod release", release_session_pod(ctx, effective, force_recycle=force_recycle))
     await step(
         "token cleanup",
         ctx.redis.delete(runner_access_token_key(sid), client_session_token_key(sid)),

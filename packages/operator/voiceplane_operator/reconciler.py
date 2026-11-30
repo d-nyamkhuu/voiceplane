@@ -136,7 +136,7 @@ class PodSnapshot:
 
 @dataclass
 class ReconcilePlan:
-    """Concrete actions to apply to Kubernetes and Redis during one reconcile pass."""
+    """Concrete actions to apply to Kubernetes during one reconcile pass."""
 
     current_revision: str
     canary_revision: str | None = None
@@ -147,8 +147,6 @@ class ReconcilePlan:
     pods_to_delete_grace_seconds: dict[str, int] = field(default_factory=dict)
     pods_to_mark_warm: list[PodSnapshot] = field(default_factory=list)
     pods_to_mark_draining: list[str] = field(default_factory=list)
-    pods_to_sync_warm_redis: list[PodSnapshot] = field(default_factory=list)
-    pods_to_remove_warm_redis: list[tuple[str, str]] = field(default_factory=list)  # (pod, rev)
     counts: PoolCounts = field(default_factory=PoolCounts)
     phase: str = "Ready"
 
@@ -210,7 +208,6 @@ def plan_reconciliation(
 
     for pod in pods:
         if pod.deleting:
-            plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
             # M-13: keep counting deleting ACTIVE/DRAINING pods that have not exited yet so
             # maxAgents is never overshot while a terminating pod still carries a live call.
             if pod.phase not in ("Succeeded", "Failed") and pod.state in (
@@ -224,7 +221,6 @@ def plan_reconciliation(
         if pod.phase in ("Succeeded", "Failed") or pod.state == PodState.TERMINATED:
             plan.pods_to_delete.append(pod.name)
             plan.pods_to_delete_unconditional.add(pod.name)
-            plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
             continue
 
         # 2. Watchdog enforcement for runaway active or draining sessions
@@ -268,7 +264,6 @@ def plan_reconciliation(
         # 3. Old revision non-active pods (pending or warm) -> recycle immediately
         if pod.revision not in valid_revs:
             plan.pods_to_delete.append(pod.name)
-            plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
             continue
 
         target_pending = canary_pending if pod.revision == canary_rev else current_pending
@@ -283,13 +278,12 @@ def plan_reconciliation(
                 target_pending.append(pod)
             continue
 
-        # 5. Valid revision WARM -> keep in sync with Redis
+        # 5. Valid revision WARM
         if pod.state == PodState.WARM:
             if pod.ready and pod.pod_ip:
-                plan.pods_to_sync_warm_redis.append(pod)
                 target_warm.append(pod)
             else:
-                plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
+                # Not claimable (the Gateway only claims Ready pods); counts as booting.
                 target_pending.append(pod)
 
     # 6. Capacity math: keep minAgents + cold-start demand warm, never exceed maxAgents
@@ -350,11 +344,6 @@ def plan_reconciliation(
             ]
             for pod in candidates[:excess]:
                 plan.pods_to_delete.append(pod.name)
-                plan.pods_to_remove_warm_redis.append((pod.name, pod.revision))
-                # POD-4: never re-register a pod in the warm set in the same pass that deletes it
-                # (the entry would outlive the pod and claims would hit a dead pod).
-                if pod in plan.pods_to_sync_warm_redis:
-                    plan.pods_to_sync_warm_redis.remove(pod)
                 warm_list.remove(pod)
         return 0
 
