@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "voiceplane-operator"
-version = "0.1.0"
+version = "0.2.0"
 description = "Kubernetes Operator managing VoiceAgent warm pools, pod-per-session FSM, and zero-downtime call draining"
 license = "MIT"
 authors = [{ name = "d-nyamkhuu" }]
@@ -14,12 +14,11 @@ classifiers = [
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
-  "voiceplane-common>=0.1.0",
+  "voiceplane-common>=0.2.0",
   "pydantic-settings>=2.7.0",
   "kopf>=1.37.2",
   "kubernetes-asyncio>=30.1.0",

@@ -1,4 +1,5 @@
-"""productionGuard regression tests for the 2026-11-24 post-remediation review (E1-E4, E6).
+"""productionGuard tests: images, credentials and switches, renders without cluster access,
+Kubernetes version, and tenant quota wiring.
 
 helm template has no cluster access, so every passing render starts from helm_render.CLIENT_SIDE:
 a declared client-side (GitOps) render with the inputs the guard requires. Negative cases start
@@ -38,7 +39,7 @@ def test_baseline_passes_the_guard() -> None:
     assert res.returncode == 0, res.stderr
 
 
-# ---------------------------------------------------------------- E1: images
+# ---------------------------------------------------------------- images
 
 
 def test_first_party_images_are_registry_qualified_at_app_version() -> None:
@@ -134,7 +135,7 @@ def test_kind_values_use_local_dev_images_with_a_narrow_opt_out() -> None:
     )  # fmt: skip
 
 
-# ---------------------------------------------------------------- E2: credentials and switches
+# ---------------------------------------------------------------- credentials and switches
 
 
 def test_guard_rejects_weak_static_api_keys() -> None:
@@ -200,7 +201,7 @@ def test_saml_requires_restricted_registration_and_pinned_idp() -> None:
     )
 
 
-# ---------------------------------------------------------------- E3: no cluster access
+# ---------------------------------------------------------------- no cluster access
 
 
 def test_client_side_render_must_be_declared_with_its_inputs() -> None:
@@ -266,7 +267,7 @@ def test_api_server_egress_rule_is_never_port_only() -> None:
         )
 
 
-# ---------------------------------------------------------------- E4: Kubernetes version
+# ---------------------------------------------------------------- Kubernetes version
 
 
 def test_chart_requires_kubernetes_1_30() -> None:
@@ -276,7 +277,7 @@ def test_chart_requires_kubernetes_1_30() -> None:
     render(args=("--kube-version", "1.30.0"))
 
 
-# ---------------------------------------------------------------- E6: tenant quota JSON wiring
+# ---------------------------------------------------------------- tenant quota JSON wiring
 
 
 def test_tenant_quota_extensions_reach_the_gateway() -> None:
@@ -318,7 +319,7 @@ def test_kind_enterprise_values_store_recordings_in_rustfs() -> None:
         "gateway.auth.saml.idpX509Cert=MIIBfake",
         f"gateway.auth.oauth2.clientSecret={strong_secret()}",
         # The kind scripts install with cluster access (the subchart keeps its generated
-        # passwords); this offline render must pin them (OPS-2).
+        # passwords); this offline render must pin them.
         f"postgresql.auth.password={strong_secret()}",
         f"postgresql.auth.postgresPassword={strong_secret()}",
         values_files=[KIND_VALUES, enterprise],

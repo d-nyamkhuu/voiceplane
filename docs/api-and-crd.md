@@ -47,8 +47,8 @@ spec:
     smallwebrtc:
       enabled: true
     # Transfer targets a browser holding only the per-session sessionToken may reach via
-    # POST /v1/public/{agent}/sessions/{id}/transfer. Empty (default) = session-token callers
-    # cannot transfer; API keys and dashboard users are unaffected. Exact targets or "prefix*".
+    # POST /v1/public/{agent}/sessions/{id}/transfer. Empty (default) = session-token and pk_
+    # callers cannot transfer; sk_ keys and operator users are unaffected. Exact targets or "prefix*".
     transferAllowlist: ["+1800555*", "sip:2000@pbx.example.com"]
   observability:
     enableOtel: true
@@ -176,12 +176,15 @@ Interactive OpenAPI documentation (`/docs` Swagger UI, `/redoc`, and `/openapi.j
 | `GET/POST/DELETE /v1/sip/dispatch-rules[/{id}]` | `operator`+ | LiveKit SIP dispatch rules binding trunks to room prefixes and target agents. |
 
 ### Public Data Plane (`/v1/public/*`, `/ws/*`)
+
+API keys, static keys and dashboard users on these routes need the `operator` role or higher; `viewer` principals get `403`.
+
 | Method & Path | Auth | Description |
 |---|---|---|
 | `POST /v1/public/{agent}/start` | Public API Key (`pk_`) | Claim warm/cold pod and start a session (supports `?namespace=` or `?org=`). |
 | `POST /v1/public/orgs/{org}/{agent}/start` | Public API Key (`pk_`) | Org-scoped session start. |
-| `POST /v1/public/{agent}/dialout` | Public API Key (`pk_`) | Place an outbound PSTN/SIP call (`livekit_sip`, `twilio`, `telnyx`, `sip`; supports `?namespace=` or `?org=`). |
-| `POST /v1/public/{agent}/sessions/{id}/transfer` | Session Token (allowlisted) / API Key / User JWT (`Bearer`) | Cold or warm transfer an active session. `sessionToken` callers are rate-limited (5 req/min per session), restricted to `spec.transports.transferAllowlist`, and cannot override `headers` or `participantIdentity`. |
+| `POST /v1/public/{agent}/dialout` | Private API Key (`sk_`) / User JWT (`Bearer`) | Place an outbound PSTN/SIP call. Public (`pk_`) keys are refused: they ship inside client apps (`livekit_sip`, `twilio`, `telnyx`, `sip`; supports `?namespace=` or `?org=`). |
+| `POST /v1/public/{agent}/sessions/{id}/transfer` | Session Token / Public Key (allowlisted) / Private Key / User JWT (`Bearer`) | Cold or warm transfer an active session. Every caller is rate-limited (5 req/min per session). `sessionToken` and public (`pk_`) key callers are restricted to `spec.transports.transferAllowlist` and cannot override `headers` or `participantIdentity`. |
 | `ANY /v1/public/{agent}/sessions/{id}/{path}` | Session Token / API Key / User JWT (`Bearer`) | Per-session HTTP proxy (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`; includes `/api/offer`, `/api/whip`, custom bot routes; never accepts cookies). |
 | `GET/POST /v1/public/{agent}/telephony/{provider}/webhook` | Telephony Secret / Carrier Sig | Inbound telephony TwiML/XML/JSON webhook (`?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or `X-Twilio-Signature`). |
 | `GET/POST /v1/public/webhooks/{org}/{agent}/{provider}` | Telephony Secret / Carrier Sig | Org-scoped inbound telephony webhook (`?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or `X-Twilio-Signature`). |

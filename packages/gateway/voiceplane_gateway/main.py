@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from kubernetes_asyncio.client.exceptions import ApiException
 from prometheus_client import start_http_server
 from redis.asyncio import BlockingConnectionPool, Redis
+from voiceplane_common.constants import RUNNER_MAX_DURATION_WINDOW_SECONDS
 
 from voiceplane_gateway.auth_service import SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME
 from voiceplane_gateway.config import GatewaySettings
@@ -73,7 +74,7 @@ def _aware_utc(ts: datetime) -> datetime:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
 
 
-# DB-4: one sweep stops starting new batches after this long and is hard-stopped before the
+# One sweep stops starting new batches after this long and is hard-stopped before the
 # lock expires, so two replicas never sweep at once (the lock TTL also throttles to hourly).
 _RETENTION_LOCK_TTL_SECONDS = max(60, _RETENTION_SWEEP_SECONDS - 60)
 _RETENTION_SOFT_BUDGET_SECONDS = _RETENTION_LOCK_TTL_SECONDS - 540
@@ -87,7 +88,7 @@ async def _purge_expired_recordings(
 ) -> int:
     """Delete expired recording objects first, then only the rows whose object is gone.
 
-    ERR-6: an object-store failure leaves its row in place for the next sweep instead of
+    An object-store failure leaves its row in place for the next sweep instead of
     orphaning the object. Pages are keyset-ordered, so a row whose delete keeps failing is
     not re-selected within a sweep. Object deletes run with bounded concurrency.
     """
@@ -202,7 +203,7 @@ async def run_retention_sweep_once(
 
 
 async def run_org_usage_reconcile_once(ctx: GatewayContext) -> int:
-    """Reconcile current-month ``org_usage_monthly`` rollups from ``sessions`` (M-4)."""
+    """Reconcile current-month ``org_usage_monthly`` rollups from ``sessions``."""
     return await ctx.sessions.reconcile_org_usage(
         session_retention_days=ctx.settings.session_retention_days
     )
@@ -229,7 +230,7 @@ async def _purge_expired_timelines(ctx: GatewayContext, *, startup_jitter: bool 
 
     The sweep runs under a Redis lock whose TTL doubles as the hourly throttle; it is bounded
     (soft budget, then a hard timeout) well inside that TTL, so it can never overrun the lock
-    and overlap another replica's sweep (DB-4 / ERR-6).
+    and overlap another replica's sweep.
     """
     if startup_jitter:
         await asyncio.sleep(secrets.SystemRandom().uniform(0.1, 15.0))
@@ -307,7 +308,8 @@ async def reap_orphaned_sessions_once(ctx: GatewayContext) -> int:
             else _MAX_SESSION_HARD_CAP_SECONDS
         )
         reason: str | None = None
-        if age_s > max_dur + 120:
+        # Past the runner's own timeout window, so its final flush is not cut short.
+        if age_s > max_dur + RUNNER_MAX_DURATION_WINDOW_SECONDS + 5:
             reason = "session_max_duration_exceeded"
         elif session.namespace in pods_by_ns:
             pod = pods_by_ns[session.namespace].get(session.podName)
@@ -401,7 +403,7 @@ def create_gateway_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # H-4: remove any stale drain marker left on /tmp emptyDir by a probe-triggered restart.
+        # Remove any stale drain marker left on /tmp emptyDir by a probe-triggered restart.
         clear_draining()
         if production:
             cfg.enforce_security()
@@ -571,7 +573,7 @@ def create_gateway_app(
     docs_on = cfg.docs_enabled()
     app = FastAPI(
         title="Voiceplane Gateway",
-        version="0.1.0",
+        version="0.2.0",
         description=(
             "Self-hosted Kubernetes Session Gateway & Control Plane for Real-Time Voice AI Agents"
         ),
@@ -579,7 +581,7 @@ def create_gateway_app(
         docs_url="/docs" if docs_on else None,
         redoc_url="/redoc" if docs_on else None,
         openapi_url="/openapi.json" if docs_on else None,
-        # D2: never parse a body without a JSON Content-Type as JSON (no preflight-free CSRF).
+        # Never parse a body without a JSON Content-Type as JSON (no preflight-free CSRF).
         strict_content_type=True,
     )
 
@@ -593,7 +595,7 @@ def create_gateway_app(
         allow_headers=["Authorization", "Content-Type", "X-Requested-With", "If-Match"],
         expose_headers=["X-Next-Cursor"],
     )
-    # D2: cookie-authenticated writes must come from this origin. Added after CORS so it runs
+    # Cookie-authenticated writes must come from this origin. Added after CORS so it runs
     # first; preflight OPTIONS requests are not affected.
     app.add_middleware(
         CookieOriginCheckMiddleware,
@@ -691,7 +693,7 @@ def create_gateway_app(
                 content={"status": "not_ready", "checks": {"lifespan": "initializing"}},
             )
         active_ws = websocket_transport.ACTIVE_PROXIED_WEBSOCKETS
-        # H-5: when draining, return immediately with zero dependency I/O so preStop polling
+        # When draining, return immediately with zero dependency I/O so preStop polling
         # never stalls or times out on a slow Redis/Postgres check and drops live calls.
         if is_draining():
             return JSONResponse(

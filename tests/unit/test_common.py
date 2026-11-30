@@ -138,7 +138,6 @@ def test_crd_includes_cel_scaling_validation() -> None:
     assert spec_props["runnerPort"]["maximum"] == 65535
 
 
-# Post-remediation review 2026-11-24, finding E6.
 def test_unlisted_resource_names_are_dropped() -> None:
     from voiceplane_common.profiles import resolve_resources
 

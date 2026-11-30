@@ -16,7 +16,7 @@ export interface RoleCapabilities {
   canAdmin: boolean;
   isSystemAdmin: boolean;
   canManageRole: (targetRole: UserRole) => boolean;
-  canRevokeApiKey: (keyRole: UserRole) => boolean;
+  canRevokeApiKey: (keyRole: UserRole, keyType?: "public" | "private") => boolean;
 }
 
 export function getRoleCapabilities(role?: UserRole | null): RoleCapabilities {
@@ -36,6 +36,8 @@ export function getRoleCapabilities(role?: UserRole | null): RoleCapabilities {
     canAdmin,
     isSystemAdmin,
     canManageRole: (targetRole: UserRole) => (ROLE_LEVEL[targetRole] ?? 99) <= level,
-    canRevokeApiKey: (keyRole: UserRole) => canOperate && (ROLE_LEVEL[keyRole] ?? 99) <= level
+    // Operators manage pk_ keys; sk_ keys need admin (as on creation).
+    canRevokeApiKey: (keyRole: UserRole, keyType?: "public" | "private") =>
+      (keyType === "private" ? canAdmin : canOperate) && (ROLE_LEVEL[keyRole] ?? 99) <= level
   };
 }

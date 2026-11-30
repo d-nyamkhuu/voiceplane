@@ -56,7 +56,7 @@ async def test_full_livekit_and_websocket_session_lifecycle(
         auto_exit_on_complete=False,
     )
     master_secret = "e2e-internal-master-secret-0123456789abcdef"
-    # The operator injects keys derived for this one pod; never the master secret (C1).
+    # The operator injects keys derived for this one pod; never the master secret.
     runner.command_key = runner_command_key(master_secret, "voiceplane-agents", "pod-warm-1")
     runner.callback_key = runner_callback_key(master_secret, "voiceplane-agents", "pod-warm-1")
     runner_app = create_runner_app(runner, register_routes_fn=register_routes)
@@ -186,7 +186,7 @@ async def test_full_livekit_and_websocket_session_lifecycle(
         assert sessions_resp.status_code == 200
         assert len(sessions_resp.json()) == 2
 
-        # Metrics are recorded, but never served on the public port (M6): production
+        # Metrics are recorded, but never served on the public port: production
         # serves them on the separate VOICEPLANE_METRICS_PORT listener only.
         metrics_resp = await client.get(f"{gw}/metrics")
         assert metrics_resp.status_code == 404
@@ -195,7 +195,6 @@ async def test_full_livekit_and_websocket_session_lifecycle(
         assert "voiceplane_gateway_rejected_429_total" in metrics_text
 
 
-# Combined security review 2026-11-24, finding C3.
 async def test_session_proxy_is_bearer_only_and_neutralises_html(
     tmp_path: Path, gateway_app, asgi_client, live_server, register_warm_pod, k8s
 ) -> None:
@@ -240,7 +239,7 @@ async def test_session_proxy_is_bearer_only_and_neutralises_html(
                 json={"email": "admin@review.local", "password": "Review-Admin-Password-1"},
             )
             assert login.status_code == 200
-            assert "accessToken" not in login.json()  # L1: JWT not handed to JavaScript
+            assert "accessToken" not in login.json()  # JWT not handed to JavaScript
             cookie = login.cookies["__Host-voiceplane_session"]
 
             start = await c.post(

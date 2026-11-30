@@ -39,7 +39,7 @@ function makeSecret(name: string, namespace: string): SecretSetSummary {
   return { name, namespace, type: "Opaque", keys: ["OPENAI_API_KEY"] };
 }
 
-describe("useClusterData (H-19 org-switch isolation)", () => {
+describe("useClusterData org-switch isolation", () => {
   it("immediately clears previous org data on org switch and never leaks it if the new org fetch fails", async () => {
     const orgAAgents = [makeAgent("org-a-bot", "org-a")];
     const orgASecrets = [makeSecret("org-a-secret", "org-a")];

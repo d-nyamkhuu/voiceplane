@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.1.0 or v0.1.0; defaults to git ref)"
+        description: "Release version (e.g. 0.2.0 or v0.2.0; defaults to git ref)"
         required: false
         type: string
 
@@ -57,10 +57,43 @@ jobs:
               echo "::error::Invalid release tag '${REF_NAME}': must be SemVer without +build metadata (e.g. v0.2.0 or v0.2.0-rc.1)" >&2
               exit 1
             fi
-            VERSION="0.1.0-${GITHUB_SHA::7}"
+            # Untagged manual run: an obviously unreleased pre-release version.
+            VERSION="0.0.0-${GITHUB_SHA::7}"
           fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "sha_tag=sha-${GITHUB_SHA::12}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/v')
+
+      # Before any image, chart or package is published: a tag that disagrees with the
+      # checked-in versions fails here instead of leaving a half-published release.
+      - name: Verify package and chart versions match release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          expected = os.environ["RELEASE_VERSION"]
+          found = {}
+          for name in ("common", "runner", "cli", "gateway", "operator"):
+              p = Path(f"packages/{name}/pyproject.toml")
+              found[str(p)] = tomllib.loads(p.read_text(encoding="utf-8"))["project"]["version"]
+          chart = Path("charts/voiceplane/Chart.yaml").read_text(encoding="utf-8")
+          for key in ("version", "appVersion"):
+              m = re.search(rf'^{key}:\s*"?([^"\s]+)"?\s*$', chart, re.M)
+              found[f"charts/voiceplane/Chart.yaml {key}"] = m.group(1) if m else None
+          mismatches = [f"{k}: found {v!r}" for k, v in found.items() if v != expected]
+          if mismatches:
+              print(f"Versions do not match release tag {expected!r}:", file=sys.stderr)
+              for m in mismatches:
+                  print(f"  - {m}", file=sys.stderr)
+              sys.exit(1)
+          print(f"All package and chart versions match {expected}")
+          PY
 
   images:
     name: Image ${{ matrix.name }}
@@ -174,35 +207,6 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-
-      - name: Verify package versions match release tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          uv python install 3.12
-          uv run --no-project --python 3.12 python - <<'PY'
-          import os, sys, tomllib
-          from pathlib import Path
-
-          expected = os.environ["RELEASE_VERSION"]
-          pkgs = [
-              Path("packages/common/pyproject.toml"),
-              Path("packages/runner/pyproject.toml"),
-              Path("packages/cli/pyproject.toml"),
-          ]
-          mismatches = []
-          for p in pkgs:
-              ver = tomllib.loads(p.read_text(encoding="utf-8"))["project"]["version"]
-              if ver != expected:
-                  mismatches.append(f"{p}: found {ver!r}, expected {expected!r}")
-          if mismatches:
-              print("PyPI package version mismatch against release tag:", file=sys.stderr)
-              for m in mismatches:
-                  print(f"  - {m}", file=sys.stderr)
-              sys.exit(1)
-          print(f"All PyPI package versions match {expected}")
-          PY
 
       - name: Build voiceplane-common, voiceplane-runner, and voiceplane-cli
         run: |

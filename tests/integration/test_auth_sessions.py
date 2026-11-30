@@ -14,7 +14,6 @@ from gateway_profiles import (
 from voiceplane_common.auth import mint_callback_token, mint_session_token, verify_session_token
 
 
-# Combined security review 2026-11-24, finding L1.
 async def test_logout_revokes_jwt(tmp_path: Path, gateway_app, asgi_client, login) -> None:
     app = gateway_app(**STATIC_KEY_SETTINGS)
     async with (
@@ -27,7 +26,6 @@ async def test_logout_revokes_jwt(tmp_path: Path, gateway_app, asgi_client, logi
         assert (await c.get("/auth/me", headers=hdr)).status_code == 401
 
 
-# Combined security review 2026-11-24, finding L3.
 def test_token_types_are_not_interchangeable() -> None:
     cb = mint_callback_token(STATIC_SESSION_SECRET, "sid-1", "pod-1")
     # A callback token is not a session token.
@@ -37,7 +35,6 @@ def test_token_types_are_not_interchangeable() -> None:
     assert verify_session_token(STATIC_SESSION_SECRET, ws, expected_type="callback") is None
 
 
-# Post-remediation review 2026-11-24, finding D2.
 async def test_cookie_writes_require_same_origin(hardened_gateway, asgi_client, login) -> None:
     async with hardened_gateway() as (app, _store), asgi_client(app) as c:
         await login(c, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)

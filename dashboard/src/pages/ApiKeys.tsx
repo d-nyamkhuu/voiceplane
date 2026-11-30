@@ -297,7 +297,7 @@ export function ApiKeys({ organizations, caps, gatewayPublicUrl }: Props) {
                       <StatusBadge status={k.isRevoked ? "Revoked" : "Active"} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-3.5 text-right">
-                      {k.isRevoked || !caps.canRevokeApiKey(k.role) ? (
+                      {k.isRevoked || !caps.canRevokeApiKey(k.role, k.keyType) ? (
                         <span className="text-slate-400">—</span>
                       ) : (
                         <button

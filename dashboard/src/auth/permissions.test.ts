@@ -18,5 +18,9 @@ describe("getRoleCapabilities", () => {
     expect(admin.canManageRole("system_admin")).toBe(false);
     expect(admin.canRevokeApiKey("system_admin")).toBe(false);
     expect(getRoleCapabilities("viewer").canRevokeApiKey("viewer")).toBe(false);
+    const operator = getRoleCapabilities("operator");
+    expect(operator.canRevokeApiKey("operator", "public")).toBe(true);
+    expect(operator.canRevokeApiKey("viewer", "private")).toBe(false);
+    expect(admin.canRevokeApiKey("operator", "private")).toBe(true);
   });
 });

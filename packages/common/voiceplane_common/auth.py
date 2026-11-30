@@ -234,7 +234,7 @@ def verify_callback_token(
 
 
 # ---------------------------------------------------------------------------
-# Key derivation (C1): the cluster master secret never leaves the control plane.
+# Key derivation: the cluster master secret never leaves the control plane.
 # Each runner pod only receives keys derived for that exact pod, one per direction,
 # and callback tokens are signed with a key no runner ever sees.
 # ---------------------------------------------------------------------------

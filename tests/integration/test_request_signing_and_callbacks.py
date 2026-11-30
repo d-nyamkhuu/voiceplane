@@ -53,7 +53,6 @@ def test_webhook_hmac_signature_format() -> None:
     assert headers["X-Voiceplane-Webhook-Signature"].startswith("sha256=")
 
 
-# Security remediation, finding H-4.
 async def test_internal_callback_fail_closed_and_nonce_replay(
     tmp_path: Path, gateway_app, asgi_client, store
 ) -> None:
@@ -133,7 +132,7 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
             assert ok_resp.status_code == 200 and ok_resp.json()["recorded"] is True
             # Replayed nonce rejected
             assert (await client.post(path, content=body, headers=hdrs)).status_code == 401
-            # H6: a fresh but stale/duplicate completion is a no-op
+            # A fresh but stale/duplicate completion is a no-op
             again = {**signed(own_key, body), "X-Voiceplane-Callback-Token": good_tok}
             dup = await client.post(path, content=body, headers=again)
             assert dup.status_code == 200 and dup.json()["recorded"] is False
@@ -161,7 +160,7 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
         version_header=hdrs["X-Voiceplane-Sig-Version"],
     )
     assert not verify_internal_request("", b"{}", "1", "sig")  # fail-closed on empty secret
-    # L2: unbound v1 signatures (no method/path/nonce) are no longer accepted
+    # Unbound v1 signatures (no method/path/nonce) are no longer accepted
     with pytest.raises(ValueError):
         sign_internal_request("my-secret", b"{}")
     assert not verify_internal_request(
@@ -169,7 +168,6 @@ async def test_internal_callback_fail_closed_and_nonce_replay(
     )
 
 
-# Combined security review 2026-11-24, finding H5, H6.
 async def test_completion_is_single_shot_and_isolated(store, redis, k8s) -> None:
     await store.init_db()
     await store.create_session(
@@ -201,7 +199,6 @@ async def test_completion_is_single_shot_and_isolated(store, redis, k8s) -> None
     assert labels[LABEL_STATE] == PodState.ACTIVE.value
 
 
-# Combined security review 2026-11-24, finding M3.
 async def test_runner_requires_session_token_and_command_key(asgi_client, monkeypatch) -> None:
     # configure_dev_runner() (used by CLI dev tests) sets this process-wide; it must not leak in.
     monkeypatch.delenv("VOICEPLANE_RUNNER_INSECURE_DEV", raising=False)

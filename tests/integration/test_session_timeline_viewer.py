@@ -164,7 +164,7 @@ async def test_session_timeline_observer_captures_turns_tools_metrics_and_redact
 
     # Privacy redaction mode hides transcripts and tool payloads
     redacted_collector = SessionTimelineCollector(session_id="sess-obs-2", pod_name="bot-pod-2")
-    # Without an opt-in on the collector the observer redacts by default (C1).
+    # Without an opt-in on the collector the observer redacts by default.
     redacted_obs = SessionTimelineObserver(redacted_collector)
     await redacted_obs.on_push_frame(
         _push(TranscriptionFrame(text="My SSN is 123-45-6789", user_id="u1", timestamp="0"))
@@ -398,7 +398,6 @@ def _call_events() -> list[SessionEventInput]:
     ]
 
 
-# Post-remediation review 2026-11-24, finding C1.
 async def test_timeline_content_redacted_unless_agent_opted_in(
     hardened_gateway, asgi_client, login
 ) -> None:
@@ -453,7 +452,6 @@ async def test_timeline_content_redacted_unless_agent_opted_in(
             )
 
 
-# Post-remediation review 2026-11-24, finding C1.
 async def test_finished_sessions_take_no_events_and_old_events_purge(
     hardened_gateway, asgi_client
 ) -> None:

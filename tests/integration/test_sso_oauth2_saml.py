@@ -219,7 +219,6 @@ def test_oidc_group_to_role_and_namespace_sync() -> None:
     assert sys_nss == ["*"]
 
 
-# Security remediation, finding H-5.
 async def test_oauth2_csrf_and_privilege_revocation(
     tmp_path: Path, gateway_app, asgi_client, store
 ) -> None:
@@ -257,11 +256,11 @@ async def test_oauth2_csrf_and_privilege_revocation(
                 name="Attacker",
                 subject="evil-sub",
             )
-        # L5: an existing OAuth2 account is never re-linked to a different subject by email
+        # An existing OAuth2 account is never re-linked to a different subject by email
         victim = await store.upsert_federated_user(
             provider="oauth2", email="victim@example.com", name="Victim", subject="victim-sub"
         )
-        assert victim.role == "viewer"  # H3: no "first user becomes system_admin"
+        assert victim.role == "viewer"  # No "first user becomes system_admin"
         with pytest.raises(ValueError, match="already exists"):
             await store.upsert_federated_user(
                 provider="oauth2",
@@ -307,7 +306,6 @@ async def test_oauth2_csrf_and_privilege_revocation(
         assert u2.role == "viewer" and u2.allowedNamespaces == ["voiceplane-agents"]
 
 
-# Post-remediation review 2026-11-24, finding A4.
 @pytest.mark.parametrize("pfx,dsp", [("saml2", "ds"), ("saml", "dsig")])
 async def test_saml_accepts_spec_conformant_exc_c14n_signatures(pfx, dsp) -> None:
     key, pem = _idp_keypair()
@@ -318,7 +316,6 @@ async def test_saml_accepts_spec_conformant_exc_c14n_signatures(pfx, dsp) -> Non
     assert result.email == "alice@example.com"
 
 
-# Post-remediation review 2026-11-24, finding A4.
 async def test_saml_rejects_sha1_and_wrong_key() -> None:
     key, pem = _idp_keypair()
     rogue, rogue_pem = _idp_keypair()
@@ -337,7 +334,6 @@ async def test_saml_rejects_sha1_and_wrong_key() -> None:
     assert (await saml.validate_saml_response(ctx, _b64(ok), bound_request_id="_req")).email
 
 
-# Post-remediation review 2026-11-24, finding A4.
 async def test_saml_utf16_doctype_rejected_before_parsing() -> None:
     _key, pem = _idp_keypair()
     ctx = _saml_ctx(pem)
@@ -349,7 +345,6 @@ async def test_saml_utf16_doctype_rejected_before_parsing() -> None:
     assert exc.value.status_code == 400
 
 
-# Post-remediation review 2026-11-24, finding A4.
 async def test_saml_comment_cannot_truncate_nameid() -> None:
     key, pem = _idp_keypair()
     ctx = _saml_ctx(pem, saml_allowed_domains="", saml_allow_open_registration=True)
@@ -361,7 +356,6 @@ async def test_saml_comment_cannot_truncate_nameid() -> None:
     assert result.subject == "admin@example.com.evil.org"
 
 
-# Post-remediation review 2026-11-24, finding A4.
 async def test_saml_signature_wrapping_reads_only_the_signed_assertion() -> None:
     key, pem = _idp_keypair()
     ctx = _saml_ctx(pem)
@@ -387,7 +381,6 @@ async def test_saml_signature_wrapping_reads_only_the_signed_assertion() -> None
         assert result.subject == "alice@example.com"
 
 
-# Post-remediation review 2026-11-24, finding A4.
 async def test_saml_response_signed_and_doubly_signed_responses_verify() -> None:
     key, pem = _idp_keypair()
     ctx = _saml_ctx(pem)
@@ -420,7 +413,6 @@ async def test_saml_response_signed_and_doubly_signed_responses_verify() -> None
     assert exc.value.status_code == 401
 
 
-# Post-remediation review 2026-11-24, finding A3.
 async def test_saml_unsolicited_and_unbound_responses_rejected() -> None:
     key, pem = _idp_keypair()
     ctx = _saml_ctx(pem)
@@ -442,7 +434,6 @@ async def test_saml_unsolicited_and_unbound_responses_rejected() -> None:
         assert exc.value.status_code == 401
 
 
-# Post-remediation review 2026-11-24, finding A3.
 async def test_saml_unsigned_response_in_response_to_does_not_count() -> None:
     """Only the Assertion is signed and carries no InResponseTo: an InResponseTo added to the
     unsigned Response must not turn an unsolicited assertion into a solicited one."""
@@ -456,7 +447,6 @@ async def test_saml_unsigned_response_in_response_to_does_not_count() -> None:
     assert exc.value.status_code == 401
 
 
-# Post-remediation review 2026-11-24, finding A3.
 async def test_saml_login_sets_browser_binding_cookie(hardened_gateway, asgi_client) -> None:
     _key, pem = _idp_keypair()
     async with (

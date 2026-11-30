@@ -3,7 +3,7 @@ import { ensureAgent, openSection } from "./support";
 
 const NS = "voiceplane-agents";
 
-// The telephony WebSocket rejects the static secret in its query string (S6/S7), so the page
+// The telephony WebSocket rejects the static secret in its query string, so the page
 // must never hand out a direct /ws/{carrier} URL with ?token= in it; only the inbound webhook
 // URL (which mints a single-use stream token) carries the secret.
 test("carrier URLs: webhook carries the secret, direct WebSocket URLs never do", async ({

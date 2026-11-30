@@ -18,3 +18,5 @@ dashboard/e2e/.report/
 dashboard/e2e/.screenshots/
 # Local agent instructions (may name private hosts)
 AGENTS.md
+# Local gateway call recordings (SQLite dev mode writes WAVs next to the database)
+recordings/

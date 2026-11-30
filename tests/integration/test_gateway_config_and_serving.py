@@ -14,10 +14,9 @@ from voiceplane_gateway.config import GatewaySettings
 from voiceplane_gateway.db import SessionStore
 
 
-# Combined security review 2026-11-24, finding C2, H3, H4.
 def test_startup_configuration_checks() -> None:
     with pytest.raises(ValidationError):
-        GatewaySettings(auth_mode="Enforced")  # H4: typo is rejected, never "dev mode"
+        GatewaySettings(auth_mode="Enforced")  # A typo is rejected, never "dev mode"
     with pytest.raises(ValidationError):
         GatewaySettings(oauth2_default_role="system_admin")
 
@@ -49,7 +48,6 @@ def test_startup_configuration_checks() -> None:
     assert GatewaySettings().cookie_secure is True
 
 
-# Post-remediation review 2026-11-24, finding E2.
 def test_startup_check_rejects_weak_static_keys_and_optional_mode(tmp_path) -> None:
     strong = "k" * 40
     for overrides, needle in (
@@ -77,7 +75,7 @@ async def test_gateway_readyz_reports_healthy_and_degraded(
             "activeWebsockets": 0,
         }
 
-        # A shared-dependency outage is reported but keeps the replica in the Service (RES-2):
+        # A shared-dependency outage is reported but keeps the replica in the Service:
         # failing readiness here would take every replica out at the same moment.
         app.state.ctx.redis.ping = AsyncMock(side_effect=ConnectionError("redis down"))
         degraded = await client.get("/readyz")
@@ -114,7 +112,6 @@ async def test_alembic_fresh_db_migrates_to_head(tmp_path: Path) -> None:
     await store.close()
 
 
-# Security remediation, finding C-1.
 async def test_spa_path_traversal_blocked(tmp_path: Path, gateway_app, asgi_client) -> None:
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()

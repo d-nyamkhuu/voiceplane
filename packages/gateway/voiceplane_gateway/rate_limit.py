@@ -84,11 +84,11 @@ def client_ip(request: Request | WebSocket, trusted_proxies: list[str] | None = 
     if proxies is None:
         proxies = ctx.settings.parsed_trusted_proxies() if ctx is not None else []
 
-    # M7: when the dashboard proxy authenticates itself with a shared secret, X-Forwarded-For
+    # When the dashboard proxy authenticates itself with a shared secret, X-Forwarded-For
     # is honoured on requests carrying it. nginx overwrites (never appends) the header with
     # $remote_addr, so the last hop is the real client. A request presenting a *wrong* secret
     # is someone impersonating nginx and gets its TCP peer address.
-    # E5: requests without the header (Ingress / HTTPRoute traffic for /v1, /auth, /scim, /ws
+    # Requests without the header (Ingress / HTTPRoute traffic for /v1, /auth, /scim, /ws
     # bypasses nginx) fall through to the ``trusted_proxies`` rules below, so an ingress
     # controller listed there no longer puts every client into one rate-limit bucket.
     proxy_secret = ctx.settings.proxy_shared_secret if ctx is not None else ""

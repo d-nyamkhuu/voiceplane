@@ -210,8 +210,12 @@ class K8sControlPlane:
         self._policy: client.PolicyV1Api | None = None
         self._rbac: client.RbacAuthorizationV1Api | None = None
         self._api_client: client.ApiClient | None = None
+        # Long-running pod/namespace watches only (see _watch_core_api).
+        self._watch_api_client: client.ApiClient | None = None
+        self._watch_core: client.CoreV1Api | None = None
         self.agent_cache_ttl = 2.0
         self._agent_cache: dict[tuple[str, str], tuple[float, AgentResponse]] = {}
+        self._agent_uids: dict[tuple[str, str], tuple[float, str]] = {}
         self.connected: bool = False
 
     async def connect(self) -> None:
@@ -229,11 +233,17 @@ class K8sControlPlane:
         self._networking = client.NetworkingV1Api(self._api_client)
         self._policy = client.PolicyV1Api(self._api_client)
         self._rbac = client.RbacAuthorizationV1Api(self._api_client)
+        watch_config = client.Configuration.get_default_copy()
+        watch_config.connection_pool_maxsize = 0  # aiohttp: no limit (one per open watch)
+        self._watch_api_client = client.ApiClient(configuration=watch_config)
+        self._watch_core = client.CoreV1Api(self._watch_api_client)
         self.connected = True
 
     async def close(self) -> None:
         if self._api_client is not None:
             await self._api_client.close()
+        if self._watch_api_client is not None:
+            await self._watch_api_client.close()
 
     def _require_connected(self) -> tuple[client.CoreV1Api, client.CustomObjectsApi]:
         if not self.connected or self._core is None or self._custom is None:
@@ -306,14 +316,44 @@ class K8sControlPlane:
 
     def invalidate_agent_cache(self, name: str, namespace: str | None = None) -> None:
         self._agent_cache.pop((namespace or self.default_namespace, name), None)
+        self._agent_uids.pop((namespace or self.default_namespace, name), None)
 
     async def get_agent(self, name: str, namespace: str | None = None) -> AgentResponse | None:
         _, custom = self._require_connected()
         ns = namespace or self.default_namespace
         with ignore_404():
             obj = await custom.get_namespaced_custom_object(**_crd(ns, name=name))
+            self._remember_agent_uid(ns, name, obj)
             return self._crd_to_agent_response(obj)
         return None
+
+    def _remember_agent_uid(self, namespace: str, name: str, obj: dict[str, Any]) -> None:
+        uid = str((obj.get("metadata") or {}).get("uid") or "")
+        if uid:
+            if len(self._agent_uids) > 10_000:
+                self._agent_uids.clear()
+            self._agent_uids[(namespace, name)] = (time.monotonic(), uid)
+
+    async def get_agent_uid_cached(self, name: str, namespace: str | None = None) -> str | None:
+        """The VoiceAgent's uid through the same short cache as :meth:`get_agent_cached`.
+
+        Claims check that a pod's ownerReference names this uid. Every ``get_agent`` (so the
+        call-setup spec read too) refreshes it, so a claim normally costs no extra request.
+        """
+        ns = namespace or self.default_namespace
+        hit = self._agent_uids.get((ns, name))
+        if (
+            hit is not None
+            and self.agent_cache_ttl > 0
+            and time.monotonic() - hit[0] < self.agent_cache_ttl
+        ):
+            return hit[1]
+        uid = await self.get_agent_uid(name, namespace=ns)
+        if uid:
+            self._agent_uids[(ns, name)] = (time.monotonic(), uid)
+        else:
+            self._agent_uids.pop((ns, name), None)
+        return uid
 
     async def upsert_agent(
         self,
@@ -483,7 +523,7 @@ class K8sControlPlane:
                     )
                 owner_agent = labels.get(LABEL_AGENT)
                 if owner_agent and owner_agent != agent_name:
-                    # SPEC-3: the pre-fix canary name of "foo" equals the stable name of
+                    # The legacy canary name of "foo" equals the stable name of
                     # "foo-canary"; never let one agent overwrite another agent's code.
                     raise PermissionError(
                         f"ConfigMap '{cm_name}' in '{ns}' holds code of agent '{owner_agent}'"
@@ -568,7 +608,7 @@ class K8sControlPlane:
                 return False
             owner_agent = labels.get(LABEL_AGENT)
             if owner_agent and owner_agent != agent_name:
-                return False  # another agent's code (legacy canary name collision, SPEC-3)
+                return False  # another agent's code (legacy canary name collision)
             await core.delete_namespaced_config_map(name=cm_name, namespace=ns)
             return True
         return False
@@ -669,52 +709,111 @@ class K8sControlPlane:
         return summaries
 
     # ---------- Managed pods: the warm pool (watch cache + conditional patches) ----------
+    #
+    # The Gateway may read pods only in the agents namespace and in tenant namespaces (its
+    # tenant Role there), never cluster-wide: a label selector does not limit RBAC, and pod
+    # specs carry env values. So the pod cache runs one list+watch per such namespace and
+    # follows the set of tenant namespaces with a namespace watch
+    # (docs/design/pool-state-in-kubernetes.md, "Scope").
 
     _MANAGED_SELECTOR = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
+    _TENANT_SELECTOR = f"{LABEL_TENANT_NAMESPACE}=true"
     # Server-side watch timeout; the client timeout must outlast it (and the 30 s default
     # of _TimeoutApiClient would cut every watch short).
     _WATCH_TIMEOUT_SECONDS = 300
 
-    async def list_managed_pods(self) -> tuple[list[dict[str, Any]], str]:
-        """Every operator-managed pod cluster-wide as raw (camelCase) dicts, plus list RV.
+    def _watch_core_api(self) -> client.CoreV1Api:
+        """CoreV1Api for long-running watches, on a connection pool of its own.
 
-        Paginated; the first page's resourceVersion is the consistent snapshot the
-        follow-up watch resumes from.
+        Every tenant namespace holds one pod watch open (one HTTP/1.1 connection each). On
+        the shared pool (100 connections) a few hundred tenants would starve claims and
+        patches, so watches use a separate, unbounded pool.
         """
         core, _ = self._require_connected()
+        return getattr(self, "_watch_core", None) or core
+
+    @staticmethod
+    async def _list_all_pages(
+        list_call: Callable[..., Awaitable[Any]], **kwargs: Any
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Paginated raw LIST; the first page's resourceVersion is the snapshot to watch from."""
         items: list[dict[str, Any]] = []
         list_rv = ""
         cont: str | None = None
         while True:
-            kwargs: dict[str, Any] = {
-                "label_selector": self._MANAGED_SELECTOR,
-                "limit": 500,
-                "_preload_content": False,
-            }
+            page_kwargs: dict[str, Any] = {**kwargs, "limit": 500, "_preload_content": False}
             if cont:
-                kwargs["_continue"] = cont
-            resp = await core.list_pod_for_all_namespaces(**kwargs)
-            page = await _read_json_response(resp)
+                page_kwargs["_continue"] = cont
+            page = await _read_json_response(await list_call(**page_kwargs))
             meta = page.get("metadata") or {}
             if not list_rv:
                 list_rv = str(meta.get("resourceVersion") or "")
             items.extend(page.get("items") or [])
             cont = meta.get("continue") or None
             if not cont:
-                break
-        return items, list_rv
+                return items, list_rv
 
-    async def watch_managed_pods(self, resource_version: str) -> AsyncIterator[dict[str, Any]]:
-        """Watch managed pods from ``resource_version``; yields ``{"type", "object"}``.
+    async def list_pod_namespaces(self) -> tuple[list[str], str]:
+        """Namespaces whose agent pods the pool watches, plus the namespace LIST's RV.
 
-        Raises ``ApiException(410)`` when the version has expired; returns when the server
-        ends the watch after ``_WATCH_TIMEOUT_SECONDS``.
+        Every ``voiceplane.io/tenant=true`` namespace, and the agents namespace even when it
+        is not labelled (the chart binds the Gateway's tenant Role there itself).
         """
         core, _ = self._require_connected()
+        items, rv = await self._list_all_pages(
+            core.list_namespace, label_selector=self._TENANT_SELECTOR
+        )
+        names = {str((i.get("metadata") or {}).get("name") or "") for i in items}
+        names.discard("")
+        names.add(self.default_namespace)
+        return sorted(names), rv
+
+    async def watch_pod_namespaces(self, resource_version: str) -> AsyncIterator[dict[str, Any]]:
+        """Watch tenant namespaces from ``resource_version``; yields ``{"type", "object"}``.
+
+        A namespace that stops matching the selector (deleted, or its tenant label removed)
+        arrives as ``DELETED``. The agents namespace is always watched, so its ``DELETED`` is
+        dropped. Raises ``ApiException(410)`` when the version has expired.
+        """
         w = watch.Watch()
         try:
             async for event in w.stream(
-                core.list_pod_for_all_namespaces,
+                self._watch_core_api().list_namespace,
+                label_selector=self._TENANT_SELECTOR,
+                resource_version=resource_version,
+                allow_watch_bookmarks=True,
+                timeout_seconds=self._WATCH_TIMEOUT_SECONDS,
+                _request_timeout=self._WATCH_TIMEOUT_SECONDS + 30,
+            ):
+                obj = event.get("raw_object") or {}
+                etype = str(event.get("type") or "").upper()
+                name = (obj.get("metadata") or {}).get("name")
+                if etype == "DELETED" and name == self.default_namespace:
+                    continue
+                yield {"type": event.get("type"), "object": obj}
+        finally:
+            await w.close()
+
+    async def list_namespace_pods(self, namespace: str) -> tuple[list[dict[str, Any]], str]:
+        """Operator-managed pods in ``namespace`` as raw (camelCase) dicts, plus the list RV."""
+        core, _ = self._require_connected()
+        return await self._list_all_pages(
+            core.list_namespaced_pod, namespace=namespace, label_selector=self._MANAGED_SELECTOR
+        )
+
+    async def watch_namespace_pods(
+        self, namespace: str, resource_version: str
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Watch managed pods in ``namespace`` from ``resource_version``.
+
+        Yields ``{"type", "object"}``. Raises ``ApiException(410)`` when the version has
+        expired; returns when the server ends the watch after ``_WATCH_TIMEOUT_SECONDS``.
+        """
+        w = watch.Watch()
+        try:
+            async for event in w.stream(
+                self._watch_core_api().list_namespaced_pod,
+                namespace=namespace,
                 label_selector=self._MANAGED_SELECTOR,
                 resource_version=resource_version,
                 allow_watch_bookmarks=True,
@@ -772,7 +871,7 @@ class K8sControlPlane:
     ) -> AsyncIterator[str]:
         core, _ = self._require_connected()
         ns = namespace or self.default_namespace
-        # L6: only pods this platform manages; never arbitrary pods in the namespace.
+        # Only pods this platform manages; never arbitrary pods in the namespace.
         try:
             pod = await core.read_namespaced_pod(name=pod_name, namespace=ns)
         except ApiException as exc:
@@ -1055,7 +1154,7 @@ class K8sControlPlane:
                 return _secret_summary(s, with_created=True)
         return None
 
-    # ---------- Tenant namespace provisioning (H2, H7, M1, M2) ----------
+    # ---------- Tenant namespace provisioning ----------
 
     async def _expand_namespaces(self, namespace: str) -> list[str]:
         """``*`` means every tenant namespace (label-selected), never the whole cluster."""
@@ -1111,7 +1210,7 @@ class K8sControlPlane:
         return None
 
     async def ensure_namespace(self, name: str) -> bool:
-        """Create a tenant namespace, or accept an existing one only if it is a tenant (M1).
+        """Create a tenant namespace, or accept an existing one only if it is a tenant.
 
         Existing namespaces without the ``voiceplane.io/tenant=true`` label (default, argocd,
         vault, monitoring, ...) are never adopted. Returns True when the namespace was created
@@ -1154,7 +1253,7 @@ class K8sControlPlane:
         return False
 
     async def list_tenant_leftovers(self, namespace: str) -> list[str]:
-        """Voiceplane-managed objects still in ``namespace`` (``kind/name``), for S3.
+        """Voiceplane-managed objects still in ``namespace`` (``kind/name``).
 
         A tenant namespace that still holds VoiceAgents or managed Secrets/ConfigMaps belonged
         to a previous project; adopting it would hand that data to the new project.
@@ -1211,7 +1310,7 @@ class K8sControlPlane:
         return True
 
     async def decommission_tenant_namespace(self, namespace: str) -> None:
-        """Delete every VoiceAgent and managed Secret/ConfigMap in a tenant namespace (S3).
+        """Delete every VoiceAgent and managed Secret/ConfigMap in a tenant namespace.
 
         Fails closed: any error propagates so the project is not deleted with data left behind.
         A namespace the gateway created is then removed by :meth:`delete_tenant_namespace`; one
@@ -1306,7 +1405,7 @@ class K8sControlPlane:
 
     async def ensure_tenant_role_bindings(self, namespace: str, settings: Any) -> None:
         """Grant the gateway/operator their tenant roles in ``namespace`` (needed before the
-        gateway can even list objects there, e.g. for the S3 leftover check)."""
+        gateway can even list objects there, e.g. for the leftover check)."""
         if not self.connected:
             return
         await self._ensure_role_bindings(namespace, settings)
@@ -1335,7 +1434,7 @@ class K8sControlPlane:
         return checked
 
     async def _ensure_role_bindings(self, namespace: str, settings: Any) -> None:
-        """Bind the gateway/operator tenant ClusterRoles in this namespace only (H2)."""
+        """Bind the gateway/operator tenant ClusterRoles in this namespace only."""
         if self._rbac is None:
             return
         pairs = [
@@ -1376,7 +1475,7 @@ class K8sControlPlane:
 
     @staticmethod
     def default_agent_network_policy_spec(gateway_namespace: str) -> dict[str, Any]:
-        """Fallback agent isolation policy when the chart does not supply one (M4).
+        """Fallback agent isolation policy when the chart does not supply one.
 
         DNS only to kube-dns; control-plane access only to named components on their
         service ports; public internet minus private, CGNAT, metadata and reserved ranges.
@@ -1470,7 +1569,7 @@ class K8sControlPlane:
         gateway_namespace: str = "voiceplane-system",
         spec: dict[str, Any] | None = None,
     ) -> None:
-        """Apply (create or correct) the agent isolation NetworkPolicy; fail closed (H7).
+        """Apply (create or correct) the agent isolation NetworkPolicy; fail closed.
 
         An existing policy with the right name but different contents is overwritten, so a
         same-named permissive policy cannot stand in for the real one.

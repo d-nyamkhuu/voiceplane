@@ -157,6 +157,7 @@ async def test_twilio_http_webhook_rejects_bad_signatures(case: str, gateway, re
 async def test_concurrent_claimers_on_two_replicas_never_share_a_warm_pod(k8s, make_pool) -> None:
     """Two Gateway replicas (two watch caches) race 25 claims for 3 warm pods: the JSON
     Patch ``test`` on the state label lets exactly one claim win each pod."""
+    await k8s.upsert_agent("race-bot", VoiceAgentSpec(image="img:1"), namespace="voiceplane-agents")
     for i in range(3):
         k8s.add_pod("voiceplane-agents", f"race-pod-{i}", agent="race-bot", revision="rev1")
     replicas = [await make_pool(), await make_pool()]

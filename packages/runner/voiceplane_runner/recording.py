@@ -150,7 +150,7 @@ class SessionAudioRecorder:
         return int(total_samples * 1000 / self.sample_rate)
 
     def clear(self) -> None:
-        """Release buffered PCM audio safely across worker and event-loop threads (M-19)."""
+        """Release buffered PCM audio safely across worker and event-loop threads."""
         with self._lock:
             self._pcm.clear()
             self._user_cursor_samples = 0

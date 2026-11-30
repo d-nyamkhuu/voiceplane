@@ -56,7 +56,7 @@ NODE_ADDRESS_ANNOTATIONS = (
 # status.podIP of a host-network pod is the node's InternalIP.
 NODE_ADDRESS_TYPES = frozenset({"InternalIP"})
 
-# Errors a single API call can end with once every call carries a timeout (RES-1).
+# Errors a single API call can end with once every call carries a timeout.
 API_CALL_ERRORS: tuple[type[BaseException], ...] = (ApiException, TimeoutError, aiohttp.ClientError)
 LIST_PAGE_SIZE = 500
 
@@ -79,7 +79,7 @@ def _continue_token(page: Any) -> str | None:
 async def list_all_pages(
     list_fn: Callable[..., Awaitable[Any]], *, request_timeout: float, **kwargs: Any
 ) -> list[Any]:
-    """All pages of a LIST (HN-2): bounded responses instead of one huge one."""
+    """All pages of a LIST: bounded responses instead of one huge one."""
     pages: list[Any] = []
     token: str | None = None
     while True:
@@ -114,7 +114,7 @@ def node_addresses(node: dict[str, Any]) -> set[str]:
     """Host CIDRs (/32, /128) of one Node (API JSON form).
 
     Prefers ``InternalIP`` (the address kubelet assigns to host-network pods); falls back
-    to ``ExternalIP`` only when a node reports no ``InternalIP`` (L-11).
+    to ``ExternalIP`` only when a node reports no ``InternalIP``.
     """
     internal: set[str] = set()
     external: set[str] = set()
@@ -278,8 +278,8 @@ class HostNetworkPolicySync:
         self._owner_refs: list[dict[str, Any]] | None = None
         self.request_timeout = float(request_timeout)
         self.max_parallel = max(1, int(max_parallel))
-        # Serializes full resync passes only. The per-agent pod-create path never takes it
-        # (HN-1): it uses a per-namespace lock and a timeout instead.
+        # Serializes full resync passes only. The per-agent pod-create path never takes it:
+        # it uses a per-namespace lock and a timeout instead.
         self._lock = asyncio.Lock()
         self._discover_lock = asyncio.Lock()
         self._ns_locks: dict[str, asyncio.Lock] = {}
@@ -292,7 +292,7 @@ class HostNetworkPolicySync:
         return bool(self.release or self.tenant)
 
     def reset_cache(self) -> None:
-        """Clear cached policy hashes and discovered CIDRs on leadership change (M-14)."""
+        """Clear cached policy hashes and discovered CIDRs on leadership change."""
         self._tenant_applied.clear()
         self.cidrs = None
 
@@ -395,7 +395,7 @@ class HostNetworkPolicySync:
         live policy matches ``body`` afterwards."""
         ns, name = body["metadata"]["namespace"], body["metadata"]["name"]
         if existing is None:
-            if not self.is_leader():  # HN-3: re-check right before every write
+            if not self.is_leader():  # Re-check right before every write
                 return False
             try:
                 await self._net.create_namespaced_network_policy(
@@ -448,7 +448,7 @@ class HostNetworkPolicySync:
         }
 
     async def _is_tenant_namespace(self, namespace: str) -> bool:
-        """Return whether ``namespace`` is an active tenant-labeled namespace (M-14)."""
+        """Return whether ``namespace`` is an active tenant-labeled namespace."""
         read_ns = getattr(self._core, "read_namespace", None)
         if read_ns is None:
             return True
@@ -478,12 +478,12 @@ class HostNetworkPolicySync:
                     self.cidrs = found
                 if self.cidrs is None:
                     return False
-            # M-14: list existing policies BEFORE desired namespaces so a policy created
+            # List existing policies BEFORE desired namespaces so a policy created
             # concurrently by ensure_tenant_namespace for a brand-new namespace is never
             # misclassified in (existing - desired) and deleted.
             existing = await self._owned_policies()
             desired = await self._desired(self.cidrs or set()) if self.enabled else {}
-            # HN-2: writes run in bounded parallel; _apply only writes changed policies.
+            # Writes run in bounded parallel; _apply only writes changed policies.
             sem = asyncio.Semaphore(self.max_parallel)
 
             async def apply_one(key: tuple[str, str], body: dict[str, Any]) -> bool:
@@ -531,7 +531,7 @@ class HostNetworkPolicySync:
             )
             # Forget namespaces that are gone or no longer tenants: a namespace re-created under
             # the same name must get its policy again on the pod-create path, and per-namespace
-            # locks must not grow unboundedly (M-14).
+            # locks must not grow unboundedly.
             current = {ns for ns, name in desired if name == HOST_NETWORK_TENANT_POLICY}
             for ns in list(self._tenant_applied):
                 if ns not in current:
@@ -544,8 +544,8 @@ class HostNetworkPolicySync:
     async def ensure_tenant_namespace(self, namespace: str, timeout: float = 10.0) -> None:
         """Apply the tenant policy in ``namespace`` now (before agent pods start there).
 
-        Runs on the per-agent pod-create path, so it never waits for a full resync pass
-        (HN-1): it takes only a per-namespace lock, returns at once when this namespace's
+        Runs on the per-agent pod-create path, so it never waits for a full resync pass:
+        it takes only a per-namespace lock, returns at once when this namespace's
         policy is already known to be current, and gives up after ``timeout`` seconds.
         """
         if self.tenant is None or not self.is_leader():
@@ -566,7 +566,7 @@ class HostNetworkPolicySync:
                 want = body["metadata"]["annotations"][ANNOTATION_SPEC_HASH]
                 if self._tenant_applied.get(namespace) == want:
                     return
-                # M-14: align with sync_once() so non-tenant-labeled or terminating namespaces
+                # Align with sync_once() so non-tenant-labeled or terminating namespaces
                 # do not get a policy that sync_once() deletes 15s later.
                 if not await self._is_tenant_namespace(namespace):
                     self._tenant_applied.pop(namespace, None)

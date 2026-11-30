@@ -7,6 +7,10 @@ or a broken watch, LIST again and diff, so pods deleted during the gap are dropp
 (kubernetes_asyncio's own watch only retries a 410 once with the same, still-expired
 resourceVersion, so the re-list is done here.)
 
+The Gateway may not read pods cluster-wide, so there is one such list+watch per namespace it
+serves (the agents namespace and every ``voiceplane.io/tenant=true`` namespace), each with its
+own resourceVersion; a namespace watch starts and stops them as organizations come and go.
+
 Reads (warm candidates, session lookups, occupancy) are local. Writes go to the API server
 as conditional patches; their responses are fed back with :meth:`PodCache.observe` so this
 replica never picks a pod it has just claimed (kube-scheduler's "assume").
@@ -31,6 +35,7 @@ from voiceplane_common.constants import (
     ANNOTATION_COOLDOWN_UNTIL,
     ANNOTATION_POD_PORT,
     ANNOTATION_SESSION_STARTED_AT,
+    CRD_KIND,
     DEFAULT_RUNNER_PORT,
     LABEL_AGENT,
     LABEL_REVISION,
@@ -50,14 +55,31 @@ _TERMINAL_PHASES = frozenset({"Succeeded", "Failed"})
 
 
 class PodSource(Protocol):
-    """Where the cache lists and watches managed pods (the API server, or a test fake)."""
+    """Where the cache lists and watches managed pods (the API server, or a test fake).
 
-    async def list_managed_pods(self) -> tuple[list[dict[str, Any]], str]:
-        """All managed pods as raw (camelCase) dicts, plus the list's resourceVersion."""
+    Namespace-scoped: the namespaces to watch come from :meth:`list_pod_namespaces` and
+    :meth:`watch_pod_namespaces`, and each one is listed and watched on its own. A source
+    that can also see every namespace in one stream (the in-memory test fake) may instead
+    provide ``list_managed_pods()`` and ``watch_managed_pods(resource_version)``; the cache
+    then runs a single list+watch over it.
+    """
+
+    async def list_pod_namespaces(self) -> tuple[list[str], str]:
+        """Names of the namespaces to watch, plus the namespace list's resourceVersion."""
         ...
 
-    def watch_managed_pods(self, resource_version: str) -> AsyncIterator[dict[str, Any]]:
-        """Watch events ``{"type": ..., "object": raw_pod}`` from ``resource_version``.
+    def watch_pod_namespaces(self, resource_version: str) -> AsyncIterator[dict[str, Any]]:
+        """Namespace watch events; ``DELETED`` means stop watching that namespace."""
+        ...
+
+    async def list_namespace_pods(self, namespace: str) -> tuple[list[dict[str, Any]], str]:
+        """Managed pods of one namespace as raw (camelCase) dicts, plus the list's RV."""
+        ...
+
+    def watch_namespace_pods(
+        self, namespace: str, resource_version: str
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Watch events ``{"type": ..., "object": raw_pod}`` in ``namespace``.
 
         Raises ``ApiException(410)`` when the version is too old; ends when the server
         closes the watch.
@@ -84,6 +106,8 @@ class CachedPod:
     deleting: bool
     cooldown_until: float | None
     session_started_at: float | None = None
+    # uids of the pod's VoiceAgent ownerReferences (the Operator sets exactly one).
+    owner_uids: frozenset[str] = frozenset()
 
     @classmethod
     def from_raw(cls, pod: dict[str, Any]) -> CachedPod:
@@ -122,11 +146,25 @@ class CachedPod:
             deleting=bool(meta.get("deletionTimestamp")),
             cooldown_until=_ts(ANNOTATION_COOLDOWN_UNTIL),
             session_started_at=_ts(ANNOTATION_SESSION_STARTED_AT),
+            owner_uids=frozenset(
+                str(ref.get("uid"))
+                for ref in meta.get("ownerReferences") or []
+                if isinstance(ref, dict) and ref.get("kind") == CRD_KIND and ref.get("uid")
+            ),
         )
 
     @property
     def key(self) -> PodKey:
         return (self.namespace, self.name)
+
+    def owned_by(self, agent_uid: str | None) -> bool:
+        """Whether an ownerReference names the VoiceAgent ``agent_uid``.
+
+        Labels are not ownership: anyone who can create pods in a tenant namespace can label
+        one like an agent pod. Only the Operator's pods carry the agent's ownerReference by
+        uid, the same check the Operator applies (``_is_owned_by``).
+        """
+        return bool(agent_uid) and agent_uid in self.owner_uids
 
     @property
     def claimable(self) -> bool:
@@ -184,11 +222,15 @@ class PodCache:
     ) -> None:
         self._source = source
         self._pods: dict[PodKey, CachedPod] = {}
-        self._by_session: dict[str, PodKey] = {}
+        # Every cached pod carrying a session label, per session (normally exactly one).
+        self._by_session: dict[str, set[PodKey]] = {}
         self._changed: dict[AgentKey, asyncio.Event] = {}
         self._synced = asyncio.Event()
         self._relist_backoff = relist_backoff_seconds
         self._max_backoff = max_backoff_seconds
+        # Per-namespace list+watch tasks (namespace-scoped sources only).
+        self._scopes: dict[str, asyncio.Task[None]] = {}
+        self._scope_attempted: dict[str, asyncio.Event] = {}
         # Called with (pod, "deleted" | "failed" | "succeeded"); must not block.
         self.on_call_pod_lost: Callable[[CachedPod, str], None] | None = None
 
@@ -205,13 +247,37 @@ class PodCache:
             await asyncio.wait_for(self._synced.wait(), timeout=timeout)
         return self._synced.is_set()
 
+    @property
+    def namespaces(self) -> set[str]:
+        """Namespaces watched one by one (empty for a single cluster-wide stream)."""
+        return set(self._scopes)
+
     def get(self, namespace: str, name: str) -> CachedPod | None:
         return self._pods.get((namespace, name))
 
+    def session_pods(self, session_id: str) -> list[CachedPod]:
+        """Every cached pod labelled with ``session_id``, by name.
+
+        Normally one. Two when a claim left a second pod labelled: an unusable pod whose
+        rollback (``_abandon_claim``) failed, or a claim with an unknown outcome whose patch
+        landed after the Gateway had read the pod back and moved on to another one.
+        """
+        keys = self._by_session.get(session_id) or ()
+        found = [self._pods[k] for k in keys if k in self._pods]
+        return sorted(
+            (p for p in found if p.session_id == session_id), key=lambda p: (p.namespace, p.name)
+        )
+
     def by_session(self, session_id: str) -> CachedPod | None:
-        key = self._by_session.get(session_id)
-        pod = self._pods.get(key) if key else None
-        return pod if pod is not None and pod.session_id == session_id else None
+        """The one cached pod labelled with ``session_id``; None if none or several.
+
+        With several, neither the first nor the last labelled pod is reliably the session's
+        (the failed rollback labels the unusable pod first, the late claim patch labels it
+        last), so the cache does not guess: the caller asks the session record, which names
+        the pod the call was set up on (:meth:`PoolManager.get_session_pod`).
+        """
+        pods = self.session_pods(session_id)
+        return pods[0] if len(pods) == 1 else None
 
     def pods(self) -> Iterable[CachedPod]:
         return list(self._pods.values())
@@ -219,8 +285,14 @@ class PodCache:
     def agent_pods(self, namespace: str, agent: str) -> list[CachedPod]:
         return [p for p in self._pods.values() if p.namespace == namespace and p.agent == agent]
 
-    def warm_candidates(self, namespace: str, agent: str, revision: str) -> list[CachedPod]:
-        """Claimable pods of ``revision`` in random order.
+    def warm_candidates(
+        self, namespace: str, agent: str, revision: str, *, owner_uid: str | None
+    ) -> list[CachedPod]:
+        """Claimable pods of ``revision`` owned by the VoiceAgent ``owner_uid``, in random order.
+
+        A look-alike pod (right labels, no ownerReference to the agent's uid) is never a
+        candidate: claiming it would hand it the ``/activate`` payload (LiveKit token,
+        callback token, SIP credentials). An unknown ``owner_uid`` matches nothing.
 
         Random order spreads concurrent claims from several Gateway replicas over different
         pods, so they rarely race for the same one (Agones #4190).
@@ -232,6 +304,7 @@ class PodCache:
             and p.agent == agent
             and p.revision == revision
             and p.claimable
+            and p.owned_by(owner_uid)
         ]
         rng = secrets.SystemRandom()
         rng.shuffle(found)
@@ -266,18 +339,22 @@ class PodCache:
         self._store(pod)
         return pod
 
+    def _unindex(self, session_id: str | None, key: PodKey) -> None:
+        if not session_id:
+            return
+        keys = self._by_session.get(session_id)
+        if keys is not None:
+            keys.discard(key)
+            if not keys:
+                del self._by_session[session_id]
+
     def _store(self, pod: CachedPod) -> None:
         old = self._pods.get(pod.key)
-        if (
-            old is not None
-            and old.session_id
-            and old.session_id != pod.session_id
-            and self._by_session.get(old.session_id) == pod.key
-        ):
-            self._by_session.pop(old.session_id, None)
+        if old is not None and old.session_id != pod.session_id:
+            self._unindex(old.session_id, pod.key)
         self._pods[pod.key] = pod
         if pod.session_id:
-            self._by_session[pod.session_id] = pod.key
+            self._by_session.setdefault(pod.session_id, set()).add(pod.key)
         self._notify(pod.namespace, pod.agent)
         if old is not None and old.agent != pod.agent:
             self._notify(old.namespace, old.agent)
@@ -290,14 +367,13 @@ class PodCache:
         ):
             self._call_pod_lost(pod, pod.phase.lower())
 
-    def _forget(self, key: PodKey) -> None:
+    def _forget(self, key: PodKey, *, report_lost: bool = True) -> None:
         old = self._pods.pop(key, None)
         if old is None:
             return
-        if old.session_id and self._by_session.get(old.session_id) == key:
-            self._by_session.pop(old.session_id, None)
+        self._unindex(old.session_id, key)
         self._notify(old.namespace, old.agent)
-        if old.holds_call and old.phase not in _TERMINAL_PHASES:
+        if report_lost and old.holds_call and old.phase not in _TERMINAL_PHASES:
             self._call_pod_lost(old, "deleted")
 
     def _call_pod_lost(self, pod: CachedPod, reason: str) -> None:
@@ -313,14 +389,18 @@ class PodCache:
         if event is not None:
             event.set()
 
-    def _replace_all(self, raw_pods: list[dict[str, Any]]) -> None:
-        """Swap in a fresh LIST, dropping pods that vanished while the watch was down."""
+    def _replace_all(self, raw_pods: list[dict[str, Any]], namespace: str | None = None) -> None:
+        """Swap in a fresh LIST, dropping pods that vanished while the watch was down.
+
+        With ``namespace``, the LIST covered only that namespace: pods elsewhere are kept.
+        """
         fresh: dict[PodKey, CachedPod] = {}
         for raw in raw_pods:
             pod = CachedPod.from_raw(raw)
-            if pod.name and pod.namespace:
+            if pod.name and pod.namespace and namespace in (None, pod.namespace):
                 fresh[pod.key] = pod
-        for key in set(self._pods) - set(fresh):
+        scope = {k for k in self._pods if namespace in (None, k[0])}
+        for key in scope - set(fresh):
             self._forget(key)
         for pod in fresh.values():
             current = self._pods.get(pod.key)
@@ -329,7 +409,7 @@ class PodCache:
             ):
                 self._store(pod)
 
-    def _apply_event(self, event: dict[str, Any]) -> str | None:
+    def _apply_event(self, event: dict[str, Any], namespace: str | None = None) -> str | None:
         """Apply one watch event; returns the resourceVersion to resume from."""
         etype = str(event.get("type") or "").upper()
         obj = event.get("object") or {}
@@ -337,8 +417,11 @@ class PodCache:
         rv = meta.get("resourceVersion")
         if etype == "BOOKMARK":
             return str(rv) if rv else None
+        pod_ns = str(meta.get("namespace") or "")
+        if namespace is not None and pod_ns != namespace:
+            return str(rv) if rv else None
         if etype == "DELETED":
-            self._forget((str(meta.get("namespace") or ""), str(meta.get("name") or "")))
+            self._forget((pod_ns, str(meta.get("name") or "")))
         elif etype in ("ADDED", "MODIFIED"):
             self.observe(obj)
         return str(rv) if rv else None
@@ -347,17 +430,45 @@ class PodCache:
 
     async def run(self) -> None:
         """List, then watch forever; re-list after a 410 or any watch failure."""
+        if hasattr(self._source, "list_managed_pods"):
+            await self._run_pods(None)
+            return
+        try:
+            await self._run_namespaces()
+        finally:
+            for namespace in list(self._scopes):
+                self._stop_scope(namespace)
+
+    async def _run_pods(self, namespace: str | None) -> None:
+        """List+watch the pods of one namespace (or of a cluster-wide test source) forever.
+
+        Every namespace has its own resourceVersion: a watch resumes from the last version
+        seen in that namespace, and a 410 re-lists only that namespace.
+        """
+        source: Any = self._source
+        where = namespace or "all namespaces"
         backoff = self._relist_backoff
         while True:
             try:
-                raw_pods, rv = await self._source.list_managed_pods()
-                self._replace_all(raw_pods)
-                self._synced.set()
+                if namespace is None:
+                    raw_pods, rv = await source.list_managed_pods()
+                else:
+                    raw_pods, rv = await source.list_namespace_pods(namespace)
+                self._replace_all(raw_pods, namespace)
+                if namespace is None:
+                    self._synced.set()
+                else:
+                    self._mark_attempted(namespace)
                 POD_CACHE_SIZE.set(len(self._pods))
                 backoff = self._relist_backoff
                 while True:
-                    async for event in self._source.watch_managed_pods(rv):
-                        new_rv = self._apply_event(event)
+                    events = (
+                        source.watch_managed_pods(rv)
+                        if namespace is None
+                        else source.watch_namespace_pods(namespace, rv)
+                    )
+                    async for event in events:
+                        new_rv = self._apply_event(event, namespace)
                         if new_rv:
                             rv = new_rv
                     POD_CACHE_SIZE.set(len(self._pods))
@@ -367,13 +478,99 @@ class PodCache:
             except ApiException as exc:
                 POD_CACHE_RELISTS.labels(reason="gone" if exc.status == 410 else "error").inc()
                 if exc.status == 410:
-                    logger.info("Pod watch resourceVersion expired; re-listing")
+                    logger.info("Pod watch in %s: resourceVersion expired; re-listing", where)
                     continue
                 logger.warning(
-                    "Pod watch failed (HTTP %s); re-listing in %.1fs", exc.status, backoff
+                    "Pod watch in %s failed (HTTP %s); re-listing in %.1fs",
+                    where,
+                    exc.status,
+                    backoff,
                 )
             except Exception as exc:  # noqa: BLE001 - the cache must outlive any API hiccup
                 POD_CACHE_RELISTS.labels(reason="error").inc()
-                logger.warning("Pod watch failed: %s; re-listing in %.1fs", exc, backoff)
+                logger.warning(
+                    "Pod watch in %s failed: %s; re-listing in %.1fs", where, exc, backoff
+                )
+            if namespace is not None:
+                # A namespace the Gateway cannot read yet (a new tenant whose RoleBinding is
+                # still being created) must not hold up the first sync of all the others.
+                self._mark_attempted(namespace)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, self._max_backoff)
+
+    def _mark_attempted(self, namespace: str) -> None:
+        event = self._scope_attempted.get(namespace)
+        if event is not None:
+            event.set()
+
+    def _start_scope(self, namespace: str) -> None:
+        task = self._scopes.get(namespace)
+        if task is not None and not task.done():
+            return
+        self._scope_attempted.setdefault(namespace, asyncio.Event())
+        self._scopes[namespace] = asyncio.create_task(
+            self._run_pods(namespace), name=f"pod-watch-{namespace}"
+        )
+
+    def _stop_scope(self, namespace: str) -> None:
+        """Stop watching ``namespace`` and drop its pods from the cache.
+
+        The pods are dropped without ending their calls: a deleted namespace's pods were
+        already reported by their own watch (the namespace stays Terminating until its pods
+        are gone), and a namespace that merely lost its tenant label still runs its calls.
+        """
+        task = self._scopes.pop(namespace, None)
+        self._scope_attempted.pop(namespace, None)
+        if task is not None:
+            task.cancel()
+        for key in [k for k in self._pods if k[0] == namespace]:
+            self._forget(key, report_lost=False)
+        POD_CACHE_SIZE.set(len(self._pods))
+
+    def _set_namespaces(self, names: Iterable[str]) -> None:
+        wanted = set(names)
+        for namespace in set(self._scopes) - wanted:
+            self._stop_scope(namespace)
+        for namespace in sorted(wanted):
+            self._start_scope(namespace)
+
+    async def _run_namespaces(self) -> None:
+        """Follow the set of namespaces to watch, running one pod list+watch per namespace."""
+        source: Any = self._source
+        backoff = self._relist_backoff
+        while True:
+            try:
+                names, rv = await source.list_pod_namespaces()
+                self._set_namespaces(names)
+                if not self._synced.is_set():
+                    # Synced once every namespace known now has been listed (or has failed
+                    # once): claims then see every warm pod that existed at startup.
+                    await asyncio.gather(*(e.wait() for e in self._scope_attempted.values()))
+                    self._synced.set()
+                backoff = self._relist_backoff
+                while True:
+                    async for event in source.watch_pod_namespaces(rv):
+                        etype = str(event.get("type") or "").upper()
+                        meta = (event.get("object") or {}).get("metadata") or {}
+                        name = str(meta.get("name") or "")
+                        if etype in ("ADDED", "MODIFIED") and name:
+                            self._start_scope(name)
+                        elif etype == "DELETED" and name:
+                            self._stop_scope(name)
+                        if meta.get("resourceVersion"):
+                            rv = str(meta["resourceVersion"])
+            except asyncio.CancelledError:
+                raise
+            except ApiException as exc:
+                POD_CACHE_RELISTS.labels(reason="gone" if exc.status == 410 else "error").inc()
+                if exc.status == 410:
+                    logger.info("Namespace watch resourceVersion expired; re-listing")
+                    continue
+                logger.warning(
+                    "Namespace watch failed (HTTP %s); re-listing in %.1fs", exc.status, backoff
+                )
+            except Exception as exc:  # noqa: BLE001 - the cache must outlive any API hiccup
+                POD_CACHE_RELISTS.labels(reason="error").inc()
+                logger.warning("Namespace watch failed: %s; re-listing in %.1fs", exc, backoff)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, self._max_backoff)

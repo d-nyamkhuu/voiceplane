@@ -67,7 +67,7 @@ async def serve_runner(
     signal_count = 0
 
     # Reserve a small cleanup buffer before kubelet's SIGKILL when effective_grace is large so
-    # bot cancellation, timeline flush, and completion callback can finish cleanly (M-13).
+    # bot cancellation, timeline flush, and completion callback can finish cleanly.
     drain_wait_seconds = effective_grace - 15.0 if effective_grace > 30.0 else effective_grace
 
     async def _wait_for_active_call_then_exit() -> None:

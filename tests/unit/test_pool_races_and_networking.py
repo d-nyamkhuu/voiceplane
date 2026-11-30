@@ -33,7 +33,7 @@ def test_long_agent_code_configmap_names_never_collide() -> None:
 
 def test_canary_scale_from_zero_cold_start_spawns_canary_pod() -> None:
     spec = VoiceAgentSpec(
-        image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
+        image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0",
         scaling=ScalingSpec(minAgents=0, maxAgents=5),
         canary=CanarySpec(
             revision="canaryrev1",

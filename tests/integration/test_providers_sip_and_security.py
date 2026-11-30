@@ -86,7 +86,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(
     tmp_path: Path, gateway_app, asgi_client, login, store
 ) -> None:
     await store.init_db()
-    # M12: tenant routes only serve registered projects
+    # Tenant routes only serve registered projects
     await store.create_project(name="team-sales", namespace="team-sales")
     await store.create_project(name="team-hr", namespace="team-hr")
     settings: dict[str, Any] = dict(
@@ -146,7 +146,7 @@ async def test_webhook_tenant_scoping_password_rotation_and_sip_api(
                 json={"email": "admin@sec.local", "password": "NewPassword456!"},
             )
             assert relogin.status_code == 200
-            # L1: changing the password revokes every JWT minted before it
+            # Changing the password revokes every JWT minted before it
             stale = await client.get("/auth/me", headers=admin_hdr)
             assert stale.status_code == 401
             admin_hdr = {"Authorization": f"Bearer {relogin.cookies['__Host-voiceplane_session']}"}

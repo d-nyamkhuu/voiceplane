@@ -1,4 +1,5 @@
-"""Regression tests for DB & Migration findings in docs/review-findings-2026-11-28.md."""
+"""Gateway database layer: tenant scoping, migrations, session completion, usage reconcile,
+webhook leases and timeline caps."""
 
 from __future__ import annotations
 
@@ -32,10 +33,10 @@ async def _sqlite_store(tmp_path: Path, name: str = "test.db") -> SessionStore:
     return store
 
 
-# ---------- CRIT-1 (DB layer): empty-scope records hidden from tenant queries ----------
+# ---------- empty-scope records hidden from tenant queries ----------
 
 
-async def test_crit1_db_list_users_and_api_keys_exclude_empty_scope(tmp_path: Path) -> None:
+async def test_db_list_users_and_api_keys_exclude_empty_scope(tmp_path: Path) -> None:
     store = await _sqlite_store(tmp_path)
     try:
         proj = await store.create_project(name="org-a", namespace="org-a")
@@ -94,10 +95,10 @@ async def test_crit1_db_list_users_and_api_keys_exclude_empty_scope(tmp_path: Pa
         await store.close()
 
 
-# ---------- H-1: delete_project strips and revokes tenant-scoped SCIM tokens ----------
+# ---------- delete_project strips and revokes tenant-scoped SCIM tokens ----------
 
 
-async def test_h1_delete_project_strips_and_revokes_scim_tokens(tmp_path: Path) -> None:
+async def test_delete_project_strips_and_revokes_scim_tokens(tmp_path: Path) -> None:
     store = await _sqlite_store(tmp_path)
     try:
         proj_a = await store.create_project(name="tenant-a", namespace="tenant-a")
@@ -131,10 +132,10 @@ async def test_h1_delete_project_strips_and_revokes_scim_tokens(tmp_path: Path) 
         await store.close()
 
 
-# ---------- H-2: rollback tolerance for unknown newer Alembic revisions ----------
+# ---------- rollback tolerance for unknown newer Alembic revisions ----------
 
 
-async def test_h2_migrations_runner_tolerates_unknown_newer_revision(
+async def test_migrations_runner_tolerates_unknown_newer_revision(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     store = await _sqlite_store(tmp_path, "rollback.db")
@@ -154,10 +155,10 @@ async def test_h2_migrations_runner_tolerates_unknown_newer_revision(
         await store.close()
 
 
-# ---------- M-3: split 0010/0011 concurrent indexes + session advisory lock ----------
+# ---------- split 0010/0011 concurrent indexes + session advisory lock ----------
 
 
-async def test_m3_migration_0010_0011_split_and_downgrade_sqlite(tmp_path: Path) -> None:
+async def test_migration_0010_0011_split_and_downgrade_sqlite(tmp_path: Path) -> None:
     db_path = tmp_path / "split.db"
     store = SessionStore(f"sqlite+aiosqlite:///{db_path}")
     try:
@@ -209,7 +210,7 @@ async def test_m3_migration_0010_0011_split_and_downgrade_sqlite(tmp_path: Path)
         await store.close()
 
 
-def test_m3_offline_postgresql_sql_uses_lock_timeout_and_concurrent_indexes() -> None:
+def test_offline_postgresql_sql_uses_lock_timeout_and_concurrent_indexes() -> None:
     """Offline PostgreSQL DDL check: 0010 sets lock_timeout; 0011 builds indexes CONCURRENTLY."""
     buf = io.StringIO()
     cfg = Config()
@@ -234,7 +235,7 @@ def test_m3_offline_postgresql_sql_uses_lock_timeout_and_concurrent_indexes() ->
     )
 
 
-async def test_m3_run_alembic_migrations_uses_session_advisory_lock_on_pg(
+async def test_run_alembic_migrations_uses_session_advisory_lock_on_pg(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify PostgreSQL uses session-level pg_advisory_lock/unlock on engine.connect()."""
@@ -292,10 +293,10 @@ async def test_m3_run_alembic_migrations_uses_session_advisory_lock_on_pg(
     assert lock_i < sync_i < unlock_i
 
 
-# ---------- H-7: complete_session returns committed record even if timeline insert fails ----------
+# ---------- complete_session returns committed record even if timeline insert fails ----------
 
 
-async def test_h7_complete_session_returns_record_when_completion_event_insert_fails(
+async def test_complete_session_returns_record_when_completion_event_insert_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     store = await _sqlite_store(tmp_path)
@@ -349,10 +350,10 @@ async def test_h7_complete_session_returns_record_when_completion_event_insert_f
         await store.close()
 
 
-# ---------- M-4 (DB layer): reconcile_org_usage retention guard, locking, chunking ----------
+# ---------- reconcile_org_usage retention guard, locking, chunking ----------
 
 
-async def test_m4_reconcile_org_usage_only_raises_under_short_retention_and_chunks(
+async def test_reconcile_org_usage_only_raises_under_short_retention_and_chunks(
     tmp_path: Path,
 ) -> None:
     store = await _sqlite_store(tmp_path)
@@ -432,10 +433,10 @@ async def test_m4_reconcile_org_usage_only_raises_under_short_retention_and_chun
         await store.close()
 
 
-# ---------- M-8 (DB layer): deterministic get_project_by_org & name check ----------
+# ---------- deterministic get_project_by_org & name check ----------
 
 
-async def test_m8_get_project_by_org_is_deterministic_when_name_matches_other_namespace(
+async def test_get_project_by_org_is_deterministic_when_name_matches_other_namespace(
     tmp_path: Path,
 ) -> None:
     store = await _sqlite_store(tmp_path)
@@ -458,10 +459,10 @@ async def test_m8_get_project_by_org_is_deterministic_when_name_matches_other_na
         await store.close()
 
 
-# ---------- L-1 (DB layer): claim_due_webhook_deliveries SQL lease ----------
+# ---------- claim_due_webhook_deliveries SQL lease ----------
 
 
-async def test_l1_claim_due_webhook_deliveries_sets_fresh_lease(tmp_path: Path) -> None:
+async def test_claim_due_webhook_deliveries_sets_fresh_lease(tmp_path: Path) -> None:
     store = await _sqlite_store(tmp_path)
     try:
         hook = await store.create_webhook(
@@ -492,7 +493,7 @@ async def test_l1_claim_due_webhook_deliveries_sets_fresh_lease(tmp_path: Path) 
         await store.close()
 
 
-def test_l1_postgresql_interval_expression_compiles() -> None:
+def test_postgresql_interval_expression_compiles() -> None:
     from sqlalchemy import func, update
 
     stmt = (
@@ -504,10 +505,10 @@ def test_l1_postgresql_interval_expression_compiles() -> None:
     assert "now() + INTERVAL '60 seconds'" in compiled
 
 
-# ---------- L-7: out-of-cap ev.seq does not drop valid ev.seq=None events ----------
+# ---------- out-of-cap ev.seq does not drop valid ev.seq=None events ----------
 
 
-async def test_l7_out_of_cap_seq_does_not_drop_valid_unnumbered_events(tmp_path: Path) -> None:
+async def test_out_of_cap_seq_does_not_drop_valid_unnumbered_events(tmp_path: Path) -> None:
     store = await _sqlite_store(tmp_path)
     try:
         await store.create_session(
@@ -543,10 +544,10 @@ async def test_l7_out_of_cap_seq_does_not_drop_valid_unnumbered_events(tmp_path:
         await store.close()
 
 
-# ---------- L-8: _ns_subset_clause handles 1,200+ namespaces on SQLite ----------
+# ---------- _ns_subset_clause handles 1,200+ namespaces on SQLite ----------
 
 
-async def test_l8_ns_subset_clause_handles_1200_namespaces_on_sqlite(tmp_path: Path) -> None:
+async def test_ns_subset_clause_handles_1200_namespaces_on_sqlite(tmp_path: Path) -> None:
     store = await _sqlite_store(tmp_path)
     try:
         big_scope = [f"tenant-{i}" for i in range(1200)]
@@ -613,7 +614,7 @@ async def test_l8_ns_subset_clause_handles_1200_namespaces_on_sqlite(tmp_path: P
         await store.close()
 
 
-def test_l8_ns_subset_clause_postgresql_large_scope_uses_chunked_regexp() -> None:
+def test_ns_subset_clause_postgresql_large_scope_uses_chunked_regexp() -> None:
     from voiceplane_gateway.db import UserRow
 
     big_scope = [f"tenant-{i}" for i in range(600)]
@@ -627,10 +628,10 @@ def test_l8_ns_subset_clause_postgresql_large_scope_uses_chunked_regexp() -> Non
     assert sql.count("regexp_replace(") == 3
 
 
-# ---------- L-22: no Python 3.12 sqlite3 datetime adapter DeprecationWarning ----------
+# ---------- no Python 3.12 sqlite3 datetime adapter DeprecationWarning ----------
 
 
-async def test_l22_full_sqlite_migration_emits_no_datetime_adapter_warning(
+async def test_full_sqlite_migration_emits_no_datetime_adapter_warning(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "clean_warnings.db"

@@ -13,6 +13,7 @@ from voiceplane_common.constants import (
     LABEL_REVISION,
     LABEL_SESSION_ID,
     LABEL_STATE,
+    RUNNER_MAX_DURATION_WINDOW_SECONDS,
     PodState,
 )
 from voiceplane_common.crd import (
@@ -23,8 +24,14 @@ from voiceplane_common.crd import (
 )
 
 # Short K8s delete grace period used when the operator deletes a pod whose drain grace or
-# maxDuration has already elapsed (M-13), avoiding a second full drainGracePeriodSeconds wait.
+# maxDuration has already elapsed, avoiding a second full drainGracePeriodSeconds wait.
 _EXPIRED_DELETE_GRACE_SECONDS = 15
+
+# How long past maxDurationSeconds (counted from claim) the watchdog waits before deleting a
+# session's pod: the runner's own timeout window, then one default gateway reaper interval
+# (60 s) so the gateway ends the call as `timeout` first, plus slack. The watchdog stays the
+# backstop for a hung runner.
+MAX_DURATION_WATCHDOG_GRACE_SECONDS = RUNNER_MAX_DURATION_WINDOW_SECONDS + 60 + 30
 
 _WAITING_ERROR_REASONS: frozenset[str] = frozenset(
     {
@@ -205,10 +212,11 @@ def plan_reconciliation(
         _EXPIRED_DELETE_GRACE_SECONDS,
         max(1, spec.session.drainGracePeriodSeconds // 2),
     )
+    session_deadline = spec.session.maxDurationSeconds + MAX_DURATION_WATCHDOG_GRACE_SECONDS
 
     for pod in pods:
         if pod.deleting:
-            # M-13: keep counting deleting ACTIVE/DRAINING pods that have not exited yet so
+            # Keep counting deleting ACTIVE/DRAINING pods that have not exited yet so
             # maxAgents is never overshot while a terminating pod still carries a live call.
             if pod.phase not in ("Succeeded", "Failed") and pod.state in (
                 PodState.ACTIVE,
@@ -227,12 +235,12 @@ def plan_reconciliation(
         if pod.state == PodState.ACTIVE:
             if (
                 pod.session_started_at is not None
-                and (now - pod.session_started_at) > spec.session.maxDurationSeconds
+                and (now - pod.session_started_at) > session_deadline
             ):
                 plan.pods_to_delete.append(pod.name)
                 plan.pods_to_delete_unconditional.add(pod.name)
                 plan.pods_to_delete_grace_seconds[pod.name] = expired_delete_grace
-                # Still running until kubelet stops it; reserve its maxAgents slot (M-13).
+                # Still running until kubelet stops it; reserve its maxAgents slot.
                 draining_count += 1
                 continue
 
@@ -251,13 +259,13 @@ def plan_reconciliation(
             )
             exceeded_session = (
                 pod.session_started_at is not None
-                and (now - pod.session_started_at) > spec.session.maxDurationSeconds
+                and (now - pod.session_started_at) > session_deadline
             )
             if exceeded_drain or exceeded_session:
                 plan.pods_to_delete.append(pod.name)
                 plan.pods_to_delete_unconditional.add(pod.name)
                 plan.pods_to_delete_grace_seconds[pod.name] = expired_delete_grace
-            # Still running until kubelet stops it; keep counting against maxAgents (M-13).
+            # Still running until kubelet stops it; keep counting against maxAgents.
             draining_count += 1
             continue
 

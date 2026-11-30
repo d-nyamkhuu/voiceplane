@@ -6,7 +6,7 @@ interface SecretSummary {
   keys: string[];
 }
 
-// S3: deleting an organization decommissions its tenant data, so the same namespace can be
+// Deleting an organization decommissions its tenant data, so the same namespace can be
 // registered again without inheriting the previous tenant's secrets.
 test("create an organization, add a secret in it, delete it, and re-register the namespace", async ({
   page

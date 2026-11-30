@@ -108,7 +108,7 @@ class SipTransportSpec(BaseModel):
     transport: str = "udp"  # udp | tcp | tls
     secretRef: str | None = None
     # Per-session sipDomain/sipPassword/sipDialoutUri from public callers are ignored unless
-    # the agent owner opts in (L7): otherwise a caller could redirect SIP dial-out.
+    # the agent owner opts in: otherwise a caller could redirect SIP dial-out.
     allowSessionOverrides: bool = False
 
 
@@ -117,7 +117,7 @@ class MoqTransportSpec(BaseModel):
     relayUrl: str | None = None
     internalRelayUrl: str | None = None
     verifySsl: bool = True
-    # Per-session moqRelayUrl/moqVerifySsl from public callers are ignored unless enabled (L7).
+    # Per-session moqRelayUrl/moqVerifySsl from public callers are ignored unless enabled.
     allowSessionOverrides: bool = False
 
 
@@ -130,7 +130,7 @@ class TransportsSpec(BaseModel):
     sip: SipTransportSpec = Field(default_factory=SipTransportSpec)
     moq: MoqTransportSpec = Field(default_factory=MoqTransportSpec)
     # Call-transfer targets a browser/client holding only the per-session ``sessionToken`` may
-    # reach (S1). Empty (the default) means session-token callers cannot transfer at all; API
+    # reach. Empty (the default) means session-token callers cannot transfer at all; API
     # keys and dashboard users are unaffected. Entries are exact targets (``sip:2000@pbx.local``)
     # or prefixes ending in ``*`` (``+1800*``); no other wildcards.
     transferAllowlist: list[str] = Field(default_factory=list, max_length=100)
@@ -164,7 +164,7 @@ class TransportsSpec(BaseModel):
 class ObservabilitySpec(BaseModel):
     enableOtel: bool = True
     otlpEndpoint: str | None = None
-    # Call Session Viewer content capture is opt-in (C1): without these, user/bot transcript text
+    # Call Session Viewer content capture is opt-in: without these, user/bot transcript text
     # and tool-call arguments/results are redacted before the gateway stores them.
     captureTranscripts: bool = False
     captureToolPayloads: bool = False
@@ -335,7 +335,7 @@ def compute_revision(spec: VoiceAgentSpec) -> str:
     if spec.rolloutNonce:
         template_fingerprint["rolloutNonce"] = spec.rolloutNonce
     # The pod mounts the transport secretRefs and gets the reuse policy and drain grace as env,
-    # so changing them must roll pods (POD-9). Values equal to the defaults are left out.
+    # so changing them must roll pods. Values equal to the defaults are left out.
     transports = spec.transports.model_dump(mode="json", exclude_defaults=True)
     if transports:
         template_fingerprint["transports"] = transports

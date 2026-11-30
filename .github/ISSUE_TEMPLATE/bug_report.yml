@@ -1,0 +1,55 @@
+name: Bug report
+description: Something in Voiceplane does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Use a private
+        [security advisory](https://github.com/d-nyamkhuu/voiceplane/security/advisories/new) instead.
+        Remove secrets, API keys and phone numbers from logs before pasting them.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Gateway (API / data plane)
+        - Operator
+        - Runner (in-pod / voiceplane dev)
+        - CLI
+        - Dashboard
+        - Helm chart
+        - Docs
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands, requests, or the smallest values file / voiceplane.toml that shows it.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Voiceplane version
+      description: Chart version or git commit (`helm list -n voiceplane-system`).
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Kubernetes distribution and version (kind, GKE, EKS, ...), CNI, transport in use.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      render: text

@@ -40,7 +40,7 @@ server {
         return 200 "ok\n";
     }
 
-    # Never expose gateway internals or metrics through the dashboard (M6).
+    # Never expose gateway internals or metrics through the dashboard.
     location ^~ /internal {
         include /etc/nginx/snippets/security-headers.conf;
         return 404;
@@ -60,7 +60,10 @@ server {
     location /v1/ {
         include /etc/nginx/snippets/security-headers.conf;
         include /etc/nginx/snippets/proxy-gateway.conf;
-        proxy_hide_header Content-Security-Policy;
+        # Keep the gateway's own Content-Security-Policy: bot-proxy and recording responses carry
+        # "sandbox; default-src 'none'" so tenant content can never run script on this origin.
+        # Browsers enforce every CSP header, so it stacks with the dashboard policy above.
+        # nosniff is already added by security-headers.conf; drop the duplicate.
         proxy_hide_header X-Content-Type-Options;
         proxy_pass ${GATEWAY_UPSTREAM};
         proxy_buffering off;

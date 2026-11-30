@@ -123,7 +123,7 @@ The SIP objects keep their names (`<release>-livekit-sip`), so its LoadBalancer 
 
 With `sip.podHostNetwork` or `livekit-server.podHostNetwork` on, `networkPolicy.hostNetworkDiscovery` is on by default: on upgrade the operator gains cluster-wide read access to Nodes and CiliumNodes and starts maintaining `voiceplane-agents-host-network` NetworkPolicies in the tenant namespaces (and, with NetworkPolicy enabled, `voiceplane-host-network-*` in the release namespace), and an admission policy limits which NetworkPolicies it may write. Whoever runs `helm upgrade` must be allowed to grant that access. An existing `networkPolicy.hostNetworkCidrs` keeps working alongside; set `networkPolicy.hostNetworkDiscovery.enabled: false` to keep only the static list.
 
-### Upgrading to the 2026-11 review fixes
+### Rollout, migration and sizing changes
 
 - **API server CIDRs.** `networkPolicy.apiServerCidrs` is now required with `productionGuard` and `networkPolicy.enabled` (see Quick Install). Existing releases that relied on discovery fail the next `helm upgrade` until it is set; the error lists the currently discovered addresses.
 - **One-time roll of every chart pod.** Pod templates no longer carry `helm.sh/chart` and `app.kubernetes.io/version`, so later chart bumps do not restart SIP, coturn and the rest (Deployment selectors are unchanged). Removing the labels rolls gateway, operator, dashboard, SIP and coturn once, on this upgrade. Valkey also restarts once (its config gains `maxmemory`).

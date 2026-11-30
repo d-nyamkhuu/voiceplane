@@ -154,7 +154,7 @@ async def validate_outbound_url(
 
 
 # ---------------------------------------------------------------------------
-# Connection-time enforcement (H9). validate_outbound_url() alone has a DNS-rebinding window:
+# Connection-time enforcement. validate_outbound_url() alone has a DNS-rebinding window:
 # it resolves once, then the HTTP client resolves again. These clients resolve the hostname
 # themselves, refuse restricted addresses, and connect to the checked IP. TLS still uses the
 # original hostname for SNI and certificate verification (httpcore passes the origin host to

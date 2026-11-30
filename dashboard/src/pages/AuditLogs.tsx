@@ -175,8 +175,8 @@ export function AuditLogs({
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Audit Logs</h1>
           <p className="mt-0.5 text-xs text-slate-500">
             {scopedNamespace
-              ? `Immutable SOC 2 / HIPAA activity ledger scoped to ${scopedNamespace} (secret values are never logged).`
-              : "Immutable SOC 2 / HIPAA control-plane activity ledger (secret values are never logged)."}
+              ? `Control-plane activity scoped to ${scopedNamespace} (secret values are never logged).`
+              : "Control-plane activity across the cluster (secret values are never logged)."}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">

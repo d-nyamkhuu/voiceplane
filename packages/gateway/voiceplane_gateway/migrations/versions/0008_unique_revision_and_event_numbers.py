@@ -1,4 +1,4 @@
-"""Make agent revision numbers and session event sequence numbers unique (C2).
+"""Make agent revision numbers and session event sequence numbers unique.
 
 The (namespace, agent_name, revision_number) and (session_id, seq) indexes were not unique, so
 only a per-process lock kept numbering consistent and concurrent gateway replicas could write

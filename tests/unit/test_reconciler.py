@@ -277,7 +277,6 @@ def test_canary_reconciler_warms_both_tracks_and_preserves_active_canary_pods() 
         pass
 
 
-# Post-remediation review 2026-11-24, finding E4.
 def test_operator_detects_rewritten_isolation_policy() -> None:
     from voiceplane_operator.main import policy_spec_enforces
 
@@ -306,7 +305,6 @@ def test_operator_detects_rewritten_isolation_policy() -> None:
     assert not policy_spec_enforces(expected, {**expected, "egress": [*expected["egress"], {}]})
 
 
-# Post-remediation review 2026-11-24, finding E4.
 @requires_helm
 async def test_rendered_isolation_policy_survives_api_round_trip() -> None:
     """The chart's real isolation spec, as the API server hands it back, passes the check."""

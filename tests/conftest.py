@@ -288,6 +288,17 @@ class InMemoryK8s(K8sControlPlane):
                 "uid": f"uid-{namespace}-{name}",
                 "labels": labels,
                 "annotations": {ANNOTATION_POD_PORT: str(runner_port)},
+                # As the Operator sets it; the uid matches get_agent_uid() below.
+                "ownerReferences": [
+                    {
+                        "apiVersion": "voiceplane.io/v1",
+                        "kind": "VoiceAgent",
+                        "name": agent,
+                        "uid": f"uid-{namespace}-{agent}",
+                        "controller": True,
+                        "blockOwnerDeletion": True,
+                    }
+                ],
             },
             "status": {
                 "phase": phase,

@@ -146,13 +146,13 @@ def test_nginx_template_never_proxies_metrics_or_internal_and_sets_proxy_headers
     proxy = (DASHBOARD_DIR / "proxy-gateway.conf.template").read_text(encoding="utf-8")
     locations = _nginx_locations(conf)
 
-    # M6: /metrics and /internal are answered by nginx itself, never proxied.
+    # /metrics and /internal are answered by nginx itself, never proxied.
     assert "return 404" in locations["= /metrics"]
     assert "proxy_pass" not in locations["= /metrics"]
     assert "return 404" in locations["^~ /internal"]
     assert "server_tokens off;" in conf
 
-    # M7: every proxied location uses the shared proxy snippet (XFF overwrite + proxy secret).
+    # Every proxied location uses the shared proxy snippet (XFF overwrite + proxy secret).
     proxied = {k: v for k, v in locations.items() if "proxy_pass" in v}
     assert set(proxied) == {"/v1/", "/auth/", "/scim/", "/ws/", "= /healthz"}
     for body in proxied.values():
@@ -163,6 +163,10 @@ def test_nginx_template_never_proxies_metrics_or_internal_and_sets_proxy_headers
         'proxy_set_header X-Voiceplane-Proxy-Secret "${VOICEPLANE_PROXY_SHARED_SECRET}";'
     )
     assert expected_proxy_hdr in proxy
+
+    # The gateway's sandbox CSP on bot-proxy and recording responses must reach the browser.
+    for spec, body in proxied.items():
+        assert "proxy_hide_header Content-Security-Policy" not in body, spec
 
 
 def test_nginx_security_headers_in_every_location() -> None:

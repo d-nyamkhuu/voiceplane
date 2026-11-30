@@ -93,7 +93,7 @@ class ActivatePodRequest(BaseModel):
     agentName: str
     transport: TransportType
     body: dict[str, Any] = Field(default_factory=dict)
-    # Call Session Viewer capture opt-ins from spec.observability (C1)
+    # Call Session Viewer capture opt-ins from spec.observability
     captureTranscripts: bool = False
     captureToolPayloads: bool = False
     recordAudio: bool = False
@@ -128,7 +128,7 @@ class ActivatePodRequest(BaseModel):
     idleTimeoutSeconds: int = 300
     gatewayCallbackUrl: str | None = None
     callbackToken: str | None = None
-    # Per-session secret the gateway presents on every proxied media/RPC request (M3)
+    # Per-session secret the gateway presents on every proxied media/RPC request
     sessionAccessToken: str | None = None
 
 
@@ -473,7 +473,7 @@ class ClusterOverviewResponse(BaseModel):
     totalSessions: int
     livekitEnabled: bool
     livekitUrl: str | None = None
-    defaultRunnerImage: str = "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0"
+    defaultRunnerImage: str = "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0"
 
 
 # ---------- Auth, Users (RBAC), API Keys & AI Providers ----------
@@ -492,7 +492,7 @@ class UserResponse(BaseModel):
     lastLoginAt: datetime | None = None
 
 
-# Deliberately simple: one "@", no whitespace/control characters, bounded length (M10).
+# Deliberately simple: one "@", no whitespace/control characters, bounded length.
 EMAIL_PATTERN = r"^[^@\s\x00-\x1f]{1,64}@[^@\s\x00-\x1f]{1,190}$"
 MIN_PASSWORD_LENGTH = 12
 
@@ -538,7 +538,7 @@ class AuthConfigResponse(BaseModel):
 class ScimTokenCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     expiresInDays: int | None = Field(default=None, ge=1, le=3650)
-    # Tenants this IdP may provision into (S9). Omitted = the SCIM default namespace only;
+    # Tenants this IdP may provision into. Omitted = the SCIM default namespace only;
     # ["*"] (explicit) = every tenant.
     allowedNamespaces: list[str] | None = Field(default=None, max_length=100)
 
@@ -578,7 +578,7 @@ class ApiKeyResponse(BaseModel):
     role: str
     allowedNamespaces: list[str] = Field(default_factory=lambda: ["*"])
     createdBy: str | None = None
-    # User account whose access the key derives from (A2). ``None`` only for keys minted by a
+    # User account whose access the key derives from. ``None`` only for keys minted by a
     # static env credential; such keys are owned by whoever controls that credential.
     ownerUserId: str | None = None
     createdAt: datetime

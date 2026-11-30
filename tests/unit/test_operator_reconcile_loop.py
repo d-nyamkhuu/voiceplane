@@ -1,7 +1,6 @@
-"""Regression tests for the 2026-11-27 review fixes on the operator side.
-
-POD-2/POD-13 (conditional state labels, WARM before Redis), POD-4, POD-9, POD-12, SPEC-3,
-ERR-4, ERR-8, RES-1, RES-6, OPR-1..OPR-6 and HN-1..HN-3.
+"""Operator reconcile loop: conditional state labels, scale-down, pod revisions, canary
+ConfigMap names, per-pod errors, bounded pod creates, crash backoff, the status cache and
+leadership, API timeouts, the scheduler, startup listing and host-network policy sync.
 """
 
 from __future__ import annotations
@@ -250,7 +249,7 @@ async def _reconcile(spec: dict[str, Any]) -> dict[str, Any] | None:
     return await main.reconcile_agent(name=AGENT, namespace=NS, spec_dict=spec, uid=UID)
 
 
-# ------------------------------------------------------------------------- POD-4
+# -------------------------------------------------------------------- scale-down
 
 
 def _snap(name: str, state: PodState, rev: str, **kw: Any) -> PodSnapshot:
@@ -286,9 +285,10 @@ def test_pods_deleted_on_scale_down_are_only_the_excess_warm_pods(canary: bool) 
     assert plan.counts.warm + len(deleted) == len(pods)
 
 
-# ------------------------------------------------------------------------- POD-9
+# ------------------------------------------------------------------ pod revision
 
-# Values compute_revision() produced at HEAD 95df7b4 (before POD-9); they must not change.
+# Values compute_revision() produced at HEAD 95df7b4, before the new fields joined it; they
+# must not change.
 PINNED_DEFAULT = "c2eb09da79"
 PINNED_WITH_CODE = "0a4a34b087"
 
@@ -324,7 +324,7 @@ def test_transports_reuse_policy_and_drain_grace_roll_pods_when_changed() -> Non
     assert len(set(revs)) == len(revs)
 
 
-# ------------------------------------------------------------------------ SPEC-3
+# -------------------------------------------------------- canary ConfigMap names
 
 
 @pytest.mark.parametrize(
@@ -356,7 +356,7 @@ def test_pod_builder_accepts_new_and_legacy_canary_configmaps() -> None:
         assert manifest["spec"]["volumes"][0]["configMap"]["name"] == cm
 
 
-# -------------------------------------------------------------------- POD-2 / 13
+# ------------------------------------------------------ conditional state labels
 
 
 async def test_ready_pending_pod_is_promoted_by_labelling_it_warm(op: Any) -> None:
@@ -381,7 +381,7 @@ async def test_draining_patch_is_conditional_on_the_pod_still_being_active(op: A
     spec = _spec(scaling={"minAgents": 0})
     old = op.core.add(FakePod("old", PodState.ACTIVE, "oldrev0001"))
     op.core.listed = [copy.deepcopy(old)]
-    old.labels[LABEL_STATE] = "warm"  # Cooldown release after the LIST (POD-13)
+    old.labels[LABEL_STATE] = "warm"  # Cooldown release after the LIST
     await _reconcile(spec)
     assert old.labels[LABEL_STATE] == "warm"
 
@@ -392,7 +392,7 @@ async def test_draining_patch_is_conditional_on_the_pod_still_being_active(op: A
     assert "voiceplane.io/drain-started-at" in old.annotations
 
 
-# ------------------------------------------------------------------------- ERR-4
+# ------------------------------ per-pod errors, scale-down and cold-start demand
 
 
 async def test_one_pods_api_error_does_not_abort_the_pass(op: Any) -> None:
@@ -454,7 +454,7 @@ async def test_a_served_waiter_in_a_stale_snapshot_starts_no_extra_pod(op: Any) 
     assert op.core.created == []
 
 
-# ------------------------------------------------------------------------- OPR-4
+# ------------------------------------------------ bounded concurrent pod creates
 
 
 async def test_pod_creates_run_concurrently_bounded_and_capped_per_pass(
@@ -484,7 +484,7 @@ async def test_create_failure_stops_further_creates_and_reports_degraded(
     assert status["counts"]["pending"] == 1
 
 
-# ------------------------------------------------------------------------- OPR-5
+# --------------------------------------------------- crash backoff and lost pods
 
 
 async def test_crashing_bot_backs_off_creation_and_reports_the_exit_reason(op: Any) -> None:
@@ -527,7 +527,7 @@ async def test_pods_lost_to_the_node_or_after_warm_up_are_replaced_at_once(
     assert status is not None and status["conditions"] == []
 
 
-# ---------------------------------------------------------------- ERR-8 / RES-6
+# ----------------------------------- invalid specs, status cache and leadership
 
 
 async def test_invalid_spec_is_rejected_not_retried(op: Any) -> None:
@@ -573,7 +573,7 @@ def test_leader_change_clears_the_status_cache_and_requeues_every_agent(op: Any)
     assert (NS, AGENT) in main._dirty
 
 
-# ------------------------------------------------------------------------- RES-1
+# ------------------------------------------------------------- API call timeouts
 
 
 async def test_every_kubernetes_call_in_a_pass_carries_a_timeout(op: Any) -> None:
@@ -599,7 +599,7 @@ async def test_reconcile_pass_is_time_bounded(op: Any, monkeypatch: pytest.Monke
     assert not main._agent_lock(NS, AGENT).locked()
 
 
-# ------------------------------------------------------------ OPR-2 / 3 / 6 scheduler
+# -------------------------------------------------------------------------- scheduler
 
 
 async def test_events_during_a_pass_collapse_into_exactly_one_follow_up(
@@ -743,7 +743,7 @@ async def test_failed_reconcile_is_retried_by_the_worker(
     assert attempts == 2
 
 
-# ------------------------------------------------------------------------- OPR-1
+# ----------------------------------------------------------- startup pod listing
 
 
 async def test_startup_filters_pods_server_side_and_chunks_the_initial_list(
@@ -776,7 +776,7 @@ async def test_startup_filters_pods_server_side_and_chunks_the_initial_list(
     assert main._workers, "the reconcile worker pool is running"
 
 
-# ------------------------------------------------------------------ RES-6 leader
+# ------------------------------------------------------------------ leader lease
 
 
 async def test_skewed_renew_time_never_takes_over_a_live_lease() -> None:
@@ -814,7 +814,7 @@ async def test_skewed_renew_time_never_takes_over_a_live_lease() -> None:
     assert changes == [True]
 
 
-# --------------------------------------------------------------- HN-1 / HN-2 / HN-3
+# --------------------------------------------------------- host-network policy sync
 
 
 class FakeNet:

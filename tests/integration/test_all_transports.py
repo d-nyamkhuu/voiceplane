@@ -321,7 +321,6 @@ def test_helm_renders_coturn_sip_moq_and_networkpolicy() -> None:
     assert '"moq-relay"' in out
 
 
-# Security remediation, finding C-5.
 def test_unauthenticated_telephony_ws_rejected(tmp_path: Path, k8s) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = SessionStore(f"sqlite+aiosqlite:///{tmp_path / 'c5.db'}")
@@ -342,7 +341,6 @@ def test_unauthenticated_telephony_ws_rejected(tmp_path: Path, k8s) -> None:
     assert exc_info.value.code == 1008
 
 
-# Combined security review 2026-11-24, finding H1, M13.
 async def test_platform_daily_key_never_sent_to_tenant_url(
     tmp_path: Path, gateway_app, asgi_client, register_warm_pod, k8s
 ) -> None:
@@ -374,7 +372,7 @@ async def test_platform_daily_key_never_sent_to_tenant_url(
             )
             assert resp.status_code == 400
             assert "own DAILY_API_KEY" in resp.text
-            # M13: Daily is disabled by default and is refused before claiming a pod
+            # Daily is disabled by default and is refused before claiming a pod
             resp = await c.post(
                 "/v1/public/nodaily/start", headers=hdr, json={"createDailyRoom": True}
             )

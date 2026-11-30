@@ -83,7 +83,7 @@ gateway:
 
 ### 5. Scoped API Keys
 Two key types (stored as SHA-256 hashes; plaintext shown once on creation):
-- **Public keys (`pk_...`):** Allowed on `/v1/public/*` session start and proxy endpoints within their `allowedNamespaces`.
+- **Public keys (`pk_...`):** Allowed on `/v1/public/*` session start and proxy endpoints within their `allowedNamespaces`, when their role is `operator` or higher. They ship inside client apps, so they cannot place outbound calls (`/v1/public/{agent}/dialout` needs an `sk_` key or a signed-in operator), and their transfers are limited to the agent's `spec.transports.transferAllowlist`.
 - **Private keys (`sk_...`):** Allowed on `/v1/*` management endpoints up to their assigned role (`viewer`, `operator`, `admin`, or `system_admin`) and `allowedNamespaces`.
 - Key owners cannot escalate above their own role or namespaces; revoking or downgrading a user or deleting a project revokes dependent grants.
 

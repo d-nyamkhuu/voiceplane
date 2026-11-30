@@ -40,7 +40,6 @@ async def _idp_user(app, store, email: str, role: str) -> tuple[str, dict[str, s
     return user.id, {"Authorization": f"Bearer {token}"}
 
 
-# Post-remediation review 2026-11-24, finding A1.
 async def test_scim_entra_string_false_deactivates(hardened_gateway, asgi_client, login) -> None:
     async with hardened_gateway() as (app, store), asgi_client(app) as admin:
         await login(admin, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)
@@ -77,7 +76,6 @@ async def test_scim_entra_string_false_deactivates(hardened_gateway, asgi_client
         assert r.status_code == 200 and r.json()["active"] is False
 
 
-# Post-remediation review 2026-11-24, finding A1.
 @pytest.mark.parametrize("bad", ["no", "0", 0, 1, None, "", "yes", {"x": 1}])
 async def test_scim_rejects_ambiguous_active(bad, hardened_gateway, asgi_client, login) -> None:
     async with hardened_gateway() as (app, _store), asgi_client(app) as admin:
@@ -101,7 +99,6 @@ async def test_scim_rejects_ambiguous_active(bad, hardened_gateway, asgi_client,
         assert r.status_code == 400
 
 
-# Post-remediation review 2026-11-24, finding A2.
 async def test_deactivate_and_delete_revoke_owned_keys(
     hardened_gateway, asgi_client, login
 ) -> None:
@@ -149,7 +146,6 @@ async def test_deactivate_and_delete_revoke_owned_keys(
             assert (await anon.get("/v1/agents", headers=kh)).status_code == 401
 
 
-# Post-remediation review 2026-11-24, finding A2.
 async def test_role_reduction_revokes_keys_and_delete_rejects(
     hardened_gateway, asgi_client, login
 ) -> None:
@@ -195,7 +191,6 @@ async def test_role_reduction_revokes_keys_and_delete_rejects(
             assert r.status_code == 401
 
 
-# Post-remediation review 2026-11-24, finding A2.
 async def test_verify_rejects_key_whose_owner_lost_access_out_of_band(hardened_gateway) -> None:
     """Paths that bypass update_user (e.g. SAML/OAuth role sync) are caught at verification."""
     async with hardened_gateway() as (_app, store):
@@ -231,7 +226,6 @@ async def test_verify_rejects_key_whose_owner_lost_access_out_of_band(hardened_g
             )
 
 
-# Post-remediation review 2026-11-24, finding D1.
 async def test_admin_cannot_set_password_on_sso_account(
     hardened_gateway, asgi_client, login
 ) -> None:

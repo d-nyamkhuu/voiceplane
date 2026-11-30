@@ -158,7 +158,7 @@ class LeaseLeaderElector:
                 self._is_leader = True
                 self._lease_expires_monotonic = t_before_rpc + self.lease_duration_seconds
                 if not was_leader:
-                    # L-10: ensure _notify() fires on_change(True) after a local lease lapse.
+                    # Ensure _notify() fires on_change(True) after a local lease lapse.
                     self._reported_leader = False
                 logger.info("Acquired operator Lease %s/%s", self.namespace, self.lease_name)
                 return True
@@ -175,7 +175,7 @@ class LeaseLeaderElector:
         renew_time = spec.renew_time
         duration = spec.lease_duration_seconds or self.lease_duration_seconds
 
-        # RES-6 / L-11: expiry is judged only by local monotonic time since this replica last saw
+        # Expiry is judged only by local monotonic time since this replica last saw
         # the lease change (like client-go). Record the observation timestamp AFTER the read
         # returns so slow RPC latency cannot shave time off the standby wait, and compare against
         # t_before_rpc (the earliest instant the latest read could reflect).
@@ -207,7 +207,7 @@ class LeaseLeaderElector:
                 self._observed_lease_key = (self.identity, now)
                 self._observed_at_monotonic = time.monotonic()
                 if not was_leader:
-                    # L-10: if leadership lapsed locally while _reported_leader stayed True,
+                    # If leadership lapsed locally while _reported_leader stayed True,
                     # reset _reported_leader so _notify() triggers the catch-up reconcile pass.
                     self._reported_leader = False
                     logger.info("Became operator leader (%s)", self.identity)

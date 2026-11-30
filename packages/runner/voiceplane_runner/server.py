@@ -121,7 +121,7 @@ class AgentRunner:
         self.bot_fn = bot_fn
         self.prewarm_fn = prewarm_fn
         self.pod_name = pod_name or os.getenv("POD_NAME", "local-runner")
-        # C1: only keys derived for THIS pod, one per direction. The cluster master secret
+        # Only keys derived for THIS pod, one per direction. The cluster master secret
         # never reaches tenant code.
         self.command_key = os.getenv("VOICEPLANE_RUNNER_COMMAND_KEY", "")
         self.callback_key = os.getenv("VOICEPLANE_RUNNER_CALLBACK_KEY", "")
@@ -248,7 +248,7 @@ class AgentRunner:
     ) -> tuple[asyncio.Task[Any] | None, asyncio.Event | None]:
         """Claim and spawn cleanup for an active pre-connect session (caller holds _get_lock()).
 
-        Idempotent and identity-guarded (H-10): returns ``(cleanup_task, done_event)`` if this
+        Idempotent and identity-guarded: returns ``(cleanup_task, done_event)`` if this
         call claimed teardown, or ``(None, existing_done_event)`` if teardown already started.
         """
         req = self._active_request
@@ -480,7 +480,7 @@ class AgentRunner:
 
         async def _on_connection(webrtc_connection: Any) -> None:
             async with self._get_lock():
-                # POD-11: a late callback from an earlier session's in-flight offer must not
+                # A late callback from an earlier session's in-flight offer must not
                 # start that session's bot (or mark the offer received) for the current one.
                 stale = self._active_request is not req or self._cancel_event is not cancel_event
                 if not stale:
@@ -735,7 +735,7 @@ class AgentRunner:
             grace = _STOP_GRACE_WS_SECONDS if ws is not None else _STOP_GRACE_SECONDS
             # Wait for the bot itself to exit, not for the whole session: the timeline flush,
             # recording upload and completion callback run in their own task, which cancelling
-            # the session task cannot interrupt (POD-3).
+            # the session task cannot interrupt.
             if not await _wait_event(bot_exited, grace):
                 logger.warning(
                     "Pod %s active session did not exit within %.1fs on /stop; cancelling task",
@@ -745,10 +745,10 @@ class AgentRunner:
                 task.cancel()
             await _wait_event(session_done, _STOP_CLEANUP_WAIT_SECONDS)
         elif task is None and self.state in (PodState.ACTIVE, PodState.DRAINING):
-            # Session was stopped before any inbound WS/WebRTC client connected (H-10):
+            # Session was stopped before any inbound WS/WebRTC client connected:
             # route through _terminate_preconnect_locked -> _spawn_cleanup so teardown is
             # identity-guarded, tracked in _cleanup_tasks, and releases Cooldown pods to WARM
-            # before notifying the gateway (POD-10) even if /stop's request handler is cancelled.
+            # before notifying the gateway even if /stop's request handler is cancelled.
             done_event: asyncio.Event | None = None
             async with self._get_lock():
                 if self._active_task is None and self.state in (PodState.ACTIVE, PodState.DRAINING):
@@ -807,7 +807,7 @@ class AgentRunner:
                             )
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self._active_session_done.wait(), timeout=5.0)
-        # The session releases the pod before its completion callback is sent (POD-10), so the
+        # The session releases the pod before its completion callback is sent, so the
         # state can already be WARM/TERMINATED while that callback (and the recording upload)
         # is in flight. Don't let shutdown cut it off.
         pending_cleanup = [t for t in self._cleanup_tasks if not t.done()]
@@ -954,7 +954,7 @@ class AgentRunner:
             handler, self._smallwebrtc_handler = self._smallwebrtc_handler, None
             self._smallwebrtc_pc_id = None
             # The slow I/O (timeline flush, recording upload, completion callback) and the state
-            # reset run in their own task with their own deadlines (POD-3): cancelling this task
+            # reset run in their own task with their own deadlines: cancelling this task
             # (/stop, drain) only stops the wait below, never the callback or the reset.
             cleanup = self._spawn_cleanup(
                 req, collector, status, exit_reason, done_event, smallwebrtc_handler=handler
@@ -989,7 +989,7 @@ class AgentRunner:
             if collector is not None:
                 await self._flush_session_artifacts(req, collector)
             metrics = collector.summary_metrics() if collector is not None else {}
-            # POD-10: a reusable pod goes back to WARM before the gateway hears of completion,
+            # A reusable pod goes back to WARM before the gateway hears of completion,
             # since the gateway re-registers it as warm then and a claim must not get 409.
             # Pods that won't be reused (Never policy, draining) still flip to TERMINATED only
             # after the callback, as before.
@@ -1119,7 +1119,7 @@ class AgentRunner:
             return
         try:
             # exitReason is capped at 1024 chars by the model; a bot that died with a long
-            # error message must still report (POD-3).
+            # error message must still report.
             payload = SessionCompletionRequest(
                 podName=self.pod_name,
                 status=status,  # type: ignore[arg-type]
@@ -1252,7 +1252,7 @@ _PUBLIC_RUNNER_PATHS = frozenset(
 
 
 class SessionTokenMiddleware:
-    """Require the gateway-issued per-session token on every media/RPC route (M3).
+    """Require the gateway-issued per-session token on every media/RPC route.
 
     Covers /ws/{session}, /api/offer, /api/whip (POST/PATCH/DELETE) and any custom bot routes:
     nothing that can drive or hijack the active session is reachable by other pods on the
@@ -1306,7 +1306,7 @@ def create_runner_app(
         yield
         await runner.begin_drain()
 
-    # No interactive docs: they are HTML+script served through the session proxy (C3).
+    # No interactive docs: they are HTML+script served through the session proxy.
     app = FastAPI(
         title="voiceplane-runner",
         lifespan=lifespan,
@@ -1335,7 +1335,7 @@ def create_runner_app(
 
     @app.get("/status")
     async def status() -> dict[str, Any]:
-        # No session identifiers here (M3): this endpoint is unauthenticated.
+        # No session identifiers here: this endpoint is unauthenticated.
         return {
             "podName": runner.pod_name,
             "state": runner.state,
@@ -1353,7 +1353,7 @@ def create_runner_app(
                 or os.getenv("VOICEPLANE_RUNNER_INSECURE_DEV", "false").lower() == "true"
             ):
                 return
-            # Fail closed (M3): no key means no gateway can be authenticated.
+            # Fail closed: no key means no gateway can be authenticated.
             raise HTTPException(status_code=503, detail="Runner command key is not configured")
         body = await request.body()
         nonce_hdr = request.headers.get("X-Voiceplane-Nonce")

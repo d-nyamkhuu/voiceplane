@@ -27,8 +27,8 @@ from voiceplane_common.auth import (
     verify_bearer_token,
     verify_session_token,
 )
+from voiceplane_common.constants import ROLE_LEVEL, ReusePolicy, TransportType
 from voiceplane_common.constants import TELEPHONY_PROVIDERS as _TELEPHONY_PROVIDER_TUPLE
-from voiceplane_common.constants import ReusePolicy, TransportType
 from voiceplane_common.crd import compute_canary_revision, compute_revision
 from voiceplane_common.models import (
     ActivatePodRequest,
@@ -47,7 +47,9 @@ from voiceplane_gateway.auth_service import (
     Principal,
     authenticate_public,
     enforce_concrete_namespace,
+    enforce_min_role,
     enforce_namespace_access,
+    enforce_private_credential,
     enforce_registered_namespace,
     enforce_workload_namespace,
     resolve_target_namespace,
@@ -205,7 +207,7 @@ async def _consume_telephony_token(ctx: GatewayContext, candidate: str) -> _Tele
     jti = str(payload.get("jti") or "")
     if not tok_agent or not tok_ns or not jti:
         return _TelephonyAuthResult(ok=False)
-    # Single use: a webhook-minted token cannot be replayed for more calls (L3)
+    # Single use: a webhook-minted token cannot be replayed for more calls
     ttl = max(1, int(payload.get("exp", 0)) - int(time.time()))
     if not await ctx.redis.set(ws_token_used_key(jti), "1", nx=True, ex=ttl):
         return _TelephonyAuthResult(ok=False)
@@ -235,11 +237,11 @@ async def _authenticate_telephony_ws(
     """Authenticate an inbound telephony WebSocket connection and return tenant scope.
 
     * ``?token=`` only accepts the single-use, agent-bound telephony token the gateway puts in
-      its own TwiML/XML (S7): URLs end up in carrier consoles and access logs, so long-lived
+      its own TwiML/XML: URLs end up in carrier consoles and access logs, so long-lived
       secrets and API keys are never accepted there.
     * ``Authorization: Bearer`` accepts that token, the static ``telephony_auth_secret`` or a
       *public* API key. Private (``sk_``) keys are refused on this public ingress.
-    * A valid Twilio signature alone is not enough (S6): it covers a constant URL and is
+    * A valid Twilio signature alone is not enough: it covers a constant URL and is
       replayable, so the single-use token is still required, from the query string or, when
       Twilio stripped it, from the start event's custom parameters (``token_deferred``).
     """
@@ -276,7 +278,8 @@ async def _authenticate_telephony_ws(
         if env_public and verify_bearer_token(f"Bearer {header_cred}", env_public):
             return _TelephonyAuthResult(ok=True, allowed_namespaces=static_scope)
         db_key = await ctx.sessions.verify_api_key(header_cred, allowed_types=("public",))
-        if db_key is not None:
+        # A viewer-role key starts no sessions, here or on /v1/public/{agent}/start.
+        if db_key is not None and ROLE_LEVEL.get(db_key.role, 0) >= ROLE_LEVEL["operator"]:
             return _TelephonyAuthResult(
                 ok=True,
                 allowed_namespaces=tuple(db_key.allowedNamespaces or []),
@@ -512,7 +515,11 @@ async def _enforce_org_session_quotas(
 
 
 def _select_release_track(spec: Any, canary_header: str | None = None) -> tuple[str | None, str]:
-    """Choose (target_revision_override, release_track) based on canary weight or header."""
+    """Choose (target_revision_override, release_track) based on canary weight or header.
+
+    Pass both to ``claim_pod``: a cold-start waiter re-resolves the track's revision when
+    the spec changes during the wait, instead of waiting for a revision that is gone.
+    """
     canary = getattr(spec, "canary", None)
     stable_rev = compute_revision(spec)
     canary_rev = compute_canary_revision(spec) if canary is not None else None
@@ -569,7 +576,7 @@ async def _start_agent_session(
     else:
         transport = spec.transports.default
 
-    # M13: every transport honours the agent's enabled flag before any pod or provider
+    # Every transport honours the agent's enabled flag before any pod or provider
     # resource is claimed.
     _transport_enabled = {
         TransportType.LIVEKIT: spec.transports.livekit.enabled,
@@ -588,7 +595,7 @@ async def _start_agent_session(
     target_revision, release_track = _select_release_track(spec, canary_header=canary_header)
     session_id = str(uuid.uuid4())
     token_ttl = spec.session.maxDurationSeconds + 600
-    # SPEC-4: reserves the concurrent-session slot atomically; released on any failure below
+    # Reserves the concurrent-session slot atomically; released on any failure below
     # and by finish_session when the call ends.
     await _enforce_org_session_quotas(ctx, ns, session_id=session_id, reservation_ttl=token_ttl)
     try:
@@ -598,6 +605,7 @@ async def _start_agent_session(
             spec=spec,
             session_id=session_id,
             target_revision=target_revision,
+            release_track=release_track,
         )
     except BaseException as exc:
         with contextlib.suppress(Exception):
@@ -616,7 +624,7 @@ async def _start_agent_session(
 
     session_created = False
     claimed_held = True
-    # POD-6: until /activate has been sent the runner is still warm, so a failure before
+    # Until /activate has been sent the runner is still warm, so a failure before
     # that hands the pod back to the warm pool instead of destroying it.
     activation_sent = False
 
@@ -676,7 +684,7 @@ async def _start_agent_session(
             ttl_seconds=token_ttl,
         )
         # Two independent per-session secrets: one the gateway presents to the runner on every
-        # proxied request (M3), one the client presents to the session proxy (C3).
+        # proxied request, one the client presents to the session proxy.
         runner_token = new_session_secret()
         client_token = new_session_secret()
         await ctx.redis.set(runner_access_token_key(session_id), runner_token, ex=token_ttl)
@@ -779,6 +787,7 @@ async def _start_agent_session(
                     spec=spec,
                     session_id=session_id,
                     target_revision=target_revision,
+                    release_track=release_track,
                 )
             except (ColdStartTimeoutError, PoolSaturatedError):
                 raise first_exc from None
@@ -831,7 +840,7 @@ async def _start_agent_session(
         agent=agent_name, transport=transport.value, claim_type=claimed.claim_type
     ).inc()
     SESSIONS_ACTIVE.labels(agent=agent_name).inc()
-    # ERR-2: the session is live now; a webhook failure must not turn that into a 500.
+    # The session is live now; a webhook failure must not turn that into a 500.
     await _best_effort_event(
         ctx,
         "session.started",
@@ -865,6 +874,7 @@ async def _start_public_session(
     enforce_concrete_namespace(raw_ns, "start an agent session")
     target_ns = await _resolve_org_to_namespace(ctx, raw_ns)
     enforce_namespace_access(principal, target_ns)
+    enforce_min_role(principal, "operator")
     await enforce_rate_limit(
         ctx.redis,
         bucket=f"start:{target_ns}:{agent_name}",
@@ -944,7 +954,7 @@ def _match_sip_dispatch_rule(
     """Find the dispatch rule that created ``room_name`` and return ``(agent, namespace)``.
 
     Requires an exact ``sip.ruleID`` match: dial-out and warm-transfer SIP participants carry
-    no ``sip.ruleID`` and must never match an inbound dispatch rule by room prefix (M-10).
+    no ``sip.ruleID`` and must never match an inbound dispatch rule by room prefix.
     """
     _ = room_name
     if not rule_id:
@@ -1061,7 +1071,7 @@ async def handle_livekit_webhook_request(ctx: GatewayContext, request: Request) 
     if not spec.transports.livekit.enabled:
         return {"received": True, "dispatched": False, "reason": "livekit_disabled"}
 
-    # M-10: never dispatch a second bot into a room already owned by a gateway session
+    # Never dispatch a second bot into a room already owned by a gateway session
     # (e.g. a dial-out or warm-transfer SIP participant joining an active room).
     if await ctx.redis.exists(livekit_room_lock_key(room_name)):
         return {
@@ -1101,6 +1111,7 @@ async def handle_livekit_webhook_request(ctx: GatewayContext, request: Request) 
             spec=spec,
             session_id=session_id,
             target_revision=target_revision,
+            release_track=release_track,
         )
     except BaseException as exc:
         with contextlib.suppress(Exception):
@@ -1127,7 +1138,7 @@ async def handle_livekit_webhook_request(ctx: GatewayContext, request: Request) 
     activation_sent = False
 
     async def _rollback_sip() -> None:
-        # ERR-1: each step on its own, so a failing delete_session can't skip the pod release.
+        # Each step on its own, so a failing delete_session can't skip the pod release.
         if session_created:
             try:
                 await ctx.sessions.delete_session(session_id)
@@ -1249,7 +1260,7 @@ async def handle_livekit_webhook_request(ctx: GatewayContext, request: Request) 
         claim_type=claimed.claim_type,
     ).inc()
     SESSIONS_ACTIVE.labels(agent=agent_name).inc()
-    # ERR-2: the session is live now; a webhook failure must not turn that into a 500.
+    # The session is live now; a webhook failure must not turn that into a 500.
     await _best_effort_event(
         ctx,
         "session.started",
@@ -1429,7 +1440,7 @@ async def execute_outbound_dial(
 
         call_id = str(sip_part.get("sip_call_id") or sip_part.get("participant_id") or "") or None
         resolved_identity = str(sip_part.get("participant_identity") or part_identity)
-        # ERR-2: the callee's phone is already ringing; a metadata write failure must not turn
+        # The callee's phone is already ringing; a metadata write failure must not turn
         # that into a 500 the client retries (placing a second call).
         try:
             await ctx.sessions.update_session_metadata(
@@ -1473,11 +1484,10 @@ async def execute_outbound_dial(
             (agent_cfg.get("TWILIO_API_BASE_URL") or "https://api.twilio.com").strip().rstrip("/")
         )
         account_sid = (agent_cfg.get("TWILIO_ACCOUNT_SID") or "").strip()
-        # Never send the platform's global TWILIO_AUTH_TOKEN to a tenant-overridden API base URL.
-        platform_tw_token = (
-            ctx.settings.twilio_auth_token if api_base == "https://api.twilio.com" else ""
-        )
-        auth_token = (agent_cfg.get("TWILIO_AUTH_TOKEN") or platform_tw_token or "").strip()
+        # Tenant credentials only: VOICEPLANE_TWILIO_AUTH_TOKEN verifies inbound webhook
+        # signatures and is never sent to Twilio (paired with a tenant-chosen Account SID it
+        # would bill the platform's account).
+        auth_token = (agent_cfg.get("TWILIO_AUTH_TOKEN") or "").strip()
         from_num = (
             req.fromNumber
             or agent_cfg.get("TWILIO_FROM_NUMBER")
@@ -1711,6 +1721,8 @@ async def public_dialout(
     enforce_concrete_namespace(raw_ns, "initiate outbound dial")
     target_ns = await _resolve_org_to_namespace(ctx, raw_ns)
     enforce_namespace_access(principal, target_ns)
+    enforce_min_role(principal, "operator")
+    enforce_private_credential(principal, "place outbound calls")
     await enforce_rate_limit(
         ctx.redis,
         bucket=f"dialout:{target_ns}:{agent_name}",
@@ -1918,7 +1930,7 @@ async def _authenticate_session_proxy(
     session_id: str,
     authorization: str | None,
 ) -> Principal | None:
-    """Session proxy auth (C3): Bearer only -- never the dashboard cookie.
+    """Session proxy auth: Bearer only -- never the dashboard cookie.
 
     Accepts the per-session ``sessionToken`` from the start response (returns ``None``: the
     token itself is the scope), or an API key / user JWT passed explicitly as Bearer.
@@ -1948,12 +1960,13 @@ async def public_transfer_session(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> SessionTransferResponse:
-    """Transfer an active SIP/PSTN session via public API key, or sessionToken (allowlist only).
+    """Transfer an active SIP/PSTN session via API key, operator session, or sessionToken.
 
-    The ``sessionToken`` is handed to the browser, so it must not be able to dial arbitrary
-    numbers on the tenant's outbound trunk (S1 toll fraud). Session-token callers may only reach
-    targets in the agent's ``spec.transports.transferAllowlist`` and may not pick the
-    participant or inject SIP headers. Every caller is rate limited per session.
+    The ``sessionToken`` and public (``pk_``) keys are handed to browsers and client apps, so
+    they must not be able to dial arbitrary numbers on the tenant's outbound trunk (toll fraud).
+    Those callers may only reach targets in the agent's ``spec.transports.transferAllowlist``
+    and may not pick the participant or inject SIP headers. Private keys and signed-in users
+    need the ``operator`` role. Every caller is rate limited per session.
     """
     ctx = get_ctx(request)
     principal = await _authenticate_session_proxy(ctx, request, session_id, authorization)
@@ -1962,7 +1975,9 @@ async def public_transfer_session(
         raise HTTPException(status_code=404, detail="Active session not found")
     if principal is not None:
         enforce_namespace_access(principal, session.namespace)
-    else:
+        enforce_min_role(principal, "operator")
+    if principal is None or principal.key_type == "public":
+        # Public keys ship inside client apps like the sessionToken does: same allowlist.
         await _enforce_session_token_transfer_policy(ctx, session, req)
     await enforce_rate_limit(
         ctx.redis,
@@ -1998,7 +2013,10 @@ async def _enforce_session_token_transfer_policy(
     if req.headers or req.participantIdentity:
         raise HTTPException(
             status_code=403,
-            detail="sessionToken callers cannot set transfer headers or participantIdentity",
+            detail=(
+                "sessionToken and public-key callers cannot set transfer headers "
+                "or participantIdentity"
+            ),
         )
     agent = (
         await ctx.k8s.get_agent(session.agentName, namespace=session.namespace)
@@ -2011,15 +2029,11 @@ async def _enforce_session_token_transfer_policy(
             status_code=403,
             detail=(
                 "Transfer target is not in the agent's spec.transports.transferAllowlist; "
-                "use an API key to transfer to arbitrary destinations"
+                "use a private (sk_) API key to transfer to arbitrary destinations"
             ),
         )
 
 
-@router.api_route(
-    "/v1/public/{agent_name}/sessions/{session_id}/{path:path}",
-    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
-)
 async def proxy_session_http(
     agent_name: str,
     session_id: str,
@@ -2036,6 +2050,7 @@ async def proxy_session_http(
         raise HTTPException(status_code=404, detail="Active session not found")
     if principal is not None:
         enforce_namespace_access(principal, claimed.namespace)
+        enforce_min_role(principal, "operator")
 
     # Normalize path and block traversal or access to Runner internal control endpoints
     raw_segments = [seg for seg in path.replace("\\", "/").split("/") if seg]
@@ -2099,6 +2114,15 @@ async def proxy_session_http(
     if not passthrough:
         resp.headers["Content-Disposition"] = "attachment"
     return resp
+
+
+# One route per method, so each gets its own OpenAPI operation ID.
+for _method in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]:
+    router.add_api_route(
+        "/v1/public/{agent_name}/sessions/{session_id}/{path:path}",
+        proxy_session_http,
+        methods=[_method],
+    )
 
 
 @router.websocket("/ws/session/{session_id}")
@@ -2179,7 +2203,7 @@ async def websocket_telephony_proxy(
 
     await websocket.accept()
 
-    # L-2: count accepted telephony WebSockets through handshake and pod cold-start so
+    # Count accepted telephony WebSockets through handshake and pod cold-start so
     # preStop drain waits for calls still being established, not only already-proxied ones.
     with track_proxied_websocket():
         requested_org = namespace or org
@@ -2382,6 +2406,7 @@ async def _handle_telephony_webhook(
         raise HTTPException(status_code=403, detail="Webhook token scope mismatch")
     if principal is not None:
         enforce_namespace_access(principal, ns)
+        enforce_min_role(principal, "operator")
     elif (has_shared_secret or twilio_sig_verified) and webhook_tok_payload is None:
         static_scope = ctx.settings.parsed_static_key_namespaces()
         if "*" not in static_scope and ns not in static_scope:
@@ -2423,10 +2448,6 @@ async def _handle_telephony_webhook(
     return Response(content=body, media_type=media_type)
 
 
-@router.api_route(
-    "/v1/public/webhooks/{org}/{agent_name}/{provider}",
-    methods=["GET", "POST"],
-)
 async def pcc_telephony_inbound_webhook(
     org: str,
     agent_name: str,
@@ -2447,10 +2468,15 @@ async def pcc_telephony_inbound_webhook(
     )
 
 
-@router.api_route(
-    "/v1/public/{agent_name}/telephony/{provider}/webhook",
-    methods=["GET", "POST"],
-)
+# One route per method, so each gets its own OpenAPI operation ID.
+for _method in ["GET", "POST"]:
+    router.add_api_route(
+        "/v1/public/webhooks/{org}/{agent_name}/{provider}",
+        pcc_telephony_inbound_webhook,
+        methods=[_method],
+    )
+
+
 async def telephony_inbound_webhook(
     agent_name: str,
     provider: str,
@@ -2468,4 +2494,13 @@ async def telephony_inbound_webhook(
         request=request,
         token=token,
         authorization=authorization,
+    )
+
+
+# One route per method, so each gets its own OpenAPI operation ID.
+for _method in ["GET", "POST"]:
+    router.add_api_route(
+        "/v1/public/{agent_name}/telephony/{provider}/webhook",
+        telephony_inbound_webhook,
+        methods=[_method],
     )

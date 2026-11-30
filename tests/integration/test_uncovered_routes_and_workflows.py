@@ -41,7 +41,7 @@ async def test_overview_and_scim_discovery_endpoints(gateway_app, asgi_client, l
     async with app.router.lifespan_context(app), asgi_client(app) as client:
         admin_hdrs = await login(client, "admin@voiceplane.local", "StrongAdminPassword123!")
 
-        spec = VoiceAgentSpec(image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0")
+        spec = VoiceAgentSpec(image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0")
         dep = await client.post(
             "/v1/agents",
             json={"name": "ov-bot", "spec": spec.model_dump(mode="json")},
@@ -178,7 +178,7 @@ async def test_session_transfer_cold_warm_direct_sip_and_public_token(
         )
         await redis.set(client_session_token_key("sess-lk-warm"), "sess-tok-warm-abc")
         tok_hdrs = {"Authorization": "Bearer sess-tok-warm-abc"}
-        # The browser-held sessionToken cannot dial arbitrary numbers (S1 toll fraud): without
+        # The browser-held sessionToken cannot dial arbitrary numbers (toll fraud): without
         # a per-agent allowlist entry the transfer is refused and nothing is dialled.
         denied = await client.post(
             "/v1/public/tr-bot/sessions/sess-lk-warm/transfer",
@@ -420,7 +420,7 @@ async def test_outbound_dialout_livekit_twilio_telnyx_and_public_route(
             "TELNYX_FROM_NUMBER": "+15550000002",
         }
         spec = VoiceAgentSpec(
-            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
+            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0",
             secretRefs=["carrier-creds"],
             transports=TransportsSpec(
                 websocket=WebSocketTransportSpec(
@@ -437,13 +437,13 @@ async def test_outbound_dialout_livekit_twilio_telnyx_and_public_route(
         assert dep.status_code == 200
         rev = dep.json()["revision"]
 
-        # Create public API key for POST /v1/public/{agent}/dialout
+        # Private API key for POST /v1/public/{agent}/dialout (public keys are refused there)
         pub_key = (
             await client.post(
                 "/v1/api-keys",
                 json={
-                    "name": "dial-pub",
-                    "keyType": "public",
+                    "name": "dial-sk",
+                    "keyType": "private",
                     "role": "operator",
                     "allowedNamespaces": ["voiceplane-agents"],
                 },
@@ -638,7 +638,7 @@ async def test_public_livekit_webhook_delete_project_and_webhook_retries(
         ctx = app.state.ctx
 
         # 1. Public LiveKit webhook alias (/v1/public/webhooks/livekit) dispatches warm pod
-        spec = VoiceAgentSpec(image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0")
+        spec = VoiceAgentSpec(image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0")
         dep = await client.post(
             "/v1/agents",
             json={"name": "pub-lk-bot", "spec": spec.model_dump(mode="json")},

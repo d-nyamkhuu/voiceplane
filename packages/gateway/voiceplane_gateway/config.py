@@ -13,7 +13,7 @@ from voiceplane_common.constants import DEFAULT_AGENTS_NAMESPACE
 logger = logging.getLogger("voiceplane_gateway.config")
 
 # Values that have ever been published as chart/application defaults. A gateway that still
-# runs with any of these is trivially compromised, so startup refuses them (C2).
+# runs with any of these is trivially compromised, so startup refuses them.
 KNOWN_INSECURE_SECRET_VALUES: frozenset[str] = frozenset(
     {
         "admin123",
@@ -29,7 +29,7 @@ KNOWN_INSECURE_SECRET_VALUES: frozenset[str] = frozenset(
 MIN_SECRET_LENGTH = 32
 
 
-# Static API keys hard-coded by local/kind scripts; never valid on a real install (E2).
+# Static API keys hard-coded by local/kind scripts; never valid on a real install.
 _KNOWN_DEV_API_KEYS = frozenset({"dev-token", "pk_dev_test", "sk_dev_test", "changeme"})
 
 
@@ -65,7 +65,7 @@ class GatewaySettings(BaseSettings):
     # Auth & RBAC
     # auth_mode: "enforced" (requires OAuth2/local login or a valid API key for all management
     # and public endpoints) or "optional" (anonymous local development access). Any other value
-    # is rejected at startup, so a typo can never open the control plane (H4).
+    # is rejected at startup, so a typo can never open the control plane.
     auth_mode: Literal["enforced", "optional"] = "enforced"
     # Interactive OpenAPI docs (/docs, /redoc, /openapi.json). None = enabled only when
     # auth_mode="optional" and disabled by default in enforced production installs.
@@ -77,7 +77,7 @@ class GatewaySettings(BaseSettings):
     public_api_keys: str = ""
     private_api_keys: str = ""
     # Namespaces that static public keys (and the telephony shared secret) may act in.
-    # Empty = only the default agents namespace; "*" must be set explicitly (M8).
+    # Empty = only the default agents namespace; "*" must be set explicitly.
     static_key_namespaces: str = ""
     session_token_secret: str = ""
     internal_auth_secret: str = ""  # Required master secret for Gateway <-> Runner key derivation
@@ -90,15 +90,15 @@ class GatewaySettings(BaseSettings):
     # Network & SSRF Security
     trusted_proxies: str = ""  # Comma-separated IPs/CIDRs trusted to supply X-Forwarded-For
     # Shared secret the dashboard nginx sends as X-Voiceplane-Proxy-Secret; when set, the gateway
-    # only honours X-Forwarded-For on requests carrying it (M7).
+    # only honours X-Forwarded-For on requests carrying it.
     proxy_shared_secret: str = ""
     allowed_internal_hosts: str = ""  # Optional allowlist for on-prem internal LLM/STT/TTS/webhooks
-    # Prometheus metrics are served on this separate, unrouted port (0 disables) (M6).
+    # Prometheus metrics are served on this separate, unrouted port (0 disables).
     metrics_port: int = 9090
 
     # Redis sliding-window rate limits (0 disables)
     rate_limit_login_rpm: int = 20
-    # C1: call timeline events & recordings are deleted this many days after their session started.
+    # Call timeline events & recordings are deleted this many days after their session started.
     # 0 keeps them forever (not recommended).
     session_event_retention_days: int = Field(default=30, ge=0)
     # Retention for operational tables so SQLite/Postgres storage stays bounded.
@@ -136,11 +136,11 @@ class GatewaySettings(BaseSettings):
     webhook_batch_size: int = Field(default=10, ge=1, le=200)
     webhook_max_attempts: int = Field(default=5, ge=1, le=20)
     webhook_lease_seconds: int = Field(default=60, ge=5, le=600)
-    # GW-6: deliveries in flight at once per replica, and per webhook endpoint (so one slow
+    # Deliveries in flight at once per replica, and per webhook endpoint (so one slow
     # tenant endpoint cannot occupy the whole pool).
     webhook_concurrency: int = Field(default=32, ge=1, le=1000)
     webhook_per_endpoint_concurrency: int = Field(default=4, ge=1, le=100)
-    # DB-4: retention deletes run in batches of this many rows, committing in between.
+    # Retention deletes run in batches of this many rows, committing in between.
     retention_delete_batch_size: int = Field(default=10_000, ge=100, le=100_000)
 
     # Local admin bootstrap (enabled by default for immediate kind/self-hosted setup)
@@ -161,7 +161,7 @@ class GatewaySettings(BaseSettings):
     oauth2_redirect_uri: str = ""  # Defaults to {gateway_public_url}/auth/oauth2/callback
     oauth2_scopes: str = "openid email profile"
     oauth2_allowed_domains: str = ""  # Optional comma-separated email domains
-    # Role for admitted users that match no mapped group. "viewer" cannot run code (H3).
+    # Role for admitted users that match no mapped group. "viewer" cannot run code.
     oauth2_default_role: Literal["viewer", "operator", "admin"] = "viewer"
     # Identities bootstrapped as system_admin on first SSO login (never "first user wins").
     oauth2_admin_emails: str = ""
@@ -190,7 +190,7 @@ class GatewaySettings(BaseSettings):
     saml_group_namespace_map_json: str = "{}"
     saml_clock_skew_seconds: int = 120
     # IdP-initiated sign-on (a response that answers no AuthnRequest) cannot be bound to the
-    # browser and enables login CSRF, so it is refused unless explicitly enabled (A3).
+    # browser and enables login CSRF, so it is refused unless explicitly enabled.
     saml_allow_idp_initiated: bool = False
 
     # SCIM 2.0 Automated User Provisioning (Okta, Entra ID, JumpCloud)
@@ -224,15 +224,15 @@ class GatewaySettings(BaseSettings):
     # Database password kept out of database_url (the chart passes it from a Secret, so any
     # character works without URL-encoding); a password embedded in database_url takes precedence.
     database_password: str = ""
-    # RES-5: SQLAlchemy pool per gateway replica (PostgreSQL only). Size it so
+    # SQLAlchemy pool per gateway replica (PostgreSQL only). Size it so
     # replicas x (pool + overflow) stays below max_connections, or put PgBouncer in front.
     db_pool_size: int = Field(default=5, ge=1, le=200)
     db_max_overflow: int = Field(default=10, ge=0, le=200)
-    # DB-7: dashboard totals and analytics are cached per scope for this long (0 disables).
+    # Dashboard totals and analytics are cached per scope for this long (0 disables).
     db_stats_cache_seconds: float = Field(default=10.0, ge=0, le=600)
     agents_namespace: str = DEFAULT_AGENTS_NAMESPACE
 
-    # Per-tenant Kubernetes provisioning (H2, H7, M2). The gateway binds these ClusterRoles in
+    # Per-tenant Kubernetes provisioning. The gateway binds these ClusterRoles in
     # each tenant namespace instead of holding cluster-wide workload permissions.
     control_plane_namespace: str = "voiceplane-system"
     gateway_service_account: str = ""
@@ -263,7 +263,7 @@ class GatewaySettings(BaseSettings):
     internal_ice_servers_json: str = ""
     ice_credentials_url: str = ""
     # coturn REST API ("use-auth-secret"): the gateway mints short-lived TURN credentials
-    # per session instead of handing every browser one static long-term user (M5).
+    # per session instead of handing every browser one static long-term user.
     turn_shared_secret: str = ""
     turn_urls: str = ""  # comma-separated client-facing turn:/turns: URLs
     internal_turn_urls: str = ""  # comma-separated pod-facing turn: URLs (defaults to turn_urls)
@@ -280,8 +280,8 @@ class GatewaySettings(BaseSettings):
     moq_verify_ssl: bool = True
 
     # Direct Python bot.py deployment base image & runtime extensible AI provider catalog
-    # E1: fully qualified; the chart always sets VOICEPLANE_DEFAULT_RUNNER_IMAGE explicitly.
-    default_runner_image: str = "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0"
+    # Fully qualified; the chart always sets VOICEPLANE_DEFAULT_RUNNER_IMAGE explicitly.
+    default_runner_image: str = "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0"
     extra_providers_json: str = ""
     extra_providers_file: str = ""
 
@@ -311,7 +311,7 @@ class GatewaySettings(BaseSettings):
         return _parsed_json(self.agent_network_policy_spec_json, dict)
 
     def security_problems(self) -> list[str]:
-        """Configuration that must not reach a running gateway (C2, H3, H4)."""
+        """Configuration that must not reach a running gateway."""
         problems: list[str] = []
         required = {
             "VOICEPLANE_JWT_SECRET": self.jwt_secret,
@@ -336,7 +336,7 @@ class GatewaySettings(BaseSettings):
                 problems.append(f"{name} is a published default value")
             elif len(value) < MIN_SECRET_LENGTH:
                 problems.append(f"{name} is shorter than {MIN_SECRET_LENGTH} characters")
-        # E2: static keys grant system_admin (private) or session starts (public) on their
+        # Static keys grant system_admin (private) or session starts (public) on their
         # namespaces, so they get the same strength rules as the platform secrets.
         for env_name, keys in (
             ("VOICEPLANE_PRIVATE_API_KEYS", self.parsed_private_keys()),

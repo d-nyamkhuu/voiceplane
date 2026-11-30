@@ -410,7 +410,7 @@ ACTIVE_PROXIED_WEBSOCKETS = 0
 
 @contextlib.contextmanager
 def track_proxied_websocket() -> Iterator[None]:
-    """Count an accepted client WebSocket for graceful preStop drain (OPS-1 / L-2)."""
+    """Count an accepted client WebSocket for graceful preStop drain."""
     global ACTIVE_PROXIED_WEBSOCKETS
     ACTIVE_PROXIED_WEBSOCKETS += 1
     try:

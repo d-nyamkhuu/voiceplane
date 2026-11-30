@@ -10,7 +10,7 @@ Security properties enforced on every SAMLResponse:
 - Every value that drives sign-in is read from the element signxml returns as signed (the
   canonical signed bytes, re-parsed, so comments cannot truncate a NameID) and never from the
   original parse, which defeats XML Signature Wrapping.
-- The response must answer an AuthnRequest issued to *this browser* (A3): ``InResponseTo`` must
+- The response must answer an AuthnRequest issued to *this browser*: ``InResponseTo`` must
   equal the request ID held in an HttpOnly cookie set by ``/auth/saml/login`` and must still be
   outstanding in Redis. IdP-initiated sign-on is refused unless explicitly enabled.
 - Issuer, Destination, Recipient, AudienceRestriction and NotBefore/NotOnOrAfter (with bounded
@@ -47,11 +47,11 @@ NS_MD = "urn:oasis:names:tc:SAML:2.0:metadata"
 NS_DS = "http://www.w3.org/2000/09/xmldsig#"
 
 MAX_SAML_XML_BYTES = 256 * 1024
-# HttpOnly cookie binding an outstanding AuthnRequest ID to the browser that started it (A3).
+# HttpOnly cookie binding an outstanding AuthnRequest ID to the browser that started it.
 SAML_REQUEST_COOKIE_NAME = "voiceplane_saml_req"
 SAML_REQUEST_TTL_SECONDS = 600
 
-# SHA-1 is not accepted for signatures or digests (A4).
+# SHA-1 is not accepted for signatures or digests.
 _ALLOWED_SIGNATURE_METHODS = frozenset(
     {
         SignatureMethod.RSA_SHA256,
@@ -378,7 +378,7 @@ async def validate_saml_response(
     if dest and dest != acs_url:
         raise HTTPException(status_code=401, detail="SAML Response Destination mismatch")
 
-    # 6. Bind the response to an AuthnRequest this browser started (A3).
+    # 6. Bind the response to an AuthnRequest this browser started.
     resp_irt = (response_attrs.get("InResponseTo") or "").strip()
     scd_irt = (scd.get("InResponseTo") or "").strip()
     if resp_irt and scd_irt and resp_irt != scd_irt:

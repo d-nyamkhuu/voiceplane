@@ -1,4 +1,4 @@
-"""Regression tests for the 2026-11-27 runner review fixes (POD-3, POD-10, POD-11, RUN-1)."""
+"""Runner session cleanup, completion callbacks, stale WebRTC connections and audio recording."""
 
 from __future__ import annotations
 
@@ -100,11 +100,11 @@ async def _record_user_audio_bot(args: Any) -> None:
     await obs.on_push_frame(SimpleNamespace(frame=frame, source="in", first_push=True))
 
 
-# --- POD-3 -------------------------------------------------------------------------------
+# --- session cleanup and completion ------------------------------------------------------
 
 
 async def test_cancel_during_cleanup_still_resets_state_and_sets_done(gateway) -> None:
-    """A cancel landing in the slow post-session I/O no longer skips the reset (POD-3)."""
+    """A cancel landing in the slow post-session I/O no longer skips the reset."""
     gw = gateway(block_on="/recording")
     runner = AgentRunner(
         bot_fn=_record_user_audio_bot,
@@ -140,7 +140,7 @@ async def test_cancel_during_cleanup_still_resets_state_and_sets_done(gateway) -
 async def test_stop_does_not_cancel_session_that_is_reporting_completion(
     gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """/stop waits for the bot to exit, not for the whole cleanup, before cancelling (POD-3)."""
+    """/stop waits for the bot to exit, not for the whole cleanup, before cancelling."""
     monkeypatch.setattr("voiceplane_runner.server._STOP_GRACE_SECONDS", 0.05, raising=False)
     monkeypatch.setattr("voiceplane_runner.server._STOP_CLEANUP_WAIT_SECONDS", 0.05, raising=False)
     gw = gateway(block_on="/complete")
@@ -172,7 +172,7 @@ async def test_stop_does_not_cancel_session_that_is_reporting_completion(
 
 
 async def test_long_exit_reason_no_longer_breaks_completion(gateway) -> None:
-    """A bot dying with a >1024-char error still reports and frees the pod (POD-3)."""
+    """A bot dying with a >1024-char error still reports and frees the pod."""
     gw = gateway()
 
     async def bot(args: Any) -> None:
@@ -209,7 +209,7 @@ async def test_session_cancelled_before_it_starts_still_releases_pod(gateway) ->
 
 
 async def test_pod_is_released_before_completion_callback(gateway) -> None:
-    """POD-10: the gateway re-registers a Cooldown pod on completion; it must already be WARM."""
+    """The gateway re-registers a Cooldown pod on completion; it must already be WARM."""
     gw = gateway(block_on="/complete")
     runner = AgentRunner(
         bot_fn=_record_user_audio_bot,
@@ -232,7 +232,7 @@ async def test_pod_is_released_before_completion_callback(gateway) -> None:
 
 
 async def test_stale_smallwebrtc_connection_does_not_start_bot_for_new_session() -> None:
-    """POD-11: a late _on_connection from session A must not start A's bot during B."""
+    """A late _on_connection from session A must not start A's bot during B."""
     started: list[str] = []
 
     async def bot(args: Any) -> None:
@@ -291,7 +291,7 @@ async def test_stale_smallwebrtc_connection_does_not_start_bot_for_new_session()
         await runner.stop_active_session()
 
 
-# --- RUN-1 -------------------------------------------------------------------------------
+# --- audio recording ---------------------------------------------------------------------
 
 
 def _tally_recorder(collector: SessionTimelineCollector) -> Counter[str]:
@@ -309,7 +309,7 @@ def _tally_recorder(collector: SessionTimelineCollector) -> Counter[str]:
 
 
 async def test_user_audio_raw_frame_is_recorded_on_user_track() -> None:
-    """LiveKit/Daily emit UserAudioRawFrame, a subclass of InputAudioRawFrame (RUN-1)."""
+    """LiveKit/Daily emit UserAudioRawFrame, a subclass of InputAudioRawFrame."""
     collector = SessionTimelineCollector(session_id="ua", pod_name="p", record_audio=True)
     tally = _tally_recorder(collector)
     obs = SessionTimelineObserver(collector)

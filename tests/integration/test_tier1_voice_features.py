@@ -57,7 +57,7 @@ async def test_session_recording_upload_playback_range_and_viewer_rbac(
         ctx = app.state.ctx
 
         spec = VoiceAgentSpec(
-            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
+            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0",
             observability=ObservabilitySpec(autoRecord=True),
         )
         dep = await client.post(
@@ -172,7 +172,7 @@ async def test_secret_rotation_rolls_referencing_agents_and_manual_restart(
             json={
                 "name": "voice-assistant",
                 "spec": {
-                    "image": "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
+                    "image": "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0",
                     "secretRefs": ["ai-keys"],
                 },
             },
@@ -229,7 +229,7 @@ async def test_livekit_sip_inbound_webhook_dispatches_warm_pod_idempotently(
 
     async with app.router.lifespan_context(app), asgi_client(app) as client:
         ctx = app.state.ctx
-        spec = VoiceAgentSpec(image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0")
+        spec = VoiceAgentSpec(image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0")
         agent_resp = await ctx.k8s.upsert_agent("inbound-sip-bot", spec, "voiceplane-agents")
         await register_warm_pod(
             "voiceplane-agents",
@@ -306,6 +306,9 @@ async def test_twilio_http_webhook_signature_dialout_and_webhook_retry(
         twilio_auth_token=twilio_token,
         admin_email="admin@voiceplane.local",
         admin_password="StrongAdminPassword123!",
+        # The test drives process_due_webhook_deliveries itself; the background worker would
+        # race it for the retried row.
+        webhook_worker_enabled=False,
     )
     monkeypatch.setattr(
         "voiceplane_gateway.routes.public._activate_claimed_pod",
@@ -317,7 +320,7 @@ async def test_twilio_http_webhook_signature_dialout_and_webhook_retry(
         ctx = app.state.ctx
 
         spec = VoiceAgentSpec(
-            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
+            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0",
             transports=TransportsSpec(sip=SipTransportSpec(enabled=True, domain="sip.acme.test")),
         )
         dep = await client.post(
@@ -386,7 +389,7 @@ async def test_twilio_http_webhook_signature_dialout_and_webhook_retry(
             return True, 200, None, False
 
         monkeypatch.setattr("voiceplane_gateway.webhooks.attempt_webhook_post", fake_post)
-        # ERR-7: manual retry re-queues the row for the worker instead of POSTing itself.
+        # Manual retry re-queues the row for the worker instead of POSTing itself.
         retried = await client.post(
             f"/v1/webhooks/{wh_id}/deliveries/{delivery_id}/retry", headers=admin_hdrs
         )

@@ -98,6 +98,17 @@ class ClaimedPod:
 SessionPodLookup = Callable[[str], Awaitable[tuple[str, str] | None]]
 
 
+def track_revision(spec: VoiceAgentSpec, release_track: str | None) -> str:
+    """The revision a release track currently stands for in ``spec``.
+
+    ``"canary"`` is the canary revision, or the stable one once the canary is removed (its
+    pods are then drained and only stable pods are created); anything else is stable.
+    """
+    if release_track == "canary":
+        return compute_canary_revision(spec) or compute_revision(spec)
+    return compute_revision(spec)
+
+
 class PoolManager:
     """Claims and releases agent pods with conditional label patches."""
 
@@ -218,10 +229,19 @@ class PoolManager:
             return None
         return claimed
 
+    async def _agent_uid(self, namespace: str, agent: str) -> str | None:
+        """The VoiceAgent's uid, which a claimable pod's ownerReference must name."""
+        try:
+            return await self.k8s.get_agent_uid_cached(agent, namespace=namespace)
+        except Exception as exc:  # noqa: BLE001 - fail closed: no uid, no candidates
+            logger.warning("Could not read the uid of agent %s/%s: %s", namespace, agent, exc)
+            return None
+
     async def _claim_warm(
         self, namespace: str, agent: str, revision: str, session_id: str
     ) -> CachedPod | None:
-        for pod in self.cache.warm_candidates(namespace, agent, revision):
+        owner_uid = await self._agent_uid(namespace, agent)
+        for pod in self.cache.warm_candidates(namespace, agent, revision, owner_uid=owner_uid):
             claimed = await self._claim_one(pod, session_id)
             if claimed is not None:
                 return claimed
@@ -243,11 +263,21 @@ class PoolManager:
         spec: VoiceAgentSpec,
         session_id: str,
         target_revision: str | None = None,
+        release_track: str | None = None,
     ) -> ClaimedPod:
-        """Claim a warm pod, or record cold-start demand and wait for one to become warm."""
+        """Claim a warm pod, or record cold-start demand and wait for one to become warm.
+
+        The revision to claim is ``target_revision`` if given, else the spec's stable one.
+        A cold-start waiter re-reads the spec and follows a rollout that happens while it
+        waits: always without ``target_revision``, and with one when ``release_track``
+        (``"stable"`` / ``"canary"``) says which revision it stands for, so a changed or
+        removed canary does not leave the waiter on a revision the Operator never creates.
+        Only a bare ``target_revision`` (no track) stays pinned.
+        """
         t0 = time.perf_counter()
         await self._ensure_synced()
         revision = target_revision or compute_revision(spec)
+        follow_spec = target_revision is None or release_track in ("stable", "canary")
 
         self._check_saturation(namespace, agent, spec)
         claimed = await self._claim_warm(namespace, agent, revision, session_id)
@@ -274,10 +304,10 @@ class PoolManager:
                 # Take the change event before looking, so a pod turning warm in between
                 # still wakes this waiter.
                 changed = self.cache.change_event(namespace, agent)
-                if target_revision is None:
+                if follow_spec:
                     # Follow a rollout that happens while this call waits.
                     current = await self._current_spec(namespace, agent, spec)
-                    new_rev = compute_revision(current)
+                    new_rev = track_revision(current, release_track)
                     if new_rev != revision:
                         self._add_demand(demand_key, -1)
                         revision, spec = new_rev, current

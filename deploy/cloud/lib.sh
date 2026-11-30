@@ -331,7 +331,7 @@ cloud_run_verification_suites() {
         e2e/webhooks.spec.ts \
         e2e/sip.spec.ts \
         e2e/sip-trunks.spec.ts \
-        e2e/playground-fixes.spec.ts \
+        e2e/playground-call-controls.spec.ts \
         e2e/global.spec.ts || rc=$?
 
     if [ "${rc}" -eq 0 ]; then

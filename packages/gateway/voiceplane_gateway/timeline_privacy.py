@@ -1,4 +1,4 @@
-"""Privacy controls for call-session timelines (review C1).
+"""Privacy controls for call-session timelines.
 
 Voice transcripts and tool arguments routinely carry personal, health, payment or credential
 data. The gateway is the enforcement point because the runner executes tenant code:

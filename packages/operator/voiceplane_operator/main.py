@@ -148,7 +148,7 @@ class OperatorConfig(BaseSettings):
     default_image_pull_secrets: _CsvList = Field(
         default_factory=list, validation_alias="VOICEPLANE_DEFAULT_IMAGE_PULL_SECRETS"
     )
-    # Platform-admin allowlists for tenant-controlled pod fields (M2, L13). Empty = none allowed.
+    # Platform-admin allowlists for tenant-controlled pod fields. Empty = none allowed.
     allowed_service_accounts: _CsvSet = Field(
         frozenset(), validation_alias="VOICEPLANE_ALLOWED_AGENT_SERVICE_ACCOUNTS"
     )
@@ -161,11 +161,11 @@ class OperatorConfig(BaseSettings):
     force_image_pull_always: _EnvBool = Field(
         True, validation_alias="VOICEPLANE_FORCE_IMAGE_PULL_ALWAYS"
     )
-    # H7: never start tenant pods in a namespace without the isolation NetworkPolicy.
+    # Never start tenant pods in a namespace without the isolation NetworkPolicy.
     require_network_policy: _EnvBool = Field(
         True, validation_alias="VOICEPLANE_REQUIRE_NETWORK_POLICY"
     )
-    # E4: the isolation policy the platform applies (same JSON the gateway gets). When set, the
+    # The isolation policy the platform applies (same JSON the gateway gets). When set, the
     # operator checks the live policy still enforces it, not only that a policy of that name
     # exists.
     expected_policy_spec: Annotated[Any, NoDecode, BeforeValidator(_json_or_none)] = Field(
@@ -179,7 +179,7 @@ class OperatorConfig(BaseSettings):
     host_network_resync_seconds: float = Field(
         15.0, validation_alias="VOICEPLANE_HOST_NETWORK_RESYNC_SECONDS"
     )
-    # RES-1: every Kubernetes call carries this timeout.
+    # Every Kubernetes call carries this timeout.
     k8s_request_timeout_seconds: float = Field(
         15.0, gt=0, validation_alias="VOICEPLANE_K8S_REQUEST_TIMEOUT_SECONDS"
     )
@@ -194,7 +194,7 @@ class OperatorConfig(BaseSettings):
         120.0, gt=0, validation_alias="VOICEPLANE_RECONCILE_TIMEOUT_SECONDS"
     )
     # Periodic safety-net pass per agent. Pod events, spec changes and cold-start demand
-    # drive the normal reconciles (OPR-2).
+    # drive the normal reconciles.
     reconcile_interval_seconds: float = Field(
         60.0, ge=5, validation_alias="VOICEPLANE_RECONCILE_INTERVAL_SECONDS"
     )
@@ -205,7 +205,7 @@ class OperatorConfig(BaseSettings):
     pod_create_concurrency: int = Field(
         10, ge=1, validation_alias="VOICEPLANE_POD_CREATE_CONCURRENCY"
     )
-    # OPR-5: per-revision backoff after pods crash before ever becoming ready.
+    # Per-revision backoff after pods crash before ever becoming ready.
     crash_backoff_base_seconds: float = Field(
         10.0, ge=0, validation_alias="VOICEPLANE_CRASH_BACKOFF_BASE_SECONDS"
     )
@@ -307,7 +307,7 @@ def _describe_error(exc: BaseException) -> str:
 
 
 class _NotLeader(Exception):  # noqa: N818 - control-flow signal, not an error
-    """Leadership was lost during a pass: stop mutating (RES-6)."""
+    """Leadership was lost during a pass: stop mutating."""
 
 
 def _ensure_leader() -> None:
@@ -335,8 +335,8 @@ async def transition_pod_state(
 ) -> bool:
     """Move a pod's state label from ``expected`` to ``new``, only if it is still ``expected``.
 
-    A JSON patch whose first op ``test``s the current label makes the write conditional
-    (POD-2): if the gateway moved the pod meanwhile (e.g. WARM -> ACTIVE on a claim, or back
+    A JSON patch whose first op ``test``s the current label makes the write conditional:
+    if the gateway moved the pod meanwhile (e.g. WARM -> ACTIVE on a claim, or back
     to WARM on a Cooldown release), the API server rejects the whole patch. False means the
     pod is gone or someone else moved it; the caller leaves that pod alone this pass.
     """
@@ -372,7 +372,7 @@ async def transition_pod_state(
 
 
 async def _mark_pod_draining(namespace: str, pod_name: str, now: float) -> bool:
-    """ACTIVE -> DRAINING, conditional on the pod still being ACTIVE (POD-2, POD-13)."""
+    """ACTIVE -> DRAINING, conditional on the pod still being ACTIVE."""
     return await transition_pod_state(
         namespace,
         pod_name,
@@ -417,7 +417,7 @@ async def _delete_pod(
 
 
 async def _per_pod[T](what: str, namespace: str, pod_name: str, step: Awaitable[T]) -> T | None:
-    """ERR-4: one pod's API error (403, 409, 422, 5xx, timeout) skips that pod, not the pass."""
+    """One pod's API error (403, 409, 422, 5xx, timeout) skips that pod, not the pass."""
     try:
         return await step
     except _API_CALL_ERRORS as exc:
@@ -448,7 +448,7 @@ def _update_crash_backoff(
     promoted_revisions: set[str],
     valid_revs: set[str],
 ) -> None:
-    """OPR-5: a pod whose bot container exited before the pod ever became ready means the
+    """A pod whose bot container exited before the pod ever became ready means the
     bot crashes on start. With ``restartPolicy: Never`` there is no CrashLoopBackOff, so the
     operator backs off pod creation per revision itself (exponential, capped).
 
@@ -524,7 +524,7 @@ async def reconcile_agent(
     try:
         spec = VoiceAgentSpec.model_validate(spec_dict)
     except ValidationError as exc:
-        # ERR-8: an invalid spec is a permanent condition; report it instead of retrying.
+        # An invalid spec is a permanent condition; report it instead of retrying.
         first = exc.errors()[0] if exc.errors() else {}
         where = ".".join(str(p) for p in first.get("loc", ()))
         detail = f"{where}: {first.get('msg', 'invalid')}" if where else str(first.get("msg"))
@@ -533,13 +533,13 @@ async def reconcile_agent(
 
     # The LIST stays a fresh read from the API server (not the watch cache): a lagging cache
     # would not yet show the pods this operator just created and could overshoot maxAgents.
-    # Reconciles are coalesced per agent instead (OPR-2).
+    # Reconciles are coalesced per agent instead.
     pod_list = await _core_v1.list_namespaced_pod(
         namespace=namespace,
         label_selector=f"{LABEL_AGENT}={name},{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}",
         _request_timeout=_k8s_timeout(),
     )
-    # L4: labels are not ownership. Only pods whose ownerReference points at THIS
+    # Labels are not ownership. Only pods whose ownerReference points at THIS
     # VoiceAgent (by uid) are managed; a look-alike labelled pod is ignored entirely.
     owned = [p for p in pod_list.items if _is_owned_by(p, uid)]
     snapshots = [PodSnapshot.from_k8s_pod(p.to_dict()) for p in owned]
@@ -698,7 +698,7 @@ async def reconcile_agent(
     if (plan.pods_to_create or plan.canary_pods_to_create) and _host_network is not None:
         # A new tenant namespace gets its node-address policy before its first agent pod, not
         # one resync later (the agent could not reach a host-network LiveKit/SIP until then).
-        # Per-namespace and time-bounded: it never waits behind a full resync (HN-1).
+        # Per-namespace and time-bounded: it never waits behind a full resync.
         try:
             await _host_network.ensure_tenant_namespace(
                 namespace, timeout=operator_config.k8s_request_timeout_seconds
@@ -718,7 +718,7 @@ async def reconcile_agent(
             (plan.canary_pods_to_create, plan.canary_revision, build_canary_pod_spec(spec))
         )
 
-    # Build (and validate) every manifest first, then create them concurrently (OPR-4).
+    # Build (and validate) every manifest first, then create them concurrently.
     manifests: list[tuple[str, dict[str, Any]]] = []
     if uid:
         for count, rev, pod_spec in create_batches:
@@ -881,7 +881,7 @@ async def _namespace_isolated(namespace: str) -> bool:
 
 # ------------------------------------------------------------- coalescing work scheduler
 #
-# OPR-2/OPR-3/OPR-6: every trigger (VoiceAgent watch event, pod event, cold-start demand
+# Every trigger (VoiceAgent watch event, pod event, cold-start demand
 # message, timer, leadership gain) only marks the agent dirty and queues it once. A bounded
 # pool of workers drains the queue. A worker that finds the agent already being reconciled
 # leaves it to that run, which loops while the agent is dirty, so any number of events that
@@ -1035,7 +1035,7 @@ def _start_workers() -> None:
 
 
 def _is_agent_deleted(key: tuple[str, str], uid: str | None) -> bool:
-    """True when ``(namespace, name)`` was deleted or replaced by a newer UID (M-16)."""
+    """True when ``(namespace, name)`` was deleted or replaced by a newer UID."""
     if key in _deleted_agents:
         return True
     ref = _agents.get(key)
@@ -1043,9 +1043,9 @@ def _is_agent_deleted(key: tuple[str, str], uid: str | None) -> bool:
 
 
 def _on_leadership_change(is_leader: bool) -> None:
-    # ERR-8: a cached status from an earlier term may be wrong (the other leader wrote since).
+    # A cached status from an earlier term may be wrong (the other leader wrote since).
     _last_patched_status.clear()
-    # M-14: clear cached host-network policy hashes/CIDRs so a newly elected leader re-verifies.
+    # Clear cached host-network policy hashes/CIDRs so a newly elected leader re-verifies.
     if _host_network is not None:
         _host_network.reset_cache()
     if is_leader:
@@ -1067,7 +1067,7 @@ async def _reconcile_and_patch_locked(
         if await _patch_crd_status(namespace, name, status):
             _last_patched_status[key] = status
         else:
-            # ERR-8: never keep a cached status the API server did not accept.
+            # Never keep a cached status the API server did not accept.
             _last_patched_status.pop(key, None)
 
 
@@ -1117,18 +1117,18 @@ async def on_startup(settings: kopf.OperatorSettings, **_kwargs: Any) -> None:
     settings.posting.level = logging.WARNING
     settings.watching.connect_timeout = 30
     settings.watching.server_timeout = 60
-    # OPR-1: filter pods server-side. Handler ``labels=`` filters run client-side, so without
+    # Filter pods server-side. Handler ``labels=`` filters run client-side, so without
     # this every replica would watch (and hold in memory) every pod in the cluster.
     settings.watching.label_selectors["v1", "pods"] = f"{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"
     # The initial LIST of every watched resource is fetched in pages, not in one response.
     settings.watching.chunk_size = operator_config.watch_list_chunk_size
-    # RES-6: HA is the Lease election above, not kopf peering. Without this, kopf auto-joins
+    # HA is the Lease election above, not kopf peering. Without this, kopf auto-joins
     # the cluster's "default" KopfPeering when that CRD exists, and another kopf operator with
     # a higher priority would pause this one. (Same as ``kopf run --standalone``.)
     settings.peering.standalone = True
 
     if not operator_config.internal_auth_secret:
-        # M3/C1: without the master secret pods would get no command keys and every runner
+        # Without the master secret pods would get no command keys and every runner
         # would refuse activation; fail loudly instead of running half-configured.
         raise kopf.PermanentError("VOICEPLANE_INTERNAL_AUTH_SECRET is required")
     if operator_config.expected_policy_spec is _INVALID_POLICY_JSON:
@@ -1215,7 +1215,7 @@ def _forget_agent(namespace: str, name: str) -> None:
 
 
 async def _strip_legacy_kopf_finalizer(namespace: str, name: str, finalizers: list[str]) -> None:
-    """Remove Kopf's legacy timer finalizer so VoiceAgents never strand in Terminating (M-17)."""
+    """Remove Kopf's legacy timer finalizer so VoiceAgents never strand in Terminating."""
     if _custom_api is None or not _is_active_leader():
         return
     remaining = [f for f in finalizers if f != _LEGACY_KOPF_FINALIZER]
@@ -1249,7 +1249,7 @@ async def _strip_legacy_kopf_finalizer(namespace: str, name: str, finalizers: li
 
 
 # VoiceAgents are observed through the raw watch (``on.event``) rather than kopf's
-# create/update/resume handlers (RES-6, OPR-6): those persist "handled" state on the object,
+# create/update/resume handlers: those persist "handled" state on the object,
 # so a standby replica that no-ops would mark a change handled before the leader saw it.
 # The watch feeds the spec cache on every replica; only the leader acts. The initial listing
 # (kopf's resume) only queues agents, so the bounded worker pool staggers the start-up work.
@@ -1289,7 +1289,7 @@ async def on_agent_deleted(
     uid: str | None = None,
 ) -> None:
     """Serialize agent deletion with any in-flight reconcile pass so Prometheus gauges and
-    per-agent locks are never leaked or resurrected (M-16)."""
+    per-agent locks are never leaked or resurrected."""
     key = (namespace, name)
     cached = _agents.get(key)
     if cached is not None and uid and cached.uid and cached.uid != uid:
@@ -1322,7 +1322,7 @@ def _timer_initial_delay(**_kwargs: Any) -> float:
 async def _periodic_reconcile_loop() -> None:
     """Leader-only periodic safety net (watchdogs, cooldown expiry).
 
-    Replaces ``@kopf.timer`` (M-17): Kopf timers force ``requires_finalizer=True`` on every
+    Replaces ``@kopf.timer``: Kopf timers force ``requires_finalizer=True`` on every
     watched CR even on standby replicas under ``standalone=True``, causing finalizer patch
     races and stranding CRs in Terminating when the operator is scaled to 0.
     """

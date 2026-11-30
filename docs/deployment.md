@@ -138,9 +138,6 @@ networkPolicy:
   # Permit Gateway pods to reach external managed PostgreSQL (RDS) and Valkey/Redis (ElastiCache) CIDRs
   gatewayAllowedEgressCidrs:
     - "10.20.30.0/24"
-  # If using external Valkey/Redis (redis.externalUrl), also permit Operator egress:
-  operatorAllowedEgressCidrs:
-    - "10.20.30.0/24"
   # ...and the bundled media components that use Redis too (release namespace is default-deny):
   livekitAllowedEgressCidrs:
     - "10.20.30.0/24"
@@ -162,6 +159,19 @@ pdb:
 kubectl apply -f charts/voiceplane/crds/voiceagent-crd.yaml
 
 helm upgrade --install voiceplane charts/voiceplane \
+  --namespace voiceplane-system \
+  --create-namespace \
+  -f values-prod.yaml \
+  --wait
+```
+
+From a tagged release instead of a clone, use the published OCI chart (its default images are the matching signed `ghcr.io/d-nyamkhuu/voiceplane/*` tags), and take the CRD from the same tag:
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/d-nyamkhuu/voiceplane/v0.2.0/charts/voiceplane/crds/voiceagent-crd.yaml
+
+helm upgrade --install voiceplane oci://ghcr.io/d-nyamkhuu/charts/voiceplane \
+  --version 0.2.0 \
   --namespace voiceplane-system \
   --create-namespace \
   -f values-prod.yaml \
@@ -393,7 +403,7 @@ Each credential can come from a Secret you create (External Secrets, Vault, SOPS
 | Credential | Setting (key setting, default) | Used by | Rules |
 |---|---|---|---|
 | Dashboard → gateway proxy secret | `gateway.existingSecret` (key `proxySharedSecret`) | gateway, dashboard | 32+ of `A-Z a-z 0-9 . _ ~ + / = -` (nginx sends it in a quoted header) |
-| Redis password | `redis.existingSecret` (`existingSecretPasswordKey`, `password`) | gateway, operator, SIP; bundled Valkey (point `valkey.auth.usersExistingSecret` / `aclUsers.default.passwordKey` at it) | 32+ (bundled), 16+ (external); with it set an external Redis is always sent a password. livekit-server / egress still take it as a literal |
+| Redis password | `redis.existingSecret` (`existingSecretPasswordKey`, `password`) | gateway, SIP; bundled Valkey (point `valkey.auth.usersExistingSecret` / `aclUsers.default.passwordKey` at it) | 32+ (bundled), 16+ (external); with it set an external Redis is always sent a password. livekit-server / egress still take it as a literal |
 | LiveKit API key and secret | `livekit.existingSecret` (`existingSecretApiKeyKey` `apiKey`, `existingSecretApiSecretKey` `apiSecret`) | external LiveKit, gateway, SIP; bundled livekit-server through your key-file Secret (`livekit-server.storeKeysInSecret.existingSecret`) | key: letters, digits, `_`, `-`; secret 32+ |
 | TURN shared secret | `coturn.existingSecret` (`existingSecretSharedSecretKey`, `sharedSecret`) | coturn, gateway | 32+ |
 
@@ -452,7 +462,7 @@ Deploys `livekit/sip` wired to LiveKit and Redis on port `5060` + RTP range `100
 The SIP Service (`sip.service`, `LoadBalancer` by default, with `annotations` for your cloud's UDP load balancer; set `sip.service.splitProtocols: true` on GKE so UDP and TCP get separate single-protocol LoadBalancers) carries SIP signaling only, with `externalTrafficPolicy: Local` so the bridge sees the carrier's own address (trunk IP allow-lists depend on it). RTP goes to the pod itself, so a carrier or PBX outside the cluster needs `sip.podHostNetwork: true` (or routable pod IPs). On **GKE with Workload Identity** enabled, every node carries a fixed link-local metadata interface (`169.254.169.252/32`); when running `sip.podHostNetwork: true` with `sip.sip.use_external_ip: false` (private/VPC PBXs), set `sip.sip.local_net` to your node subnet (for example `"10.128.0.0/20"`) so `livekit/sip` binds the node's VPC IP instead of `169.254.169.252`. Tested with an external Asterisk behind MetalLB on kind: in the pod network the call dropped after about 8 seconds because the carrier's ACK went to the pod IP; with `sip.sip.nat_1_to_1_ip` set to the LoadBalancer address the call stayed up but the carrier's audio never reached the bridge. On the host network the call carried audio both ways and hung up cleanly. A rollout drains active calls for up to `sip.terminationGracePeriodSeconds` (3600). With `podHostNetwork` and one replica the chart uses `Recreate`; with more it rolls one pod at a time (`maxSurge: 0`), because a new pod cannot bind the node's SIP port while the old one drains. Set `sip.deploymentStrategy` to override. Readiness follows the bridge's health endpoint (`sip.sip.health_port`): above `max_cpu_utilization` (0.9 by default) it answers 429, and while draining 503, so the pod leaves the Service and new inbound INVITEs go to other replicas. With a single replica inbound calls fail until the load drops; LiveKit already refuses outbound calls to a loaded bridge (`503` from `CreateSIPParticipant`) whatever the probe. Liveness only checks the SIP port over TCP, so Kubernetes never restarts a busy or draining bridge. Override either with `sip.readinessProbe` / `sip.livenessProbe`, but never point liveness at the health endpoint.
 
 ### Opt-In Call Recording (`spec.observability.autoRecord` & `egress.enabled: true`)
-Disabled by default (HIPAA-safe). Voiceplane supports two complementary opt-in recording modes:
+Disabled by default, so no call audio is stored unless you opt in. Voiceplane supports two complementary opt-in recording modes:
 1. **Transport-Agnostic Runner WAV Capture (`spec.observability.autoRecord: true` or `/start` `recordSession: true`):** Captures **16 kHz 16-bit mono** mixed caller + assistant WAV audio (capped at 20 MiB PCM / ~10.9 min per call in the runner; 25 MiB gateway upload limit) across **every** transport (LiveKit, SmallWebRTC, WebSocket, PSTN Telephony, SIP, Daily, MOQ) with in-browser playback and download via `GET /v1/sessions/{session_id}/recording/audio`. The runner uploads the WAV to the Gateway, which stores it in `gateway.recordingStorage` (the database keeps only metadata):
    - `backend: filesystem` (default) writes to `/data/recordings` on the Gateway pod. That is durable only as the SQLite PVC of a single replica.
    - `backend: s3` (any S3-compatible store) or `backend: gcs` (Google Cloud Storage, see above) is required with an external database or `gateway.replicas > 1`; otherwise `/data` is an `emptyDir` wiped on restart, or each replica serves only its own recordings. `productionGuard` refuses those combinations unless you set `gateway.recordingStorage.allowEphemeral: true` (only if you never record calls). For a private endpoint (MinIO, RustFS, Ceph), add its host to `gateway.allowedInternalHosts`.

@@ -262,6 +262,7 @@ async def test_pool_state_survives_a_redis_wipe(redis, k8s, make_pool) -> None:
     """Pool state is the pod labels: losing Redis loses no claim, slot or session route."""
     spec = VoiceAgentSpec(image="img:1", scaling=ScalingSpec(minAgents=1, maxAgents=1))
     rev = compute_revision(spec)
+    await k8s.upsert_agent("bot", spec, namespace="voiceplane-agents")
     k8s.add_pod("voiceplane-agents", "bot-1", agent="bot", revision=rev, pod_ip="10.244.0.42")
     pool = await make_pool()
     claimed = await pool.claim_pod("voiceplane-agents", "bot", spec, "sess-survive-1")
@@ -394,3 +395,67 @@ async def test_runner_shutdown_does_not_deadlock_on_second_sigterm(
     finally:
         monkeypatch.setattr(loop, "add_signal_handler", orig_add)
         monkeypatch.setattr(loop, "remove_signal_handler", orig_remove)
+
+
+async def test_session_reaper_waits_out_the_runners_own_timeout_window(redis, k8s) -> None:
+    """A live call past maxDuration is left to the runner's own timeout before being reaped."""
+    from sqlalchemy import update
+    from voiceplane_common.constants import RUNNER_MAX_DURATION_WINDOW_SECONDS
+    from voiceplane_gateway.db import SessionRow
+
+    app = create_gateway_app(
+        settings=GatewaySettings(
+            auth_mode="optional",
+            database_url="sqlite+aiosqlite:///:memory:",
+            webhook_worker_enabled=False,
+            session_reaper_interval_seconds=0,
+            session_reaper_grace_seconds=10,
+        ),
+        redis_client=redis,
+        k8s_client=k8s,
+        enforce_security=False,
+    )
+    async with app.router.lifespan_context(app):
+        ctx = app.state.ctx
+        max_dur = 600
+        ages = {
+            "sess-in-window": max_dur + RUNNER_MAX_DURATION_WINDOW_SECONDS - 10,
+            "sess-past-window": max_dur + RUNNER_MAX_DURATION_WINDOW_SECONDS + 30,
+        }
+        pods = []
+        for sid, age in ages.items():
+            await ctx.sessions.create_session(
+                session_id=sid,
+                agent_name="voice-bot",
+                namespace="voiceplane-agents",
+                pod_name=f"pod-{sid}",
+                revision="rev1",
+                transport="livekit",
+                metadata={"maxDurationSeconds": max_dur},
+            )
+            async with ctx.sessions.session_factory() as db:
+                await db.execute(
+                    update(SessionRow)
+                    .where(SessionRow.session_id == sid)
+                    .values(started_at=datetime.now(UTC) - timedelta(seconds=age))
+                )
+                await db.commit()
+            pods.append(
+                PodSummary(
+                    name=f"pod-{sid}",
+                    namespace="voiceplane-agents",
+                    agentName="voice-bot",
+                    revision="rev1",
+                    state=PodState.ACTIVE.value,
+                    podIp="10.0.0.5",
+                    sessionId=sid,
+                    ready=True,
+                    phase="Running",
+                    createdAt=datetime.now(UTC).isoformat(),
+                )
+            )
+        k8s.list_pods = AsyncMock(return_value=pods)
+
+        assert await reap_orphaned_sessions_once(ctx) == 1
+        assert (await ctx.sessions.get_session("sess-in-window")).status == "active"
+        assert (await ctx.sessions.get_session("sess-past-window")).status == "timeout"

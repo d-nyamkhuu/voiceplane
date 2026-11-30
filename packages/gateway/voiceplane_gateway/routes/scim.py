@@ -32,7 +32,7 @@ SCHEMA_RESOURCE_TYPE = "urn:ietf:params:scim:schemas:core:2.0:ResourceType"
 
 _FILTER_EQ_RE = re.compile(r'^\s*([a-zA-Z0-9_.]+)\s+eq\s+"([^"]*)"\s*$', re.IGNORECASE)
 _ALLOWED_SCIM_ROLES = frozenset({"viewer", "operator", "admin"})
-# SCIM only manages identities an IdP owns (S9): never local break-glass or OAuth2 accounts.
+# SCIM only manages identities an IdP owns: never local break-glass or OAuth2 accounts.
 _SCIM_MANAGED_PROVIDERS = ("scim", "saml")
 _EMAIL_RE = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
@@ -143,7 +143,7 @@ def _in_scope(principal: Principal, namespaces: list[str]) -> bool:
 
 
 def _scim_target_error(principal: Principal, target: Any) -> JSONResponse | None:
-    """Refuse accounts this SCIM token may not touch (S9). 404 hides out-of-scope users."""
+    """Refuse accounts this SCIM token may not touch. 404 hides out-of-scope users."""
     if target is None:
         return _scim_error(404, "User not found")
     if target.role == "system_admin":
@@ -167,7 +167,7 @@ def _scim_default_namespace(ctx: GatewayContext, principal: Principal) -> str:
 async def _validate_scim_namespaces(
     ctx: GatewayContext, principal: Principal, namespaces: list[str]
 ) -> None:
-    """Entitlements must be live tenant namespaces inside the token's scope (S9)."""
+    """Entitlements must be live tenant namespaces inside the token's scope."""
     for ns in namespaces:
         if ns == "*" or is_reserved_system_namespace(ns):
             raise _ScimInvalidValue(f"Entitlement '{ns}' is not an assignable namespace")
@@ -323,7 +323,7 @@ def _patch_changes(
 ) -> dict[str, Any]:
     """Fold RFC 7644 §3.5.2 PatchOp operations into ``update_scim_user`` keyword arguments.
 
-    Every operation is either applied or rejected (S10): an unknown or missing ``op`` is
+    Every operation is either applied or rejected: an unknown or missing ``op`` is
     ``invalidSyntax``, an unsupported path is ``invalidPath``, a bad value is ``invalidValue``
     and removing a required attribute is ``mutability``. Nothing is silently dropped, so the
     IdP never believes a change happened that did not.
@@ -540,7 +540,7 @@ async def scim_list_users(
 ) -> JSONResponse:
     """List IdP-managed users visible to this token.
 
-    DB-6: the tenant scope (every namespace of the user inside the token's namespaces) is
+    The tenant scope (every namespace of the user inside the token's namespaces) is
     evaluated in SQL, so a scoped token pages through all of its users with an exact
     ``totalResults`` instead of filtering the first 10,000 in Python. Paging is by
     ``startIndex``/``count`` (RFC 7644) or, with ``cursor`` (RFC 9865; send an empty value
@@ -580,8 +580,8 @@ async def scim_list_users(
                 400, f"Unsupported filter attribute '{attr}'", scim_type="invalidFilter"
             )
 
-    # Only IdP-managed accounts inside this token's tenants are visible (S9).
-    # SCIM never exposes or modifies system_admin accounts, even for wildcard ('*') tokens (L-6).
+    # Only IdP-managed accounts inside this token's tenants are visible.
+    # SCIM never exposes or modifies system_admin accounts, even for wildcard ('*') tokens.
     wildcard = "*" in principal.allowed_namespaces
     page, total = await ctx.sessions.list_users_paginated(
         email=email_filter,

@@ -525,7 +525,7 @@ dashboard:
   # e.g. secret.reloader.stakater.com/reload: "<existingSecret>" to restart on Secret rotation
   podAnnotations: {}
 
-# Redis/Valkey client settings shared by the gateway, operator, LiveKit SIP (and, through the
+# Redis/Valkey client settings shared by the gateway, LiveKit SIP (and, through the
 # literal values below, livekit-server and egress). The bundled server is the "valkey" subchart.
 redis:
   # External Redis/Valkey (ElastiCache, Memorystore, ...): redis://host:port/db, or rediss:// for
@@ -904,7 +904,7 @@ sip:
       cpu: 1000m
       memory: 1Gi
 
-# LiveKit Egress (opt-in S3 / GCS call recording; disabled by default for HIPAA): the official
+# LiveKit Egress (opt-in S3 / GCS call recording; disabled by default): the official
 # chart (https://helm.livekit.io, egress). Everything under this key is passed to it unchanged.
 # Like livekit-server it renders its "egress" block into a plain ConfigMap without templating:
 # api_key/api_secret, ws_url and redis are literals (validated against this chart at render time)
@@ -1066,7 +1066,8 @@ networkPolicy:
   apiServerPorts: [443, 6443]
   # Extra private CIDRs the gateway may reach (on-prem LLM/STT endpoints, webhooks, external DB).
   gatewayAllowedEgressCidrs: []
-  # Extra CIDRs the operator may reach (e.g. an external Redis).
+  # Extra CIDRs the operator may reach. Rarely needed: it talks only to the Kubernetes API and
+  # the gateway (it keeps no Redis connection).
   operatorAllowedEgressCidrs: []
   # Deny all ingress and egress in the release namespace except what the per-component policies
   # allow (gateway, operator, redis, dashboard, livekit, livekit-sip, livekit-egress, coturn).

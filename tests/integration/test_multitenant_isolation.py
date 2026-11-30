@@ -86,7 +86,7 @@ async def test_multitenant_isolation_regression_suite(
         namespace="*",
     )
 
-    # M12: tenant operations only target registered projects
+    # Tenant operations only target registered projects
     await store.create_project(name="team-a", namespace="team-a")
     await store.create_project(name="team-b", namespace="team-b")
 
@@ -352,7 +352,6 @@ async def test_namespace_rbac_projects_webhooks_and_analytics(
         assert default_agents.status_code == 403
 
 
-# Security remediation, finding C-3, C-4, H-1, H-2, H-3, H-6, H-7, H-9, H-10.
 async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
     tmp_path: Path, gateway_app, asgi_client, login, k8s, redis, store
 ) -> None:
@@ -360,7 +359,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
         "OPENAI_API_KEY": "sk-super-secret-do-not-exfiltrate"
     }
     await store.init_db()
-    # M12: tenant routes only serve registered projects
+    # Tenant routes only serve registered projects
     await store.create_project(name="team-sales", namespace="team-sales")
     await store.create_project(name="team-hr", namespace="team-hr")
     app = gateway_app(
@@ -374,10 +373,10 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
     )
 
     async with app.router.lifespan_context(app):
-        # H-9: default auth_mode must be "enforced"
+        # Default auth_mode must be "enforced"
         assert app.state.ctx.settings.auth_mode == "enforced"
         async with asgi_client(app) as client:
-            # H-6: CORS must not reflect evil origin with credentials
+            # CORS must not reflect evil origin with credentials
             cors_resp = await client.options(
                 "/auth/config",
                 headers={
@@ -421,7 +420,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
             op_hdr = await login(client, "salesop@sec.local", "UserPassword123!")
             vw_hdr = await login(client, "salesview@sec.local", "UserPassword123!")
 
-            # C-3: Org admin CANNOT create system_admin, grant *, or modify/delete system_admin
+            # Org admin CANNOT create system_admin, grant *, or modify/delete system_admin
             assert (
                 await client.post(
                     "/v1/admin/users",
@@ -457,7 +456,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
                 )
             ).status_code == 403
 
-            # C-3: Operator CANNOT mint public system_admin key or key for team-hr
+            # Operator CANNOT mint public system_admin key or key for team-hr
             assert (
                 await client.post(
                     "/v1/api-keys",
@@ -478,7 +477,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
                 )
             ).status_code == 403
 
-            # C-3: Operator CANNOT revoke a system_admin API key
+            # Operator CANNOT revoke a system_admin API key
             sys_key_id = (
                 await client.post(
                     "/v1/api-keys",
@@ -490,7 +489,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
                 await client.delete(f"/v1/api-keys/{sys_key_id}", headers=op_hdr)
             ).status_code == 403
 
-            # C-2: Deploying agent/secret in voiceplane-system or kube-system is blocked
+            # Deploying agent/secret in voiceplane-system or kube-system is blocked
             assert (
                 await client.post(
                     "/v1/agents",
@@ -510,7 +509,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
                 )
             ).status_code == 403
 
-            # C-4: Viewer blocked from /secrets, /providers, and /providers/{id}/models;
+            # Viewer blocked from /secrets, /providers, and /providers/{id}/models;
             # operator cannot exfiltrate stored key or read control-plane secrets
             assert (
                 await client.get("/v1/secrets?namespace=team-sales", headers=vw_hdr)
@@ -538,7 +537,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
             )
             assert exfil.status_code == 400
 
-            # H-1 & H-3: Tenant operator cannot create wildcard (*) or SSRF webhook
+            # Tenant operator cannot create wildcard (*) or SSRF webhook
             assert (
                 await client.post(
                     "/v1/webhooks",
@@ -562,7 +561,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
                 )
             ).status_code == 400
 
-            # H-1: Cross-tenant session, analytics, recording, and SIP isolation
+            # Cross-tenant session, analytics, recording, and SIP isolation
             await store.create_session(
                 "sess-hr-1",
                 "hr-bot",
@@ -601,7 +600,7 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
             # Cluster-global SIP endpoints require system_admin
             assert (await client.get("/v1/sip/trunks", headers=op_hdr)).status_code == 403
 
-            # H-2: Session proxy blocks internal runner control endpoints & cross-tenant access
+            # Session proxy blocks internal runner control endpoints & cross-tenant access
             k8s.add_pod(
                 "team-sales",
                 "sales-pod-1",
@@ -639,7 +638,6 @@ async def test_rbac_escalation_ssrf_tenancy_proxy_and_cors(
             ).status_code == 403
 
 
-# Combined security review 2026-11-24, finding M12.
 async def test_project_deletion_revokes_grants(store) -> None:
     await store.init_db()
     project = await store.create_project(name="acme", namespace="acme")
@@ -658,27 +656,26 @@ async def test_project_deletion_revokes_grants(store) -> None:
     assert await store.list_webhooks() == []
 
 
-# Security remediation, finding H-7.
 async def test_livekit_room_namespacing_and_collision_prevention(
     tmp_path: Path, gateway_app, asgi_client, k8s, redis, store
 ) -> None:
     spec = VoiceAgentSpec(image="repo/bot:v1")
     await k8s.upsert_agent("voice", spec, namespace="team-sales")
     await store.init_db()
-    # M12: tenant routes only serve registered projects
+    # Tenant routes only serve registered projects
     await store.create_project(name="team-sales", namespace="team-sales")
     await store.create_project(name="team-hr", namespace="team-hr")
     app = gateway_app(
         auth_mode="enforced",
         public_api_keys="pub-1",
-        # M8: static keys only act in explicitly configured namespaces
+        # Static keys only act in explicitly configured namespaces
         static_key_namespaces="team-sales",
         internal_auth_secret="h7-internal-master-secret-0123456789",
         jwt_secret="h7-jwt-secret-32-chars-minimum-ok",
         dashboard_dist_dir=str(tmp_path / "no-dist"),
     )
     async with app.router.lifespan_context(app):
-        # Pre-occupy room "team-sales_vip-room" in Redis (namespace and room joined by "_", C4)
+        # Pre-occupy room "team-sales_vip-room" in Redis (namespace and room joined by "_")
         await redis.set("voiceplane:lkroom:team-sales_vip-room", "other-session-id", ex=300)
         # Mock pool.claim_pod to avoid needing live runner
         from voiceplane_gateway.pool_manager import ClaimedPod
@@ -697,7 +694,6 @@ async def test_livekit_room_namespacing_and_collision_prevention(
             assert conflict.status_code == 409
 
 
-# Post-remediation review 2026-11-24, finding C4.
 def test_livekit_room_prefix_is_unambiguous() -> None:
     from voiceplane_gateway.routes.public import livekit_room_for
 

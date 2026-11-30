@@ -425,7 +425,7 @@ async def test_saml_sso_and_scim_provisioning_end_to_end(
         alice_client = asgi_client(app)
         req_id = await _start_saml_login(alice_client)
 
-        # A response for Alice's request, replayed from another browser, is refused (A3).
+        # A response for Alice's request, replayed from another browser, is refused.
         other_browser_saml = _build_signed_saml_response(
             idp_key=idp_key,
             idp_cert_pem=idp_cert_pem,

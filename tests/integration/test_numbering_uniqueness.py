@@ -1,4 +1,4 @@
-"""Revision and timeline numbering stay unique across gateway replicas (C2): the indexes are
+"""Revision and timeline numbering stay unique across gateway replicas: the indexes are
 unique, writers retry on collision, and the 0008 migration renumbers pre-existing duplicates."""
 
 from __future__ import annotations

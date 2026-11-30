@@ -17,7 +17,7 @@ LABEL_STATE = "voiceplane.io/state"
 LABEL_SESSION_ID = "voiceplane.io/session-id"
 LABEL_SECRET_TYPE = "voiceplane.io/secret-type"
 # Marks namespaces the platform provisioned for tenants. The gateway only operates in (and the
-# admission policy only lets it bind roles in) namespaces carrying this label (H2, M1).
+# admission policy only lets it bind roles in) namespaces carrying this label.
 LABEL_TENANT_NAMESPACE = "voiceplane.io/tenant"
 AGENT_NETWORK_POLICY_NAME = "voiceplane-agents-isolation"
 AGENT_ACTIVE_PDB_NAME = "voiceplane-active-calls-pdb"
@@ -34,7 +34,7 @@ def code_configmap_name(agent_name: str) -> str:
 
 
 # "voiceplane-code-" plus a hyphen: an agent name (a DNS name) never starts with "-", so no
-# code_configmap_name() result can begin with this prefix (SPEC-3).
+# code_configmap_name() result can begin with this prefix.
 _CANARY_CODE_PREFIX = "voiceplane-code--"
 
 
@@ -42,7 +42,7 @@ def canary_code_configmap_name(agent_name: str) -> str:
     """Managed ConfigMap name for an agent's canary bot.py (collision-safe 63-char DNS label).
 
     ``voiceplane-code--<agent>-canary``: the double hyphen means the canary of ``foo`` can
-    never be the stable ConfigMap of an agent called ``foo-canary`` (SPEC-3). Agents deployed
+    never be the stable ConfigMap of an agent called ``foo-canary``. Agents deployed
     before this change may still reference :func:`legacy_canary_code_configmap_name`.
     """
     full = f"{_CANARY_CODE_PREFIX}{agent_name}".rstrip("-")
@@ -53,7 +53,7 @@ def canary_code_configmap_name(agent_name: str) -> str:
 
 
 def legacy_canary_code_configmap_name(agent_name: str) -> str:
-    """The canary ConfigMap name used before SPEC-3 (``voiceplane-code-<agent>-canary``).
+    """The canary ConfigMap name used before the rename (``voiceplane-code-<agent>-canary``).
 
     It can equal ``code_configmap_name(f"{agent_name}-canary")``, i.e. another agent's stable
     code. Only read it for canaries that already reference it, and only delete it after
@@ -78,6 +78,14 @@ DEFAULT_SYSTEM_NAMESPACE = "voiceplane-system"
 
 # RBAC role hierarchy shared by the gateway's authorization checks and the key-owner scope check.
 ROLE_LEVEL: dict[str, int] = {"viewer": 1, "operator": 2, "admin": 3, "system_admin": 4}
+
+# How long after a session's claim the runner's own maxDuration timeout can still be running:
+# its timer starts at activation, which for WebSocket/WebRTC follows the client connect (up to
+# VOICEPLANE_CONNECT_TIMEOUT_SECONDS, 45 s), and its timeout then flushes the timeline, uploads
+# the recording and calls back (about 100 s at most). The backstops wait past this window, in
+# order: the gateway's session reaper (records `timeout`, stops the runner), then the
+# operator's pod watchdog (deletes the pod) for a runner that hangs.
+RUNNER_MAX_DURATION_WINDOW_SECONDS = 45 + 100
 
 # Namespaces reserved for Kubernetes / Voiceplane control plane; agent workloads and
 # tenant secrets must never be deployed into or mutated within these namespaces.

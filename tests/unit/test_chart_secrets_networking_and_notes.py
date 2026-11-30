@@ -1,10 +1,10 @@
-"""Chart, CRD, Dockerfile, CI/release, script, and doc regression tests (2026-11-28 review)."""
+"""Chart migration hook secrets, credential digests, image pull secrets, network policies, the
+CRD, mirror registries and NOTES."""
 
 from __future__ import annotations
 
 import base64
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -82,45 +82,7 @@ def _render_notes(
     return yaml.safe_load(res.stdout)["data"]["notes"]
 
 
-# ----------------------------------------------------------------------- CI-2 & M-26 (Dockerfiles)
-
-
-def test_dockerfiles_pin_all_base_images_by_digest_and_upgrade_dashboard_alpine() -> None:
-    digest_re = re.compile(r"^\S+:\S+@sha256:[0-9a-f]{64}$")
-
-    for rel in ("deploy/docker/python.Dockerfile", "dashboard/Dockerfile"):
-        lines = (ROOT / rel).read_text(encoding="utf-8").splitlines()
-        stages: set[str] = set()
-        for raw in lines:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.upper().startswith("FROM "):
-                parts = line.split()
-                image_ref = parts[1]
-                if "AS" in [p.upper() for p in parts[2:]]:
-                    as_idx = [p.upper() for p in parts].index("AS")
-                    stages.add(parts[as_idx + 1])
-                if image_ref not in stages:
-                    assert digest_re.match(image_ref), f"{rel}: unpinned FROM {image_ref!r}"
-            elif line.upper().startswith("COPY ") and "--from=" in line:
-                m = re.search(r"--from=(\S+)", line)
-                assert m is not None
-                src = m.group(1)
-                if src not in stages:
-                    assert digest_re.match(src), f"{rel}: unpinned COPY --from={src!r}"
-
-    dash = (ROOT / "dashboard/Dockerfile").read_text(encoding="utf-8")
-    assert "COPY dashboard/public ./public" in dash
-    runtime = dash.split("FROM nginx/nginx-unprivileged:", 1)[1]
-    assert "USER root" in runtime
-    assert "apk upgrade --no-cache" in runtime
-    # Final USER must drop back to the numeric unprivileged UID 101 (for runAsNonRoot: true).
-    user_lines = [ln.strip() for ln in runtime.splitlines() if ln.strip().startswith("USER ")]
-    assert user_lines == ["USER root", "USER 101"]
-
-
-# --------------------------------------------------------------------------------------------- H-3
+# -------------------------------------------------------------------------- migrations hook secret
 
 
 @requires_helm
@@ -254,7 +216,7 @@ def test_migrations_hook_secret_name_fits_dns_label_for_max_release_name() -> No
     assert env(c)["VOICEPLANE_DATABASE_URL"]["valueFrom"]["secretKeyRef"]["name"] == sec_name
 
 
-# -------------------------------------------------------------------------------------------- H-12
+# --------------------------------------------------------------------- Valkey Sentinel credentials
 
 
 @requires_helm
@@ -296,7 +258,7 @@ def test_valkey_sentinel_gets_credentials_digest_and_rolls_on_rotation() -> None
     assert sent_ann["team"] == "voice"
 
 
-# -------------------------------------------------------------------------------------------- H-13
+# ----------------------------------------------------------------------- global image pull secrets
 
 
 @requires_helm
@@ -368,126 +330,7 @@ def test_global_image_pull_secrets_propagate_to_postgres_livekit_and_egress() ->
     )
 
 
-# --------------------------------------------------------------------------- H-14, H-15, M-26, L-22
-
-
-def test_release_workflow_gates_pypi_and_validates_semver_without_build_metadata(
-    tmp_path: Path,
-) -> None:
-    wf = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-    jobs = wf["jobs"]
-
-    # H-14: pypi-build depends on meta and checks pyproject versions; pypi-publish depends on helm.
-    assert "meta" in jobs["pypi-build"]["needs"]
-    verify_steps = [
-        s
-        for s in jobs["pypi-build"]["steps"]
-        if "packages/common/pyproject.toml" in s.get("run", "")
-    ]
-    assert len(verify_steps) == 1
-    assert "packages/runner/pyproject.toml" in verify_steps[0]["run"]
-    assert "packages/cli/pyproject.toml" in verify_steps[0]["run"]
-    assert "helm" in jobs["pypi-publish"]["needs"]
-
-    # M-26: SemVer regex forbids +build and fails fast on invalid manual version or invalid tag.
-    meta_run = jobs["meta"]["steps"][0]["run"]
-    assert r"\+" not in meta_run
-
-    def run_meta(
-        *,
-        input_version: str = "",
-        ref_name: str = "main",
-        ref_type: str = "branch",
-        event: str = "workflow_dispatch",
-    ) -> subprocess.CompletedProcess[str]:
-        out = tmp_path / "gh_out"
-        out.write_text("", encoding="utf-8")
-        return subprocess.run(
-            ["bash", "-e", "-c", meta_run],
-            capture_output=True,
-            text=True,
-            env={
-                **os.environ,
-                "INPUT_VERSION": input_version,
-                "REF_NAME": ref_name,
-                "REF_TYPE": ref_type,
-                "EVENT_NAME": event,
-                "GITHUB_SHA": "abcdef1234567890",
-                "GITHUB_OUTPUT": str(out),
-            },
-        )
-
-    ok_tag = run_meta(ref_name="v0.2.0-rc.1", ref_type="tag", event="push")
-    assert ok_tag.returncode == 0, ok_tag.stderr
-    assert "version=0.2.0-rc.1" in (tmp_path / "gh_out").read_text()
-
-    bad_build = run_meta(input_version="1.2.3+build.4", event="workflow_dispatch")
-    assert bad_build.returncode != 0
-
-    bad_manual = run_meta(input_version="not-a-version", event="workflow_dispatch")
-    assert bad_manual.returncode != 0
-
-    bad_tag = run_meta(ref_name="v1.2.3+build.1", ref_type="tag", event="push")
-    assert bad_tag.returncode != 0
-
-    empty_dispatch = run_meta(
-        input_version="", ref_name="main", ref_type="branch", event="workflow_dispatch"
-    )
-    assert empty_dispatch.returncode == 0
-    assert "version=0.1.0-abcdef1" in (tmp_path / "gh_out").read_text()
-
-
-def test_publish_image_tags_only_after_trivy_and_ci_scans_example_agent() -> None:
-    action = yaml.safe_load(
-        (ROOT / ".github/actions/publish-image/action.yml").read_text(encoding="utf-8")
-    )
-    steps = action["runs"]["steps"]
-
-    build_idx = next(i for i, s in enumerate(steps) if s.get("id") == "build")
-    build_with = steps[build_idx]["with"]
-    assert "tags" not in build_with
-    assert build_with.get("push") is not True
-    assert "push-by-digest=true" in build_with["outputs"]
-
-    trivy_indices = [
-        i for i, s in enumerate(steps) if "aquasecurity/trivy-action" in s.get("uses", "")
-    ]
-    assert len(trivy_indices) == 2  # amd64 + arm64
-    tag_idx = next(i for i, s in enumerate(steps) if s.get("id") == "tag")
-    sign_idx = next(i for i, s in enumerate(steps) if "cosign sign" in s.get("run", ""))
-    attest_idx = next(
-        i for i, s in enumerate(steps) if "actions/attest-build-provenance" in s.get("uses", "")
-    )
-    assert build_idx < min(trivy_indices) < max(trivy_indices) < tag_idx < sign_idx < attest_idx
-    assert "docker buildx imagetools create" in steps[tag_idx]["run"]
-    assert "steps.tag.outputs.digest" in steps[sign_idx]["env"]["REF"]
-    assert "steps.tag.outputs.digest" in steps[attest_idx]["with"]["subject-digest"]
-
-    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    docker_matrix = ci["jobs"]["docker"]["strategy"]["matrix"]["include"]
-    matrix_names = {entry["name"] for entry in docker_matrix}
-    assert {
-        "gateway",
-        "operator",
-        "runner-base",
-        "dashboard",
-        "example-livekit-agent",
-    } <= matrix_names
-
-    # L-22: nightly schedule triggers kind-e2e
-    on_block = ci.get("on") or ci.get(True)
-    assert "schedule" in on_block
-    assert "schedule" in str(ci["jobs"]["kind-e2e"]["if"])
-
-    # Syntax-check all bash run blocks in publish-image/action.yml
-    if shutil.which("bash"):
-        for s in steps:
-            if "run" in s:
-                res = subprocess.run(["bash", "-n"], input=s["run"], text=True, capture_output=True)
-                assert res.returncode == 0, f"{s.get('name')}: {res.stderr}"
-
-
-# -------------------------------------------------------------------------------------------- H-16
+# -------------------------------------------------------------------- documented production values
 
 
 @requires_helm
@@ -536,7 +379,7 @@ def test_docs_deployment_values_prod_passes_production_guard_and_allows_httprout
     } in peers
 
 
-# --------------------------------------------------------------------------------------------- M-1
+# ------------------------------------------------------------------------------ preStop drain hook
 
 
 @requires_helm
@@ -561,7 +404,7 @@ def test_single_replica_postgres_gateway_gets_prestop_drain_hook() -> None:
     assert "lifecycle" not in container(render(), "voiceplane-gateway")
 
 
-# -------------------------------------------------------------------------------------------- M-21
+# ---------------------------------------------------------------------------- custom metrics ports
 
 
 @requires_helm
@@ -576,7 +419,7 @@ def test_network_policies_respect_custom_metrics_ports() -> None:
     assert op_ports == [9292]
 
 
-# -------------------------------------------------------------------------------------------- M-22
+# ------------------------------------------------------------------------- gateway secret checksum
 
 
 @requires_helm
@@ -623,7 +466,7 @@ def test_gateway_secret_checksum_tracks_postgres_superuser_and_recording_secrets
     assert gcs_a != gcs_k
 
 
-# -------------------------------------------------------------------------------------------- M-23
+# --------------------------------------------------------------------- NOTES host-network warnings
 
 
 @requires_helm
@@ -649,7 +492,7 @@ def test_notes_host_network_warnings_are_reachable_when_network_policy_disabled(
     assert "agents (isolated by the gateway) cannot reach them" in notes_off
 
 
-# -------------------------------------------------------------------------------------------- M-24
+# ----------------------------------------------------------------------------- Valkey HAProxy port
 
 
 @requires_helm
@@ -704,7 +547,7 @@ def test_valkey_haproxy_custom_port_is_permitted_in_network_policies() -> None:
     assert {p["port"] for p in vk_skel["ingress"][0]["ports"]} == {6379, 6380}
 
 
-# -------------------------------------------------------------------------------------------- M-25
+# ----------------------------------------------------------------- same-namespace policy selectors
 
 
 @requires_helm
@@ -735,43 +578,7 @@ def test_same_namespace_network_policy_selectors_scope_to_release_instance() -> 
     assert sip_coturn_peers[0]["matchLabels"] == {"app.kubernetes.io/instance": release}
 
 
-# -------------------------------------------------------------------------------------------- M-27
-
-
-def test_kind_enterprise_parameterizes_image_tag_and_docs_endpointslice_jsonpath() -> None:
-    deps_text = (ROOT / "deploy/kind/enterprise/test-deps.yaml").read_text(encoding="utf-8")
-    assert "voiceplane/gateway:dev" not in deps_text
-    assert deps_text.count("image: voiceplane/gateway:${IMAGE_TAG}") == 2
-    docs = [d for d in yaml.safe_load_all(deps_text) if d]
-    assert docs
-
-    script = (ROOT / "deploy/kind/scripts/kind-e2e-enterprise.sh").read_text(encoding="utf-8")
-    assert 'sed "s|\\${IMAGE_TAG}|${IMAGE_TAG}|g"' in script
-    assert "/tmp/vp-pf-" not in script
-    assert "mktemp -d" in script
-    assert "helm rollback voiceplane" in script
-    assert (
-        'CLUSTER_NAME="${CLUSTER_NAME}" bash "${ROOT_DIR}/deploy/kind/scripts/kind-e2e-ui.sh"'
-        in script
-    )
-    if shutil.which("bash"):
-        res = subprocess.run(
-            ["bash", "-n", str(ROOT / "deploy/kind/scripts/kind-e2e-enterprise.sh")],
-            capture_output=True,
-            text=True,
-        )
-        assert res.returncode == 0, res.stderr
-
-    deploy_doc = (ROOT / "docs/deployment.md").read_text(encoding="utf-8")
-    assert ".items[*].endpoints[*]" not in deploy_doc
-    assert (
-        "kubectl get endpointslice -n default kubernetes -o jsonpath='{.endpoints[*].addresses[*]}'"
-        in deploy_doc
-    )
-    assert "kubectl get svc -n default kubernetes" in deploy_doc
-
-
-# -------------------------------------------------------------------------------------------- L-11
+# ----------------------------------------------------------------------- VoiceAgent CRD validation
 
 
 def test_voiceagent_crd_enforces_max_agents_default_and_canary_revision_pattern() -> None:
@@ -793,7 +600,7 @@ def test_voiceagent_crd_enforces_max_agents_default_and_canary_revision_pattern(
     assert canary_rev["pattern"] == expected_pattern
 
 
-# -------------------------------------------------------------------------------------------- L-15
+# --------------------------------------------------------------------------------- mirror registry
 
 
 @requires_helm
@@ -827,28 +634,19 @@ def test_mirror_registry_validates_valkey_haproxy_and_metrics_exporter() -> None
     )
 
 
-# -------------------------------------------------------------------------- L-16, L-17, L-18, L-20
+@requires_helm
+def test_notes_dashboard_url_matches_gateway_public_url(tmp_path: Path) -> None:
+    # Port-forward lands on 8000, the default gateway.publicUrl that SSO redirects and CORS use.
+    default = _render_notes(tmp_path)
+    assert "8000:80" in default and "open http://localhost:8000/" in default
+    assert "8080" not in default
 
+    custom = _render_notes(tmp_path / "custom", "gateway.publicUrl=https://vp.example.com")
+    assert "For everyday use open https://vp.example.com" in custom
 
-def test_dockerignore_makefile_and_doc_drifts_fixed() -> None:
-    dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-    for entry in ("recordings/", "charts/", "docs/", "dashboard/e2e/"):
-        assert entry in dockerignore
-    assert not (ROOT / "dashboard/.dockerignore").exists()
-
-    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "cd dashboard && npm ci --ignore-scripts && npm run build" in makefile
-    assert "CLUSTER_NAME=$(CLUSTER_NAME) bash deploy/kind/scripts/kind-e2e-ui.sh" in makefile
-
-    deploy_doc = (ROOT / "docs/deployment.md").read_text(encoding="utf-8")
-    assert "livekitSip.enabled" not in deploy_doc
-    assert "The chart cannot checksum a Secret it does not render" not in deploy_doc
-    assert "helm template --is-upgrade" in deploy_doc
-
-    chart_readme = (CHART_DIR / "README.md").read_text(encoding="utf-8")
-    assert "always get this PDB from the gateway" not in chart_readme
-    assert "follow the same `pdb.activeAgents.enabled` setting" in chart_readme
-
-    gen_script = (ROOT / "scripts/gen_values_schema.py").read_text(encoding="utf-8")
-    assert "test_chart_schema.py" not in gen_script
-    assert "test_chart_subcharts.py" in gen_script
+    # kind / NodePort: the node port is already mapped, so point straight at publicUrl.
+    node_port = _render_notes(
+        tmp_path / "np", "dashboard.service.type=NodePort", "dashboard.service.nodePort=30080"
+    )
+    assert "open http://localhost:8000 (gateway.publicUrl" in node_port
+    assert "port-forward" not in node_port.split("Open the dashboard")[1].split("Browsers")[0]

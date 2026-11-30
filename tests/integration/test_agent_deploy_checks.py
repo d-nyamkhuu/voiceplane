@@ -15,7 +15,6 @@ def k8s(k8s):
     return k8s
 
 
-# Post-remediation review 2026-11-24, finding B1.
 async def test_secret_type_check_on_every_writer(hardened_gateway, asgi_client, login) -> None:
     async with hardened_gateway() as (app, _store), asgi_client(app) as admin:
         await login(admin, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)
@@ -72,7 +71,6 @@ async def test_secret_type_check_on_every_writer(hardened_gateway, asgi_client, 
         assert [rv["note"] for rv in revs] == ["Initial deploy"]
 
 
-# Post-remediation review 2026-11-24, finding B1.
 async def test_rollback_revalidates_stored_spec(hardened_gateway, asgi_client, login, k8s) -> None:
     async with hardened_gateway() as (app, _store), asgi_client(app) as admin:
         await login(admin, HARDENED_ADMIN_EMAIL, HARDENED_ADMIN_PASSWORD)
@@ -98,7 +96,6 @@ async def test_rollback_revalidates_stored_spec(hardened_gateway, asgi_client, l
         assert r.status_code == 400, r.text
 
 
-# Post-remediation review 2026-11-24, finding B1.
 async def test_max_agents_quota_blocks_new_agents_but_allows_updates(
     hardened_gateway, asgi_client, login
 ) -> None:

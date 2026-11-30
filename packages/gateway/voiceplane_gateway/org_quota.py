@@ -1,4 +1,4 @@
-"""Atomic per-organization concurrent-session reservations (SPEC-4).
+"""Atomic per-organization concurrent-session reservations.
 
 The sorted set holds every running and starting session of an organization (seeded from the
 database once, see :func:`ensure_seeded`); ``max(set size, db count)`` is compared against the
@@ -42,7 +42,7 @@ end
 return {1, used + 1}
 """
 
-# Monotonically extend a key's expiry without shrinking an existing longer TTL (M-5).
+# Monotonically extend a key's expiry without shrinking an existing longer TTL.
 # KEYS[1] = key; ARGV = now, target_exp
 _EXTEND_EXPIREAT_LUA = """
 local target_exp = math.floor(tonumber(ARGV[2]))

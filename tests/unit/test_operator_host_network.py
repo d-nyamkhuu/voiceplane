@@ -437,3 +437,29 @@ async def test_no_nodes_means_no_policies(monkeypatch: pytest.MonkeyPatch) -> No
     await _sync(cluster).sync_once()
     assert cluster.policies == {}
     assert hn.build_policy_spec(SKELETONS["tenant"], set()) is None
+
+
+def test_external_ip_only_node_fallback() -> None:
+    ext_only_node = {
+        "metadata": {"name": "vps-node", "annotations": {}},
+        "status": {
+            "addresses": [
+                {"type": "Hostname", "address": "vps-node"},
+                {"type": "ExternalIP", "address": "198.51.100.42"},
+            ]
+        },
+    }
+    assert node_addresses(ext_only_node) == {"198.51.100.42/32"}
+
+    # When InternalIP IS present, ExternalIP is still NOT added.
+    both_node = {
+        "metadata": {"name": "cloud-node", "annotations": {}},
+        "status": {
+            "addresses": [
+                {"type": "InternalIP", "address": "10.20.0.5"},
+                {"type": "ExternalIP", "address": "198.51.100.42"},
+            ]
+        },
+    }
+    assert node_addresses(both_node) == {"10.20.0.5/32"}
+    assert hn.discover_cidrs([ext_only_node, both_node]) == {"198.51.100.42/32", "10.20.0.5/32"}

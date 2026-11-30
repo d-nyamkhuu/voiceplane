@@ -334,7 +334,7 @@ async def test_whip_rfc9725_end_to_end_via_gateway_proxy(
             await pc.setLocalDescription(offer)
 
             whip_path = data["whipUrl"].replace("http://gateway.test", "")
-            # C3: the session proxy takes the per-session token as Bearer (never a cookie)
+            # The session proxy takes the per-session token as Bearer (never a cookie)
             session_auth = {"Authorization": f"Bearer {data['sessionToken']}"}
             no_token = await client.post(
                 whip_path,

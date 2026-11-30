@@ -1,4 +1,4 @@
-"""Call-transfer target validation shared by the session API and the agent CRD (S1)."""
+"""Call-transfer target validation shared by the session API and the agent CRD."""
 
 from __future__ import annotations
 

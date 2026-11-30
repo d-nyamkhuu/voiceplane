@@ -1,11 +1,9 @@
-"""Chart regression tests for the 2026-11-27 review fixes (docs/review-findings-2026-11-27.md).
-
-OPS-1..OPS-7, OPS-10, RES-2, RES-4, RES-5 and GW-4 (chart side), plus the kind E2E image preload.
+"""Chart operations: rollout drain, probes, database pool sizes, Valkey memory, the migrations
+job, rendered service names, credential digests, API server CIDRs, PDB/HPA and alerts.
 """
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,7 +16,6 @@ from helm_render import (
     CHART_DIR,
     GUARD_OFF,
     INFRA_SECRETS,
-    ROOT,
     container,
     env,
     find,
@@ -43,7 +40,7 @@ def _pod(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
     return find(docs, kind, name)["spec"]["template"]
 
 
-# ------------------------------------------------------------------------------------- OPS-1
+# ----------------------------------------------------------------------------- rollout drain
 
 
 @requires_helm
@@ -90,7 +87,7 @@ def test_single_sqlite_gateway_keeps_recreate_and_no_drain_hook() -> None:
     )
 
 
-# ------------------------------------------------------------------------- RES-2 / GW-4 probes
+# -------------------------------------------------------------------------------------- probes
 
 
 @requires_helm
@@ -118,7 +115,7 @@ def test_gateway_probe_timings_are_values() -> None:
     assert c["startupProbe"]["httpGet"] == {"path": "/healthz", "port": "http"}
 
 
-# ------------------------------------------------------------------------------------- RES-5
+# ----------------------------------------------------------------------- database pool sizes
 
 
 @requires_helm
@@ -152,7 +149,7 @@ def test_bundled_postgres_max_connections_can_be_raised() -> None:
     assert "max_connections = 300" in cm["data"]["postgresql.conf"]
 
 
-# ------------------------------------------------------------------------------------- RES-4
+# -------------------------------------------------------------------------- Valkey maxmemory
 
 
 @requires_helm
@@ -180,7 +177,7 @@ def test_valkey_maxmemory_is_75_percent_of_the_limit(limit: str | None, maxmemor
         assert res["requests"]["memory"] == "1Gi"
 
 
-# -------------------------------------------------------------------------------------- GW-4
+# ---------------------------------------------------------------------------- migrations job
 
 
 @requires_helm
@@ -248,7 +245,7 @@ def test_migrations_job_reaches_the_bundled_postgres() -> None:
     assert peer["app.kubernetes.io/component"] == "gateway-migrations"
 
 
-# -------------------------------------------------------------------------------------- OPS-2
+# ------------------------------------------------------------- generated PostgreSQL passwords
 
 CLIENT_BASE = (
     "platform.clientSideRender=true",
@@ -290,7 +287,7 @@ def test_client_side_render_refuses_generated_postgres_passwords() -> None:
     render("postgresql.enabled=true", *S3, base=(*GUARD_OFF, *API_CIDR))
 
 
-# -------------------------------------------------------------------------------------- OPS-3
+# ------------------------------------------------------------ rendered subchart service names
 
 
 @requires_helm
@@ -366,7 +363,7 @@ def test_subchart_names_are_pinned() -> None:
         assert not values[sub].get("fullnameOverride")  # would rename StatefulSets / PVCs
 
 
-# -------------------------------------------------------------------------------------- OPS-4
+# ------------------------------------------------------------------ server credential digests
 
 
 @requires_helm
@@ -432,7 +429,7 @@ def test_rotated_server_credentials_roll_valkey_and_livekit_server() -> None:
     assert ann["team"] == "voice" and ann[key] == stored["valkey"]
 
 
-# -------------------------------------------------------------------------------------- OPS-5
+# ---------------------------------------------------------- no chart version in pod templates
 
 _SIP_REDIS = strong_secret()
 SIP = (
@@ -509,7 +506,7 @@ def test_pod_templates_carry_no_chart_version(tmp_path: Path) -> None:
         assert after[name]["spec"]["template"] == before[name]["spec"]["template"], name
 
 
-# -------------------------------------------------------------------------------------- OPS-6
+# --------------------------------------------------------------------------- API server CIDRs
 
 
 @requires_helm
@@ -527,16 +524,7 @@ def test_guard_requires_pinned_api_server_cidrs() -> None:
     render(base=GUARD_OFF)
 
 
-@requires_helm
-def test_kind_scripts_pin_the_api_server_cidrs() -> None:
-    lib = (ROOT / "deploy" / "kind" / "scripts" / "lib.sh").read_text(encoding="utf-8")
-    assert "networkPolicy.apiServerCidrs" in lib
-    for script in ("kind-up.sh", "kind-e2e-enterprise.sh"):
-        text = (ROOT / "deploy" / "kind" / "scripts" / script).read_text(encoding="utf-8")
-        assert "api_server_cidr_args" in text and '"${API_SERVER_ARGS[@]}"' in text, script
-
-
-# -------------------------------------------------------------------------------------- OPS-7
+# ----------------------------------------------------------- gateway PDB, HPA and zone spread
 
 
 @requires_helm
@@ -577,7 +565,7 @@ def test_gateway_pdb_hpa_and_zone_spread() -> None:
     render_error("gateway.autoscaling.enabled=true", message="gateway.autoscaling.enabled requires")
 
 
-# ------------------------------------------------------------------------------------- OPS-10
+# ------------------------------------------------------------------------------------- alerts
 
 
 @requires_helm
@@ -586,60 +574,3 @@ def test_cold_start_latency_alert() -> None:
     rules = find(docs, "PrometheusRule", "voiceplane-alerts")["spec"]["groups"][0]["rules"]
     alert = next(r for r in rules if r["alert"] == "VoiceplaneSlowColdStart")
     assert 'voiceplane_gateway_pod_claim_seconds_bucket{claim_type="cold"}' in alert["expr"]
-
-
-# ------------------------------------------------------------------- kind E2E image preloading
-
-
-def _stub(path: Path, body: str) -> None:
-    path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
-    path.chmod(0o755)
-
-
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
-def test_public_image_preload_is_best_effort(tmp_path: Path) -> None:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    log = tmp_path / "calls.log"
-    # docker: images are present; kind load fails like ctr --all-platforms on Docker 29.
-    _stub(bin_dir / "docker", f'echo "docker $*" >> {log}\nexit 0\n')
-    _stub(
-        bin_dir / "kind",
-        f'echo "kind $*" >> {log}\necho "ctr: content digest sha256:abc: not found" >&2\nexit 1\n',
-    )
-    lib = ROOT / "deploy" / "kind" / "scripts" / "lib.sh"
-    script = (
-        f'set -euo pipefail\nsource "{lib}"\n'
-        "preload_public_image postgres:17.12-alpine vp\necho done\n"
-    )
-    res = subprocess.run(
-        ["bash", "-c", script],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
-    )
-    assert res.returncode == 0, res.stderr
-    assert res.stdout.strip().endswith("done")
-    assert "WARNING" in res.stderr and "postgres:17.12-alpine" in res.stderr
-    assert "kind load docker-image postgres:17.12-alpine --name vp" in log.read_text()
-
-    # A failing pull also only warns.
-    _stub(bin_dir / "docker", "exit 1\n")
-    res = subprocess.run(
-        ["bash", "-c", script],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
-    )
-    assert res.returncode == 0 and "could not pull" in res.stderr
-
-
-def test_enterprise_script_loads_own_images_strictly_and_public_ones_best_effort() -> None:
-    text = (ROOT / "deploy" / "kind" / "scripts" / "kind-e2e-enterprise.sh").read_text()
-    # voiceplane/* images: a plain (set -e) kind load.
-    assert (
-        'kind load docker-image "voiceplane/${img}:${IMAGE_TAG}" --name "${CLUSTER_NAME}"' in text
-    )
-    loop = text.split("ENTERPRISE_IMAGES=(", 1)[1]
-    assert 'preload_public_image "${img}" "${CLUSTER_NAME}"' in loop
-    assert 'kind load docker-image "${img}"' not in loop

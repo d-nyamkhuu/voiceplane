@@ -1,4 +1,4 @@
-"""Bind API keys to the user account that owns them (security review 2026-11-24, A2).
+"""Bind API keys to the user account that owns them.
 
 Existing keys are backfilled from ``created_by`` (the creator's email at creation time). A key
 whose creator email no longer matches any user, and that was not minted by a static env or dev

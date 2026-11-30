@@ -1,8 +1,8 @@
-"""Helm chart regression tests for the 2026-11-24 security review (chart side).
+"""Helm chart security tests.
 
-Covers C2 (generated secrets, guards), H2 (per-namespace RBAC + admission policy),
-H7/M4 (NetworkPolicy single source of truth), H10, H11, H3, M2, M3, M5, M6, M7, L9, L11
-and the hardening nits.
+Covers generated secrets and guards, per-namespace RBAC and the admission policy, the
+NetworkPolicy single source of truth, persistence, OAuth, quotas, operator env, coturn,
+metrics, the proxy secret, release-namespace policies and other hardening.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ COTURN = ("coturn.enabled=true", f"coturn.sharedSecret={strong_secret()}")
 GENERATED = (*GUARD_OFF, *API_CIDR)
 
 
-# ---------------------------------------------------------------- C2: secure defaults
+# ---------------------------------------------------------------- secure defaults
 
 
 def test_default_render_generates_all_chart_secrets_without_published_defaults() -> None:
@@ -234,7 +234,7 @@ def test_services_default_to_cluster_ip_and_cookie_secure() -> None:
     assert "enable_loopback_candidate: false" in lk_cfg
 
 
-# ---------------------------------------------------------------- H2: RBAC
+# ---------------------------------------------------------------- RBAC
 
 
 def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
@@ -256,8 +256,10 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     assert verbs(gw, "rolebindings") == {"get", "list", "create"}
     assert verbs(gw, "networkpolicies") == {"get", "list"}
     assert verbs(gw, "secrets") == verbs(gw, "configmaps") == set()
-    # Read-only cluster-wide pod access for the warm-pool watch cache; patches stay per tenant.
-    assert verbs(gw, "pods") == {"get", "list", "watch"}
+    # No cluster-wide pod access at all: the warm-pool cache watches pods one namespace at a
+    # time through the tenant Role below (a label selector does not limit what RBAC grants).
+    assert verbs(gw, "pods") == set()
+    assert not any("*" in r["resources"] for r in roles[gw]["rules"])
     bind = next(r for r in roles[gw]["rules"] if "clusterroles" in r["resources"])
     assert bind["verbs"] == ["bind"]
     assert bind["resourceNames"] == [
@@ -275,7 +277,7 @@ def test_rbac_has_no_cluster_wide_tenant_mutation() -> None:
     assert verbs("voiceplane-voiceplane-system-gateway-tenant", "secrets") == {
         "get", "list", "create", "update", "delete",
     }  # fmt: skip
-    # E4: the gateway reads, creates and replaces the isolation policy (k8s_client
+    # The gateway reads, creates and replaces the isolation policy (k8s_client
     # ensure_project_network_policy); it has no patch/delete on it. Pods: state labels via patch.
     assert verbs("voiceplane-voiceplane-system-gateway-tenant", "networkpolicies") == {
         "get",
@@ -389,7 +391,7 @@ def test_agents_namespace_labels_and_gateway_rbac_env() -> None:
     )
 
 
-# ---------------------------------------------------------------- M2: quotas
+# ---------------------------------------------------------------- quotas
 
 
 def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
@@ -404,7 +406,7 @@ def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
     assert json.loads(limits_json) == limits["spec"]["limits"]
     hard = quota["spec"]["hard"]
     assert "requests.cpu" in hard
-    # E6: disk, GPUs and VoiceAgent objects are bounded per tenant namespace.
+    # Disk, GPUs and VoiceAgent objects are bounded per tenant namespace.
     assert hard["requests.ephemeral-storage"] and hard["limits.ephemeral-storage"]
     assert hard["requests.nvidia.com/gpu"] == "0"
     assert hard["count/voiceagents.voiceplane.io"]
@@ -421,7 +423,7 @@ def test_tenant_quota_and_limit_range_match_gateway_env() -> None:
         assert container(docs, name)["resources"]["limits"], name
 
 
-# ---------------------------------------------------------------- H7/M4: NetworkPolicy
+# ---------------------------------------------------------------- NetworkPolicy
 
 
 def test_agent_network_policy_is_single_source_of_truth() -> None:
@@ -515,7 +517,7 @@ def test_gateway_and_operator_default_deny_egress() -> None:
     )
 
 
-# ---------------------------------------------------------------- H11: persistence
+# ---------------------------------------------------------------- persistence
 
 
 def test_gateway_sqlite_on_pvc_with_recreate_and_read_only_root() -> None:
@@ -554,7 +556,7 @@ def test_sqlite_with_multiple_replicas_fails_and_external_db_uses_secret() -> No
     assert pvcs == ["voiceplane-valkey"]  # no gateway-data PVC without SQLite
 
 
-# ---------------------------------------------------------------- H3: OAuth
+# ---------------------------------------------------------------- OAuth
 
 
 def test_oauth_requires_domain_or_group_map_unless_open_registration() -> None:
@@ -574,7 +576,7 @@ def test_oauth_requires_domain_or_group_map_unless_open_registration() -> None:
     assert env["VOICEPLANE_OAUTH2_ADMIN_EMAILS"]["value"] == "root@example.com"
 
 
-# ---------------------------------------------------------------- M3 / L11: operator env
+# ---------------------------------------------------------------- operator env
 
 
 def test_operator_internal_secret_required_and_allowlists() -> None:
@@ -592,7 +594,7 @@ def test_operator_internal_secret_required_and_allowlists() -> None:
     assert "VOICEPLANE_ALLOW_CUSTOM_SERVICE_ACCOUNTS" not in env
 
 
-# ---------------------------------------------------------------- M5: coturn
+# ---------------------------------------------------------------- coturn
 
 
 def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
@@ -641,7 +643,7 @@ def test_coturn_uses_rest_auth_secret_and_denies_internal_ranges() -> None:
     assert "turn:" not in env["VOICEPLANE_ICE_SERVERS_JSON"]["value"]
 
 
-# ---------------------------------------------------------------- M6: metrics
+# ---------------------------------------------------------------- metrics
 
 
 def test_gateway_metrics_on_separate_unrouted_port() -> None:
@@ -658,7 +660,7 @@ def test_gateway_metrics_on_separate_unrouted_port() -> None:
     assert [e["port"] for e in sm["spec"]["endpoints"]] == ["metrics"]
 
 
-# ---------------------------------------------------------------- M7: proxy secret
+# ---------------------------------------------------------------- proxy secret
 
 
 def test_dashboard_and_gateway_share_proxy_secret() -> None:
@@ -818,7 +820,7 @@ def test_helm_restricted_pod_security_pdb_and_egress_shm() -> None:
 
     pdbs_ha = render(
         "gateway.replicas=2",
-        # H11: SQLite on a RWO volume forces one replica; HA needs an external DB
+        # SQLite on a RWO volume forces one replica; HA needs an external DB
         "gateway.databaseUrl=postgresql+asyncpg://voiceplane:pw@db:5432/voiceplane",
         *S3_RECORDINGS,
         show_only=["templates/pdb.yaml"],
@@ -856,7 +858,7 @@ def test_helm_redis_isolation_coturn_peer_denials_and_secret_configs() -> None:
     } in peers
 
 
-# ---------------------------------------------------------------- S4: release-namespace policies
+# ---------------------------------------------------------------- release-namespace policies
 
 _ALL_MEDIA = (
     *_media_literals(strong_secret(), strong_secret()),

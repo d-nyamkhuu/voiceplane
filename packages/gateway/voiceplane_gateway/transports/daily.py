@@ -122,7 +122,7 @@ async def resolve_agent_daily_provisioner(
         agent = await ctx.k8s.get_agent_cached(agent_name, namespace=namespace)
     except Exception as exc:
         # Never fall back to the platform Daily account on K8s error: an agent with its own
-        # Daily API key would have room deletion sent to the wrong account (L-5 / SEC-4).
+        # Daily API key would have room deletion sent to the wrong account.
         logger.warning(
             "Could not load agent %s/%s for Daily resolution: %s", namespace, agent_name, exc
         )
@@ -166,7 +166,7 @@ async def prepare(start: SessionStart) -> None:
     )
     platform_url = ctx.daily.api_url.rstrip("/")
     if custom_daily_url and custom_daily_url != platform_url:
-        # H1: the platform key is bound to the administrator-configured Daily origin.
+        # The platform key is bound to the administrator-configured Daily origin.
         # A tenant-chosen endpoint must come with the tenant's own key.
         if not custom_daily_key:
             raise HTTPException(

@@ -27,9 +27,16 @@ Components:
 {{- range $g.httpRoute.hostnames }}
    https://{{ . }}/
 {{- end }}
+{{- else if and .Values.dashboard.enabled (eq .Values.dashboard.service.type "NodePort") }}
+   open {{ $g.publicUrl }} (gateway.publicUrl: it must be the address browsers use, because
+   SSO redirects and the CORS default are built from it)
 {{- else if .Values.dashboard.enabled }}
-   kubectl port-forward -n {{ $ns }} svc/{{ include "voiceplane.name" (list . "dashboard") }} 8080:{{ .Values.dashboard.service.port }}
-   then open http://localhost:8080/
+   kubectl port-forward -n {{ $ns }} svc/{{ include "voiceplane.name" (list . "dashboard") }} 8000:{{ .Values.dashboard.service.port }}
+   then open http://localhost:8000/
+{{- if ne $g.publicUrl "http://localhost:8000" }}
+   For everyday use open {{ $g.publicUrl }} (gateway.publicUrl): SSO redirects and the CORS
+   default are built from it, so sign-in through the port-forward works only for local accounts.
+{{- end }}
 {{- else }}
    The dashboard is disabled. API:
    kubectl port-forward -n {{ $ns }} svc/{{ include "voiceplane.name" (list . "gateway") }} 8000:{{ $g.service.port }}

@@ -1,4 +1,4 @@
-"""Regression tests for security audit fixes across operator, gateway, nginx, and CLI."""
+"""Security checks across the operator, gateway, nginx and CLI."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def test_pod_builder_blocks_voiceplane_dev_injection_and_bounds_pod_name() -> No
     """Tenant env cannot inject VOICEPLANE_DEV/RUNNER_/OTEL_ and >49-char names stay <= 63 chars."""
     long_name = "enterprise-customer-support-voice-agent-with-very-long-name-123"
     spec = VoiceAgentSpec(
-        image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
+        image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0",
         env=[
             EnvVarSpec(name="VOICEPLANE_DEV", value="true"),
             EnvVarSpec(name="VOICEPLANE_AUTO_EXIT", value="false"),
@@ -191,7 +191,7 @@ async def test_cross_tenant_sip_hijack_arbitrary_secret_ref_and_twilio_exfil_blo
         ctx = app.state.ctx
         assert ctx.livekit is not None
 
-        # Create tenant-a operator and public key
+        # Create tenant-a operator and a private dialout key
         proj_resp = await client.post(
             "/v1/projects",
             json={"name": "tenant-a", "namespace": "tenant-a"},
@@ -216,12 +216,13 @@ async def test_cross_tenant_sip_hijack_arbitrary_secret_ref_and_twilio_exfil_blo
         pub_a_resp = await client.post(
             "/v1/api-keys",
             json={
-                "name": "pub-a",
-                "keyType": "public",
+                "name": "dial-a",
+                # Outbound dialing needs a private key: public keys are refused outright.
+                "keyType": "private",
                 "role": "operator",
                 "allowedNamespaces": ["tenant-a"],
             },
-            headers=op_a_hdrs,
+            headers=admin_hdrs,
         )
         assert pub_a_resp.status_code == 200, pub_a_resp.text
         pub_a_key = pub_a_resp.json()["key"]
@@ -243,7 +244,7 @@ async def test_cross_tenant_sip_hijack_arbitrary_secret_ref_and_twilio_exfil_blo
         assert sec_resp.status_code == 200, sec_resp.text
         k8s.secrets[("tenant-a", "unattached-secret")] = {"SUPER": "SECRET"}
         spec = VoiceAgentSpec(
-            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0",
+            image="ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0",
             secretRefs=["tw-custom"],
             transports=TransportsSpec(
                 websocket=WebSocketTransportSpec(enabled=True, telephonyProviders=["twilio"])

@@ -1,18 +1,18 @@
-"""Scaling schema additions for the 2026-11-27 review (DB-1, DB-5, ERR-7; lock split M-3).
+"""Scaling schema additions: usage rollup, audit namespaces and webhook delivery leases.
 
 Additive only, so gateway pods of the previous release keep working during a rollout:
 
 - ``org_usage_monthly``: per-organization monthly usage rollup that ``compute_org_usage`` reads
-  instead of aggregating every session the org started this month (DB-1). Rows are seeded
+  instead of aggregating every session the org started this month. Rows are seeded
   lazily from ``sessions`` and reconciled by the dedicated usage reconciliation loop, so rows
   that old pods did not maintain heal on their own.
-- ``audit_logs.namespace`` (nullable) for tenant-scoped, filtered keyset reads (DB-5).
-- ``webhook_deliveries.lease_token`` (nullable) that fences a delivery's lease (ERR-7).
+- ``audit_logs.namespace`` (nullable) for tenant-scoped, filtered keyset reads.
+- ``webhook_deliveries.lease_token`` (nullable) that fences a delivery's lease.
 
 This revision deliberately creates only the new table and nullable columns (which are instant
 metadata-only operations on PostgreSQL 11+) under a bounded ``SET LOCAL lock_timeout = '10s'``
 so it cannot stall live traffic. All five supporting indexes are built concurrently outside a
-transaction in ``0011_scaling_indexes_concurrent`` (M-3).
+transaction in ``0011_scaling_indexes_concurrent``.
 
 Revision ID: 0010_scaling_usage_leases
 Revises: 0009_scim_token_namespaces

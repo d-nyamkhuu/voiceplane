@@ -28,7 +28,7 @@ _LEASE_SAFETY_MARGIN_SECONDS = 5.0
 
 DELIVERY_ID_HEADER = "X-Voiceplane-Delivery-Id"
 # The durable delivery being attempted, sent as X-Voiceplane-Delivery-Id so receivers can
-# drop the duplicates that at-least-once delivery implies (ERR-7). A context variable keeps
+# drop the duplicates that at-least-once delivery implies. A context variable keeps
 # attempt_webhook_post's signature unchanged for existing callers.
 _current_delivery_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "voiceplane_webhook_delivery_id", default=None
@@ -187,7 +187,7 @@ async def _execute_claimed_delivery(
     max_attempts: int,
     lease_seconds: float | None = None,
 ) -> None:
-    """Attempt one claimed delivery and record the outcome under its lease (ERR-7).
+    """Attempt one claimed delivery and record the outcome under its lease.
 
     The claim already counted this attempt in SQL (``attempts = attempts + 1``) and stamped
     ``lease_token``; the outcome is written only while that token is still current, so a
@@ -333,8 +333,7 @@ async def process_due_webhook_deliveries(
 
 
 class WebhookDispatcher:
-    """Keeps up to ``concurrency`` deliveries in flight, at most ``per_endpoint`` per webhook
-    (GW-6).
+    """Keeps up to ``concurrency`` deliveries in flight, at most ``per_endpoint`` per webhook.
 
     Each delivery runs as its own task and frees its slot the moment it finishes, so one slow
     endpoint no longer holds back a whole batch (no ``gather`` barrier). Only as many rows as

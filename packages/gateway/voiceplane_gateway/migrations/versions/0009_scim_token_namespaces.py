@@ -1,4 +1,4 @@
-"""Scope SCIM bearer tokens to tenants (S9).
+"""Scope SCIM bearer tokens to tenants.
 
 Existing tokens keep NULL, which means cluster-wide (their previous behaviour); new tokens are
 created with an explicit namespace list.

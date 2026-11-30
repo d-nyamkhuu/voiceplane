@@ -31,7 +31,7 @@ def mark_draining() -> None:
 
 
 def clear_draining() -> None:
-    """Remove any leftover drain marker from a previous container run (H-4)."""
+    """Remove any leftover drain marker from a previous container run."""
     with contextlib.suppress(OSError):
         DRAIN_FILE.unlink(missing_ok=True)
 
@@ -59,7 +59,7 @@ def drain(*, budget_seconds: float, url: str, poll_seconds: float = 1.0) -> int:
     remaining = _active_websockets(url)
     last_known: int | None = remaining
     # Treat None as "unknown" (transient probe timeout/error) and keep waiting until the
-    # drain budget expires rather than aborting preStop early and dropping live calls (H-5).
+    # drain budget expires rather than aborting preStop early and dropping live calls.
     while (remaining is None or remaining > 0) and time.monotonic() - started < budget_seconds:
         time.sleep(poll_seconds)
         remaining = _active_websockets(url)

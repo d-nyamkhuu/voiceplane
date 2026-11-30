@@ -1,4 +1,4 @@
-"""Deploy-time checks shared by every route that writes a VoiceAgent spec (review B1).
+"""Deploy-time checks shared by every route that writes a VoiceAgent spec.
 
 ``POST /v1/agents``, canary updates, rollback, and canary promotion all call
 :func:`enforce_agent_spec_write` right before ``k8s.upsert_agent``, so a spec can no longer reach
@@ -58,7 +58,7 @@ async def _enforce_max_agents(ctx: GatewayContext, name: str, namespace: str) ->
 async def _enforce_secret_types(
     ctx: GatewayContext, namespace: str, secret_refs: list[str], pull_secrets: list[str]
 ) -> None:
-    """M1: ``secretRefs`` name only Opaque Secrets; pull secrets only dockerconfigjson."""
+    """``secretRefs`` name only Opaque Secrets; pull secrets only dockerconfigjson."""
     if not ctx.k8s.connected:
         return
     for ref in dict.fromkeys([*secret_refs, *pull_secrets]):
@@ -76,7 +76,7 @@ async def _enforce_secret_types(
 
 
 async def _enforce_isolation(ctx: GatewayContext, namespace: str) -> None:
-    """H7: never deploy into a namespace whose isolation is not in place."""
+    """Never deploy into a namespace whose isolation is not in place."""
     try:
         await ctx.k8s.ensure_tenant_isolation(namespace, ctx.settings)
     except Exception as exc:
@@ -104,10 +104,10 @@ async def enforce_agent_spec_write(
             detail="Specifying a custom serviceAccountName requires 'system_admin' role",
         )
 
-    # M2: code ConfigMaps are always the managed ones for this agent, never caller-chosen.
+    # Code ConfigMaps are always the managed ones for this agent, never caller-chosen.
     managed_cm = code_configmap_name(name)
     canary_cm = canary_code_configmap_name(name)
-    # Canaries started before SPEC-3 still reference the old name until they end.
+    # Canaries started before the canary ConfigMap rename still use the old name until they end.
     legacy_canary_cm = legacy_canary_code_configmap_name(name)
     if spec.codeConfigMap not in (None, managed_cm):
         raise HTTPException(

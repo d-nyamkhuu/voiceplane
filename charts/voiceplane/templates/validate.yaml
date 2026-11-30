@@ -31,7 +31,7 @@ named per namespace, so a second release pointing at the same one would fight ov
 {{- end }}
 {{- end }}
 
-{{- /* H11: SQLite lives on a ReadWriteOnce PVC; only one gateway replica can use it. */ -}}
+{{- /* SQLite lives on a ReadWriteOnce PVC; only one gateway replica can use it. */ -}}
 {{- if and (include "voiceplane.gatewayUsesSqlite" .) (gt (int $g.replicas) 1) }}
 {{- fail "gateway.replicas > 1 requires an external database (gateway.databaseUrl or gateway.databaseFromSecret); SQLite on a ReadWriteOnce volume supports a single replica" }}
 {{- end }}
@@ -127,7 +127,7 @@ credentials (it is rendered as plain env into the gateway Deployment). */ -}}
 {{- end }}
 {{- end }}
 
-{{- /* H3: OAuth / SAML must not allow open self-registration unless explicitly requested. */ -}}
+{{- /* OAuth / SAML must not allow open self-registration unless explicitly requested. */ -}}
 {{- if and $g.auth.oauth2.enabled (not $g.auth.oauth2.allowOpenRegistration) }}
 {{- $groupMap := fromJson (toString ($g.auth.oauth2.groupRoleMapJson | default "{}")) }}
 {{- if and (not $g.auth.oauth2.allowedDomains) (not $groupMap) (not $g.auth.oauth2.adminEmails) }}
@@ -145,7 +145,7 @@ credentials (it is rendered as plain env into the gateway Deployment). */ -}}
 {{- $clusterAccess := include "voiceplane.clusterAccess" . }}
 {{- $clientSide := .Values.platform.clientSideRender }}
 
-{{- /* E2: switches that grant the most. */ -}}
+{{- /* Switches that grant the most. */ -}}
 {{- if and (gt (int .Values.operator.replicas) 1) (not .Values.operator.leaderElection) }}
 {{- fail "productionGuard: operator.replicas > 1 requires operator.leaderElection=true so multiple operators do not reconcile concurrently" }}
 {{- end }}
@@ -190,7 +190,7 @@ credentials (it is rendered as plain env into the gateway Deployment). */ -}}
 {{- end }}
 {{- end }}
 
-{{- /* E1: first-party images must name a registry and must not use a mutable dev/latest tag without a digest. */ -}}
+{{- /* First-party images must name a registry and must not use a mutable dev/latest tag without a digest. */ -}}
 {{- if not .Values.platform.allowLocalDevImages }}
 {{- $images := list
   (list "operator.image" (include "voiceplane.firstPartyImage" (dict "ctx" . "image" .Values.operator.image)))
@@ -249,12 +249,12 @@ credentials (it is rendered as plain env into the gateway Deployment). */ -}}
 {{- end }}
 {{- end }}
 {{- end }}
-{{- /* Removed static TURN user (M5): refuse the old password instead of silently ignoring it. */ -}}
+{{- /* Removed static TURN user: refuse the old password instead of silently ignoring it. */ -}}
 {{- if and .Values.coturn.enabled (dig "password" "" .Values.coturn) }}
 {{- fail "productionGuard: coturn.password is no longer supported; coturn uses use-auth-secret with coturn.sharedSecret (generated when empty)" }}
 {{- end }}
 
-{{- /* E3: renders without cluster access (helm template, GitOps) must not weaken egress or rotate secrets. */ -}}
+{{- /* Renders without cluster access (helm template, GitOps) must not weaken egress or rotate secrets. */ -}}
 {{- if not $clusterAccess }}
 {{- if not $clientSide }}
 {{- fail "productionGuard: rendering without cluster access (helm template, helm lint, client-side --dry-run, GitOps). Generated secrets would change on every render. Install with helm install/upgrade, or set platform.clientSideRender=true with gateway.existingSecret, networkPolicy.apiServerCidrs and the infrastructure secrets (component existingSecrets or explicit values)" }}
@@ -270,7 +270,7 @@ credentials (it is rendered as plain env into the gateway Deployment). */ -}}
 {{- $names = append $names (printf "%s (or %s)" $c.valuePath $c.from) }}
 {{- end }}
 {{- end }}
-{{- /* OPS-2: the bundled PostgreSQL subchart generates its passwords with randAlphaNum when lookup
+{{- /* The bundled PostgreSQL subchart generates its passwords with randAlphaNum when lookup
 returns nothing, i.e. on every render here. The database keeps its initdb password, so the
 gateways would crash-loop after their next restart. */ -}}
 {{- if .Values.postgresql.enabled }}
@@ -289,7 +289,7 @@ gateways would crash-loop after their next restart. */ -}}
 {{- end }}
 {{- end }}
 
-{{- /* OPS-6: discovered API-server addresses would be frozen into the policies as /32s; a managed
+{{- /* Discovered API-server addresses would be frozen into the policies as /32s; a managed
 control plane that changes its IPs then cuts the gateway and operator off. */ -}}
 {{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.apiServerCidrs) }}
 {{- $api := include "voiceplane.apiServerEndpoints" . | fromJson }}

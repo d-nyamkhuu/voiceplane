@@ -1,0 +1,22 @@
+# Minimal WebSocket / Twilio Media Streams agent: a transport smoke test, not a voice pipeline.
+# Deploys bot.py onto the platform's runner-base image (no Docker build):
+#   voiceplane deploy -f examples/websocket-twilio-agent/voiceplane.toml
+agent_name = "example-websocket-agent"
+bot_file = "bot.py"
+agent_profile = "agent-1x"
+
+[scaling]
+min_agents = 1
+max_agents = 3
+reuse_policy = "Never"
+
+[session]
+max_session_duration = 900
+idle_timeout_seconds = 120
+
+[transports]
+default = "websocket"
+
+[transports.websocket]
+enabled = true
+telephony_providers = ["twilio"]

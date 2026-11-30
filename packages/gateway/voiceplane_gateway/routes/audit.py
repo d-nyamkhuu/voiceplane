@@ -42,7 +42,7 @@ _CSV_COLUMNS = (
 
 
 def _csv_safe(value: str) -> str:
-    """Neutralise spreadsheet formulas in exported cells (M10, OWASP CSV injection)."""
+    """Neutralise spreadsheet formulas in exported cells (OWASP CSV injection)."""
     text = str(value)
     return f"'{text}" if text.startswith(_CSV_FORMULA_PREFIXES) else text
 
@@ -72,7 +72,7 @@ async def record_audit(
     """Persist an append-only audit record and emit structured JSON to SIEM stdout.
 
     ``namespace`` (or, when omitted, ``details["namespace"]``) tags the entry with the tenant
-    it concerns so that tenant's admins can read it (DB-5); entries without one are
+    it concerns so that tenant's admins can read it; entries without one are
     cluster-level and visible to system admins only.
     """
     actor_email = principal.email if principal else "anonymous"
@@ -203,7 +203,7 @@ async def export_audit_logs(
 ) -> StreamingResponse:
     """Stream every matching entry (newest first) as CSV or a JSON array.
 
-    DB-5: applies the same ``action`` / ``actor`` / ``resource_type`` / ``namespace`` filters
+    Applies the same ``action`` / ``actor`` / ``resource_type`` / ``namespace`` filters
     as the list, has no row cap unless ``limit`` is given, and reads in keyset pages, so a
     compliance export of any size neither builds in memory nor holds a long transaction.
     """

@@ -338,7 +338,7 @@ def test_secret_checksums_cover_only_the_keys_a_component_reads() -> None:
 
 def test_gateway_rolls_on_an_explicit_database_password_only() -> None:
     def checksum(*sets: str) -> str:
-        # Guard off: a client-side render with generated PostgreSQL passwords is refused (OPS-2),
+        # Guard off: a client-side render with generated PostgreSQL passwords is refused,
         # but the checksum rules are the same with cluster access.
         docs = render(*POSTGRES[3:], "postgresql.enabled=true", *sets, base=(*GUARD_OFF, *BASE))
         meta = find(docs, "Deployment", "voiceplane-gateway")["spec"]["template"]["metadata"]

@@ -35,7 +35,7 @@ def _session_cookie(ctx: GatewayContext, request: Request) -> str | None:
 
 
 def _dev_mode(ctx: GatewayContext) -> bool:
-    """Anonymous development access only for the exact, explicit value ``optional`` (H4)."""
+    """Anonymous development access only for the exact, explicit value ``optional``."""
     return ctx.settings.auth_mode == "optional"
 
 
@@ -50,6 +50,9 @@ class Principal:
     auth_type: str  # user_jwt | api_key | env_key | dev_open
     # Fail closed: a principal is scoped to nothing unless namespaces are granted explicitly.
     allowed_namespaces: list[str] = field(default_factory=list)
+    # "public" (pk_ / static public key: may ship inside client apps) or "private" (sk_ / static
+    # private key) for key credentials; None for user sessions and the dev fallback.
+    key_type: str | None = None
 
     @property
     def is_system_admin(self) -> bool:
@@ -72,7 +75,7 @@ def enforce_workload_namespace(namespace: str) -> None:
 
 
 async def enforce_registered_namespace(ctx: GatewayContext, namespace: str) -> None:
-    """Tenant operations only target the default agents namespace or a live project (M12).
+    """Tenant operations only target the default agents namespace or a live project.
 
     A namespace whose project was deleted (or that was never registered) is refused even if a
     stale credential still lists it.
@@ -142,6 +145,29 @@ def enforce_namespace_access(principal: Principal, namespace: str) -> None:
         raise HTTPException(
             status_code=403,
             detail=f"Access denied for organization/namespace '{namespace}'",
+        )
+
+
+def enforce_min_role(principal: Principal, min_role: str) -> None:
+    """403 unless ``principal`` holds ``min_role`` or higher (same rule as ``require_role``)."""
+    if ROLE_LEVEL.get(principal.role, 0) < ROLE_LEVEL.get(min_role, 1):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Insufficient permissions: requires '{min_role}' role "
+                f"(current: '{principal.role}')"
+            ),
+        )
+
+
+def enforce_private_credential(principal: Principal, action: str) -> None:
+    """403 for public keys: they ship inside client apps, so they must not reach the PSTN."""
+    if principal.key_type == "public":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"A public API key cannot {action}: use a private (sk_) key or a signed-in operator"
+            ),
         )
 
 
@@ -330,7 +356,7 @@ async def _principal_from_user_jwt(
 
 
 async def api_key_owner_for(ctx: GatewayContext, principal: Principal) -> str | None:
-    """User ID that a key minted by ``principal`` belongs to (A2).
+    """User ID that a key minted by ``principal`` belongs to.
 
     A user session owns the keys it creates. A DB key passes on its own owner, so a chain of
     keys always ends at a user. Static env and dev credentials own their keys themselves
@@ -346,8 +372,10 @@ async def api_key_owner_for(ctx: GatewayContext, principal: Principal) -> str | 
     return None
 
 
-def static_key_principal(ctx: GatewayContext, subject: str, name: str) -> Principal:
-    """Principal for a static env key: scoped to VOICEPLANE_STATIC_KEY_NAMESPACES (M8)."""
+def static_key_principal(
+    ctx: GatewayContext, subject: str, name: str, key_type: str | None = None
+) -> Principal:
+    """Principal for a static env key: scoped to VOICEPLANE_STATIC_KEY_NAMESPACES."""
     return Principal(
         subject,
         "env@local",
@@ -355,6 +383,7 @@ def static_key_principal(ctx: GatewayContext, subject: str, name: str) -> Princi
         "operator",
         "env_key",
         ctx.settings.parsed_static_key_namespaces(),
+        key_type,
     )
 
 
@@ -397,9 +426,13 @@ async def authenticate_public(
 
     # 1. Explicit Bearer token supplied -> must be valid
     if token:
-        env_keys = ctx.settings.parsed_public_keys() + ctx.settings.parsed_private_keys()
-        if env_keys and verify_bearer_token(f"Bearer {token}", env_keys):
-            return static_key_principal(ctx, "env-public", "Env Key")
+        env_public = ctx.settings.parsed_public_keys()
+        env_private = ctx.settings.parsed_private_keys()
+        env_keys = env_public + env_private
+        if env_private and verify_bearer_token(f"Bearer {token}", env_private):
+            return static_key_principal(ctx, "env-private", "Env Key", key_type="private")
+        if env_public and verify_bearer_token(f"Bearer {token}", env_public):
+            return static_key_principal(ctx, "env-public", "Env Key", key_type="public")
 
         db_key = await ctx.sessions.verify_api_key(token, allowed_types=("public", "private"))
         if db_key is not None:
@@ -410,6 +443,7 @@ async def authenticate_public(
                 db_key.role,
                 "api_key",
                 list(db_key.allowedNamespaces or []),
+                db_key.keyType,
             )
 
         principal = await _principal_from_user_jwt(
@@ -512,14 +546,7 @@ async def authenticate_private(
             "dev-admin", "admin@voiceplane.local", "Dev Admin", "system_admin", "dev_open", ["*"]
         )
 
-    if ROLE_LEVEL.get(principal.role, 0) < ROLE_LEVEL.get(min_role, 1):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                f"Insufficient permissions: requires '{min_role}' role "
-                f"(current: '{principal.role}')"
-            ),
-        )
+    enforce_min_role(principal, min_role)
     return principal
 
 

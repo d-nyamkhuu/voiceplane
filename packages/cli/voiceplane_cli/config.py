@@ -24,7 +24,7 @@ from voiceplane_common.crd import VoiceAgentSpec
 from voiceplane_common.models import VoiceAgentSpecInput
 
 DEFAULT_DEPLOY_CONFIG = Path("voiceplane.toml")
-DEFAULT_RUNNER_IMAGE = "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.1.0"
+DEFAULT_RUNNER_IMAGE = "ghcr.io/d-nyamkhuu/voiceplane/runner-base:0.2.0"
 
 
 class LoadedDeployConfig(tuple):  # type: ignore[type-arg]

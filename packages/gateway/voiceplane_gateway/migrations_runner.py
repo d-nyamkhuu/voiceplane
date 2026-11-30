@@ -39,14 +39,14 @@ def _build_alembic_config(connection: Connection) -> Config:
 
 
 def _unknown_db_revisions(connection: Connection, cfg: Config) -> list[str]:
-    """Return DB revisions stamped in ``alembic_version`` not present in local migrations (H-2)."""
+    """Return DB revisions stamped in ``alembic_version`` not present in local migrations."""
     was_in_tx = connection.in_transaction()
     try:
         current_heads = MigrationContext.configure(connection).get_current_heads()
     finally:
         # Reading alembic_version triggers SQLAlchemy 2.0 autobegin; close that read-only
         # transaction so Alembic sees connection.in_transaction() == False (required for
-        # transaction_per_migration + autocommit_block on PostgreSQL, M-3).
+        # transaction_per_migration + autocommit_block on PostgreSQL).
         if not was_in_tx and connection.in_transaction():
             connection.rollback()
     if not current_heads:
@@ -80,7 +80,7 @@ async def run_alembic_migrations(engine: AsyncEngine) -> None:
 
     Uses ``engine.connect()`` (not ``engine.begin()``) with a session-level PostgreSQL
     advisory lock so Alembic's ``transaction_per_migration=True`` and ``autocommit_block()``
-    (for ``CREATE INDEX CONCURRENTLY``) run cleanly outside any outer transaction (M-3).
+    (for ``CREATE INDEX CONCURRENTLY``) run cleanly outside any outer transaction.
     """
     async with engine.connect() as conn:
         locked = False

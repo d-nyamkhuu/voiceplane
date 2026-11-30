@@ -123,7 +123,8 @@ async def test_cache_follows_watch_events_and_never_regresses_on_older_versions(
     pool = await make_pool()
     k8s.add_pod(NS, "p1", agent=AGENT, revision="r1")
     await k8s.settle()
-    assert [p.name for p in pool.cache.warm_candidates(NS, AGENT, "r1")] == ["p1"]
+    owner = f"uid-{NS}-{AGENT}"
+    assert [p.name for p in pool.cache.warm_candidates(NS, AGENT, "r1", owner_uid=owner)] == ["p1"]
     current = k8s.raw_pods[(NS, "p1")]
     stale = {**current, "metadata": {**current["metadata"], "resourceVersion": "1"}}
     stale["metadata"]["labels"] = {
@@ -247,6 +248,7 @@ async def test_cold_start_timeout_clears_its_demand(k8s, make_pool) -> None:
 
 async def test_session_lookup_falls_back_to_the_pod_named_in_the_session(k8s, make_pool) -> None:
     rev = compute_revision(_spec())
+    await k8s.upsert_agent(AGENT, _spec())
     k8s.add_pod(NS, "p1", agent=AGENT, revision=rev, pod_ip="10.0.0.7")
     replica_a = await make_pool()
     # Replica B's cache was synced before the claim and has not seen its watch event yet.
@@ -432,7 +434,7 @@ async def test_raw_responses_raise_on_error_statuses_instead_of_parsing_them() -
     core = SimpleNamespace(
         patch_namespaced_pod=respond,
         read_namespaced_pod=respond,
-        list_pod_for_all_namespaces=respond,
+        list_namespaced_pod=respond,
     )
     cp = _client(core)
 
@@ -451,10 +453,10 @@ async def test_raw_responses_raise_on_error_statuses_instead_of_parsing_them() -
     # A forbidden LIST must fail the cache sync, not look like an empty pool.
     responses[:] = [_RawResponse(403, b'{"code":403,"message":"forbidden"}', "Forbidden")]
     with pytest.raises(ApiException):
-        await cp.list_managed_pods()
+        await cp.list_namespace_pods(NS)
     page = {"metadata": {"resourceVersion": "42"}, "items": [pod]}
     responses[:] = [_RawResponse(200, json.dumps(page).encode())]
-    assert await cp.list_managed_pods() == ([pod], "42")
+    assert await cp.list_namespace_pods(NS) == ([pod], "42")
 
 
 async def test_a_pod_lost_mid_call_is_reported_once_and_released_pods_are_not(

@@ -6,7 +6,7 @@
 {{- $hnReleaseDiscovery := include "voiceplane.hostNetworkReleaseDiscovery" . -}}
 {{- $hnTenant := include "voiceplane.hostNetworkTenantPolicyName" . -}}
 {{- $hnRelease := include "voiceplane.hostNetworkReleasePolicyNames" . | fromJsonArray -}}
-# Least-privilege RBAC (H2):
+# Least-privilege RBAC:
 # - Cluster-wide bindings only for read access, tenant namespace creation/deletion and
 #   RoleBinding provisioning.
 # - All tenant mutations (secrets, configmaps, pods, ...) come from the *-tenant ClusterRoles,
@@ -41,17 +41,16 @@ metadata:
 rules:
   # delete: removing an organization removes the namespace the gateway created for it. The
   # admission policy below limits it to namespaces labelled tenant=true + managed-by=voiceplane.
+  # watch: the warm-pool cache follows the tenant namespaces and runs one pod watch in each.
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: ["voiceplane.io"]
     resources: ["voiceagents"]
     verbs: ["get", "list", "watch"]
-  # Read-only, cluster-wide: the warm-pool watch cache (label-filtered to managed agent pods;
-  # see docs/design/pool-state-in-kubernetes.md). Pod patches stay per tenant namespace.
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+  # No cluster-wide pod access: a label selector does not limit RBAC, and pod specs carry env
+  # values. The gateway reads pods only through its tenant Role (agents namespace and tenant
+  # namespaces; see docs/design/pool-state-in-kubernetes.md).
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["rolebindings"]
     verbs: ["get", "list", "create"]

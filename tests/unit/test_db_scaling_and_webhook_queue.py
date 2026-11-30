@@ -1,9 +1,9 @@
-"""Regression tests for the 2026-11-27 review fixes in the gateway database layer.
+"""Gateway database layer at scale, and the durable webhook queue.
 
-DB-1 usage rollup, DB-2 webhook namespace filter, DB-3 single-statement timeline inserts,
-DB-4 / ERR-6 batched retention, DB-5 audit namespaces / keyset / streaming export, DB-6 SCIM
-scope in SQL, DB-7 stats cache, DB-8 keyset lists, ERR-7 webhook lease fencing, GW-6 webhook
-concurrency pool, RES-5 pool settings, plus ``list_sessions`` search / keyset.
+Usage rollup, webhook namespace filter, single-statement timeline inserts, batched retention,
+audit namespaces / keyset / streaming export, SCIM scope in SQL, stats cache, keyset lists,
+webhook lease fencing, webhook concurrency pool, pool settings, plus ``list_sessions`` search /
+keyset.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import event, func, select, text, update
@@ -32,7 +33,9 @@ from voiceplane_gateway.db import (
     decode_cursor,
     encode_cursor,
 )
-from voiceplane_gateway.main import run_retention_sweep_once
+from voiceplane_gateway.main import (
+    run_retention_sweep_once,
+)
 from voiceplane_gateway.webhooks import WebhookDispatcher, run_webhook_worker
 
 NS = "team-a"
@@ -73,7 +76,7 @@ def _runner_ev(seq: int, offset: int, *, ts: datetime | None = None) -> SessionE
     )
 
 
-# ---------- DB-3: timeline ingestion ----------
+# ---------- timeline ingestion ----------
 
 
 async def test_timeline_batch_is_one_insert_and_keeps_seq_semantics(db_url: str) -> None:
@@ -130,7 +133,7 @@ async def test_timeline_cap_bounds_rows_by_seq(db_url: str) -> None:
         await store.close()
 
 
-# ---------- DB-1: monthly usage rollup ----------
+# ---------- monthly usage rollup ----------
 
 
 async def _complete_with_duration(store: SessionStore, sid: str, seconds: int) -> None:
@@ -191,7 +194,7 @@ async def test_org_usage_reads_rollup_not_month_aggregate(db_url: str) -> None:
         await store.close()
 
 
-# ---------- DB-2: webhook namespace filter ----------
+# ---------- webhook namespace filter ----------
 
 
 async def test_matching_webhooks_filter_namespace_in_sql(db_url: str) -> None:
@@ -212,7 +215,7 @@ async def test_matching_webhooks_filter_namespace_in_sql(db_url: str) -> None:
         await store.close()
 
 
-# ---------- ERR-7: lease fencing, attempts in SQL, manual re-queue ----------
+# ---------- lease fencing, attempts in SQL, manual re-queue ----------
 
 
 async def test_webhook_lease_is_fenced_and_attempts_count_in_sql(db_url: str) -> None:
@@ -325,7 +328,7 @@ async def test_delivery_id_header_is_sent(tmp_path: Path, monkeypatch: pytest.Mo
         await store.close()
 
 
-# ---------- GW-6: concurrency pool, per-endpoint cap ----------
+# ---------- concurrency pool, per-endpoint cap ----------
 
 
 async def test_slow_endpoint_does_not_block_others_and_is_capped(
@@ -432,7 +435,7 @@ async def test_dispatcher_hands_back_rows_beyond_an_endpoint_cap(
         await store.close()
 
 
-# ---------- DB-4 / ERR-6: batched retention, objects before rows ----------
+# ---------- batched retention, objects before rows ----------
 
 
 class _FlakyStorage:
@@ -553,7 +556,7 @@ async def test_old_sessions_purge_removes_events_then_sessions(db_url: str) -> N
         await store.close()
 
 
-# ---------- DB-5: audit namespace, keyset, filtered streaming export ----------
+# ---------- audit namespace, keyset, filtered streaming export ----------
 
 
 async def test_audit_namespace_keyset_and_filters(db_url: str) -> None:
@@ -656,7 +659,7 @@ async def test_audit_routes_scope_org_admins_and_export_filters(
     assert len(tagged) == 1
 
 
-# ---------- DB-6: SCIM scope in SQL ----------
+# ---------- SCIM scope in SQL ----------
 
 
 async def test_scim_scope_is_an_exact_sql_subset(db_url: str) -> None:
@@ -733,7 +736,7 @@ async def test_scim_external_id_lookup_uses_lower(db_url: str) -> None:
         await store.close()
 
 
-# ---------- DB-7: stats cache ----------
+# ---------- stats cache ----------
 
 
 async def test_total_count_and_analytics_are_cached_per_scope(tmp_path: Path) -> None:
@@ -763,7 +766,7 @@ async def test_total_count_and_analytics_are_cached_per_scope(tmp_path: Path) ->
         await store.close()
 
 
-# ---------- DB-8: keyset lists ----------
+# ---------- keyset lists ----------
 
 
 async def test_lists_page_by_keyset_and_filter_in_sql(db_url: str) -> None:
@@ -820,7 +823,7 @@ async def test_list_sessions_search_and_before_cursor(db_url: str) -> None:
         await store.close()
 
 
-# ---------- RES-5 pool settings, migrations ----------
+# ---------- pool settings, migrations ----------
 
 
 def test_pool_size_comes_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -933,3 +936,37 @@ async def test_batches_after_a_renumber_use_a_bounded_identity_read(db_url: str)
         assert sum(e.title.startswith("runner-") for e in timeline.events) == 8
     finally:
         await store.close()
+
+
+# ---------- delivery attempt honors remaining lease budget ----------
+
+
+async def test_execute_claimed_delivery_skips_expired_lease_and_caps_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from voiceplane_gateway.webhooks import _execute_claimed_delivery
+
+    post_mock = AsyncMock(return_value=(True, 200, None, False))
+    monkeypatch.setattr("voiceplane_gateway.webhooks.attempt_webhook_post", post_mock)
+    finish_mock = AsyncMock(return_value=True)
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(webhook_lease_seconds=60),
+        sessions=SimpleNamespace(finish_webhook_delivery=finish_mock),
+    )
+    hook = SimpleNamespace(id="h1", url="https://hooks.example.com/e", secret="s", is_active=True)
+
+    # Lease already expired -> must NOT fire HTTP POST (prevents duplicate send)
+    expired = SimpleNamespace(
+        id="d1",
+        attempts=1,
+        lease_token="tok-1",
+        status_code=None,
+        error=None,
+        event_type="session.completed",
+        payload_json="{}",
+        next_retry_at=datetime.now(UTC) - timedelta(seconds=2),
+    )
+    await _execute_claimed_delivery(ctx, expired, hook, max_attempts=3, lease_seconds=60)  # type: ignore[arg-type]
+    post_mock.assert_not_awaited()
+    finish_mock.assert_awaited_once()
+    assert finish_mock.await_args.kwargs["success"] is False

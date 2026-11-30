@@ -1,6 +1,6 @@
-"""Concurrent scaling indexes split out from revision 0010 (M-3).
+"""Concurrent scaling indexes split out from revision 0010.
 
-Builds the five scaling indexes introduced for DB-2, DB-5, and DB-6 after ``0010`` has already
+Builds the five scaling indexes for webhook, audit and SCIM queries after ``0010`` has already
 committed its nullable ``ADD COLUMN`` statements:
 
 - ``ix_audit_logs_ns_ts`` on ``audit_logs (namespace, timestamp)``

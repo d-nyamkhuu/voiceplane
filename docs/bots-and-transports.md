@@ -60,7 +60,7 @@ All argument classes in `voiceplane_runner.types` inherit directly from `pipecat
 1. **Custom Container Image (Recommended for Production):**
    Extend the `voiceplane/runner-base` image (see [`examples/livekit-agent/Dockerfile`](../examples/livekit-agent/Dockerfile)):
    ```dockerfile
-   ARG RUNNER_BASE=ghcr.io/your-org/voiceplane/runner-base:0.1.0
+   ARG RUNNER_BASE=ghcr.io/your-org/voiceplane/runner-base:0.2.0
    FROM ${RUNNER_BASE}
    COPY --chmod=0644 bot.py /app/bot.py
    USER 10001:10001
@@ -110,6 +110,7 @@ Test any transport live from the Dashboard's built-in **Voice Playground**:
 ### 2. Generic WebSockets
 - Start a session with `{"transport": "websocket"}` to receive a one-time signed `wsUrl` (`/ws/session/{session_id}?token=...`) and `sessionToken`.
 - Tokens are single-use (replay-protected in Redis via `voiceplane:wstoken:{jti}`).
+- [`examples/websocket-twilio-agent`](../examples/websocket-twilio-agent/) is a minimal bot for checking this path and Twilio Media Streams without AI provider keys.
 
 ### 3. Telephony Media Streams (All 7 Pipecat Serializers)
 Supports all 7 Pipecat telephony Media Streams providers out of the box (and can be tested live with browser microphone μ-law/PCM capture in the **Voice Playground → PSTN** tab). Restrict allowed carriers per agent via `spec.transports.websocket.telephonyProviders`:
@@ -128,7 +129,7 @@ Supports all 7 Pipecat telephony Media Streams providers out of the box (and can
   - `POST /v1/public/{agent}/telephony/{provider}/webhook?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>`
   - `POST /v1/public/webhooks/{org}/{agent}/{provider}?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` (embeds `_pipecatCloudServiceHost` for carrier compatibility)
 - **Media Streams WebSocket ingress:** `/ws/{provider}` (e.g., `/ws/twilio`, `/ws/telnyx`).
-- Authenticate the inbound webhook with `?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or native Twilio request validation (`VOICEPLANE_TWILIO_AUTH_TOKEN` / `X-Twilio-Signature`).
+- Authenticate the inbound webhook with `?token=<VOICEPLANE_TELEPHONY_AUTH_SECRET>` or native Twilio request validation (`VOICEPLANE_TWILIO_AUTH_TOKEN` / `X-Twilio-Signature`). That platform token only verifies inbound signatures: outbound dialout always uses the tenant secret's own `TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN`.
 - The WebSocket itself is authenticated by the single-use, agent-bound telephony token that the webhook response embeds (in the stream URL for all carriers, plus a `<Parameter name="token">` fallback for Twilio, Telnyx, and Exotel in case the carrier drops the `<Stream url>` query string). `?token=` on `/ws/{provider}` accepts only that token; the static telephony secret or a public API key must be sent as `Authorization: Bearer ...`, and private (`sk_`) keys are refused. A Twilio signature does not replace the token. Query-string tokens are redacted from uvicorn logs.
 
 #### Outbound Dialout Secret Keys

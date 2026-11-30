@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from voiceplane_common.auth import hash_password, verify_password
+from voiceplane_common.constants import ROLE_LEVEL
 from voiceplane_common.models import (
     ApiKeyCreatedResponse,
     ApiKeyCreateRequest,
@@ -121,7 +122,7 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
     )
 
     user = await ctx.sessions.get_user_by_email(req.email)
-    # D1: only local accounts sign in with a password. Always run scrypt off the event loop
+    # Only local accounts sign in with a password. Always run scrypt off the event loop
     # (using a dummy hash for missing/non-local accounts) to avoid blocking & timing leaks.
     is_local = user is not None and _is_local_account(user.auth_provider)
     candidate_hash = (user.password_hash if is_local else None) or _DUMMY_PASSWORD_HASH
@@ -156,7 +157,7 @@ async def local_login(req: LocalLoginRequest, request: Request) -> JSONResponse:
         ttl=ctx.settings.jwt_ttl_seconds,
         password_hash=user.password_hash,
     )
-    # The JWT travels only in the HttpOnly cookie; it is not handed to JavaScript (L1).
+    # The JWT travels only in the HttpOnly cookie; it is not handed to JavaScript.
     resp = JSONResponse({"user": user.to_response().model_dump(mode="json")})
     _set_session_cookie(resp, ctx, token)
     return resp
@@ -400,7 +401,7 @@ async def saml_login(request: Request, relay_state: str | None = None) -> Redire
     safe_relay = _safe_relay_state(relay_state)
     redirect_url, req_id = await build_authn_request_redirect(ctx, relay_state=safe_relay)
     resp = RedirectResponse(url=redirect_url, status_code=302)
-    # A3: bind the AuthnRequest to this browser. The IdP returns the user with a cross-site
+    # Bind the AuthnRequest to this browser. The IdP returns the user with a cross-site
     # POST, so the cookie needs SameSite=None (which browsers only honour with Secure). Without
     # Secure cookies (local http dev) the attribute is omitted and browser defaults apply.
     resp.set_cookie(
@@ -542,7 +543,7 @@ async def revoke_scim_token(
 # ---------- User Management (Admin RBAC) ----------
 
 
-# DB-8: the users and API-key lists are bounded and keyset-paged. The body keeps its list
+# The users and API-key lists are bounded and keyset-paged. The body keeps its list
 # shape; the next page's opaque cursor comes back in X-Next-Cursor, passed back as ?cursor=.
 _NEXT_CURSOR_HEADER = "X-Next-Cursor"
 _LIST_MAX = 1000
@@ -664,7 +665,7 @@ async def update_user(
         and req.role != "system_admin"
         and "*" in target.parsed_namespaces()
     ):
-        # A role change must not silently keep cluster-wide scope (S2): a demoted system_admin
+        # A role change must not silently keep cluster-wide scope: a demoted system_admin
         # would otherwise stay admin of every tenant, and keep its API keys alive. Granting
         # '*' to a lower role has to be explicit (allowedNamespaces=["*"], system_admin only).
         validated_ns = [ctx.settings.agents_namespace]
@@ -817,6 +818,12 @@ async def revoke_api_key(
     target_key = await ctx.sessions.get_api_key(key_id)
     if target_key is None:
         raise HTTPException(status_code=404, detail="API key not found")
+    # Same bar as creating one: operators manage pk_ keys, admins manage sk_ keys.
+    if target_key.keyType == "private" and ROLE_LEVEL.get(principal.role, 0) < ROLE_LEVEL["admin"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Revoking a private (sk_) API key requires the 'admin' role",
+        )
     if not can_manage_scoped_resource(principal, target_key.role, target_key.allowedNamespaces):
         raise HTTPException(
             status_code=403,

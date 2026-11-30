@@ -88,7 +88,6 @@ async def test_audit_logs_rate_limiting_and_internal_hmac(client, admin_headers)
     assert signed.status_code == 401
 
 
-# Combined security review 2026-11-24, finding M10.
 def test_csv_cells_are_neutralised() -> None:
     assert _csv_safe('=HYPERLINK("http://x")') == '\'=HYPERLINK("http://x")'
     assert _csv_safe("+1") == "'+1"

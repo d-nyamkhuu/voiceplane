@@ -117,7 +117,7 @@ def _bound_event_payload(
     *,
     max_bytes: int = _MAX_EVENT_PAYLOAD_BYTES,
 ) -> dict[str, Any]:
-    """Bound an event payload to SessionEventInput's <=16 KiB / <=64-key contract (L-12)."""
+    """Bound an event payload to SessionEventInput's <=16 KiB / <=64-key contract."""
     if not raw_payload:
         return {}
     sanitized = _safe_json_value(raw_payload)
@@ -511,7 +511,7 @@ class SessionTimelineObserver(BaseObserver):
         frame = data.frame
         if getattr(data, "first_push", True) is False:
             return
-        # H-9: Pipecat 1.17 broadcasts speaking, interruption, and function-call frames as two
+        # Pipecat 1.17 broadcasts speaking, interruption, and function-call frames as two
         # distinct instances (DOWNSTREAM + UPSTREAM) linked by broadcast_sibling_id. Skip the
         # non-downstream copy and record sibling IDs so synthetic mocks omitting direction are
         # deduplicated too.

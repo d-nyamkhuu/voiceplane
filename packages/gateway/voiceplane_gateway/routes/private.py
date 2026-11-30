@@ -209,7 +209,7 @@ async def upsert_agent(
 ) -> AgentResponse:
     target_ns = req.namespace or ctx.settings.agents_namespace
     await enforce_tenant_namespace(ctx, principal, target_ns, "deploy an agent")
-    # H-11: substitute default_runner_image when inline botCode is provided without an image,
+    # Substitute default_runner_image when inline botCode is provided without an image,
     # then validate the materialized spec against strict VoiceAgentSpec.
     spec_data = req.spec.model_dump()
     if req.botCode is not None and not str(spec_data.get("image") or "").strip():
@@ -220,7 +220,7 @@ async def upsert_agent(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     uploaded_code = False
 
-    # B1: the shared deploy checks (service account, managed ConfigMaps, maxAgents, Secret
+    # The shared deploy checks (service account, managed ConfigMaps, maxAgents, Secret
     # types on both tracks, tenant isolation) run on the spec as it will be written, before any
     # side effect. Uploaded code always lands in the managed ConfigMap.
     prospective = spec.model_copy(deep=True)
@@ -343,7 +343,7 @@ async def _delete_code_cm(
     if not canary:
         await ctx.k8s.delete_agent_code_configmap(agent_name, namespace=namespace)
         return
-    # Both canary names: a canary started before SPEC-3 uses the legacy one. The delete
+    # Both canary names: a canary started before the rename uses the legacy one. The delete
     # checks the ConfigMap's agent label, so another agent's code is never removed.
     for cm_name in (
         canary_code_configmap_name(agent_name),
@@ -364,7 +364,7 @@ async def _current_stable_code(ctx: GatewayContext, name: str, namespace: str) -
 async def _restore_stable_code(
     ctx: GatewayContext, name: str, namespace: str, previous: str | None
 ) -> None:
-    """Put the stable bot.py back after a failed CR write (SPEC-2).
+    """Put the stable bot.py back after a failed CR write.
 
     The ConfigMap is written before the VoiceAgent; if the CR write then fails, pods of the old
     revision would otherwise pick up the new code on their next restart.
@@ -388,10 +388,10 @@ async def _write_stable_code(
 ) -> None:
     """Prepare ``spec`` as the stable track with ``code`` (or none) before upsert.
 
-    B1: the spec is validated as it will be written, then when ``code`` is present the managed
+    The spec is validated as it will be written, then when ``code`` is present the managed
     ConfigMap is written and ``codeConfigMap``/``codeSha256`` set to match. Obsolete ConfigMaps
     (canary, or stable when clearing code) are deleted only *after* ``upsert_agent`` succeeds
-    so a conflict or failed CR write never breaks mounts for running pods (M-2).
+    so a conflict or failed CR write never breaks mounts for running pods.
     """
     spec.codeConfigMap = code_configmap_name(name) if code is not None else None
     await enforce_agent_spec_write(ctx, principal, name, namespace, spec)
@@ -481,7 +481,7 @@ async def rollback_agent(
 
     restored_spec = VoiceAgentSpec.model_validate(rev_row.parsed_spec())
     restored_spec.canary = None
-    # B1: a stored revision is re-validated against today's rules before it is replayed.
+    # A stored revision is re-validated against today's rules before it is replayed.
     previous_code = (
         await _current_stable_code(ctx, name, target_ns) if rev_row.bot_code is not None else None
     )
@@ -497,7 +497,7 @@ async def rollback_agent(
         if rev_row.bot_code is not None:
             await _restore_stable_code(ctx, name, target_ns, previous_code)
         raise
-    # M-2: delete obsolete ConfigMaps only after the CR write has succeeded.
+    # Delete obsolete ConfigMaps only after the CR write has succeeded.
     if rev_row.bot_code is None:
         await _delete_code_cm(ctx, name, target_ns, canary=False)
     await _delete_code_cm(ctx, name, target_ns, canary=True)
@@ -545,7 +545,7 @@ async def rollback_agent(
 
 
 def _merge_revision_metrics(items: list[RevisionMetricsSummary]) -> RevisionMetricsSummary:
-    """Combine metrics across the declared and effective pod revisions of one canary (M-12)."""
+    """Combine metrics across the declared and effective pod revisions of one canary."""
     if not items:
         return RevisionMetricsSummary()
     if len(items) == 1:
@@ -639,7 +639,7 @@ async def update_agent_canary(
             namespace=target_ns,
             mutate=lambda latest: latest.model_copy(update={"canary": None}),
         )
-        # M-2: delete obsolete canary ConfigMaps only after the CR write has succeeded.
+        # Delete obsolete canary ConfigMaps only after the CR write has succeeded.
         await _delete_code_cm(ctx, name, target_ns, canary=True)
         await record_audit(
             ctx,
@@ -655,7 +655,7 @@ async def update_agent_canary(
     canary_spec: CanarySpec
     delete_canary_cm_after_upsert = False
     if req.spec is not None:
-        # H-11: substitute default_runner_image when inline botCode is provided without an image,
+        # Substitute default_runner_image when inline botCode is provided without an image,
         # then validate against strict VoiceAgentSpec.
         candidate_data = req.spec.model_dump()
         candidate_data["canary"] = None
@@ -729,7 +729,7 @@ async def update_agent_canary(
             code_sha256=(_validate_bot_code(rev_row.bot_code) if has_code else rev_spec.codeSha256),
             note=req.note or rev_row.note,
         )
-        # B1: the stored revision is re-validated before it is replayed as the canary.
+        # The stored revision is re-validated before it is replayed as the canary.
         await enforce_agent_spec_write(
             ctx, principal, name, target_ns, spec.model_copy(update={"canary": canary_spec})
         )
@@ -827,7 +827,7 @@ async def promote_agent_canary(
         if promoted_code is not None:
             await _restore_stable_code(ctx, name, target_ns, previous_code)
         raise
-    # M-2: delete obsolete ConfigMaps only after the CR write has succeeded.
+    # Delete obsolete ConfigMaps only after the CR write has succeeded.
     if promoted_code is None:
         await _delete_code_cm(ctx, name, target_ns, canary=False)
     await _delete_code_cm(ctx, name, target_ns, canary=True)
@@ -1030,7 +1030,7 @@ async def stream_pod_logs(
     follow: bool = Query(default=False),
     scope: TenantScope = Depends(explicit_concrete_namespace("viewer", "view pod logs")),
 ) -> StreamingResponse:
-    # L6: refuse before streaming starts (errors inside a stream can't change the status)
+    # Refuse before streaming starts (errors inside a stream can't change the status)
     log_lines = ctx.k8s.stream_pod_logs(
         pod_name, namespace=scope.namespace, tail_lines=tail, follow=follow
     )
@@ -1152,7 +1152,7 @@ async def get_session_timeline(
     if timeline is None:
         raise HTTPException(status_code=404, detail="Session not found")
     enforce_namespace_access(principal, timeline.session.namespace)
-    # C1: transcript text and tool payloads are call content; viewers see the timeline shape.
+    # Transcript text and tool payloads are call content; viewers see the timeline shape.
     if not can_read_call_content(principal.role):
         return redact_timeline_for_viewer(timeline)
     return timeline

@@ -62,7 +62,6 @@ def test_pod_builder_injects_only_derived_pod_keys() -> None:
     assert env_map["VOICEPLANE_RUNNER_COMMAND_KEY"] != env_map["VOICEPLANE_RUNNER_CALLBACK_KEY"]
 
 
-# Security remediation, finding C-2.
 async def test_pod_builder_and_reserved_namespaces() -> None:
     spec = VoiceAgentSpec(
         image="repo/bot:v1",
@@ -73,7 +72,7 @@ async def test_pod_builder_and_reserved_namespaces() -> None:
             EnvVarSpec(name="MY_APP_VAR", value="safe"),
         ],
     )
-    # L13: custom ServiceAccounts are rejected unless explicitly allowlisted
+    # Custom ServiceAccounts are rejected unless explicitly allowlisted
     with pytest.raises(ValueError, match="allowlist"):
         build_agent_pod_manifest(
             agent_name="voice",
@@ -94,7 +93,7 @@ async def test_pod_builder_and_reserved_namespaces() -> None:
     assert pod_spec["automountServiceAccountToken"] is False
     assert "serviceAccountName" not in pod_spec
     env_map = {e["name"]: e.get("value") for e in pod_spec["containers"][0]["env"]}
-    # C1: the master secret never reaches the pod (and tenants can't inject it either);
+    # The master secret never reaches the pod (and tenants can't inject it either);
     # only keys derived for this exact pod are present.
     assert "VOICEPLANE_INTERNAL_AUTH_SECRET" not in env_map
     assert "real-secret" not in env_map.values()

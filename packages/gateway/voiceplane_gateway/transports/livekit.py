@@ -190,7 +190,7 @@ class LiveKitProvisioner:
         self.internal_url = (internal_url or client_url).rstrip("/")
         self.api_key = api_key
         self.api_secret = api_secret
-        # Tenant-supplied LiveKit servers are reached only through the SSRF-checked client (H9)
+        # Tenant-supplied LiveKit servers are reached only through the SSRF-checked client
         self.restrict_outbound = restrict_outbound
         self.allow_internal_hosts = allow_internal_hosts
 
@@ -562,7 +562,7 @@ async def resolve_agent_livekit_provisioner(
 
 
 async def _session_provisioner(start: SessionStart) -> LiveKitProvisioner:
-    """The platform provisioner, or one for the agent's own LiveKit server (H9: SSRF-checked)."""
+    """The platform provisioner, or one for the agent's own LiveKit server (SSRF-checked)."""
     prov = await _build_custom_livekit_provisioner(start.ctx, start.spec, start.namespace)
     if prov is None:
         raise HTTPException(status_code=400, detail="LiveKit is not enabled on this cluster")
@@ -579,7 +579,7 @@ async def prepare(start: SessionStart) -> None:
                 status_code=400,
                 detail="Invalid livekitRoomName format (allowed: [a-zA-Z0-9_-], max 64 chars)",
             )
-        # C4: always prefix, never trust a caller-supplied prefix, and separate with "_", which
+        # Always prefix, never trust a caller-supplied prefix, and separate with "_", which
         # cannot occur in a namespace name, so "acme" + "prod-x" can never name the same room
         # as "acme-prod" + "x".
         scoped_room = livekit_room_for(ns, raw_room)

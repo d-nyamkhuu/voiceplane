@@ -1,5 +1,5 @@
 {{- /*
-GW-4: database migrations in a pre-upgrade hook, so a slow migration no longer runs inside the new
+Database migrations in a pre-upgrade hook, so a slow migration no longer runs inside the new
 gateway pods' startup budget (where it crash-looped every replica) and the new schema is in place
 before any new pod starts. Helm runs hooks before it applies this release's manifests, so
 chart-managed DB credentials are carried in a lower-weight hook Secret below (so rotated DB URLs

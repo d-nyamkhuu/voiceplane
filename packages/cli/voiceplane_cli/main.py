@@ -93,7 +93,7 @@ webhooks_app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 audit_app = typer.Typer(
-    help="Inspect and export immutable SOC 2 / HIPAA audit logs.",
+    help="Inspect and export audit logs.",
     pretty_exceptions_show_locals=False,
 )
 
@@ -660,7 +660,7 @@ def _save_credential_cmd(*, public: bool, stdin: bool, verify: bool) -> None:
 
     me_data: dict[str, Any] | None = None
     if verify and not public:
-        # M-20: verify the candidate token directly (bypassing VOICEPLANE_PRIVATE_API_KEY)
+        # Verify the candidate token directly (bypassing VOICEPLANE_PRIVATE_API_KEY)
         # BEFORE overwriting the persisted CLI config.
         me_data = _api(
             "get",

@@ -11,6 +11,8 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
+from pipecat.processors.frame_processor import FrameDirection
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -108,7 +110,7 @@ async def test_example_bot_worker_runner_runs_a_pipeline_to_completion() -> None
     from pipecat.frames.frames import EndFrame, Frame
     from pipecat.observers.base_observer import BaseObserver
     from pipecat.pipeline.pipeline import Pipeline
-    from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+    from pipecat.processors.frame_processor import FrameProcessor
 
     class _PassThrough(FrameProcessor):
         def __init__(self) -> None:
@@ -132,3 +134,60 @@ async def test_example_bot_worker_runner_runs_a_pipeline_to_completion() -> None
     # so a short bound proves the run ended normally rather than by timing out.
     await asyncio.wait_for(bot._run_pipeline_worker(worker), timeout=5)
     assert worker.has_finished() and proc.seen_end
+
+
+# ----------------------------------------------------- example bot hold seconds
+
+
+async def test_example_bot_safe_hold_seconds_everywhere() -> None:
+    bot_path = ROOT / "examples" / "livekit-agent" / "bot.py"
+    spec = importlib.util.spec_from_file_location("example_livekit_bot_l14", bot_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Verify _safe_hold_seconds handles invalid, None, non-finite, and out-of-range inputs.
+    assert mod._safe_hold_seconds({"holdSeconds": None}, 60) == 60.0
+    assert mod._safe_hold_seconds({"holdSeconds": "not-a-number"}, 60) == 60.0
+    assert mod._safe_hold_seconds({"holdSeconds": "nan"}, 60) == 60.0
+    assert mod._safe_hold_seconds({"holdSeconds": "inf"}, 60) == 60.0
+    assert mod._safe_hold_seconds({"holdSeconds": -10}, 60) == 1.0
+    assert mod._safe_hold_seconds({"holdSeconds": 999999}, 60) == 14400.0
+    assert mod._safe_hold_seconds({"holdSeconds": "42.5"}, 60) == 42.5
+
+    # Verify AST has no raw float(...get("holdSeconds"...)) calls outside _safe_hold_seconds.
+    tree = ast.parse(bot_path.read_text(encoding="utf-8"))
+    raw_casts: list[str] = []
+
+    class _FloatHoldVisitor(ast.NodeVisitor):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            if node.name == "_safe_hold_seconds":
+                return
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Name) and node.func.id == "float":
+                src = ast.unparse(node)
+                if "holdSeconds" in src:
+                    raw_casts.append(src)
+            self.generic_visit(node)
+
+    _FloatHoldVisitor().visit(tree)
+    assert raw_casts == [], f"Raw float() casts on holdSeconds found: {raw_casts}"
+
+    # Verify _run_livekit_rtc_agent handles invalid holdSeconds when rtc is absent.
+    from voiceplane_runner.types import LiveKitRunnerArguments
+
+    mod._PREWARMED_MODELS.pop("livekit_rtc", None)
+    cancel = asyncio.Event()
+    cancel.set()
+    args = LiveKitRunnerArguments(
+        session_id="s-l14",
+        body={"holdSeconds": "bad"},
+        idle_timeout_seconds=10,
+        cancel_event=cancel,
+        url="ws://localhost:7880",
+        token="tok",
+        room_name="rm",
+    )
+    await asyncio.wait_for(mod._run_livekit_rtc_agent(args), timeout=2.0)

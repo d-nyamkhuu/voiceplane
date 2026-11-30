@@ -6,7 +6,7 @@ An open-source, 100% self-hosted Kubernetes control plane and data plane for dep
 
 ## Highlights
 
-- **Sub-200ms Warm Pod Pools & Model Pre-Warming:** Keep idle pods booted with `pipecat-ai` + Silero VAD/turn models pre-loaded via `prewarm()`, claim atomically with conditional pod-label patches (no external pool state), replenish automatically, or scale to zero (`minAgents: 0`).
+- **Warm Pod Pools & Model Pre-Warming:** Keep idle pods booted with `pipecat-ai` + Silero VAD/turn models pre-loaded via `prewarm()`, claim atomically with conditional pod-label patches (no external pool state), replenish automatically, or scale to zero (`minAgents: 0`).
 - **Pod-per-Session Isolation & Zero-Downtime Rolling Draining:** Custom Kubernetes Operator (`kopf` + `kubernetes-asyncio`) manages `VoiceAgent` (`voiceagents.voiceplane.io/v1alpha1`) pods across an explicit FSM (`pending → warm → active → draining → terminated`). Rolling updates recycle warm pods immediately while letting live calls finish cleanly.
 - **Pipecat Client Data-Plane Compatibility:** Drop-in `POST /v1/public/{agent}/start`, per-session HTTP proxy `/v1/public/{agent}/sessions/{id}/{path}`, WebSockets (`/ws/session/{id}`, `/ws/{provider}`), SmallWebRTC/WHIP, and native LiveKit room/JWT provisioning.
 - **Outbound Dialing, Call Transfers & Transport-Agnostic Recording:** Trigger outbound PSTN/SIP calls (`POST /v1/agents/{name}/dialout` across LiveKit SIP, Twilio, Telnyx, and baresip), execute live cold/warm call transfers (`/v1/sessions/{id}/transfer`) and DTMF injection, and capture opt-in WAV/Egress call recordings (`spec.observability.autoRecord`) with embedded playback in the Call Session Viewer.
@@ -42,7 +42,7 @@ An open-source, 100% self-hosted Kubernetes control plane and data plane for dep
 ## Quickstart (Local `kind` Cluster)
 
 ### Prerequisites
-- Docker, [`kind`](https://kind.sigs.k8s.io/), `kubectl`, `helm` (>= 3.14), Python 3.12+ with [`uv`](https://docs.astral.sh/uv/), and Node.js 22+ (Node 24 in CI; only needed if rebuilding or testing the dashboard).
+- Docker, [`kind`](https://kind.sigs.k8s.io/) >= v0.33.0 (older releases may not enforce NetworkPolicy), `kubectl`, `helm` (>= 3.14), Python 3.12+ with [`uv`](https://docs.astral.sh/uv/), and Node.js 22+ (Node 24 in CI; only needed if rebuilding or testing the dashboard).
 - Kubernetes >= 1.30 (for `ValidatingAdmissionPolicy`).
 
 ### 1. Boot the Local Cluster
@@ -53,24 +53,6 @@ make install
 
 # Create kind cluster, build images, and install charts/voiceplane
 make kind-up
-
-# Run end-to-end verification (warm pool, LiveKit /start, proxy, zero-downtime drain)
-make kind-e2e
-
-# Enterprise suite (Postgres, OIDC, SAML, SIP, Egress), then the Playwright browser suite that
-# clicks through the dashboard (dashboard/e2e/*.spec.ts): local, Dex OIDC and Keycloak SAML
-# sign-in; every page; agent deploy/edit/delete, warm-pool scaling, restart, rollback and canary
-# abort/promote; a real LiveKit call from the Playground (fake mic, tone bot) and its timeline in
-# Sessions; organizations, secrets, pull secrets, API keys, signed webhooks (HMAC checked at a
-# sink), SIP trunks and dispatch rules; members, roles, org scoping, disable/enable, password
-# changes, viewer and org-admin limits, SCIM tokens; command palette, org switcher, mobile nav
-# and audit filters. Every spec names what it creates `ui-…`, and a teardown sweeps leftovers.
-# The UI suite needs only Docker (it runs in the Playwright image and port-forwards the test
-# IdPs and webhook sink itself); `SKIP_UI_E2E=1` skips it, `make kind-e2e-ui` reruns it alone.
-# `VOICEPLANE_UI_TOUR=1 make kind-e2e-ui` also saves desktop + mobile screenshots of every page
-# and the key dialogs to dashboard/e2e/.screenshots/ for a visual review. In GitHub Actions the
-# same suites run only for releases (`v*` tags, via release.yml), never on pushes or PRs.
-make kind-e2e-enterprise
 ```
 
 ### 2. Sign In & Deploy Your First Agent
@@ -97,6 +79,31 @@ open http://localhost:8000
 ```
 
 > **Fast Local Iteration (No Docker / Kubernetes Required):** Run `.venv/bin/voiceplane dev examples/livekit-agent/bot.py` to test and hot-reload any `bot.py` locally with `voiceplane-runner` before deploying to your cluster.
+
+### 3. Verify the Install (Optional)
+
+These suites test the platform rather than set it up. `make kind-e2e` checks the warm pool, LiveKit `/start`, the session proxy and zero-downtime draining on the cluster from step 1.
+
+`make kind-e2e-enterprise` is much heavier: it **upgrades the same release in place** to a test configuration (two gateway replicas on PostgreSQL, SIP, Egress, test-only secrets, Dex OIDC and Keycloak SAML test IdPs), then runs the Playwright suite that clicks through every dashboard page. It takes a long time and tens of GB of disk, so run it on a throwaway cluster (`make kind-down && make kind-up` afterwards for a clean setup).
+
+```bash
+make kind-e2e             # warm pool, LiveKit /start, proxy, zero-downtime drain
+make kind-e2e-enterprise  # enterprise suite + Playwright UI suite (reconfigures the release)
+make kind-e2e-ui          # rerun only the Playwright UI suite
+```
+
+`SKIP_UI_E2E=1` skips the UI suite, and `VOICEPLANE_UI_TOUR=1 make kind-e2e-ui` saves desktop and mobile screenshots of every page to `dashboard/e2e/.screenshots/`. The UI suite needs only Docker (it runs in the Playwright image). In GitHub Actions these suites run only for releases (`v*` tags, via `release.yml`).
+
+### Installing a Released Chart
+
+Tagged releases publish signed images to `ghcr.io/d-nyamkhuu/voiceplane/*` and the chart to `oci://ghcr.io/d-nyamkhuu/charts/voiceplane`, so a real cluster needs no local build:
+
+```bash
+helm upgrade --install voiceplane oci://ghcr.io/d-nyamkhuu/charts/voiceplane \
+  --version 0.2.0 --namespace voiceplane-system --create-namespace -f values-prod.yaml
+```
+
+See [Production Deployment & Helm](docs/deployment.md) for `values-prod.yaml`.
 
 ---
 
@@ -128,4 +135,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and [SECURITY.
 
 ## License
 
-Voiceplane is released under the **MIT License**. See [LICENSE](LICENSE) for full license text.
+Voiceplane is released under the **MIT License**. See [LICENSE](LICENSE) for full license text. The vendored PostgreSQL subchart in [`charts/voiceplane/charts/postgresql`](charts/voiceplane/charts/postgresql/NOTICE) follows the Bitnami chart's layout and is under the Apache License 2.0.

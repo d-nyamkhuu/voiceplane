@@ -181,7 +181,7 @@ def _ns_subset_clause(
     """SQL predicate: every namespace in the JSON list ``column`` is in ``scope``.
 
     On SQLite, evaluates ``json_each`` against a single bound JSON array so expression depth
-    stays O(1) regardless of ``len(scope)`` (L-8). On PostgreSQL (or dialect-agnostic callers),
+    stays O(1) regardless of ``len(scope)``. On PostgreSQL (or dialect-agnostic callers),
     removes each valid namespace element from the JSON text (using chunked ``regexp_replace``
     above 200 entries) and requires ``[]`` to remain. A ``"*"`` element, an out-of-scope
     namespace, or corrupted JSON always fails closed, matching :func:`_parse_namespaces`.
@@ -306,7 +306,7 @@ class SessionRow(Base):
 # Writers that take "max + 1" numbers retry on a unique-index collision with another replica.
 _NUMBERING_ATTEMPTS = 8
 
-# DB-7: analytics parses runner metrics of at most this many recent sessions (was 5,000).
+# Analytics parses runner metrics of at most this many recent sessions (was 5,000).
 _ANALYTICS_METRIC_ROWS = 1000
 
 
@@ -316,7 +316,7 @@ async def _numbering_backoff(attempt: int) -> None:
 
 
 def _key_within_owner_scope(key: ApiKeyRow, owner: UserRow) -> bool:
-    """A key may never carry more than its owner currently holds (A2)."""
+    """A key may never carry more than its owner currently holds."""
     if not owner.is_active:
         return False
     if ROLE_LEVEL.get(key.role, 99) > ROLE_LEVEL.get(owner.role, 0):
@@ -395,8 +395,8 @@ class SessionStore:
         max_overflow: int | None = None,
         stats_cache_seconds: float | None = None,
     ) -> None:
-        """``pool_size`` / ``max_overflow`` (PostgreSQL only, RES-5) and ``stats_cache_seconds``
-        (DB-7) default to ``VOICEPLANE_DB_POOL_SIZE``, ``VOICEPLANE_DB_MAX_OVERFLOW`` and
+        """``pool_size`` / ``max_overflow`` (PostgreSQL only) and ``stats_cache_seconds``
+        default to ``VOICEPLANE_DB_POOL_SIZE``, ``VOICEPLANE_DB_MAX_OVERFLOW`` and
         ``VOICEPLANE_DB_STATS_CACHE_SECONDS`` when not given."""
         self.database_url = database_url
         is_sqlite = database_url.startswith("sqlite")
@@ -475,7 +475,7 @@ class SessionStore:
         return sqlite_insert(table)
 
     async def _cached_stat(self, key: tuple[Any, ...], loader: Callable[[], Awaitable[Any]]) -> Any:
-        """Per-replica TTL cache for dashboard aggregates (DB-7), keyed by the exact scope.
+        """Per-replica TTL cache for dashboard aggregates, keyed by the exact scope.
 
         Concurrent misses for one key share a single query. Values may be up to
         ``stats_cache_seconds`` stale; nothing on the call-setup path reads through it.
@@ -505,7 +505,7 @@ class SessionStore:
         sessions: int = 0,
         settled_ms: int = 0,
     ) -> None:
-        """Adjust an existing monthly usage rollup row inside the caller's transaction (DB-1).
+        """Adjust an existing monthly usage rollup row inside the caller's transaction.
 
         A missing row is left missing: :meth:`_org_usage_rows` seeds it from ``sessions``
         (which already contains this change), so nothing is counted twice.
@@ -659,7 +659,7 @@ class SessionStore:
             if committed is None:
                 return None
             # The status change commits on its own: a seq collision on the completion event
-            # (C2: a concurrent timeline flush from another replica) must never roll it back.
+            # (a concurrent timeline flush from another replica) must never roll it back.
             await db.commit()
 
         ev_status = (
@@ -667,7 +667,7 @@ class SessionStore:
             if status in ("error", "timeout")
             else ("cancelled" if status == "cancelled" else "ok")
         )
-        # H-7: never raise after committing the terminal status, or finish_session would abort
+        # Never raise after committing the terminal status, or finish_session would abort
         # pod release, token/quota/room cleanup, and webhooks while retries see status != active.
         try:
             async with self._key_lock(f"ev:{session_id}"):
@@ -853,7 +853,7 @@ class SessionStore:
 
         The active count walks the ``(namespace, status)`` / ``status`` index, bounded by the
         number of live calls, so it stays exact. The total over the whole table is served
-        from the per-scope stats cache (DB-7).
+        from the per-scope stats cache.
         """
         scoped = bool(namespace and namespace != "*")
         active_stmt = select(func.count(SessionRow.session_id)).where(SessionRow.status == "active")
@@ -912,7 +912,7 @@ class SessionStore:
         limit: int | None = None,
         after: Cursor | None = None,
     ) -> list[UserResponse]:
-        """Users ordered ``(created_at, id)``; every filter runs in SQL (DB-8).
+        """Users ordered ``(created_at, id)``; every filter runs in SQL.
 
         ``max_role`` keeps roles at or below that level; ``within_namespaces`` keeps users with a
         non-empty namespace list entirely inside it (no ``*`` and no empty ``[]`` scopes, matching
@@ -957,7 +957,7 @@ class SessionStore:
         exclude_roles: Collection[str] | None = None,
         after: Cursor | None = None,
     ) -> tuple[list[UserResponse], int]:
-        """SQL-filtered and paginated user listing for SCIM (DB-6).
+        """SQL-filtered and paginated user listing for SCIM.
 
         ``scope`` (a tenant SCIM token's namespaces) keeps only users with a non-empty
         namespace list entirely inside it, evaluated in SQL so ``total`` is exact and nothing is
@@ -1064,7 +1064,7 @@ class SessionStore:
     ) -> UserResponse:
         """Create or update an SSO user (``provider`` is ``oauth2`` or ``saml``).
 
-        Returning users are matched ONLY by their immutable subject within ``provider`` (L5).
+        Returning users are matched ONLY by their immutable subject within ``provider``.
         An email already used by another account is never linked or taken over, except that
         with ``link_scim`` a pre-provisioned SCIM user without a subject is bound on first login.
         """
@@ -1097,7 +1097,7 @@ class SessionStore:
 
             now = datetime.now(UTC)
             if row is None:
-                # Never "first user becomes system_admin" (H3): only configured admin identities.
+                # Never "first user becomes system_admin": only configured admin identities.
                 is_admin = norm_email in {e.lower() for e in (admin_emails or [])}
                 role = "system_admin" if is_admin else (synced_role or default_role)
                 resolved_ns = (
@@ -1149,8 +1149,8 @@ class SessionStore:
                     and row.role != "system_admin"
                     and "*" in row.parsed_namespaces()
                 ):
-                    # SSO demoted a system_admin but no namespace mapping replaced its scope
-                    # (S2): never leave the cluster-wide '*' behind on a lower role.
+                    # SSO demoted a system_admin but no namespace mapping replaced its scope:
+                    # never leave the cluster-wide '*' behind on a lower role.
                     row.allowed_namespaces_json = json.dumps(
                         [ns for ns in (allowed_namespaces or []) if ns != "*"]
                         or [default_namespace]
@@ -1260,7 +1260,7 @@ class SessionStore:
         limit: int | None = None,
         before: Cursor | None = None,
     ) -> list[ApiKeyResponse]:
-        """Newest first, ``(created_at DESC, id DESC)``; filters run in SQL (DB-8).
+        """Newest first, ``(created_at DESC, id DESC)``; filters run in SQL.
 
         ``within_namespaces`` keeps keys with a non-empty namespace list entirely inside it
         (never ``*`` and never empty ``[]`` scopes).
@@ -1301,7 +1301,7 @@ class SessionStore:
             if row is None or row.key_type not in allowed_types:
                 return None
             if row.owner_user_id is not None:
-                # A2: a key never outlives, or out-ranks, the user it was issued to. This also
+                # A key never outlives, or out-ranks, the user it was issued to. This also
                 # covers role/scope changes made by paths that bypass update_user (OAuth/SAML).
                 owner = await db.get(UserRow, row.owner_user_id)
                 if owner is None or not _key_within_owner_scope(row, owner):
@@ -1397,7 +1397,7 @@ class SessionStore:
         namespaces: Collection[str] | None = None,
         before: Cursor | None = None,
     ) -> list[AuditLogResponse]:
-        """Newest first, ``(timestamp DESC, id DESC)`` (DB-5).
+        """Newest first, ``(timestamp DESC, id DESC)``.
 
         ``namespaces`` limits to rows recorded for those tenants (rows without a namespace are
         cluster-level and never match); ``before`` is a keyset cursor from the previous page.
@@ -1470,7 +1470,7 @@ class SessionStore:
         limit: int | None = None,
         after: Cursor | None = None,
     ) -> list[ProjectResponse]:
-        """Oldest first, ``(created_at, id)``; ``namespaces`` filters in SQL (DB-8)."""
+        """Oldest first, ``(created_at, id)``; ``namespaces`` filters in SQL."""
         stmt = select(ProjectRow).order_by(ProjectRow.created_at.asc(), ProjectRow.id.asc())
         if namespaces is not None:
             stmt = stmt.where(ProjectRow.namespace.in_(list(namespaces)))
@@ -1491,7 +1491,7 @@ class SessionStore:
             return row.to_response() if row else None
 
     async def get_project_by_org(self, org: str) -> ProjectResponse | None:
-        """Resolve an organization Kubernetes namespace or name to a Project record (M-8).
+        """Resolve an organization Kubernetes namespace or name to a Project record.
 
         Checks ``namespace`` first and then ``name``, so an organization whose ``name`` equals
         another organization's ``namespace`` resolves deterministically without raising
@@ -1520,14 +1520,14 @@ class SessionStore:
             return [str(u) for u in res.scalars().all() if u]
 
     async def delete_project(self, project_id: str) -> bool:
-        """Delete a project, revoke every grant tied to its namespace (M12) and purge its data.
+        """Delete a project, revoke every grant tied to its namespace and purge its data.
 
         Users and API keys lose that namespace from their scope (a key left with no scope is
         revoked), and webhooks bound to it are deleted, so access cannot survive deletion or
         carry over to a future project that reuses the namespace name. The tenant's sessions,
-        timelines, recordings, agent revisions and webhook deliveries are purged too (S3), so a
+        timelines, recordings, agent revisions and webhook deliveries are purged too, so a
         later project given the same namespace starts empty. Audit logs are kept on purpose,
-        but untagged from the namespace (DB-5), so the admins of a future organization that
+        but untagged from the namespace, so the admins of a future organization that
         reuses the name can never read this tenant's trail.
         External recording objects must be deleted by the caller first
         (:meth:`list_namespace_recording_uris`).
@@ -1569,7 +1569,7 @@ class SessionStore:
                     key.allowed_namespaces_json = json.dumps(remaining)
                     if not remaining and key.revoked_at is None:
                         key.revoked_at = now
-            # H-1: strip deleted namespace from SCIM tokens and revoke any token left empty.
+            # Strip deleted namespace from SCIM tokens and revoke any token left empty.
             for scim_tok in (await db.execute(select(ScimTokenRow))).scalars().all():
                 if scim_tok.allowed_namespaces_json is None:
                     continue
@@ -1642,7 +1642,7 @@ class SessionStore:
         limit: int | None = None,
         before: Cursor | None = None,
     ) -> list[WebhookResponse]:
-        """Newest first, ``(created_at DESC, id DESC)``; ``namespaces`` filters in SQL (DB-8)."""
+        """Newest first, ``(created_at DESC, id DESC)``; ``namespaces`` filters in SQL."""
         stmt = select(WebhookRow).order_by(WebhookRow.created_at.desc(), WebhookRow.id.desc())
         if namespaces is not None:
             stmt = stmt.where(WebhookRow.namespace.in_(list(namespaces)))
@@ -1664,7 +1664,7 @@ class SessionStore:
     async def list_matching_webhooks(
         self, event_type: str, namespace: str = "*"
     ) -> list[WebhookRow]:
-        """Active webhooks subscribed to ``event_type`` for ``namespace`` (DB-2).
+        """Active webhooks subscribed to ``event_type`` for ``namespace``.
 
         The namespace filter runs in SQL on the ``(namespace, is_active)`` index, so only this
         tenant's hooks and the cluster-wide ``*`` ones are read; the small remaining set is
@@ -1790,7 +1790,7 @@ class SessionStore:
         next_retry_at: datetime | None,
         refund_attempt: bool = False,
     ) -> bool:
-        """Record a claimed delivery's outcome, fenced by its lease (ERR-7).
+        """Record a claimed delivery's outcome, fenced by its lease.
 
         Only the holder of the current ``lease_token`` can write, so a worker whose lease ran
         out (and whose row another replica re-claimed) can no longer flip a later success back
@@ -1856,7 +1856,7 @@ class SessionStore:
         max_attempts: int,
         now: datetime | None = None,
     ) -> tuple[str, WebhookDeliveryResponse | None]:
-        """Manual retry (ERR-7): put a failed delivery back on the durable queue.
+        """Manual retry: put a failed delivery back on the durable queue.
 
         The worker then delivers it through the normal lease, so a manual retry never races a
         worker holding the row. Leaves at least one attempt in the budget. Returns
@@ -1911,8 +1911,8 @@ class SessionStore:
         the same delivery. SQLite uses an atomic conditional ``UPDATE`` per candidate row.
         Every claim stamps a fresh ``lease_token`` (the fence for
         :meth:`finish_webhook_delivery`) and counts the attempt with ``attempts + 1`` in SQL,
-        so an attempt whose worker died or stalled past its lease still counts toward the cap
-        (ERR-7). ``exclude_webhook_ids`` skips endpoints already at their concurrency cap.
+        so an attempt whose worker died or stalled past its lease still counts toward the cap.
+        ``exclude_webhook_ids`` skips endpoints already at their concurrency cap.
         """
         lease_secs = max(1, int(lease_seconds))
         token = uuid.uuid4().hex
@@ -1920,7 +1920,7 @@ class SessionStore:
         claimed_rows: list[WebhookDeliveryRow] = []
 
         async with self.session_factory() as db:
-            # L-1: compute lease_until in SQL on PostgreSQL (or after pool checkout on SQLite)
+            # Compute lease_until in SQL on PostgreSQL (or after pool checkout on SQLite)
             # so connection-pool wait time never eats into the worker's delivery lease.
             if not is_sqlite and now is None:
                 due_cutoff: Any = func.now()
@@ -2027,7 +2027,7 @@ class SessionStore:
     ) -> SessionAnalyticsResponse:
         """Session counts plus latency/usage over the most recent sessions' runner metrics.
 
-        Cached per exact scope for ``stats_cache_seconds`` (DB-7); latency percentiles and
+        Cached per exact scope for ``stats_cache_seconds``; latency percentiles and
         token totals come from at most :data:`_ANALYTICS_METRIC_ROWS` recent sessions that
         carry runner metrics.
         """
@@ -2089,7 +2089,7 @@ class SessionStore:
         tts_chars = 0
         for raw_meta in meta_rows:
             meta = _json_field(raw_meta, {})
-            # Runner metrics live under runnerMetrics (H5).
+            # Runner metrics live under runnerMetrics.
             nested = meta.get("runnerMetrics") if isinstance(meta, dict) else None
             m = nested if isinstance(nested, dict) else {}
             try:
@@ -2127,7 +2127,7 @@ class SessionStore:
     def _key_lock(self, key: str) -> asyncio.Lock:
         """Per-process lock for ``key``; cuts IntegrityError retries between local writers.
 
-        Weakly held, so an entry disappears once no coroutine holds or waits on it (C2: the old
+        Weakly held, so an entry disappears once no coroutine holds or waits on it (the old
         dict was cleared wholesale at 2048 keys, dropping locks that were still held). Across
         replicas, the unique indexes plus the writers' retry loops keep numbering consistent.
         """
@@ -2369,7 +2369,7 @@ class SessionStore:
     ) -> dict[str, OrgUsageSummary]:
         """Current-month usage for several organizations in a constant number of queries.
 
-        DB-1: monthly session count and settled minutes come from the ``org_usage_monthly``
+        Monthly session count and settled minutes come from the ``org_usage_monthly``
         rollup (maintained in the same transactions as ``create_session`` /
         ``complete_session`` / ``delete_session``, seeded lazily and reconciled hourly by the
         retention sweep), not from a whole-month aggregate per call start. Active sessions and
@@ -2497,7 +2497,7 @@ class SessionStore:
         session_retention_days: int | None = None,
         batch_size: int = 500,
     ) -> int:
-        """Reconcile this month's usage rollup rows from ``sessions`` (DB-1 / M-4).
+        """Reconcile this month's usage rollup rows from ``sessions``.
 
         Heals drift from writers that did not maintain the rollup (pods of the previous release
         during a rollout) and from the seeding race. Locks current-month rollup rows with
@@ -2643,7 +2643,7 @@ class SessionStore:
                 and allowed_namespaces is None
                 and "*" in row.parsed_namespaces()
             ):
-                # S2: an IdP role change never keeps cluster-wide scope implicitly.
+                # An IdP role change never keeps cluster-wide scope implicitly.
                 allowed_namespaces = [default_namespace]
             if email is not None:
                 norm = email.strip().lower()
@@ -2726,7 +2726,7 @@ class SessionStore:
     ) -> int:
         """Persist a bounded batch of runner-emitted call timeline events for ``session_id``.
 
-        DB-3: one ``INSERT … ON CONFLICT (session_id, seq) DO NOTHING RETURNING seq`` per batch,
+        One ``INSERT … ON CONFLICT (session_id, seq) DO NOTHING RETURNING seq`` per batch,
         plus one index-only ``MAX(seq)`` lookup, instead of COUNT + MAX + re-reading every
         stored event. Semantics:
 
@@ -2905,7 +2905,7 @@ class SessionStore:
         deadline: float | None = None,
     ) -> int:
         """``DELETE … WHERE pk IN (SELECT pk … WHERE <where> LIMIT batch)`` until nothing
-        matches, committing after every batch (DB-4): no single huge transaction, WAL spike or
+        matches, committing after every batch: no single huge transaction, WAL spike or
         long lock. Stops early once ``deadline`` (``time.monotonic()``) has passed; the next
         sweep continues where this one stopped."""
         table = pk.class_
@@ -2932,8 +2932,8 @@ class SessionStore:
         batch_size: int = 10_000,
         deadline: float | None = None,
     ) -> int:
-        """Delete timeline events of sessions that started before ``older_than`` (C1), in
-        batches (DB-4)."""
+        """Delete timeline events of sessions that started before ``older_than``, in
+        batches."""
         old_sessions = select(SessionRow.session_id).where(SessionRow.started_at < older_than)
         return await self._delete_in_batches(
             SessionEventRow.id,
@@ -3012,7 +3012,7 @@ class SessionStore:
         """``(session_id, storage_uri)`` of expired recordings, keyset-paged by session id.
 
         The retention sweep deletes each page's objects first and only then the rows whose
-        object is gone (ERR-6), so a storage outage leaves rows to retry instead of orphaned
+        object is gone, so a storage outage leaves rows to retry instead of orphaned
         objects. Paging by ``after`` keeps a failed row from being re-selected forever within a
         sweep.
         """
@@ -3116,7 +3116,7 @@ class SessionStore:
     ) -> int:
         """Delete finished sessions (and any leftover events) older than ``older_than``.
 
-        Events go first, then the session rows, each in committed batches (DB-4); a sweep cut
+        Events go first, then the session rows, each in committed batches; a sweep cut
         short by ``deadline`` leaves only whole sessions or event-less sessions behind.
         """
         old = (SessionRow.status != "active", SessionRow.started_at < older_than)
@@ -3462,7 +3462,7 @@ class AuditLogRow(Base):
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     outcome: Mapped[str] = mapped_column(String(32), default="success")
     details_json: Mapped[str] = mapped_column(Text, default="{}")
-    # Tenant the action concerned (DB-5); NULL for cluster-level actions and older rows.
+    # Tenant the action concerned; NULL for cluster-level actions and older rows.
     namespace: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     def to_response(self) -> AuditLogResponse:
@@ -3550,7 +3550,7 @@ class WebhookDeliveryRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
-    # Fences the current lease (ERR-7): set on claim, required to record the outcome.
+    # Fences the current lease: set on claim, required to record the outcome.
     lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     def to_response(self) -> WebhookDeliveryResponse:
@@ -3586,7 +3586,7 @@ class SessionRecordingRow(Base):
 class AgentRevisionRow(Base):
     __tablename__ = "agent_revisions"
     __table_args__ = (
-        # Unique (C2): concurrent replicas then collide on commit and retry, never duplicate.
+        # Unique: concurrent replicas then collide on commit and retry, never duplicate.
         Index(
             "uq_agent_revisions_ns_agent_num",
             "namespace",
@@ -3656,7 +3656,7 @@ class OrgQuotaRow(Base):
 
 
 class OrgUsageMonthlyRow(Base):
-    """Per-organization monthly usage rollup read by quota checks (DB-1).
+    """Per-organization monthly usage rollup read by quota checks.
 
     ``month`` is the UTC ``YYYY-MM`` of the sessions' ``started_at``, matching the old
     "sessions started this month" aggregate. Maintained in the session write transactions,
@@ -3754,5 +3754,5 @@ class SessionEventRow(Base):
         )
 
 
-# SCIM ``externalId eq`` lookups compare lower(external_id) (DB-6, migration 0010).
+# SCIM ``externalId eq`` lookups compare lower(external_id) (migration 0010).
 Index("ix_users_lower_external_id", func.lower(UserRow.external_id))

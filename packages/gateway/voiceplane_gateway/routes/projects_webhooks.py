@@ -74,7 +74,7 @@ def _scoped_webhook(
 _viewer_webhook = _scoped_webhook(_viewer)
 _operator_webhook = _scoped_webhook(_operator)
 
-# DB-8: list endpoints are bounded. The response body keeps its list shape; when more rows
+# List endpoints are bounded. The response body keeps its list shape; when more rows
 # exist, the opaque keyset cursor for the next page is returned in this header and is passed
 # back as ``?cursor=``.
 NEXT_CURSOR_HEADER = "X-Next-Cursor"
@@ -160,7 +160,7 @@ async def create_project(
                 "Failed to clean up newly created namespace %s", req.namespace, exc_info=True
             )
 
-    # S3: never adopt a tenant namespace that still holds a previous tenant's agents, provider
+    # Never adopt a tenant namespace that still holds a previous tenant's agents, provider
     # Secrets or code ConfigMaps. A namespace created just now is empty. For an existing one the
     # gateway first needs its tenant RoleBinding there (the leftover listing is a namespaced
     # read), then refuses on any managed object. The gateway's own default agents namespace is
@@ -186,7 +186,7 @@ async def create_project(
                     f"({', '.join(sorted(leftovers)[:5])}); clean it up or choose another"
                 ),
             )
-    # H7: the project is only recorded once RBAC, NetworkPolicy and quotas are in place.
+    # The project is only recorded once RBAC, NetworkPolicy and quotas are in place.
     try:
         await ctx.k8s.ensure_tenant_isolation(req.namespace, ctx.settings)
     except Exception as exc:
@@ -232,7 +232,7 @@ async def delete_project(
     ctx: Ctx,
     principal: Principal = Depends(_system_admin),
 ) -> dict[str, bool]:
-    """Delete an organization and everything it owns (S3), failing closed.
+    """Delete an organization and everything it owns, failing closed.
 
     Agents, managed Secrets/ConfigMaps and recording objects are removed first; only then are
     the DB rows (sessions, timelines, recordings, revisions, webhooks, grants) purged. Any
@@ -300,7 +300,7 @@ async def delete_project(
         resource_type="organization",
         resource_id=project_id,
         details={"namespace": proj.namespace, "namespaceDeleted": namespace_deleted},
-        namespace="",  # cluster-level: the tenant's tags were just removed (DB-5)
+        namespace="",  # cluster-level: the tenant's tags were just removed
     )
     return {"deleted": True, "namespaceDeleted": namespace_deleted}
 
@@ -432,7 +432,7 @@ async def retry_webhook_delivery(
     ctx: Ctx,
     scoped: _ScopedWebhook = Depends(_operator_webhook),
 ) -> WebhookDeliveryResponse:
-    """Re-queue a failed delivery (ERR-7).
+    """Re-queue a failed delivery.
 
     The row goes back on the durable queue (due now, with at least one attempt left) and the
     worker delivers it under the normal lease, instead of this request POSTing directly and
@@ -532,7 +532,7 @@ async def list_org_quotas(
     cursor: str | None = Query(default=None),
     principal: Principal = Depends(_viewer),
 ) -> list[OrgQuotaResponse]:
-    """Quotas and usage per organization, paged by project (DB-8).
+    """Quotas and usage per organization, paged by project.
 
     Usage for the whole page comes from one grouped query set (not 4 queries per org at
     once), and the per-org Kubernetes agent listings run with bounded concurrency. The

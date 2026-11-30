@@ -2,7 +2,7 @@
 
 from typing import Any
 
-# E6: resource names a tenant spec may request. GPUs stay allowed here and are governed by the
+# Resource names a tenant spec may request. GPUs stay allowed here and are governed by the
 # tenant ResourceQuota (requests.nvidia.com/gpu, 0 by default).
 ALLOWED_RESOURCE_NAMES: frozenset[str] = frozenset(
     {"cpu", "memory", "ephemeral-storage", "nvidia.com/gpu"}
@@ -42,7 +42,7 @@ def resolve_resources(
     if custom_resources:
         for section in ("requests", "limits"):
             if section in custom_resources and isinstance(custom_resources[section], dict):
-                # E6: only allowlisted resource names; anything else (other extended resources,
+                # Only allowlisted resource names; anything else (other extended resources,
                 # hugepages, ...) is dropped instead of passed through to the pod.
                 resolved[section].update(
                     {

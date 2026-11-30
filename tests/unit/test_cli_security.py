@@ -1,4 +1,4 @@
-"""CLI hardening tests (review finding L8): terminal-injection-safe output, secrets kept off
+"""CLI hardening tests: terminal-injection-safe output, secrets kept off
 argv, and namespace-scoped API key defaults."""
 
 from __future__ import annotations

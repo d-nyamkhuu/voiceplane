@@ -3,12 +3,12 @@ import { ADMIN_STATE } from "../playwright.config";
 import { WS_SINK_BOT } from "./bots";
 import { apiFromPage, failOnPageErrors, RUNNER_IMAGE, uniqueName } from "./support";
 
-// Browser checks for the 2026-11-27 Playground fixes:
-//   UI-2  a second mic enable (or a hang-up) while getUserMedia is pending never leaks a live
-//         microphone track;
-//   UI-3  the page detects the end of its own call by reading that one session by id;
-//   UI-6  telephony Connect stays disabled until the carrier socket opens, so a second click
-//         cannot claim a second pod.
+// Browser checks for the Playground call controls:
+//   - a second mic enable (or a hang-up) while getUserMedia is pending never leaks a live
+//     microphone track;
+//   - the page detects the end of its own call by reading that one session by id;
+//   - telephony Connect stays disabled until the carrier socket opens, so a second click
+//     cannot claim a second pod.
 const NS = "voiceplane-agents";
 const AGENT = uniqueName("ui-wsfix");
 // Marks the requests this spec sends itself through the page, so request checks can skip them.
@@ -168,7 +168,7 @@ test.afterAll(async ({ browser }) => {
   await ctx.close();
 });
 
-test("UI-2: a second mic enable while the first is pending leaves one live track, none after Hang Up", async ({
+test("a second mic enable while the first is pending leaves one live track, none after Hang Up", async ({
   page,
 }) => {
   test.setTimeout(240_000);
@@ -200,7 +200,7 @@ test("UI-2: a second mic enable while the first is pending leaves one live track
   expect(errors).toEqual([]);
 });
 
-test("UI-2: hanging up while the mic is still being acquired releases it when it arrives", async ({
+test("hanging up while the mic is still being acquired releases it when it arrives", async ({
   page,
 }) => {
   test.setTimeout(240_000);
@@ -220,7 +220,7 @@ test("UI-2: hanging up while the mic is still being acquired releases it when it
   expect(errors).toEqual([]);
 });
 
-test("UI-3: the page watches its own session by id and hangs up when it is stopped elsewhere", async ({
+test("the page watches its own session by id and hangs up when it is stopped elsewhere", async ({
   page,
 }) => {
   test.setTimeout(240_000);
@@ -282,7 +282,7 @@ test("UI-3: the page watches its own session by id and hangs up when it is stopp
   expect(errors).toEqual([]);
 });
 
-test("UI-6: telephony Connect stays disabled until the carrier socket opens; a second click claims nothing", async ({
+test("telephony Connect stays disabled until the carrier socket opens; a second click claims nothing", async ({
   page,
 }) => {
   test.setTimeout(240_000);

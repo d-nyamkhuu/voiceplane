@@ -15,7 +15,6 @@ from voiceplane_gateway.rate_limit import client_ip
 from voiceplane_gateway.ssrf import SSRFBlockedError, safe_async_client, validate_outbound_url
 
 
-# Security remediation, finding H-3, H-10.
 async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
     for bad in (
         "http://169.254.169.254/latest/meta-data/",
@@ -38,7 +37,7 @@ async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
     )
     assert ok.startswith("http://vllm.")
 
-    # H-10: X-Forwarded-For / Forwarded / X-Real-IP ignored unless peer is in trusted_proxies
+    # X-Forwarded-For / Forwarded / X-Real-IP ignored unless peer is in trusted_proxies
     scope = {
         "type": "http",
         "method": "POST",
@@ -91,7 +90,6 @@ async def test_ssrf_validator_and_trusted_proxy_client_ip() -> None:
     assert client_ip(req_real, trusted_proxies=[]) == "10.244.0.244"
 
 
-# Combined security review 2026-11-24, finding H9.
 async def test_safe_client_refuses_private_targets_at_connect_time() -> None:
     async with safe_async_client(timeout=2.0) as client:
         for url in ("http://127.0.0.1:1/", "http://169.254.169.254/", "http://localhost/"):
@@ -99,11 +97,10 @@ async def test_safe_client_refuses_private_targets_at_connect_time() -> None:
                 await client.get(url)
 
 
-# Combined security review 2026-11-24, finding M7.
 async def test_xff_requires_proxy_secret(tmp_path: Path, gateway_app, asgi_client, store) -> None:
     proxy_secret = "nginx-proxy-shared-secret-0123456789abcdef"
     app = gateway_app(
-        # E5: without the nginx header, X-Forwarded-For is honoured only from peers listed in
+        # Without the nginx header, X-Forwarded-For is honoured only from peers listed in
         # trusted_proxies (an ingress controller); this peer is not one of them.
         **STATIC_KEY_SETTINGS,
         proxy_shared_secret=proxy_secret,
@@ -123,7 +120,6 @@ async def test_xff_requires_proxy_secret(tmp_path: Path, gateway_app, asgi_clien
         assert ips == {"10.0.0.7", "7.7.7.7"}
 
 
-# Post-remediation review 2026-11-24, finding E5.
 def test_trusted_proxies_honoured_without_nginx_header() -> None:
     from starlette.requests import Request
     from voiceplane_gateway.rate_limit import client_ip

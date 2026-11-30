@@ -252,7 +252,7 @@ async def test_operator_lease_leader_election_acquire_renew_failover_and_conflic
     assert await op1.try_acquire_or_renew() is True
     assert op1.is_leader is True
 
-    # A back-dated renew_time alone (e.g. a skewed clock) no longer expires the lease (RES-6):
+    # A back-dated renew_time alone (e.g. a skewed clock) no longer expires the lease:
     # op2 judges expiry only by its own monotonic clock since it last saw the lease change.
     api.lease.spec.renew_time = datetime.now(UTC) - timedelta(seconds=30)
     assert await op2.try_acquire_or_renew() is False
@@ -272,3 +272,94 @@ async def test_operator_lease_leader_election_acquire_renew_failover_and_conflic
     api.conflict_next = True
     assert await op2.try_acquire_or_renew() is False
     assert op2.is_leader is False
+
+
+# -------------------------------------------- lease leadership
+
+
+async def test_leader_recovery_after_local_lease_lapse_fires_on_change() -> None:
+    lease = SimpleNamespace(
+        spec=SimpleNamespace(
+            holder_identity="op-1",
+            renew_time=datetime.now(UTC),
+            lease_duration_seconds=15,
+            acquire_time=datetime.now(UTC),
+        )
+    )
+
+    class _Api:
+        async def read_namespaced_lease(self, **_kw: Any) -> Any:
+            return lease
+
+        async def replace_namespaced_lease(self, **_kw: Any) -> Any:
+            return lease
+
+    changes: list[bool] = []
+    elector = LeaseLeaderElector(
+        identity="op-1", lease_duration_seconds=15, on_change=changes.append
+    )
+    elector._coord_api = _Api()  # type: ignore[assignment]
+
+    assert await elector.try_acquire_or_renew() is True
+    elector._notify()
+    assert changes == [True]
+
+    # Simulate local monotonic expiry while _reported_leader stays True (no intermediate _notify).
+    elector._lease_expires_monotonic -= 30.0
+    assert elector.is_leader is False
+
+    # Renew succeeds: must fire on_change(True) again so catch-up reconcile runs!
+    assert await elector.try_acquire_or_renew() is True
+    elector._notify()
+    assert changes == [True, True]
+
+
+async def test_standby_records_observed_time_after_read_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slow read_namespaced_lease latency must not shave seconds off the standby wait."""
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    monkeypatch.setattr("voiceplane_operator.leader.time.monotonic", fake_monotonic)
+
+    lease = SimpleNamespace(
+        spec=SimpleNamespace(
+            holder_identity="op-1",
+            renew_time=datetime.now(UTC),
+            lease_duration_seconds=15,
+            acquire_time=datetime.now(UTC),
+        )
+    )
+
+    class _SlowApi:
+        replaced = 0
+
+        async def read_namespaced_lease(self, **_kw: Any) -> Any:
+            # First read takes 4.5s; second read starts at 116.0 and finishes at 120.5.
+            clock[0] += 4.5
+            return lease
+
+        async def replace_namespaced_lease(self, **_kw: Any) -> Any:
+            self.replaced += 1
+            return lease
+
+    api = _SlowApi()
+    standby = LeaseLeaderElector(identity="op-2", lease_duration_seconds=15)
+    standby._coord_api = api  # type: ignore[assignment]
+
+    # First read: started at 100.0, finished at 104.5 -> _observed_at_monotonic must be 104.5.
+    assert await standby.try_acquire_or_renew() is False
+    assert standby._observed_at_monotonic == 104.5
+
+    # Advance to 116.0 (only 11.5s since 104.5, though 16.0s since 100.0!): must NOT take over!
+    clock[0] = 116.0
+    assert await standby.try_acquire_or_renew() is False
+    assert api.replaced == 0
+
+    # Advance to 120.0 (15.5s strictly after 104.5): now takeover is allowed.
+    clock[0] = 120.0
+    assert await standby.try_acquire_or_renew() is True
+    assert api.replaced == 1

@@ -1,0 +1,14 @@
+Voiceplane PostgreSQL subchart
+Copyright (c) 2026 d-nyamkhuu
+
+This subchart follows the values layout, resource names and Secret keys of the Bitnami
+postgresql Helm chart (https://github.com/bitnami/charts/tree/main/bitnami/postgresql,
+version 18.12.28), Copyright Broadcom, Inc., licensed under the Apache License, Version 2.0.
+
+Changes: the templates were rewritten for the official PostgreSQL image
+(docker.io/library/postgres) instead of the Bitnami image and its scripts; only the
+standalone architecture is implemented, and the Bitnami "common" library chart is not used.
+
+This subchart is distributed under the Apache License, Version 2.0 (see LICENSE). The rest
+of Voiceplane is MIT licensed (see the LICENSE file at the repository root). Bitnami is a
+trademark of Broadcom, Inc.; this subchart is not affiliated with or endorsed by Bitnami.

@@ -1,6 +1,6 @@
 # Contributing to Voiceplane
 
-Thank you for contributing to Voiceplane. This repository is a `uv` Python monorepo paired with a React + Vite dashboard and a Helm chart.
+Thank you for contributing to Voiceplane. This repository is a `uv` Python monorepo paired with a React + Vite dashboard and a Helm chart. Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md); report security issues privately as described in [SECURITY.md](SECURITY.md).
 
 ## Repository Layout
 
@@ -73,3 +73,4 @@ The gateway serves a curated declarative catalog (`packages/gateway/voiceplane_g
 3. `make helm-lint` passes if Helm templates or `values.yaml` changed.
 4. `cd dashboard && npm run lint && npm test && npm run build` (or `make dashboard-build`) passes if `dashboard/` changed.
 5. Relevant documentation under `docs/` or `README.md` is updated.
+6. User-visible changes are listed under the upcoming version in [CHANGELOG.md](CHANGELOG.md).

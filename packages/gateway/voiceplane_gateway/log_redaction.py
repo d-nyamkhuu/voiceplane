@@ -1,4 +1,4 @@
-"""Redact credentials that appear in request URLs before uvicorn logs them (S7).
+"""Redact credentials that appear in request URLs before uvicorn logs them.
 
 Carrier WebSocket and webhook URLs carry ``?token=...``. Uvicorn writes the path with its query
 string to ``uvicorn.access`` (HTTP) and ``uvicorn.error`` (WebSocket ``[accepted]`` lines), so

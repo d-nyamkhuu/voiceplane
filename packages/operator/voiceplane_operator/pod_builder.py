@@ -74,7 +74,7 @@ def validate_tenant_pod_spec(
     allowed_toleration_keys: frozenset[str] = frozenset(),
     allowed_node_selector_keys: frozenset[str] = frozenset(),
 ) -> None:
-    """Operator-side validation of tenant-controlled pod fields (M2, L13).
+    """Operator-side validation of tenant-controlled pod fields.
 
     The CRD is tenant-writable through the gateway, so the operator re-checks everything that
     affects placement or what the pod can read, using allowlists set by the platform admin.
@@ -90,7 +90,7 @@ def validate_tenant_pod_spec(
         key = str(tol.get("key") or "")
         if not key or key not in allowed_toleration_keys:
             raise PodSpecRejected(f"toleration '{key or '<any>'}' is not allowed")
-    # The legacy canary name is still accepted: canaries deployed before SPEC-3 reference it.
+    # The legacy canary name is still accepted: canaries deployed before the rename reference it.
     allowed_cms = {
         code_configmap_name(agent_name),
         canary_code_configmap_name(agent_name),
@@ -173,7 +173,7 @@ def build_agent_pod_manifest(
     ]
 
     if internal_auth_secret:
-        # C1: the pod gets keys derived for its own name only, never the master secret.
+        # The pod gets keys derived for its own name only, never the master secret.
         # A tenant reading these can only sign for (and be commanded as) this one pod.
         env_list.append(
             {
@@ -219,7 +219,7 @@ def build_agent_pod_manifest(
     container: dict[str, Any] = {
         "name": "agent",
         "image": resolved_image,
-        # M2: "Always" re-checks registry credentials, so a tenant cannot start another
+        # "Always" re-checks registry credentials, so a tenant cannot start another
         # tenant's private image just because it is cached on the node.
         "imagePullPolicy": (
             "Always" if force_image_pull_always else spec.imagePullPolicy or "IfNotPresent"

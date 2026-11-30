@@ -1,6 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- /*
-Release-namespace default-deny plus one allow policy per media/UI component (S4). Every pod in the
+Release-namespace default-deny plus one allow policy per media/UI component. Every pod in the
 release namespace is denied all ingress and egress unless a component policy below (or the
 gateway/operator/redis policies in networkpolicy.yaml) allows it. Media components (LiveKit, SIP,
 coturn) listen on public-facing ports and may send media to the public internet, but never to

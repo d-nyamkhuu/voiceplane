@@ -152,7 +152,7 @@ async def ingest_session_events(session_id: str, request: Request) -> dict[str, 
         raise HTTPException(status_code=422, detail="Invalid session events payload") from exc
     if payload.podName != session.podName:
         raise HTTPException(status_code=401, detail="Internal authentication required")
-    # C1: a finished session takes no more events, apart from the runner's final flush racing
+    # A finished session takes no more events, apart from the runner's final flush racing
     # the completion callback.
     if session.status != "active" and (
         session.endedAt is None or datetime.now(UTC) - _aware(session.endedAt) > _FINAL_FLUSH_GRACE
@@ -219,11 +219,11 @@ async def upload_session_recording(
     if ctx.recordings is None:
         raise HTTPException(status_code=503, detail="Recording storage backend is not configured")
 
-    # M-9: authenticate session existence and X-Voiceplane-Callback-Token before acquiring a
+    # Authenticate session existence and X-Voiceplane-Callback-Token before acquiring a
     # recording upload slot so unauthenticated callers cannot queue ahead of real runners.
     session = await _verify_internal_session_headers(ctx, session_id, request)
 
-    # GW-3: at most N recordings are buffered in this process at once. Waiting uploads stay
+    # At most N recordings are buffered in this process at once. Waiting uploads stay
     # unread in the socket, so a shift-end burst costs latency instead of an OOMKill that
     # would drop every live call proxied by this pod.
     async with _recording_upload_slots():

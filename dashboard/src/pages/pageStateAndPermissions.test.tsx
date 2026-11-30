@@ -58,7 +58,7 @@ beforeEach(() => {
   setActiveNamespace("org-a");
 });
 
-describe("H-17: Agents.tsx guards bot.py against loading placeholder overwrite", () => {
+describe("Agents.tsx guards bot.py against loading placeholder overwrite", () => {
   it("clears botCode, disables Save on getAgentCode failure, and recovers on Retry", async () => {
     const agent = makeCodeAgent();
     vi.spyOn(api, "listSecrets").mockResolvedValue([]);
@@ -154,7 +154,7 @@ describe("H-17: Agents.tsx guards bot.py against loading placeholder overwrite",
   });
 });
 
-describe("H-18: Secrets.tsx does not clobber agentEnv/secretDigests after configureProvider", () => {
+describe("Secrets.tsx does not clobber agentEnv/secretDigests after configureProvider", () => {
   it("does not send a redundant upsertAgent when configureProvider already attached the agent", async () => {
     const agent = makeCodeAgent("voice-bot", "org-a");
     const existingSecret: SecretSetSummary = {
@@ -219,7 +219,7 @@ describe("H-18: Secrets.tsx does not clobber agentEnv/secretDigests after config
   });
 });
 
-describe("M-29: Webhooks.tsx shows queued info toast on async delivery retry", () => {
+describe("Webhooks.tsx shows queued info toast on async delivery retry", () => {
   it("shows 'Delivery retry queued' when retryWebhookDelivery returns HTTP 200 with success=false", async () => {
     const hook: WebhookRecord = {
       id: "wh-1",
@@ -266,7 +266,7 @@ describe("M-29: Webhooks.tsx shows queued info toast on async delivery retry", (
   });
 });
 
-describe("M-30: Sip.tsx splits admin trunk permissions from operator dispatch rules", () => {
+describe("Sip.tsx splits admin trunk permissions from operator dispatch rules", () => {
   it("fetches only dispatch rules for operators and allows manual Trunk IDs input", async () => {
     const listTrunksSpy = vi.spyOn(api, "listSipTrunks").mockRejectedValue(new Error("403: forbidden"));
     const listOutboundSpy = vi
@@ -322,7 +322,7 @@ describe("M-30: Sip.tsx splits admin trunk permissions from operator dispatch ru
   });
 });
 
-describe("M-31 #2 & L-21: Organizations.tsx hides unauthorized default org and renders Monthly sessions", () => {
+describe("Organizations.tsx hides unauthorized default org and renders Monthly sessions", () => {
   it("hides the default org card when canUseDefaultNs=false and shows Monthly sessions on quota cards", async () => {
     const quota: OrgQuotaRecord = {
       namespace: "org-a",
@@ -370,7 +370,7 @@ describe("M-31 #2 & L-21: Organizations.tsx hides unauthorized default org and r
   });
 });
 
-describe("M-31 #3: SessionTimelineDrawer gates recording audio playback/download on canOperate", () => {
+describe("SessionTimelineDrawer gates recording audio playback/download on canOperate", () => {
   it("does not render audio element or wav download link for viewer role", async () => {
     const session: SessionRecord = {
       sessionId: "sess-1234567890",
@@ -441,7 +441,7 @@ describe("M-31 #3: SessionTimelineDrawer gates recording audio playback/download
   });
 });
 
-describe("M-31 #6: AuditLogs clears refreshing spinner when manual refresh is superseded", () => {
+describe("AuditLogs clears refreshing spinner when manual refresh is superseded", () => {
   it("resets refreshing state when a newer non-manual load settles after a manual refresh", async () => {
     let resolveManual: ((v: []) => void) | null = null;
     let calls = 0;
@@ -480,7 +480,7 @@ describe("M-31 #6: AuditLogs clears refreshing spinner when manual refresh is su
   });
 });
 
-describe("L-21: AgentRevisionsDrawer clears newCodeError on code edit / template load", () => {
+describe("AgentRevisionsDrawer clears newCodeError on code edit / template load", () => {
   it("allows staging a code canary after editing or loading a template following getAgentCode failure", async () => {
     const agent = makeCodeAgent("canary-bot", "org-a");
     vi.spyOn(api, "getAgentCode").mockRejectedValue(new Error("503: temporary"));
@@ -538,7 +538,7 @@ describe("L-21: AgentRevisionsDrawer clears newCodeError on code edit / template
   });
 });
 
-describe("L-21: Sessions analytics refetches on refreshSeq, not on client filter changes", () => {
+describe("Sessions analytics refetches on refreshSeq, not on client filter changes", () => {
   it("does not refetch unfiltered analytics on statusFilter change, but refetches when refreshSeq bumps", async () => {
     vi.spyOn(api, "listSessionsPage").mockResolvedValue({
       rows: [],

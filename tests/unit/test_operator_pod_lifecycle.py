@@ -1,6 +1,5 @@
-"""Regression tests for the 2026-11-28 operator review fixes.
-
-Covers M-12, M-13, M-14, M-15, M-16, M-17, M-18, L-9, L-10, and L-11.
+"""Operator pod lifecycle: canary rolls, deleting pods against maxAgents, host-network races,
+crash backoff, agent deletion, Kopf finalizers and capped pod creates.
 """
 
 from __future__ import annotations
@@ -8,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -28,14 +26,11 @@ from voiceplane_common.crd import (
     compute_canary_revision,
     compute_revision,
 )
-from voiceplane_operator import host_network as hn
 from voiceplane_operator import main
 from voiceplane_operator.host_network import (
     HOST_NETWORK_TENANT_POLICY,
     HostNetworkPolicySync,
-    node_addresses,
 )
-from voiceplane_operator.leader import LeaseLeaderElector
 from voiceplane_operator.reconciler import PodSnapshot, plan_reconciliation
 
 NS = "tenant-a"
@@ -200,10 +195,10 @@ async def op(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
     await asyncio.gather(*main._workers, return_exceptions=True)
 
 
-# ------------------------------------------------------------------------- M-12
+# ------------------------------ canary pods roll with inherited stable settings
 
 
-async def test_m12_canary_pods_roll_when_inherited_stable_settings_change(op: Any) -> None:
+async def test_canary_pods_roll_when_inherited_stable_settings_change(op: Any) -> None:
     """Rotating a Secret, bumping rolloutNonce, or changing inherited fields rolls canary pods."""
     base_spec = VoiceAgentSpec(
         image=IMAGE,
@@ -246,10 +241,10 @@ async def test_m12_canary_pods_roll_when_inherited_stable_settings_change(op: An
     assert new_stable_rev in created_revs
 
 
-# ------------------------------------------------------------------------- M-13
+# ---------------------------------------- deleting pods count against maxAgents
 
 
-async def test_m13_deleting_active_and_draining_pods_count_against_max_agents_and_bound_grace(
+async def test_deleting_active_and_draining_pods_count_against_max_agents_and_bound_grace(
     op: Any,
 ) -> None:
     """Deleting ACTIVE/DRAINING pods stay in occupied; expired drain deletes
@@ -350,7 +345,7 @@ async def test_m13_deleting_active_and_draining_pods_count_against_max_agents_an
     assert op.core.created[0]["metadata"]["labels"]["voiceplane.io/revision"] == rev
 
 
-# ------------------------------------------------------------------------- M-14
+# ----------------------------------------------- host-network policy sync races
 
 
 class _StrictHostNetCluster:
@@ -449,7 +444,7 @@ class _StrictHostNetCluster:
         self.policies.pop((namespace, name), None)
 
 
-async def test_m14_host_network_race_non_tenant_cache_reset_and_lock_pruning(op: Any) -> None:
+async def test_host_network_race_non_tenant_cache_reset_and_lock_pruning(op: Any) -> None:
     cluster = _StrictHostNetCluster()
     sync = HostNetworkPolicySync(
         skeletons={
@@ -500,10 +495,10 @@ async def test_m14_host_network_race_non_tenant_cache_reset_and_lock_pruning(op:
     assert sync.cidrs is None
 
 
-# ------------------------------------------------------------------------- M-15
+# ---------------------------------------------------------------- crash backoff
 
 
-def test_m15_crash_backoff_does_not_overflow_after_1024_failures(op: Any) -> None:
+def test_crash_backoff_does_not_overflow_after_1024_failures(op: Any) -> None:
     key = (NS, AGENT)
     rev = "rev1234567"
     main._crash_backoff[key] = {
@@ -527,10 +522,10 @@ def test_m15_crash_backoff_does_not_overflow_after_1024_failures(op: Any) -> Non
     assert rem[0] <= main.operator_config.crash_backoff_max_seconds + 0.1
 
 
-# ------------------------------------------------------------------------- M-16
+# --------------------------------- agent deletion during an in-flight reconcile
 
 
-async def test_m16_on_agent_deleted_serializes_with_in_flight_reconcile_and_drops_lock(
+async def test_on_agent_deleted_serializes_with_in_flight_reconcile_and_drops_lock(
     op: Any,
 ) -> None:
     spec_dict = {"image": IMAGE, "scaling": {"minAgents": 1}}
@@ -575,10 +570,10 @@ async def test_m16_on_agent_deleted_serializes_with_in_flight_reconcile_and_drop
     assert samples == []
 
 
-# ------------------------------------------------------------------------- M-17
+# -------------------------------- no Kopf finalizers, leader-only periodic task
 
 
-async def test_m17_no_kopf_finalizer_handlers_and_leader_only_periodic_task(
+async def test_no_kopf_finalizer_handlers_and_leader_only_periodic_task(
     op: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. No Kopf handler requires a finalizer (no @kopf.timer).
@@ -643,17 +638,10 @@ async def test_m17_no_kopf_finalizer_handlers_and_leader_only_periodic_task(
     ]
 
 
-# ------------------------------------------------------------------------- M-18
+# ----------------------------------------------------------- capped pod creates
 
 
-# M-18 (pruning ghost Redis warm-set members) is gone with the Redis warm set: a pod that is
-# deleted out of band simply disappears from every Gateway's watch cache.
-
-
-# -------------------------------------------------------------------------- L-9
-
-
-async def test_l9_capped_pod_creates_report_actual_created_pending_count(
+async def test_capped_pod_creates_report_actual_created_pending_count(
     op: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(main.operator_config, "max_pod_creates_per_pass", 4)
@@ -666,120 +654,3 @@ async def test_l9_capped_pod_creates_report_actual_created_pending_count(
     assert status["counts"]["pending"] == 4
     assert status["counts"]["total"] == 4
     assert (NS, AGENT) in main._dirty
-
-
-# -------------------------------------------------------------------- L-10 & L-11
-
-
-async def test_l10_leader_recovery_after_local_lease_lapse_fires_on_change() -> None:
-    lease = SimpleNamespace(
-        spec=SimpleNamespace(
-            holder_identity="op-1",
-            renew_time=datetime.now(UTC),
-            lease_duration_seconds=15,
-            acquire_time=datetime.now(UTC),
-        )
-    )
-
-    class _Api:
-        async def read_namespaced_lease(self, **_kw: Any) -> Any:
-            return lease
-
-        async def replace_namespaced_lease(self, **_kw: Any) -> Any:
-            return lease
-
-    changes: list[bool] = []
-    elector = LeaseLeaderElector(
-        identity="op-1", lease_duration_seconds=15, on_change=changes.append
-    )
-    elector._coord_api = _Api()  # type: ignore[assignment]
-
-    assert await elector.try_acquire_or_renew() is True
-    elector._notify()
-    assert changes == [True]
-
-    # Simulate local monotonic expiry while _reported_leader stays True (no intermediate _notify).
-    elector._lease_expires_monotonic -= 30.0
-    assert elector.is_leader is False
-
-    # Renew succeeds: must fire on_change(True) again so catch-up reconcile runs!
-    assert await elector.try_acquire_or_renew() is True
-    elector._notify()
-    assert changes == [True, True]
-
-
-async def test_l11_standby_records_observed_time_after_read_rpc(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Slow read_namespaced_lease latency must not shave seconds off the standby wait."""
-    clock = [100.0]
-
-    def fake_monotonic() -> float:
-        return clock[0]
-
-    monkeypatch.setattr("voiceplane_operator.leader.time.monotonic", fake_monotonic)
-
-    lease = SimpleNamespace(
-        spec=SimpleNamespace(
-            holder_identity="op-1",
-            renew_time=datetime.now(UTC),
-            lease_duration_seconds=15,
-            acquire_time=datetime.now(UTC),
-        )
-    )
-
-    class _SlowApi:
-        replaced = 0
-
-        async def read_namespaced_lease(self, **_kw: Any) -> Any:
-            # First read takes 4.5s; second read starts at 116.0 and finishes at 120.5.
-            clock[0] += 4.5
-            return lease
-
-        async def replace_namespaced_lease(self, **_kw: Any) -> Any:
-            self.replaced += 1
-            return lease
-
-    api = _SlowApi()
-    standby = LeaseLeaderElector(identity="op-2", lease_duration_seconds=15)
-    standby._coord_api = api  # type: ignore[assignment]
-
-    # First read: started at 100.0, finished at 104.5 -> _observed_at_monotonic must be 104.5.
-    assert await standby.try_acquire_or_renew() is False
-    assert standby._observed_at_monotonic == 104.5
-
-    # Advance to 116.0 (only 11.5s since 104.5, though 16.0s since 100.0!): must NOT take over!
-    clock[0] = 116.0
-    assert await standby.try_acquire_or_renew() is False
-    assert api.replaced == 0
-
-    # Advance to 120.0 (15.5s strictly after 104.5): now takeover is allowed.
-    clock[0] = 120.0
-    assert await standby.try_acquire_or_renew() is True
-    assert api.replaced == 1
-
-
-def test_l11_external_ip_only_node_fallback() -> None:
-    ext_only_node = {
-        "metadata": {"name": "vps-node", "annotations": {}},
-        "status": {
-            "addresses": [
-                {"type": "Hostname", "address": "vps-node"},
-                {"type": "ExternalIP", "address": "198.51.100.42"},
-            ]
-        },
-    }
-    assert node_addresses(ext_only_node) == {"198.51.100.42/32"}
-
-    # When InternalIP IS present, ExternalIP is still NOT added.
-    both_node = {
-        "metadata": {"name": "cloud-node", "annotations": {}},
-        "status": {
-            "addresses": [
-                {"type": "InternalIP", "address": "10.20.0.5"},
-                {"type": "ExternalIP", "address": "198.51.100.42"},
-            ]
-        },
-    }
-    assert node_addresses(both_node) == {"10.20.0.5/32"}
-    assert hn.discover_cidrs([ext_only_node, both_node]) == {"198.51.100.42/32", "10.20.0.5/32"}

@@ -1,4 +1,4 @@
-"""Origin check for cookie-authenticated state-changing requests (review D2).
+"""Origin check for cookie-authenticated state-changing requests.
 
 ``SameSite=Lax`` stops fully cross-site requests, but not a page on a *same-site* origin (a
 sibling subdomain, another port on localhost), and body-less POSTs need no CORS preflight. So

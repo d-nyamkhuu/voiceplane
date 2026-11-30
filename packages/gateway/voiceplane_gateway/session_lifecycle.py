@@ -138,7 +138,7 @@ async def release_session_pod(
     """Release a finished session's pod; raises if the release could not be completed.
 
     Unhealthy terminal statuses (``error``, ``timeout``) or an unacknowledged ``/stop`` force
-    ``ReusePolicy.NEVER`` so a hung or dirty runner is never recycled into the warm pool (H-8).
+    ``ReusePolicy.NEVER`` so a hung or dirty runner is never recycled into the warm pool.
     A release that fails here is not queued: the reaper later finds the pod still labelled
     with a finished session and releases it then (level-triggered, see
     :func:`release_stale_session_pods`).
@@ -162,13 +162,21 @@ async def release_session_pod(
 
 
 async def release_stale_session_pods(ctx: GatewayContext, *, grace_seconds: float = 90.0) -> int:
-    """Release pods still labelled with a session that is no longer active.
+    """Release pods still labelled with a session that does not hold them.
 
     The reaper's pod-side pass. Every pool write is conditional on the session label, so a
     release that failed after its session row was finished leaves the pod ACTIVE or DRAINING
-    with that session's id; this finds those pods in the watch cache and releases them.
-    Sessions younger than ``grace_seconds`` are skipped, so a claim whose row is still being
-    written is never mistaken for an orphan. Returns how many pods were released.
+    with that session's id; this finds those pods in the watch cache and releases them. It
+    also releases a pod labelled with an *active* session whose record names another pod: a
+    second pod left labelled by a claim (a failed rollback of an unusable pod, or a claim
+    patch that landed after the Gateway had moved on), which would otherwise hold a
+    ``maxAgents`` slot for the whole call.
+
+    The pod released is always the one found here, never ``session.podName``: with two pods
+    labelled for one session, releasing the recorded pod would leave the stale one forever.
+    It is always recycled (never returned warm). Sessions younger than ``grace_seconds`` are
+    skipped, so a claim whose row is still being written is never mistaken for an orphan.
+    Returns how many pods were released.
     """
     cache = getattr(ctx.pool, "cache", None)
     if cache is None or not cache.synced:
@@ -182,24 +190,29 @@ async def release_stale_session_pods(ctx: GatewayContext, *, grace_seconds: floa
         if started is None or now - started < grace_seconds:
             continue
         session = await ctx.sessions.get_session(pod.session_id)
-        if session is not None and session.status == "active":
+        if (
+            session is not None
+            and session.status == "active"
+            and (not session.podName or (session.namespace, session.podName) == pod.key)
+        ):
             continue
         try:
-            if session is not None:
-                await release_session_pod(ctx, session, force_recycle=True)
-            else:
-                await ctx.pool.release_pod(
-                    session_id=pod.session_id,
-                    namespace=pod.namespace,
-                    agent=pod.agent,
-                    pod_name=pod.name,
-                    revision=pod.revision,
-                )
+            await ctx.pool.release_pod(
+                session_id=pod.session_id,
+                namespace=pod.namespace,
+                agent=pod.agent,
+                pod_name=pod.name,
+                revision=pod.revision,
+                reuse_policy=ReusePolicy.NEVER,
+            )
             released += 1
             logger.warning(
-                "Released pod %s/%s held by finished or unknown session %s",
+                "Released pod %s/%s held by %s session %s",
                 pod.namespace,
                 pod.name,
+                "unknown"
+                if session is None
+                else ("another pod's" if session.status == "active" else "finished"),
                 pod.session_id,
             )
         except Exception as exc:
@@ -268,7 +281,7 @@ async def finish_session(
         return None
 
     # Use the freshly committed record (updated) rather than the caller's possibly stale
-    # snapshot for pod release, retry queuing, room cleanup, metrics, and webhooks (H-8).
+    # snapshot for pod release, retry queuing, room cleanup, metrics, and webhooks.
     effective = (
         updated if hasattr(updated, "sessionId") and hasattr(updated, "podName") else session
     )

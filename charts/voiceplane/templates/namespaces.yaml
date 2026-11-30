@@ -16,7 +16,7 @@ metadata:
     pod-security.kubernetes.io/warn: restricted
 ---
 {{- end }}
-# Tenant defaults (M2). The gateway applies the same spec to every tenant namespace it creates
+# Tenant defaults. The gateway applies the same spec to every tenant namespace it creates
 # (VOICEPLANE_TENANT_RESOURCE_QUOTA_JSON / VOICEPLANE_TENANT_LIMIT_RANGE_JSON).
 {{- with .Values.tenantDefaults.resourceQuota.hard }}
 apiVersion: v1
