@@ -1,0 +1,106 @@
+# Documentation site, built by .github/workflows/docs.yml and published to GitHub Pages.
+# Preview locally: uvx zensical==0.1.4 serve
+[project]
+site_name = "Voiceplane"
+site_description = "Self-hosted Kubernetes control plane for real-time voice AI agents"
+site_url = "https://d-nyamkhuu.github.io/voiceplane/"
+repo_url = "https://github.com/d-nyamkhuu/voiceplane"
+repo_name = "d-nyamkhuu/voiceplane"
+edit_uri = "edit/main/docs/"
+docs_dir = "docs"
+extra_css = ["stylesheets/extra.css"]
+copyright = "Voiceplane is released under the MIT License."
+nav = [
+  { "Home" = "index.md" },
+  { "Guides" = [
+    { "Architecture" = "architecture.md" },
+    { "Production deployment" = "deployment.md" },
+    { "Bots & transports" = "bots-and-transports.md" },
+    { "Security, auth & multi-tenancy" = "security-and-auth.md" },
+  ] },
+  { "Reference" = [
+    { "CLI & voiceplane.toml" = "cli.md" },
+    { "API & CRD" = "api-and-crd.md" },
+  ] },
+  { "Design notes" = [
+    { "Pool state in Kubernetes" = "design/pool-state-in-kubernetes.md" },
+    { "Pool state research" = "design/pool-state-research.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+logo = "assets/voiceplane-icon.svg"
+favicon = "assets/voiceplane-icon.svg"
+# Geist and Geist Mono (SIL OFL), the pair used by the Vercel docs. Typography tweaks live in
+# docs/stylesheets/extra.css.
+font.text = "Geist"
+font.code = "Geist Mono"
+features = [
+  "content.action.edit",
+  "content.code.annotate",
+  "content.code.copy",
+  "content.code.select",
+  "content.tabs.link",
+  "content.tooltips",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.instant.prefetch",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.betterem = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.magiclink = {}
+pymdownx.mark = {}
+pymdownx.smartsymbols = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tasklist.custom_checkbox = true
+pymdownx.tilde = {}

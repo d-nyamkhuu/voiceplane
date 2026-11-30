@@ -2,7 +2,7 @@
 
 ## `VoiceAgent` Custom Resource (`voiceagents.voiceplane.io/v1alpha1`)
 
-Defined in [`charts/voiceplane/crds/voiceagent-crd.yaml`](../charts/voiceplane/crds/voiceagent-crd.yaml) and [`packages/common/voiceplane_common/crd.py`](../packages/common/voiceplane_common/crd.py).
+Defined in [`charts/voiceplane/crds/voiceagent-crd.yaml`](https://github.com/d-nyamkhuu/voiceplane/blob/main/charts/voiceplane/crds/voiceagent-crd.yaml) and [`packages/common/voiceplane_common/crd.py`](https://github.com/d-nyamkhuu/voiceplane/blob/main/packages/common/voiceplane_common/crd.py).
 
 - **API Version:** `voiceplane.io/v1alpha1`
 - **Kind:** `VoiceAgent` (plural: `voiceagents`, shortNames: `va`, `vagent`)

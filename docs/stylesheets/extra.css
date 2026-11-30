@@ -1,0 +1,333 @@
+/*
+ * Voiceplane docs theme on top of Zensical's "modern" theme.
+ * Patterns borrowed from developer docs such as Vercel, Linear and Tailwind: Geist type with
+ * tight display headings, a 16px body, a quiet bordered header, hairline-bordered code and
+ * cards, and one brand accent taken from the logo (sky on navy).
+ */
+
+/* Brand palette: primary/accent = "custom" in zensical.toml. */
+:root,
+[data-md-color-scheme="default"] {
+  --vp-navy: #1f2a44;
+  --vp-accent: #0369a1;
+  --vp-accent-soft: rgba(3, 105, 161, 0.08);
+  --vp-border: rgba(15, 23, 42, 0.1);
+  --vp-card-bg: #ffffff;
+  --vp-muted: #556070;
+
+  --md-primary-fg-color: var(--vp-navy);
+  --md-primary-fg-color--light: #2c3a5c;
+  --md-primary-fg-color--dark: #141c2f;
+  --md-primary-bg-color: #ffffff;
+  --md-accent-fg-color: var(--vp-accent);
+  --md-accent-fg-color--transparent: var(--vp-accent-soft);
+  --md-typeset-a-color: var(--vp-accent);
+  --md-default-fg-color: #0f172a;
+  --md-code-bg-color: #f6f8fa;
+}
+
+[data-md-color-scheme="slate"] {
+  --vp-accent: #7dd3fc;
+  --vp-accent-soft: rgba(125, 211, 252, 0.1);
+  --vp-border: rgba(255, 255, 255, 0.09);
+  --vp-card-bg: #10141c;
+  --vp-muted: #98a2b3;
+
+  --md-primary-fg-color: #7dd3fc;
+  --md-accent-fg-color: var(--vp-accent);
+  --md-accent-fg-color--transparent: var(--vp-accent-soft);
+  --md-typeset-a-color: var(--vp-accent);
+  --md-default-bg-color: #0a0c10;
+  --md-default-fg-color: rgba(237, 241, 247, 0.92);
+  --md-default-fg-color--light: rgba(237, 241, 247, 0.62);
+  --md-code-bg-color: #11151c;
+}
+
+/* Type: Geist with system fallbacks, stylistic alternates off, tabular figures in tables. */
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.md-typeset {
+  font-size: 0.8rem; /* 16px */
+  line-height: 1.7;
+  letter-spacing: -0.003em;
+}
+
+.md-typeset h1,
+.md-typeset h2,
+.md-typeset h3,
+.md-typeset h4 {
+  color: var(--md-default-fg-color);
+  font-weight: 700;
+}
+
+.md-typeset h1 {
+  font-size: 2.1em;
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+  margin-bottom: 0.9em;
+}
+
+.md-typeset h2 {
+  font-size: 1.45em;
+  line-height: 1.3;
+  letter-spacing: -0.025em;
+  margin-top: 2em;
+}
+
+.md-typeset h3 {
+  font-size: 1.15em;
+  letter-spacing: -0.015em;
+  margin-top: 1.8em;
+}
+
+.md-typeset h4 {
+  font-size: 1em;
+  letter-spacing: -0.01em;
+}
+
+.md-typeset table:not([class]) {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Links: underline on hover only, offset so it clears descenders. */
+.md-typeset a {
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1px;
+}
+
+.md-typeset a:hover {
+  text-decoration: underline;
+}
+
+/* Inline code: smaller, hairline border, no heavy fill. */
+.md-typeset :not(pre) > code {
+  font-size: 0.84em;
+  padding: 0.1em 0.35em;
+  border: 1px solid var(--vp-border);
+  border-radius: 0.3rem;
+  background: var(--md-code-bg-color);
+}
+
+/* Code in headings: same face, no box. */
+.md-typeset :is(h1, h2, h3, h4) code {
+  font-size: 0.85em;
+  border: 0;
+  background: none;
+  padding: 0;
+}
+
+/* Keep identifiers in tables whole instead of breaking mid-word. */
+.md-typeset table:not([class]) code {
+  word-break: normal;
+}
+
+.md-typeset table:not([class]) td:first-child code {
+  white-space: nowrap;
+}
+
+/* Code blocks: rounded, bordered, with a filename bar when a title is set. */
+.md-typeset pre > code {
+  font-size: 0.82em;
+  line-height: 1.65;
+}
+
+.md-typeset .highlight,
+.md-typeset pre {
+  border-radius: 0.5rem;
+}
+
+.md-typeset .highlight pre,
+.md-typeset pre:not(.highlight pre) {
+  border: 1px solid var(--vp-border);
+  border-radius: 0.5rem;
+}
+
+.md-typeset .highlight span.filename {
+  font-family: var(--md-code-font-family);
+  font-size: 0.75em;
+  font-weight: 500;
+  color: var(--vp-muted);
+  background: var(--md-code-bg-color);
+  border: 1px solid var(--vp-border);
+  border-bottom: 0;
+  border-radius: 0.5rem 0.5rem 0 0;
+}
+
+.md-typeset .highlight span.filename + pre {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+/* Tables and admonitions: hairlines instead of shadows. */
+.md-typeset table:not([class]) {
+  border: 1px solid var(--vp-border);
+  border-radius: 0.5rem;
+  box-shadow: none;
+}
+
+.md-typeset .admonition,
+.md-typeset details {
+  border-width: 1px;
+  border-radius: 0.5rem;
+  box-shadow: none;
+  font-size: 0.9em;
+}
+
+.md-typeset blockquote {
+  border-left: 3px solid var(--vp-accent);
+  background: var(--vp-accent-soft);
+  color: var(--md-default-fg-color);
+  padding: 0.6em 1em;
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+/* Header: quiet bar with a hairline instead of a coloured band. */
+.md-header {
+  background-color: var(--md-default-bg-color);
+  color: var(--md-default-fg-color);
+  box-shadow: none;
+  border-bottom: 1px solid var(--vp-border);
+}
+
+.md-header[data-md-state="shadow"],
+.md-header--shadow {
+  box-shadow: none;
+}
+
+.md-header__topic:first-child {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* Sidebar: section labels as small caps, current page in the accent colour. */
+.md-nav__item--section > .md-nav__link {
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vp-muted);
+}
+
+.md-nav__link--active,
+.md-nav__item .md-nav__link--active {
+  color: var(--vp-accent);
+  font-weight: 600;
+}
+
+/* ---- Landing page ---- */
+
+.vp-hero {
+  padding: 1.2rem 0 0.4rem;
+}
+
+.vp-hero .vp-eyebrow {
+  margin: 0 0 0.6rem;
+  font-family: var(--md-code-font-family);
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--vp-accent);
+}
+
+.md-typeset .vp-hero h1 {
+  font-size: 2.6em;
+  line-height: 1.08;
+  letter-spacing: -0.045em;
+  max-width: 18em;
+  margin-bottom: 0.5em;
+}
+
+.vp-hero .vp-lead {
+  font-size: 1.12em;
+  line-height: 1.6;
+  color: var(--md-default-fg-color--light);
+  max-width: 38em;
+}
+
+.md-typeset .md-button {
+  border-width: 1px;
+  border-radius: 0.45rem;
+  font-weight: 600;
+  font-size: 0.85em;
+  padding: 0.55em 1.1em;
+  margin: 0.2em 0.4em 0.2em 0;
+}
+
+.md-typeset .md-button--primary {
+  background-color: var(--md-default-fg-color);
+  border-color: var(--md-default-fg-color);
+  color: var(--md-default-bg-color);
+}
+
+.md-typeset .md-button--primary:hover,
+.md-typeset .md-button--primary:focus {
+  background-color: var(--vp-accent);
+  border-color: var(--vp-accent);
+  color: var(--md-default-bg-color);
+}
+
+/* Card grids: three across on wide screens, hairline border, accent border on hover. */
+.md-typeset .grid.cards,
+.md-typeset .grid.vp-shots {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  grid-gap: 0.8rem;
+}
+
+.md-typeset .grid.vp-shots {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+
+.md-typeset .grid.cards > ul > li,
+.md-typeset .grid > .card {
+  border: 1px solid var(--vp-border);
+  border-radius: 0.6rem;
+  background: var(--vp-card-bg);
+  padding: 1rem 1.1rem;
+  box-shadow: none;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover,
+.md-typeset .grid > .card:hover {
+  border-color: var(--vp-accent);
+  box-shadow: none;
+}
+
+.md-typeset .grid.cards > ul > li > hr {
+  margin: 0.5em 0;
+  border-color: transparent;
+}
+
+.md-typeset .grid.cards > ul > li p {
+  margin: 0.3em 0;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .grid.cards > ul > li p:first-child {
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset .grid.cards .twemoji.lg {
+  color: var(--vp-accent);
+}
+
+.md-typeset .grid.cards a {
+  font-weight: 600;
+}
+
+/* Screenshot grid on the landing page. */
+.md-typeset .vp-shots img,
+.md-typeset img.vp-shots {
+  border: 1px solid var(--vp-border);
+  border-radius: 0.6rem;
+}
+
+@media screen and (max-width: 44.984375em) {
+  .md-typeset .vp-hero h1 {
+    font-size: 2em;
+  }
+}

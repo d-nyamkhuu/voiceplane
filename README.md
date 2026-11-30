@@ -109,6 +109,8 @@ See [Production Deployment & Helm](docs/deployment.md) for `values-prod.yaml`.
 
 ## Documentation
 
+The guides below are also published as a searchable site at **[d-nyamkhuu.github.io/voiceplane](https://d-nyamkhuu.github.io/voiceplane/)**.
+
 | Guide | What It Covers |
 |---|---|
 | **[Architecture](docs/architecture.md)** | System topology, components, Pod FSM, atomic warm-pool claiming, zero-downtime draining, canary rollouts, and per-pod key derivation. |

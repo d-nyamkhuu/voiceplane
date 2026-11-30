@@ -58,7 +58,7 @@ All argument classes in `voiceplane_runner.types` inherit directly from `pipecat
 ### Two Ways to Deploy Bot Code
 
 1. **Custom Container Image (Recommended for Production):**
-   Extend the `voiceplane/runner-base` image (see [`examples/livekit-agent/Dockerfile`](../examples/livekit-agent/Dockerfile)):
+   Extend the `voiceplane/runner-base` image (see [`examples/livekit-agent/Dockerfile`](https://github.com/d-nyamkhuu/voiceplane/blob/main/examples/livekit-agent/Dockerfile)):
    ```dockerfile
    ARG RUNNER_BASE=ghcr.io/your-org/voiceplane/runner-base:0.2.0
    FROM ${RUNNER_BASE}
@@ -110,7 +110,7 @@ Test any transport live from the Dashboard's built-in **Voice Playground**:
 ### 2. Generic WebSockets
 - Start a session with `{"transport": "websocket"}` to receive a one-time signed `wsUrl` (`/ws/session/{session_id}?token=...`) and `sessionToken`.
 - Tokens are single-use (replay-protected in Redis via `voiceplane:wstoken:{jti}`).
-- [`examples/websocket-twilio-agent`](../examples/websocket-twilio-agent/) is a minimal bot for checking this path and Twilio Media Streams without AI provider keys.
+- [`examples/websocket-twilio-agent`](https://github.com/d-nyamkhuu/voiceplane/tree/main/examples/websocket-twilio-agent) is a minimal bot for checking this path and Twilio Media Streams without AI provider keys.
 
 ### 3. Telephony Media Streams (All 7 Pipecat Serializers)
 Supports all 7 Pipecat telephony Media Streams providers out of the box (and can be tested live with browser microphone μ-law/PCM capture in the **Voice Playground → PSTN** tab). Restrict allowed carriers per agent via `spec.transports.websocket.telephonyProviders`:

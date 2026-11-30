@@ -20,3 +20,5 @@ dashboard/e2e/.screenshots/
 AGENTS.md
 # Local gateway call recordings (SQLite dev mode writes WAVs next to the database)
 recordings/
+# Built documentation site (zensical build)
+site/
