@@ -9,11 +9,13 @@ on:
     paths:
       - docs/**
       - zensical.toml
+      - charts/voiceplane/README.md # included by docs/deploy/upgrade.md
       - .github/workflows/docs.yml
   pull_request:
     paths:
       - docs/**
       - zensical.toml
+      - charts/voiceplane/README.md # included by docs/deploy/upgrade.md
       - .github/workflows/docs.yml
   workflow_dispatch:
 

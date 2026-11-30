@@ -12,7 +12,7 @@ hide:
 
 <p class="vp-lead">Voiceplane is a control plane and data plane for <a href="https://github.com/pipecat-ai/pipecat">Pipecat</a> voice and multimodal agents. It keeps pre-warmed pods ready for every call, routes sessions over LiveKit, WebRTC, WebSockets, telephony and SIP, and drains calls cleanly through every rollout.</p>
 
-[Deploy to production](deployment.md){ .md-button .md-button--primary }
+[Deploy to production](deploy/index.md){ .md-button .md-button--primary }
 [Read the architecture](architecture.md){ .md-button }
 
 </div>
@@ -22,7 +22,7 @@ helm upgrade --install voiceplane oci://ghcr.io/d-nyamkhuu/charts/voiceplane \
   --version 0.2.0 --namespace voiceplane-system --create-namespace -f values-prod.yaml
 ```
 
-Tagged releases publish signed images to `ghcr.io/d-nyamkhuu/voiceplane/*`. To try it on a laptop instead, follow the [local `kind` quickstart](https://github.com/d-nyamkhuu/voiceplane#quickstart-local-kind-cluster) in the README.
+Tagged releases publish signed images to `ghcr.io/d-nyamkhuu/voiceplane/*`. To try it on a laptop instead, follow the [quickstart on kind](deploy/quickstart.md).
 
 ## Start here
 
@@ -34,7 +34,7 @@ Tagged releases publish signed images to `ghcr.io/d-nyamkhuu/voiceplane/*`. To t
 
     Hardened Helm installs, `productionGuard`, PostgreSQL, existing Secrets, Gateway API, air-gapped mirroring, SIP and Egress.
 
-    [Production deployment :lucide-arrow-right:](deployment.md)
+    [Deploy :lucide-arrow-right:](deploy/index.md)
 
 -   :lucide-radio-tower:{ .lg } __Write a bot__
 

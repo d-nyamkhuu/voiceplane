@@ -12,16 +12,33 @@ extra_css = ["stylesheets/extra.css"]
 copyright = "Voiceplane is released under the MIT License."
 nav = [
   { "Home" = "index.md" },
+  { "Deploy" = [
+    { "Overview" = "deploy/index.md" },
+    { "Quickstart on kind" = "deploy/quickstart.md" },
+    { "Production install" = "deploy/production.md" },
+    { "Configure" = [
+      { "Networking" = "deploy/networking.md" },
+      { "External services" = "deploy/external-services.md" },
+      { "Secrets and GitOps" = "deploy/secrets-and-gitops.md" },
+      { "SIP, recording and TURN" = "deploy/telephony-and-recording.md" },
+      { "Air-gapped install" = "deploy/air-gapped.md" },
+      { "Monitoring and tuning" = "deploy/observability.md" },
+    ] },
+    { "Operate" = [
+      { "Upgrade" = "deploy/upgrade.md" },
+      { "Uninstall" = "deploy/uninstall.md" },
+      { "Troubleshooting" = "deploy/troubleshooting.md" },
+    ] },
+  ] },
   { "Guides" = [
     { "Architecture" = "architecture.md" },
-    { "Production deployment" = "deployment.md" },
     { "Bots & transports" = "bots-and-transports.md" },
     { "Security, auth & multi-tenancy" = "security-and-auth.md" },
   ] },
   { "Reference" = [
+    { "Helm values" = "reference/helm-values.md" },
     { "CLI & voiceplane.toml" = "cli.md" },
     { "API & CRD" = "api-and-crd.md" },
-    { "Helm values" = "reference/helm-values.md" },
   ] },
   { "Design notes" = [
     { "Pool state in Kubernetes" = "design/pool-state-in-kubernetes.md" },
@@ -99,6 +116,9 @@ pymdownx.keys = {}
 pymdownx.magiclink = {}
 pymdownx.mark = {}
 pymdownx.smartsymbols = {}
+# Lets docs/deploy/upgrade.md include sections of charts/voiceplane/README.md.
+pymdownx.snippets.base_path = ["."]
+pymdownx.snippets.check_paths = true
 pymdownx.superfences.custom_fences = [
   { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
 ]

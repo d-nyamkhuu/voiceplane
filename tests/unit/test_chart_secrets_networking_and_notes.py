@@ -337,7 +337,7 @@ def test_global_image_pull_secrets_propagate_to_postgres_livekit_and_egress() ->
 def test_docs_deployment_values_prod_passes_production_guard_and_allows_httproute(
     tmp_path: Path,
 ) -> None:
-    doc = (ROOT / "docs/deployment.md").read_text(encoding="utf-8")
+    doc = (ROOT / "docs/deploy/production.md").read_text(encoding="utf-8")
 
     # Secret table includes proxySharedSecret
     table_section = doc.split("### 1. Create the Application Secret", 1)[1].split(

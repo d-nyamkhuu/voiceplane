@@ -91,6 +91,7 @@ Give each release its own `platform.agentsNamespace`. The chart refuses an agent
 
 ## Upgrading from chart 0.1.x
 
+<!-- --8<-- [start:upgrade-0-1] -->
 0.2.0 moves the infrastructure onto the dependency charts and renames keys. The render fails on every old key and says where it went:
 
 | 0.1.x | 0.2.0 |
@@ -125,7 +126,7 @@ With `sip.podHostNetwork` or `livekit-server.podHostNetwork` on, `networkPolicy.
 
 ### Rollout, migration and sizing changes
 
-- **API server CIDRs.** `networkPolicy.apiServerCidrs` is now required with `productionGuard` and `networkPolicy.enabled` (see Quick Install). Existing releases that relied on discovery fail the next `helm upgrade` until it is set; the error lists the currently discovered addresses.
+- **API server CIDRs.** `networkPolicy.apiServerCidrs` is now required with `productionGuard` and `networkPolicy.enabled` (see [its reference](https://d-nyamkhuu.github.io/voiceplane/reference/helm-values/#networkPolicy.apiServerCidrs)). Existing releases that relied on discovery fail the next `helm upgrade` until it is set; the error lists the currently discovered addresses.
 - **One-time roll of every chart pod.** Pod templates no longer carry `helm.sh/chart` and `app.kubernetes.io/version`, so later chart bumps do not restart SIP, coturn and the rest (Deployment selectors are unchanged). Removing the labels rolls gateway, operator, dashboard, SIP and coturn once, on this upgrade. Valkey also restarts once (its config gains `maxmemory`).
 - **Gateway rollouts drain calls.** `gateway.terminationGracePeriodSeconds` is now 600 and bounds how long proxied WebSocket and telephony calls survive a rollout: whenever backed by PostgreSQL (not SQLite), the pod's preStop hook (`python -m voiceplane_gateway.drain`) fails readiness and waits up to `terminationGracePeriodSeconds - 15` s (`VOICEPLANE_SHUTDOWN_DRAIN_SECONDS`) for them to end. Rolling updates use `maxUnavailable: 0`. Raise the grace period towards your longest calls; a node drain then takes as long.
 - **Gateway PDB.** The default is now `maxUnavailable: 10%` (`pdb.gatewayMaxUnavailable`). Set `pdb.gatewayMinAvailable: 1` to keep the old PDB.
@@ -133,6 +134,7 @@ With `sip.podHostNetwork` or `livekit-server.podHostNetwork` on, `networkPolicy.
 - **Valkey sizing.** Valkey now gets 1Gi (guaranteed) and `maxmemory` at 75% of its limit with `noeviction`. Its 1Gi volume is left as it was, because most storage classes cannot resize it on upgrade. On new installs, or where your storage class can expand volumes, give it at least twice the memory limit.
 
 The old Redis and LiveKit Services had different names (`<release>-redis`, `<release>-livekit`). Internal clients are rewired automatically. Anything outside the chart that used them must move to `<release>-valkey` and `<release>-livekit-server` (port 80).
+<!-- --8<-- [end:upgrade-0-1] -->
 
 ## Upgrading CRDs
 
@@ -375,4 +377,4 @@ The dependency sections are checked by their own charts' schemas. Cross-field an
 | `networkPolicy.*` | Release-namespace default-deny plus per-component policies (including the dependencies' pods), tenant isolation, DNS egress (`dns.nodeLocalCidrs` for NodeLocal DNSCache), `apiServerCidrs`, `allowedEgressCidrs`, `livekitEgressAllowedEgressCidrs`, `hostNetworkDiscovery` (operator-maintained node-address policies for host-network SIP / livekit-server, on default) and `hostNetworkCidrs` (static node CIDRs for the same rules). |
 | `pdb.*` | Protects both `active` and `draining` voice call pods (`maxUnavailable: 0`) and HA Gateway pods (`gatewayMaxUnavailable`, 10% by default, or `gatewayMinAvailable`). |
 
-For full production configuration examples, see [docs/deployment.md](../../docs/deployment.md) and [values.yaml](values.yaml).
+For full production configuration examples, see the [deployment docs](https://d-nyamkhuu.github.io/voiceplane/deploy/) and the [values reference](https://d-nyamkhuu.github.io/voiceplane/reference/helm-values/).

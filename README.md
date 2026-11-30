@@ -103,22 +103,23 @@ helm upgrade --install voiceplane oci://ghcr.io/d-nyamkhuu/charts/voiceplane \
   --version 0.2.0 --namespace voiceplane-system --create-namespace -f values-prod.yaml
 ```
 
-See [Production Deployment & Helm](docs/deployment.md) for `values-prod.yaml`.
+See [Production install](https://d-nyamkhuu.github.io/voiceplane/deploy/production/) for `values-prod.yaml`.
 
 ---
 
 ## Documentation
 
-The guides below are also published as a searchable site at **[d-nyamkhuu.github.io/voiceplane](https://d-nyamkhuu.github.io/voiceplane/)**.
+The documentation is published as a searchable site at **[d-nyamkhuu.github.io/voiceplane](https://d-nyamkhuu.github.io/voiceplane/)**.
 
 | Guide | What It Covers |
 |---|---|
-| **[Architecture](docs/architecture.md)** | System topology, components, Pod FSM, atomic warm-pool claiming, zero-downtime draining, canary rollouts, and per-pod key derivation. |
-| **[CLI Reference & `voiceplane.toml`](docs/cli.md)** | Full `voiceplane` CLI command reference (`init`, `dev`, `auth`, `projects`, `deploy`, `agent`, `secrets`, `sessions`, `keys`, `webhooks`, `audit`, `analytics`), `voiceplane.toml` schema, output modes, and CI usage. |
-| **[Production Deployment & Helm](docs/deployment.md)** | Hardened Helm installs, `productionGuard`, GitOps (`clientSideRender`), PostgreSQL, `existingSecret`, Gateway API `HTTPRoute`, air-gapped `mirrorRegistry`, SIP, Egress, and monitoring. |
-| **[Bots & Transports](docs/bots-and-transports.md)** | Authoring bots with `voiceplane-runner` (`prewarm()`, `RunnerArguments`, inline `bot.py` vs Docker), Pipecat client SDK usage, and configuring LiveKit, Daily, WebSocket, Telephony, SmallWebRTC/coturn, SIP, and MOQ. |
-| **[Security, Auth & Multi-Tenancy](docs/security-and-auth.md)** | RBAC roles, OIDC/OAuth2, SAML 2.0, SCIM 2.0, tenant namespaces & quotas, NetworkPolicies, `ValidatingAdmissionPolicy`, HMAC signing, webhooks, and audit log exports. |
-| **[API & CRD Reference](docs/api-and-crd.md)** | `VoiceAgent` (`voiceagents.voiceplane.io/v1alpha1`) CRD schema, compute profiles, native `/v1/*` & `/auth/*` endpoints, `/v1/public/*` data-plane routes, and webhook event payloads. |
+| **[Architecture](https://d-nyamkhuu.github.io/voiceplane/architecture/)** | System topology, components, Pod FSM, atomic warm-pool claiming, zero-downtime draining, canary rollouts, and per-pod key derivation. |
+| **[CLI Reference & `voiceplane.toml`](https://d-nyamkhuu.github.io/voiceplane/cli/)** | Full `voiceplane` CLI command reference (`init`, `dev`, `auth`, `projects`, `deploy`, `agent`, `secrets`, `sessions`, `keys`, `webhooks`, `audit`, `analytics`), `voiceplane.toml` schema, output modes, and CI usage. |
+| **[Deploy](https://d-nyamkhuu.github.io/voiceplane/deploy/)** | Quickstart on kind, production install with `productionGuard`, WebRTC networking modes, external PostgreSQL / Redis / S3, secrets and GitOps, air-gapped installs, upgrades, uninstall and troubleshooting. |
+| **[Bots & Transports](https://d-nyamkhuu.github.io/voiceplane/bots-and-transports/)** | Authoring bots with `voiceplane-runner` (`prewarm()`, `RunnerArguments`, inline `bot.py` vs Docker), Pipecat client SDK usage, and configuring LiveKit, Daily, WebSocket, Telephony, SmallWebRTC/coturn, SIP, and MOQ. |
+| **[Security, Auth & Multi-Tenancy](https://d-nyamkhuu.github.io/voiceplane/security-and-auth/)** | RBAC roles, OIDC/OAuth2, SAML 2.0, SCIM 2.0, tenant namespaces & quotas, NetworkPolicies, `ValidatingAdmissionPolicy`, HMAC signing, webhooks, and audit log exports. |
+| **[API & CRD Reference](https://d-nyamkhuu.github.io/voiceplane/api-and-crd/)** | `VoiceAgent` (`voiceagents.voiceplane.io/v1alpha1`) CRD schema, compute profiles, native `/v1/*` & `/auth/*` endpoints, `/v1/public/*` data-plane routes, and webhook event payloads. |
+| **[Helm Values Reference](https://d-nyamkhuu.github.io/voiceplane/reference/helm-values/)** | Every chart value with its type, default and description, generated from `values.yaml`. |
 | **[Helm Chart Guide](charts/voiceplane/README.md)** | Quick reference for `charts/voiceplane` values, prerequisites, and install examples. |
 
 ---

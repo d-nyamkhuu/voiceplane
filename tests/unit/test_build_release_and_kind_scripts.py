@@ -220,7 +220,9 @@ def test_kind_enterprise_parameterizes_image_tag_and_docs_endpointslice_jsonpath
         )
         assert res.returncode == 0, res.stderr
 
-    deploy_doc = (ROOT / "docs/deployment.md").read_text(encoding="utf-8")
+    deploy_doc = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((ROOT / "docs/deploy").glob("*.md"))
+    )
     assert ".items[*].endpoints[*]" not in deploy_doc
     assert (
         "kubectl get endpointslice -n default kubernetes -o jsonpath='{.endpoints[*].addresses[*]}'"
@@ -242,7 +244,9 @@ def test_dockerignore_makefile_and_doc_drifts_fixed() -> None:
     assert "cd dashboard && npm ci --ignore-scripts && npm run build" in makefile
     assert "CLUSTER_NAME=$(CLUSTER_NAME) bash deploy/kind/scripts/kind-e2e-ui.sh" in makefile
 
-    deploy_doc = (ROOT / "docs/deployment.md").read_text(encoding="utf-8")
+    deploy_doc = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((ROOT / "docs/deploy").glob("*.md"))
+    )
     assert "livekitSip.enabled" not in deploy_doc
     assert "The chart cannot checksum a Secret it does not render" not in deploy_doc
     assert "helm template --is-upgrade" in deploy_doc
