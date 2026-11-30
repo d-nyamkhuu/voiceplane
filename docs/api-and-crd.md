@@ -66,6 +66,7 @@ spec:
 ```
 
 Additional `spec.transports` per-agent overrides:
+
 - `transports.livekit`: `url`, `internalUrl`, `secretRef` (per-agent LiveKit server; SSRF-checked).
 - `transports.daily`: `apiUrl`, `secretRef` (per-agent Daily key/endpoint; custom `apiUrl` requires per-agent `DAILY_API_KEY`).
 - `transports.websocket`: `telephonyProviders` (allowed carrier subset).
@@ -114,6 +115,7 @@ Interactive OpenAPI documentation (`/docs` Swagger UI, `/redoc`, and `/openapi.j
 - Component probes (cluster-internal): Dashboard Nginx `GET /nginx-healthz`; Agent Runner `GET /healthz/live`, `GET /healthz/ready`, and `GET /status`.
 
 ### Authentication & Identity (`/auth/*`, `/v1/admin/*`, `/scim/v2/*`)
+
 | Method & Path | Role | Description |
 |---|---|---|
 | `GET /auth/config` | Public | Auth mode, enabled SSO/SAML/SCIM flags, login URLs. |
@@ -130,6 +132,7 @@ Interactive OpenAPI documentation (`/docs` Swagger UI, `/redoc`, and `/openapi.j
 | `GET/POST/DELETE /v1/api-keys[/{id}]` | `viewer` / `operator` / `admin`+ | `GET` requires `viewer+` (`?includeRevoked=`, `?cursor=`); `POST` requires `operator+` for `public` keys (`<= operator`), `admin+` for `private` keys or `role=admin`, and `system_admin` for `role=system_admin`; `DELETE` requires `operator+`. |
 
 ### Native Control Plane (`/v1/*`)
+
 | Method & Path | Role | Description |
 |---|---|---|
 | `GET /v1/overview` | `viewer` | Cluster/namespace summary (agents, pod states, sessions, LiveKit status). |
@@ -199,6 +202,7 @@ API keys, static keys and dashboard users on these routes need the `operator` ro
 
 ### Outbound Webhook Events & Durable Retries
 Subscribed webhooks receive signed JSON envelopes (`{"event": "...", "timestamp": 173..., "data": {...}}`) with an idempotency header (`X-Voiceplane-Delivery-Id`) for:
+
 - `session.started`, `session.completed`, `session.error`
 - `pool.saturated_429`, `quota.exceeded`
 - `agent.deployed`, `agent.rolled_back`, `agent.canary_updated`, `agent.canary_promoted`

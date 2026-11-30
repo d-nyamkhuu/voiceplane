@@ -41,6 +41,7 @@ gateway:
 
 ### 3. Enterprise SAML 2.0 SP
 Supports Okta, Microsoft Entra ID, Google Workspace, Ping, and Keycloak:
+
 - SP Metadata: `GET /auth/saml/metadata`
 - Login initiation: `GET /auth/saml/login` (optional `?relay_state=...`)
 - Assertion Consumer Service (ACS): `POST /auth/saml/acs`
@@ -75,6 +76,7 @@ gateway:
       # Optional static cluster-wide token via gateway.existingSecret (key: scimBearerToken),
       # or create tenant-scoped tokens via POST /v1/admin/scim-tokens.
 ```
+
 - Authenticate IdP requests using SCIM bearer tokens created via `POST /v1/admin/scim-tokens` (or static `VOICEPLANE_SCIM_BEARER_TOKEN`, which is cluster-wide).
 - Tokens are tenant-scoped: `allowedNamespaces` defaults to the SCIM default namespace; pass `["*"]` explicitly for a cluster-wide IdP. Tokens created before this field existed stay cluster-wide. A token can only grant entitlements for registered namespaces inside its scope, and only sees and changes users inside it. A user whose namespaces all fall outside the token's scope (for example after SAML group mapping moved them to another tenant) returns 404 to that token; give an IdP that provisions several tenants one token per tenant, or a cluster-wide token.
 - SCIM only manages IdP-owned accounts (`scim` or `saml`). Local break-glass and OAuth2 accounts are invisible to SCIM and cannot be changed, deactivated or deleted through it. `system_admin` accounts are never touchable.
@@ -83,6 +85,7 @@ gateway:
 
 ### 5. Scoped API Keys
 Two key types (stored as SHA-256 hashes; plaintext shown once on creation):
+
 - **Public keys (`pk_...`):** Allowed on `/v1/public/*` session start and proxy endpoints within their `allowedNamespaces`, when their role is `operator` or higher. They ship inside client apps, so they cannot place outbound calls (`/v1/public/{agent}/dialout` needs an `sk_` key or a signed-in operator), and their transfers are limited to the agent's `spec.transports.transferAllowlist`.
 - **Private keys (`sk_...`):** Allowed on `/v1/*` management endpoints up to their assigned role (`viewer`, `operator`, `admin`, or `system_admin`) and `allowedNamespaces`.
 - Key owners cannot escalate above their own role or namespaces; revoking or downgrading a user or deleting a project revokes dependent grants.
@@ -105,14 +108,14 @@ Two key types (stored as SHA-256 hashes; plaintext shown once on creation):
 When a `system_admin` creates a project (`POST /v1/projects` or `voiceplane projects create`):
 
 1. **Namespace Labelling:** Creates/validates the Kubernetes `Namespace` with:
-   - `voiceplane.io/tenant: "true"`
-   - `pod-security.kubernetes.io/enforce: restricted`
+    - `voiceplane.io/tenant: "true"`
+    - `pod-security.kubernetes.io/enforce: restricted`
 2. **ValidatingAdmissionPolicy (`K8s >= 1.30`):** Prevents the Gateway `ServiceAccount` from creating `RoleBinding`s or operating in any namespace lacking `voiceplane.io/tenant=true`, and from deleting any namespace it did not create (see project deletion below). Reserved namespaces (`kube-system`, `kube-public`, `kube-node-lease`, `voiceplane-system`) are always blocked.
 3. **Tenant RBAC:** Binds least-privilege `<release>-<release-namespace>-gateway-tenant` and `<release>-<release-namespace>-operator-tenant` ClusterRoles (e.g., `voiceplane-voiceplane-system-gateway-tenant` and `voiceplane-voiceplane-system-operator-tenant`) into the tenant namespace.
 4. **Tenant `NetworkPolicy` (`voiceplane-agents-isolation`) & Active-Call `PodDisruptionBudget` (`voiceplane-active-calls-pdb`, in every tenant namespace including `platform.agentsNamespace`, where the chart and the Gateway write the same object):**
-   - **Ingress:** Only Gateway pods on `networkPolicy.runnerPort` (`8080`, plus any `networkPolicy.extraRunnerPorts`).
-   - **Egress:** Cluster DNS (port `53` + optional `dns.nodeLocalCidrs`), LiveKit (`7880`/`7881` TCP + `7882` single-port UDP mux + `50000-50100` UDP), LiveKit SIP (when `sip.enabled`), Coturn, MOQ control-plane services, Gateway internal callback port (`8000`), and public internet **excluding** RFC1918, CGNAT, loopback, link-local (`169.254.0.0/16` cloud IMDS), multicast/reserved ranges, and any `networkPolicy.extraDeniedCidrs` (add your Kubernetes API server IP there on clouds where the API server uses a public address).
-   - **Disruption Protection:** Provisions a `maxUnavailable: 0` `PodDisruptionBudget` protecting both `active` and `draining` call pods in every tenant namespace (unless `pdb.activeAgents.enabled: false`).
+    - **Ingress:** Only Gateway pods on `networkPolicy.runnerPort` (`8080`, plus any `networkPolicy.extraRunnerPorts`).
+    - **Egress:** Cluster DNS (port `53` + optional `dns.nodeLocalCidrs`), LiveKit (`7880`/`7881` TCP + `7882` single-port UDP mux + `50000-50100` UDP), LiveKit SIP (when `sip.enabled`), Coturn, MOQ control-plane services, Gateway internal callback port (`8000`), and public internet **excluding** RFC1918, CGNAT, loopback, link-local (`169.254.0.0/16` cloud IMDS), multicast/reserved ranges, and any `networkPolicy.extraDeniedCidrs` (add your Kubernetes API server IP there on clouds where the API server uses a public address).
+    - **Disruption Protection:** Provisions a `maxUnavailable: 0` `PodDisruptionBudget` protecting both `active` and `draining` call pods in every tenant namespace (unless `pdb.activeAgents.enabled: false`).
 5. **Resource Quotas & LimitRanges:** Applies `tenantDefaults.resourceQuota` (CPU, RAM, ephemeral storage, `requests.nvidia.com/gpu: "0"`, `count/voiceagents.voiceplane.io: "50"`, zero LoadBalancers/NodePorts/PVCs) and `tenantDefaults.limitRange`.
 6. **Tenant Pod Guardrails:** Agent specs cannot set custom `serviceAccountName`, `nodeSelector`, or `tolerations` unless explicitly allowlisted (`agents.allowedServiceAccounts`, `allowedNodeSelectorKeys`, `allowedTolerationKeys`). `secretRefs` must be `Opaque` Secrets; `imagePullSecrets` must be `kubernetes.io/dockerconfigjson`.
 
@@ -128,6 +131,7 @@ When a `system_admin` deletes a project (`DELETE /v1/projects/{id}`), the Gatewa
 
 ### Gateway ↔ Runner HMAC-SHA256 Signing (v2)
 Every `/activate`, `/stop`, `/dtmf`, `/transfer`, `/internal/sessions/{id}/events`, `/internal/sessions/{id}/recording`, and `/internal/sessions/{id}/complete` call is signed with a **pod-specific derived key** (derived from `VOICEPLANE_INTERNAL_AUTH_SECRET` using `voiceplane-runner-command-v1` or `voiceplane-runner-callback-v1`):
+
 - Headers: `X-Voiceplane-Timestamp`, `X-Voiceplane-Nonce`, `X-Voiceplane-Sig-Version: v2`, `X-Voiceplane-Signature`
 - Signed message: `{timestamp}.{nonce}.{METHOD}.{path}.{sha256(body)}`
 - Enforces a 60-second clock-skew window and Redis nonce deduplication (`voiceplane:intnonce:*`).
@@ -135,6 +139,7 @@ Every `/activate`, `/stop`, `/dtmf`, `/transfer`, `/internal/sessions/{id}/event
 
 ### Verifying Outbound Webhooks
 Outbound webhook requests include:
+
 - `X-Voiceplane-Delivery-Id`: Unique delivery ID for receiver-side idempotency across retries
 - `X-Voiceplane-Webhook-Timestamp`: Unix epoch seconds
 - `X-Voiceplane-Webhook-Signature`: `sha256=<hex>` where the HMAC-SHA256 is computed over `f"{timestamp}.{raw_body}"` using your webhook signing secret (`whsec_...`).
@@ -153,5 +158,6 @@ def verify_voiceplane_webhook(secret: str, timestamp: str, raw_body: bytes, sig_
 
 ### Immutable Audit Logs & SIEM Export
 All authentication, RBAC, API key, secret, agent, project, quota, SIP, and recording actions are recorded in an append-only ledger and logged as structured JSON to stdout. Organization `admin`s can query and export audit logs for their assigned namespaces (`?namespace=<ns>`); `system_admin`s have cluster-wide access:
+
 - `GET /v1/audit-logs?namespace=...&action=...&actor=...&resource_type=...&limit=100&cursor=...`
 - `GET /v1/audit-logs/export?format=csv|json&namespace=...&action=...&actor=...&resource_type=...`

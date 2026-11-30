@@ -30,6 +30,7 @@ voiceplane [--gateway-url URL] [-o | --output rich|plain|json] <command> ...
 Voiceplane stores user credentials and context in `~/.config/voiceplane/config.toml` (or `$XDG_CONFIG_HOME/voiceplane/config.toml`, overridable via `VOICEPLANE_CONFIG`) with strict **`0600`** permissions.
 
 Resolution order (highest priority first):
+
 1. CLI flags (`--gateway-url`, `-n`/`--namespace`)
 2. Environment variables (`VOICEPLANE_URL`, `VOICEPLANE_NAMESPACE`, `VOICEPLANE_PRIVATE_API_KEY`, `VOICEPLANE_PUBLIC_API_KEY`)
 3. Saved `~/.config/voiceplane/config.toml`
