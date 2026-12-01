@@ -358,8 +358,11 @@ async def test_reconcile_org_usage_only_raises_under_short_retention_and_chunks(
 ) -> None:
     store = await _sqlite_store(tmp_path)
     try:
-        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
-        month = "2026-11"
+        # create_session bumps the rollup for the real current month, so the test works in
+        # that month: `now` is its 20th, when a 7-day retention cutoff falls inside the month.
+        month_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        now = month_start + timedelta(days=19, hours=12)
+        month = month_start.strftime("%Y-%m")
         # Seed 10 orgs with higher rollup counts than remain in sessions (simulating purged rows)
         async with store.session_factory() as db:
             for i in range(10):
@@ -383,15 +386,15 @@ async def test_reconcile_org_usage_only_raises_under_short_retention_and_chunks(
             revision="r1",
             transport="websocket",
         )
-        # Backdate started_at into 2026-11 so it falls in `now`'s month
+        # Backdate started_at to the 18th so it falls in `now`'s month, before `now`
         async with store.session_factory() as db:
             await db.execute(
                 text("UPDATE sessions SET started_at = :ts, duration_ms = 120000"),
-                {"ts": "2026-11-18 10:00:00"},
+                {"ts": (month_start + timedelta(days=17, hours=10)).strftime("%Y-%m-%d %H:%M:%S")},
             )
             await db.commit()
 
-        # Short retention (7 days on Nov 20 -> cutoff Nov 13 > Nov 1): must NOT lower or zero!
+        # Short retention (7 days on the 20th -> cutoff the 13th > the 1st): must NOT lower or zero!
         written = await store.reconcile_org_usage(now=now, session_retention_days=7, batch_size=3)
         assert written >= 1
 
@@ -411,7 +414,7 @@ async def test_reconcile_org_usage_only_raises_under_short_retention_and_chunks(
         for i in range(1, 10):
             assert rows[f"org-{i}"] == (50, 600_000)
 
-        # Long retention (90 days -> cutoff before Nov 1): normal full reconcile chunks all 10 orgs
+        # Long retention (90 days -> cutoff before the 1st): full reconcile chunks all 10 orgs
         written_full = await store.reconcile_org_usage(
             now=now, session_retention_days=90, batch_size=3
         )
