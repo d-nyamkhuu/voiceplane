@@ -9,7 +9,7 @@ COPY dashboard/src ./src
 RUN npm run build
 
 # Stage 2: Official unprivileged NGINX serving SPA + proxying API/WS to Gateway
-FROM nginx/nginx-unprivileged:1.30-alpine@sha256:637c35e46af7bc0dd3d3bcf7162e004e13ab3b370fde7cd416e2ac410b5a985a
+FROM nginx/nginx-unprivileged:1.31-alpine@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a
 
 # Pull Alpine security fixes the upstream image tag has not been rebuilt with yet (e.g. libxml2),
 # then drop back to the image's numeric unprivileged UID (101) so runAsNonRoot stays satisfied.
